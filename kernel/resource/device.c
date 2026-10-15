@@ -1,0 +1,538 @@
+#include <kernel/device.h>
+#include <kernel/heap.h>
+#include <kernel/page.h>
+#include <kernel/log.h>
+#include <kernel/scheduler.h>
+#include <kernel/thread.h>
+#include <arch/device.h>
+#include <arch/mmu.h>
+
+struct device_dma_domain {
+    struct device_dma_domain *next;
+    struct spinlock lock;
+    const struct device_dma_ops *ops;
+    void *context;
+    struct memory *allocations;
+    size_t limit;
+    size_t bytes;
+    size_t users;
+    bool resetting;
+    bool quarantined;
+};
+
+struct device {
+    struct device *next;
+    struct device_descriptor descriptor;
+    struct spinlock lock;
+    size_t users;
+};
+
+static struct device *pending_devices;
+static struct device_dma_domain *domains;
+static struct device **devices;
+static struct aether_device_info *catalog;
+static size_t device_count;
+static bool discovering;
+static bool published;
+
+/* The pages the machine was found to have, which is the whole of what a bus
+ * could ever be given: DMA memory is taken from the same allocator as
+ * everything else, so the amount of it that can exist at once is bounded by the
+ * machine and by nothing a reader of this file chooses. */
+size_t device_dma_budget(void) { return page_total() * PAGE_SIZE; }
+
+struct device_dma_domain *
+device_dma_domain_create(size_t limit, const struct device_dma_ops *ops,
+                         void *context) {
+    if (!discovering || limit < PAGE_SIZE || ops == NULL || ops->map == NULL ||
+        ops->unmap == NULL || ops->sync == NULL)
+        return NULL;
+    struct device_dma_domain *domain = heap_alloc(sizeof(*domain));
+    if (domain != NULL) {
+        domain->ops = ops;
+        domain->context = context;
+        domain->limit = limit;
+        domain->next = domains;
+        domains = domain;
+    }
+    return domain;
+}
+
+int device_register(const struct device_descriptor *descriptor) {
+    if (!discovering)
+        return AETHER_BUSY;
+    if (descriptor == NULL || descriptor->info.size == 0 ||
+        descriptor->info.flags != 0 ||
+        (descriptor->flags & ~DEVICE_EXCLUSIVE) != 0 ||
+        (descriptor->dma_domain != NULL &&
+         (descriptor->ops == NULL || descriptor->ops->quiesce == NULL ||
+          descriptor->ops->resume == NULL)) ||
+        descriptor->info.interrupt_count > DEVICE_IRQ_LIMIT)
+        return AETHER_INVALID;
+    if (descriptor->info.resource == AETHER_DEVICE_RESOURCE_MMIO) {
+        /* DEVICE_LIMIT and not PHYSICAL_LIMIT: what a device window has to fit
+         * is the reach of a page-table entry, not the window this kernel keeps
+         * a direct map of. */
+        if (!range_valid(descriptor->info.address, descriptor->info.size,
+                         DEVICE_LIMIT) ||
+            (descriptor->protections != AETHER_PROT_READ &&
+             descriptor->protections != (AETHER_PROT_READ | AETHER_PROT_WRITE)))
+            return AETHER_INVALID;
+        /* A driver reaches these registers through a mapping of its own, which
+         * needs nothing of the kernel -- but the kernel itself may be asked to
+         * copy through the window, and it can only do that if the window is in
+         * its own map. */
+        if (!arch_mmu_map_device(descriptor->info.address,
+                                 descriptor->info.size))
+            return AETHER_NO_MEMORY;
+    } else if (descriptor->info.resource == AETHER_DEVICE_RESOURCE_IOPORT) {
+        if (!range_valid(descriptor->info.address, descriptor->info.size,
+                         UINT64_C(65536)) ||
+            descriptor->protections != 0 || descriptor->dma_domain != NULL)
+            return AETHER_INVALID;
+    } else if (descriptor->info.resource == AETHER_DEVICE_RESOURCE_PCI_CONFIG) {
+        if (!range_valid(descriptor->info.address, descriptor->info.size,
+                         PHYSICAL_LIMIT) ||
+            descriptor->protections != AETHER_PROT_READ ||
+            descriptor->dma_domain != NULL)
+            return AETHER_INVALID;
+    } else {
+        return AETHER_NOT_SUPPORTED;
+    }
+    if (device_count == UINT32_MAX ||
+        device_count >= SIZE_MAX / sizeof(*catalog) ||
+        device_count >= SIZE_MAX / sizeof(*devices))
+        return AETHER_LIMIT;
+    if (descriptor->dma_domain != NULL) {
+        struct device_dma_domain *domain = domains;
+        while (domain != NULL && domain != descriptor->dma_domain)
+            domain = domain->next;
+        if (domain == NULL)
+            return AETHER_INVALID;
+    }
+    struct device *device = heap_alloc(sizeof(*device));
+    if (device == NULL)
+        return AETHER_NO_MEMORY;
+    device->descriptor = *descriptor;
+    if (descriptor->dma_domain != NULL && descriptor->dma_domain->ops->coherent)
+        device->descriptor.info.flags |= AETHER_DEVICE_DMA_COHERENT;
+    device->descriptor.info.index = (uint32_t)device_count++;
+    device->next = pending_devices;
+    pending_devices = device;
+    return AETHER_OK;
+}
+
+static void discard_discovery(void) {
+    while (pending_devices != NULL) {
+        struct device *next = pending_devices->next;
+        (void)heap_free(pending_devices);
+        pending_devices = next;
+    }
+    while (domains != NULL) {
+        struct device_dma_domain *next = domains->next;
+        (void)heap_free(domains);
+        domains = next;
+    }
+    (void)heap_free(devices);
+    (void)heap_free(catalog);
+    devices = NULL;
+    catalog = NULL;
+    device_count = 0;
+}
+
+int device_init(const struct boot_info *boot) {
+    if (discovering || published)
+        return AETHER_BUSY;
+    discovering = true;
+    int result = arch_device_discover(boot);
+    discovering = false;
+    if (result == AETHER_OK && device_count != 0) {
+        devices = heap_alloc(device_count * sizeof(*devices));
+        catalog = heap_alloc(device_count * sizeof(*catalog));
+        if (devices == NULL || catalog == NULL)
+            result = AETHER_NO_MEMORY;
+    }
+    if (result != AETHER_OK) {
+        discard_discovery();
+        return result;
+    }
+    for (struct device *device = pending_devices; device != NULL;
+         device = device->next) {
+        uint32_t index = device->descriptor.info.index;
+        devices[index] = device;
+        catalog[index] = device->descriptor.info;
+    }
+    published = true;
+    return AETHER_OK;
+}
+
+const struct aether_device_info *device_catalog(size_t *size) {
+    *size = device_count * sizeof(*catalog);
+    return catalog;
+}
+
+struct memory *device_authority_create(void) {
+    struct memory *memory = memory_create(PAGE_SIZE, AETHER_PROT_READ);
+    if (memory != NULL)
+        memory->kind = MEMORY_DEVICE_AUTHORITY;
+    return memory;
+}
+
+static struct spinlock *device_lock(struct device *device) {
+    struct device_dma_domain *domain = device->descriptor.dma_domain;
+    return domain != NULL ? &domain->lock : &device->lock;
+}
+
+static void io_destroy(struct resource *resource) {
+    struct memory *memory = (struct memory *)resource;
+    struct device *device = memory->device;
+    struct device_dma_domain *domain = device->descriptor.dma_domain;
+    (void)heap_free(memory->pages);
+    struct spinlock *lock = device_lock(device);
+    uint64_t flags = spin_lock_irqsave(lock);
+    --device->users;
+    bool last = domain != NULL && --domain->users == 0;
+    if (last)
+        domain->resetting = true;
+    spin_unlock_irqrestore(lock, flags);
+    if (!last)
+        return;
+    bool stopped = true;
+    for (size_t index = 0; index < device_count; ++index) {
+        const struct device_descriptor *member = &devices[index]->descriptor;
+        if (member->dma_domain == domain && !member->ops->quiesce(member))
+            stopped = false;
+    }
+    flags = spin_lock_irqsave(&domain->lock);
+    if (stopped) {
+        /* The registry goes with the device, and what it counted is recounted
+         * rather than zeroed: an allocation still in it is one a program still
+         * holds a handle to, so it has not been given back and its bytes are
+         * still spent. */
+        size_t held = 0;
+        for (struct memory *bank = domain->allocations; bank != NULL;
+             bank = bank->dma_next)
+            held += bank->size;
+        domain->allocations = NULL;
+        domain->bytes = held;
+    } else {
+        domain->quarantined = true;
+    }
+    domain->resetting = false;
+    spin_unlock_irqrestore(&domain->lock, flags);
+    if (!stopped)
+        log_printf(LOG_ERROR, "device reset failed; DMA domain quarantined");
+}
+
+/* One allocation of a device's memory, given back. */
+static void dma_release_pages(void **pages, const struct dma_run *runs,
+                              size_t count);
+
+static void dma_destroy(struct resource *resource) {
+    struct memory *memory = (struct memory *)resource;
+    struct device_dma_domain *domain = memory->dma_domain;
+    uint64_t flags = spin_lock_irqsave(&domain->lock);
+    for (size_t index = 0; index < memory->dma_run_count; ++index)
+        domain->ops->unmap(domain->context, memory->dma_runs[index].address,
+                           memory->dma_runs[index].length);
+    domain->bytes =
+        domain->bytes >= memory->size ? domain->bytes - memory->size : 0;
+    struct memory **link = &domain->allocations;
+    while (*link != NULL && *link != memory)
+        link = &(*link)->dma_next;
+    if (*link == memory)
+        *link = memory->dma_next;
+    spin_unlock_irqrestore(&domain->lock, flags);
+    dma_release_pages(memory->pages, memory->dma_runs, memory->dma_run_count);
+    (void)heap_free(memory->dma_runs);
+    (void)heap_free(memory->pages);
+}
+
+static const struct resource_ops io_ops = {.destroy = io_destroy};
+static const struct resource_ops dma_ops = {.destroy = dma_destroy};
+
+struct memory *device_open(struct memory *authority, uint32_t index,
+                           int *error) {
+    *error = AETHER_DENIED;
+    if (authority->kind != MEMORY_DEVICE_AUTHORITY)
+        return NULL;
+    *error = AETHER_NOT_FOUND;
+    if (!published || index >= device_count)
+        return NULL;
+    struct device *device = devices[index];
+    const struct device_descriptor *descriptor = &device->descriptor;
+    struct device_dma_domain *domain = descriptor->dma_domain;
+    struct spinlock *lock = device_lock(device);
+    uint64_t flags = spin_lock_irqsave(lock);
+    *error = AETHER_BUSY;
+    if ((descriptor->flags & DEVICE_EXCLUSIVE) != 0 && device->users != 0)
+        goto fail;
+    if (domain != NULL && (domain->resetting || domain->quarantined)) {
+        *error = domain->quarantined ? AETHER_CLOSED : AETHER_BUSY;
+        goto fail;
+    }
+    if (descriptor->ops != NULL && descriptor->ops->present != NULL &&
+        !descriptor->ops->present(descriptor)) {
+        *error = AETHER_NOT_FOUND;
+        goto fail;
+    }
+    /* A device that was stopped when the last handle to its domain went has to
+     * be started again before it can be handed over, because the marks a stop
+     * leaves are the kernel's to take off: on a PCI bus they are bits in the
+     * function's config header, and while they are set the function does not
+     * answer for the BARs the caller is about to map. */
+    if (descriptor->ops != NULL && descriptor->ops->resume != NULL &&
+        !descriptor->ops->resume(descriptor)) {
+        *error = AETHER_FAULT;
+        goto fail;
+    }
+    if (device->users == SIZE_MAX ||
+        (domain != NULL && domain->users == SIZE_MAX)) {
+        *error = AETHER_LIMIT;
+        goto fail;
+    }
+    *error = AETHER_NO_MEMORY;
+    struct memory *memory = heap_alloc(sizeof(*memory));
+    if (memory == NULL)
+        goto fail;
+    if (descriptor->info.resource == AETHER_DEVICE_RESOURCE_MMIO ||
+        descriptor->info.resource == AETHER_DEVICE_RESOURCE_PCI_CONFIG) {
+        uint64_t start = ALIGN_DOWN(descriptor->info.address, PAGE_SIZE);
+        memory->size =
+            ALIGN_UP(descriptor->info.address + descriptor->info.size,
+                     PAGE_SIZE) -
+            start;
+        memory->pages =
+            heap_alloc(memory->size / PAGE_SIZE * sizeof(*memory->pages));
+        if (memory->pages == NULL) {
+            (void)heap_free(memory);
+            goto fail;
+        }
+        for (size_t page = 0; page < memory->size / PAGE_SIZE; ++page)
+            memory->pages[page] = phys_to_virt(start + page * PAGE_SIZE);
+        memory->physical = start;
+        memory->kind = MEMORY_DEVICE;
+    } else {
+        memory->size = descriptor->info.size;
+        memory->physical = descriptor->info.address;
+        memory->kind = MEMORY_DEVICE_PORT;
+    }
+    memory->device = device;
+    memory->protections = descriptor->protections;
+    resource_init(&memory->resource, AETHER_MEMORY, &io_ops);
+    ++device->users;
+    if (domain != NULL)
+        ++domain->users;
+    *error = AETHER_OK;
+    spin_unlock_irqrestore(lock, flags);
+    return memory;
+fail:
+    spin_unlock_irqrestore(lock, flags);
+    return NULL;
+}
+
+int device_access(struct memory *memory, bool enable) {
+    if (memory == NULL || memory->kind != MEMORY_DEVICE_PORT ||
+        memory->device == NULL)
+        return AETHER_WRONG_TYPE;
+    const struct aether_device_info *info = &memory->device->descriptor.info;
+    if (info->resource != AETHER_DEVICE_RESOURCE_IOPORT ||
+        info->address > UINT32_MAX || info->size > UINT32_MAX)
+        return AETHER_INVALID;
+    return arch_thread_io_access(thread_current(), memory,
+                                 (uint32_t)info->address, (uint32_t)info->size,
+                                 enable);
+}
+
+/* Take the pages a DMA object is made of, in as many runs as it takes. */
+static bool dma_fill_pages(struct memory *memory, size_t pages,
+                           bool one_block) {
+    size_t filled = 0;
+    size_t runs = 0;
+    while (filled < pages) {
+        size_t remaining = pages - filled;
+        unsigned int order = 0;
+        while (order < PAGE_MAX_ORDER &&
+               ((size_t)1 << (order + 1)) <= (one_block ? pages : remaining))
+            ++order;
+        void *block = NULL;
+        while (block == NULL) {
+            block = page_alloc(order);
+            /* A block that has to be the whole object is not split into smaller
+             * ones: a caller that needs the memory in one range has asked for
+             * something a machine either has or has not. */
+            if (block != NULL || order == 0 || one_block)
+                break;
+            --order;
+        }
+        memory->dma_run_count = runs;
+        if (block == NULL)
+            return false;
+        size_t count = (size_t)1 << order;
+        for (size_t page = 0; page < count; ++page)
+            memory->pages[filled + page] = (uint8_t *)block + page * PAGE_SIZE;
+        memory->dma_runs[runs].address = 0;
+        memory->dma_runs[runs].length = (uint64_t)count * PAGE_SIZE;
+        ++runs;
+        filled += count;
+    }
+    memory->dma_run_count = runs;
+    return true;
+}
+
+/* Give back every run a fill got, one block at a time. */
+static void dma_release_pages(void **pages, const struct dma_run *runs,
+                              size_t count) {
+    size_t start = 0;
+    for (size_t index = 0; index < count; ++index) {
+        (void)page_free(pages[start]);
+        start += runs[index].length / PAGE_SIZE;
+    }
+}
+
+/* `AETHER_DMA_ONE_BLOCK` and `AETHER_DMA_ANY_RUNS` are the caller's question
+ * and are the protocol's, not this file's: see `aether/device.h`. */
+
+static struct memory *dma_create(struct memory *device, size_t size,
+                                 bool one_block, int *error) {
+    *error = AETHER_DENIED;
+    if (device->kind != MEMORY_DEVICE || device->device == NULL ||
+        device->device->descriptor.dma_domain == NULL)
+        return NULL;
+    struct device_dma_domain *domain = device->device->descriptor.dma_domain;
+    *error = AETHER_INVALID;
+    if (size == 0 || size > domain->limit)
+        return NULL;
+    if (size > SIZE_MAX - PAGE_SIZE)
+        return NULL;
+    /* One block is rounded up to the power of two that holds it, because a
+     * block is what the page allocator's orders are; what may be in several
+     * runs is rounded to a page and no further, so a window whose pixels come
+     * to 33 MB is 33 MB and not 64. */
+    size_t allocation = ALIGN_UP(size, PAGE_SIZE);
+    if (one_block) {
+        size_t rounded = PAGE_SIZE;
+        while (rounded < allocation) {
+            if (rounded > SIZE_MAX / 2)
+                return NULL;
+            rounded *= 2;
+        }
+        allocation = rounded;
+    }
+    uint64_t flags = spin_lock_irqsave(&domain->lock);
+    if (domain->resetting || domain->quarantined ||
+        allocation > domain->limit - domain->bytes) {
+        *error = domain->quarantined ? AETHER_CLOSED : AETHER_LIMIT;
+        spin_unlock_irqrestore(&domain->lock, flags);
+        return NULL;
+    }
+    *error = AETHER_NO_MEMORY;
+    struct memory *memory = heap_alloc(sizeof(*memory));
+    if (memory == NULL) {
+        spin_unlock_irqrestore(&domain->lock, flags);
+        return NULL;
+    }
+    /* One run per page is the worst case, and a page each is what an object
+     * made of scattered pages is: the array is sized for that and is almost
+     * never that long. */
+    size_t pages = allocation / PAGE_SIZE;
+    memory->pages = heap_alloc(pages * sizeof(*memory->pages));
+    memory->dma_runs = heap_alloc(pages * sizeof(*memory->dma_runs));
+    if (memory->pages == NULL || memory->dma_runs == NULL ||
+        !dma_fill_pages(memory, pages, one_block)) {
+        dma_release_pages(memory->pages, memory->dma_runs,
+                          memory->dma_run_count);
+        (void)heap_free(memory->dma_runs);
+        (void)heap_free(memory->pages);
+        (void)heap_free(memory);
+        spin_unlock_irqrestore(&domain->lock, flags);
+        return NULL;
+    }
+    memory->size = allocation;
+    memory->physical = virt_to_phys(memory->pages[0]);
+    /* Each run is mapped on its own, because each is a separate range of device
+     * memory: a domain with an IOMMU behind it has a different address for
+     * every one of them, and the identity mapping this machine has is the case
+     * where they come out equal. */
+    *error = AETHER_OK;
+    size_t start = 0;
+    for (size_t index = 0; index < memory->dma_run_count; ++index) {
+        uint64_t length = memory->dma_runs[index].length;
+        *error = domain->ops->map(domain->context,
+                                  virt_to_phys(memory->pages[start]), length,
+                                  &memory->dma_runs[index].address);
+        if (*error != AETHER_OK)
+            break;
+        start += length / PAGE_SIZE;
+    }
+    if (*error == AETHER_OK)
+        memory->dma_address = memory->dma_runs[0].address;
+    if (*error != AETHER_OK) {
+        for (size_t index = 0; index < memory->dma_run_count; ++index) {
+            if (memory->dma_runs[index].address != 0)
+                domain->ops->unmap(domain->context,
+                                   memory->dma_runs[index].address,
+                                   memory->dma_runs[index].length);
+        }
+        dma_release_pages(memory->pages, memory->dma_runs,
+                          memory->dma_run_count);
+        (void)heap_free(memory->dma_runs);
+        (void)heap_free(memory->pages);
+        (void)heap_free(memory);
+        spin_unlock_irqrestore(&domain->lock, flags);
+        return NULL;
+    }
+    memory->kind = MEMORY_DMA;
+    memory->dma_domain = domain;
+    memory->protections = AETHER_PROT_READ | AETHER_PROT_WRITE;
+    /* The caller's reference is the only one, and the domain's list is a
+     * registry of them rather than a hold on them. */
+    resource_init(&memory->resource, AETHER_MEMORY, &dma_ops);
+    memory->dma_next = domain->allocations;
+    domain->allocations = memory;
+    domain->bytes += allocation;
+    spin_unlock_irqrestore(&domain->lock, flags);
+    return memory;
+}
+
+struct memory *device_dma_create(struct memory *device, size_t size,
+                                 int *error) {
+    return dma_create(device, size, true, error);
+}
+
+struct memory *device_dma_create_runs(struct memory *device, size_t size,
+                                      int *error) {
+    return dma_create(device, size, false, error);
+}
+
+int device_dma_sync(struct memory *memory, size_t offset, size_t length,
+                    uint32_t direction) {
+    if (memory->kind != MEMORY_DMA)
+        return AETHER_WRONG_TYPE;
+    if (!range_valid(offset, length, memory->size) ||
+        direction < AETHER_DMA_TO_DEVICE ||
+        direction > AETHER_DMA_BIDIRECTIONAL)
+        return AETHER_INVALID;
+    struct device_dma_domain *domain = memory->dma_domain;
+    /* A range that spans runs is synced a run at a time: the runs are separate
+     * ranges of device memory, and a sync is about the bytes behind a device
+     * address. */
+    size_t start = 0;
+    for (size_t index = 0; index < memory->dma_run_count && length != 0;
+         ++index) {
+        uint64_t run = memory->dma_runs[index].length;
+        if (offset >= run) {
+            offset -= (size_t)run;
+            start += (size_t)run / PAGE_SIZE;
+            continue;
+        }
+        size_t take = run - offset < length ? (size_t)(run - offset) : length;
+        domain->ops->sync(domain->context,
+                          (uint8_t *)memory->pages[start] + offset, take,
+                          direction);
+        length -= take;
+        offset = 0;
+        start += (size_t)run / PAGE_SIZE;
+    }
+    return AETHER_OK;
+}

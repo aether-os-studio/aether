@@ -1,0 +1,23 @@
+# The system message bus.
+#
+[Unit]
+Description=D-Bus System Message Bus
+Documentation=man:dbus-daemon(1)
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/dbus-daemon --system --nofork --nopidfile --nosyslog
+
+# `--nosyslog` is not one of the two --nofork/--nopidfile above and is here for
+# a different reason: the daemon's own configuration asks for syslog, and the
+
+# Where the daemon puts its socket, its pid file and its lock. systemd makes
+# the directory and takes it away again when the unit stops, which is what the
+RuntimeDirectory=dbus
+RuntimeDirectoryMode=0755
+
+Restart=on-failure
+
+# The bus is what everything else talks through, so it is the last thing that
+# should be killed when the machine is short of memory, and it is the first
+OOMScoreAdjust=-900

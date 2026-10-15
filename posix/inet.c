@@ -1,0 +1,1399 @@
+#include "inet.h"
+#include "credential.h"
+#include <aether/ambus.h>
+#include <aether/hashmap.h>
+#include <aether/lock.h>
+#include <aether/string.h>
+#include <aether/syscall.h>
+#include <aether/umalloc.h>
+
+struct route_message {
+    struct route_message *next;
+    size_t length;
+    uint8_t bytes[];
+};
+
+/* The netlink receive path is backed by the route queue rather than the generic
+ * pipe message queue, so it has to materialize the kernel's SCM_CREDENTIALS
+ * control message itself. */
+struct route_credentials {
+    size_t length;
+    int32_t level;
+    int32_t type;
+    int32_t pid;
+    uint32_t uid;
+    uint32_t gid;
+};
+
+static size_t route_control_align(size_t length) {
+    return (length + sizeof(size_t) - 1U) & ~(sizeof(size_t) - 1U);
+}
+static bool append_control(uint8_t *bytes, size_t capacity, size_t *used,
+                           int32_t level, int32_t type, const void *value,
+                           size_t length) {
+    struct {
+        size_t length;
+        int32_t level, type;
+    } header = {sizeof(header) + length, level, type};
+    size_t aligned = route_control_align(header.length);
+    if (*used > capacity || aligned > capacity - *used)
+        return false;
+    memcpy(bytes + *used, &header, sizeof(header));
+    memcpy(bytes + *used + sizeof(header), value, length);
+    memset(bytes + *used + header.length, 0, aligned - header.length);
+    *used += aligned;
+    return true;
+}
+struct posix_inet_socket {
+    uint64_t id;
+    uint32_t protocol;
+    uint32_t ready;
+    uint32_t connection;
+    uint32_t nodelay;
+    bool packet_auxiliary;
+    bool receive_hop_limit, receive_errors;
+    uint32_t timestamp;
+    int error;
+    bool connecting;
+    bool listening;
+    bool route;
+    uint32_t port;
+    uint32_t groups;
+    struct posix_inet_socket *route_next;
+    size_t queued;
+    struct route_message *head, *tail;
+};
+static struct ulock lock;
+static struct posix_inet_socket *route_sockets;
+static struct uhashmap sockets;
+static aether_handle_t bus, queue, reply, session;
+static uintptr_t mapping;
+static uint32_t page_size;
+static uint64_t next_cookie = 1;
+
+void posix_inet_init(aether_handle_t endpoint, uint32_t page) {
+    bus = endpoint;
+    page_size = page;
+}
+static void event(const struct aether_net_control *control) {
+    struct posix_inet_socket *socket = uhashmap_get(&sockets, control->socket);
+    if (socket != NULL) {
+        socket->ready = control->flags;
+        socket->connection = control->value;
+        socket->error = control->status;
+    }
+}
+static void disconnect(void) {
+    /* Old socket IDs cannot be reused against a restarted server. */
+    for (size_t i = 0; i < sockets.capacity; ++i) {
+        struct posix_inet_socket *socket = sockets.entries[i].value;
+        if (socket != NULL) {
+            socket->id = 0;
+            socket->ready = AETHER_NET_ERROR | AETHER_NET_HANGUP;
+            socket->connection = 0;
+            socket->error = AETHER_POSIX_CONNECTION_RESET;
+        }
+    }
+    if (session != 0)
+        (void)aether_destroy_handle(session);
+    if (reply != 0)
+        (void)aether_destroy_handle(reply);
+    if (mapping != 0) {
+        const struct aether_queue_header *header = (void *)mapping;
+        (void)aether_unmap(0, mapping, header->mapping_size);
+    }
+    if (queue != 0)
+        (void)aether_destroy_handle(queue);
+    session = reply = queue = 0;
+    mapping = 0;
+    uhashmap_destroy(&sockets);
+}
+static int transact(aether_handle_t channel, struct aether_net_control *control,
+                    aether_handle_t memory, size_t length, uint32_t rights,
+                    aether_handle_t *received) {
+    const struct aether_queue_header *header = (void *)mapping;
+    uint64_t cookie = next_cookie++;
+    if (cookie == 0)
+        cookie = next_cookie++;
+    struct aether_message message = {.cookie = cookie,
+                                     .capability = memory,
+                                     .length = length,
+                                     .rights = rights,
+                                     .control_length = sizeof(*control)};
+    memcpy(message.control, control, sizeof(*control));
+    uint64_t deadline =
+        (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + UINT64_C(5000000000);
+    bool sent = false;
+    for (;;) {
+        struct aether_queue_wait wait = {
+            queue, atomic_load_explicit(&header->tail, memory_order_acquire)};
+        if (!sent) {
+            int result = aether_channel_send(channel, &message);
+            if (result != AETHER_OK && result != AETHER_BUSY)
+                return result;
+            sent = result == AETHER_OK;
+        }
+        struct aether_completion completion;
+        aether_handle_t capability = 0;
+        int result;
+        while ((result = aether_queue_receive(queue, header, &completion,
+                                              &capability)) == AETHER_OK) {
+            struct aether_net_control response;
+            if (completion.control_length == sizeof(response)) {
+                memcpy(&response, completion.control, sizeof(response));
+                if (response.version == AETHER_NET_VERSION) {
+                    if (completion.cookie == 0 &&
+                        response.operation == AETHER_NET_EVENT)
+                        event(&response);
+                    else if (sent && completion.cookie == cookie &&
+                             response.operation == control->operation) {
+                        *control = response;
+                        if (received != NULL)
+                            *received = capability;
+                        else if (capability != 0)
+                            (void)aether_destroy_handle(capability);
+                        return response.status;
+                    }
+                }
+            }
+            if (capability != 0)
+                (void)aether_destroy_handle(capability);
+            capability = 0;
+        }
+        if (result != AETHER_BUSY)
+            return result;
+        if ((uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) >= deadline)
+            return AETHER_TIMED_OUT;
+        result = aether_wait_queues(&wait, 1, deadline);
+        if (result != AETHER_OK && result != AETHER_INTERRUPTED)
+            return result;
+    }
+}
+static int connect_service_timeout(uint64_t timeout) {
+    if (session != 0)
+        return AETHER_OK;
+    int64_t endpoint = ambus_resolve(bus, "net/0", timeout);
+    if (endpoint < 0)
+        return (int)endpoint;
+    int result;
+    int64_t handle = aether_queue_create(256);
+    if (handle < 0) {
+        result = (int)handle;
+        goto done;
+    }
+    queue = (aether_handle_t)handle;
+    handle = aether_queue_map(queue, 0, 0);
+    if (handle < 0) {
+        result = (int)handle;
+        goto fail;
+    }
+    mapping = (uintptr_t)handle;
+    handle = aether_channel_create(queue);
+    if (handle < 0) {
+        result = (int)handle;
+        goto fail;
+    }
+    reply = (aether_handle_t)handle;
+    struct aether_net_control control = {.version = AETHER_NET_VERSION,
+                                         .operation = AETHER_NET_HELLO};
+    result = transact((aether_handle_t)endpoint, &control, reply, 0,
+                      AMBUS_CHANNEL_RIGHTS, &session);
+    if (result == AETHER_OK && session == 0)
+        result = AETHER_INVALID;
+    if (result == AETHER_OK)
+        goto done;
+fail:
+    disconnect();
+done:
+    (void)aether_destroy_handle((aether_handle_t)endpoint);
+    return result;
+}
+static int connect_service(void) {
+    return connect_service_timeout(UINT64_C(1000000000));
+}
+static int request(struct posix_inet_socket *socket,
+                   struct aether_net_control *control, aether_handle_t memory,
+                   size_t length, uint32_t rights) {
+    if (socket != NULL && socket->id == 0)
+        return AETHER_POSIX_CONNECTION_RESET;
+    control->version = AETHER_NET_VERSION;
+    if (socket != NULL)
+        control->socket = socket->id;
+    int result = transact(session, control, memory, length, rights, NULL);
+    if (result == AETHER_TIMED_OUT || result == AETHER_BAD_HANDLE ||
+        result == AETHER_CLOSED) {
+        if (aether_channel_status(session) != AETHER_OK ||
+            result == AETHER_TIMED_OUT)
+            disconnect();
+    }
+    return result;
+}
+static struct posix_inet_socket *adopt(uint64_t id, uint32_t ready) {
+    struct posix_inet_socket *inet = ucalloc(1, sizeof(*inet));
+    if (inet == NULL)
+        return NULL;
+    inet->id = id;
+    inet->ready = ready;
+    if (!uhashmap_put(&sockets, id, inet)) {
+        ufree(inet);
+        return NULL;
+    }
+    return inet;
+}
+
+/* Device discovery uses a short lived snapshot, avoiding an IPC round trip for
+ * every sysfs attribute. */
+size_t posix_inet_interfaces(struct aether_net_interface **interfaces) {
+    static struct aether_net_interface *snapshot;
+    static size_t count;
+    static uint64_t next_refresh;
+    ulock_lock(&lock);
+    uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
+    if (now >= next_refresh) {
+        next_refresh = now + UINT64_C(250000000);
+        struct aether_net_control control = {.operation =
+                                                 AETHER_NET_INTERFACES};
+        int result = connect_service_timeout(UINT64_C(10000000));
+        if (result == AETHER_OK)
+            result = request(NULL, &control, 0, 0, 0);
+        if (result != AETHER_OK)
+            next_refresh = now + UINT64_C(1000000000);
+        size_t needed = control.length;
+        if (result == AETHER_OK && needed != 0 &&
+            needed <= AETHER_NET_TRANSFER_MAX &&
+            needed % sizeof(*snapshot) == 0) {
+            size_t size = (needed + page_size - 1U) & ~((size_t)page_size - 1U);
+            int64_t memory = aether_memory_create(size, AETHER_PROT_READ |
+                                                            AETHER_PROT_WRITE);
+            int64_t window =
+                memory < 0
+                    ? memory
+                    : aether_map_any(0, (aether_handle_t)memory, 0, size,
+                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
+            if (window >= 0) {
+                result = request(
+                    NULL, &control, (aether_handle_t)memory, needed,
+                    AETHER_RIGHT_READ | AETHER_RIGHT_WRITE | AETHER_RIGHT_MAP);
+                if (result == AETHER_OK && control.length <= needed) {
+                    struct aether_net_interface *replacement =
+                        umalloc(control.length);
+                    if (replacement != NULL) {
+                        memcpy(replacement, (void *)(uintptr_t)window,
+                               control.length);
+                        ufree(snapshot);
+                        snapshot = replacement;
+                        count = control.length / sizeof(*snapshot);
+                    }
+                }
+                (void)aether_unmap(0, (uintptr_t)window, size);
+            }
+            if (memory >= 0)
+                (void)aether_destroy_handle((aether_handle_t)memory);
+        }
+    }
+    /* Refresh may run on another worker after unlocking. Never expose the
+     * cache's allocation to a caller that can outlive this lock. */
+    *interfaces = count != 0 ? umalloc(count * sizeof(*snapshot)) : NULL;
+    size_t copied = *interfaces != NULL ? count : 0;
+    if (copied != 0)
+        memcpy(*interfaces, snapshot, copied * sizeof(*snapshot));
+    ulock_unlock(&lock);
+    return copied;
+}
+
+int posix_inet_ioctl(uint64_t request_code, void *bytes, size_t size,
+                     size_t *actual) {
+    if (size != 40)
+        return AETHER_INVALID;
+    struct aether_net_interface *interfaces;
+    size_t count = posix_inet_interfaces(&interfaces);
+    struct aether_net_interface iface = {0};
+    uint32_t index = 0;
+    if (request_code == 0x8910)
+        memcpy(&index, (uint8_t *)bytes + 16, sizeof(index));
+    for (size_t i = 0; i < count; ++i) {
+        size_t length = strlen(interfaces[i].name);
+        if ((request_code == 0x8910 && interfaces[i].index == index) ||
+            (request_code != 0x8910 && length < 16 &&
+             memcmp(bytes, interfaces[i].name, length + 1) == 0)) {
+            iface = interfaces[i];
+            break;
+        }
+    }
+    ufree(interfaces);
+    if (iface.index == 0)
+        return AETHER_NOT_FOUND;
+    uint8_t *value = (uint8_t *)bytes + 16;
+    memset(value, 0, 24);
+    uint32_t number;
+    switch (request_code) {
+    case 0x8910:
+        memset(bytes, 0, 16);
+        memcpy(bytes, iface.name, strlen(iface.name));
+        break;
+    case 0x8933:
+        memcpy(value, &iface.index, 4);
+        break;
+    case 0x8921:
+        memcpy(value, &iface.mtu, 4);
+        break;
+    case 0x8913:
+        number = (iface.name[0] == 'l' ? 8U : 0x1002U) |
+                 ((iface.flags & 1U) != 0 ? 1U : 0U) |
+                 ((iface.flags & 2U) != 0 ? 0x40U : 0U);
+        value[0] = (uint8_t)number;
+        value[1] = (uint8_t)(number >> 8);
+        break;
+    case 0x8927:
+        value[0] = iface.name[0] == 'l' ? 4U : 1U;
+        value[1] = iface.name[0] == 'l' ? 3U : 0U;
+        memcpy(value + 2, iface.mac, 6);
+        break;
+    case 0x8915:
+    case 0x891b:
+    case 0x8919:
+        value[0] = 2;
+        number =
+            request_code == 0x8915
+                ? iface.address
+                : (request_code == 0x891b ? iface.netmask
+                                          : iface.address | ~iface.netmask);
+        memcpy(value + 4, &number, 4);
+        break;
+    default:
+        return AETHER_POSIX_NOT_TERMINAL;
+    }
+    *actual = 40;
+    return AETHER_OK;
+}
+
+int posix_inet_open(struct posix_socket *socket) {
+    ulock_lock(&lock);
+    int result = connect_service();
+    struct aether_net_control control = {
+        .operation = AETHER_NET_CREATE,
+        .address.family = (uint16_t)socket->domain,
+        .value = socket->domain == 17 ? (socket->type == POSIX_SOCKET_RAW
+                                             ? AETHER_NET_PACKET_RAW
+                                             : AETHER_NET_PACKET_DGRAM)
+                 : ((socket->domain == 2 && socket->protocol == 1) ||
+                    (socket->domain == 10 && socket->protocol == 58))
+                     ? AETHER_NET_PING
+                     : (socket->type == POSIX_SOCKET_STREAM ? AETHER_NET_TCP
+                                                            : AETHER_NET_UDP),
+        .flags = socket->protocol};
+    if (result == AETHER_OK && socket->domain == 16) {
+        socket->inet = ucalloc(1, sizeof(*socket->inet));
+        if (socket->inet == NULL)
+            result = AETHER_NO_MEMORY;
+        else {
+            socket->inet->protocol = socket->protocol;
+            socket->inet->route = true;
+            socket->inet->route_next = route_sockets;
+            route_sockets = socket->inet;
+            socket->inet->ready = AETHER_NET_WRITABLE;
+        }
+        ulock_unlock(&lock);
+        return result;
+    }
+    if (result == AETHER_OK)
+        result = request(NULL, &control, 0, 0, 0);
+    if (result == AETHER_OK) {
+        socket->inet =
+            adopt(control.socket,
+                  socket->type == POSIX_SOCKET_DGRAM ? AETHER_NET_WRITABLE : 0);
+        if (socket->inet == NULL) {
+            control.operation = AETHER_NET_CLOSE;
+            control.status = 0;
+            (void)request(NULL, &control, 0, 0, 0);
+            result = AETHER_NO_MEMORY;
+        }
+    }
+    ulock_unlock(&lock);
+    return result;
+}
+/* Linux sockaddr layouts are preserved on the POSIX boundary. */
+static int decode(const struct posix_socket *socket, const void *bytes,
+                  size_t size, struct aether_net_address *out) {
+    uint16_t family;
+    if (size < 2)
+        return AETHER_INVALID;
+    memcpy(&family, bytes, 2);
+    if (family != socket->domain ||
+        size < (family == 17 ? 20U : (family == 2 ? 16U : 28U)))
+        return AETHER_INVALID;
+    memset(out, 0, sizeof(*out));
+    out->family = family;
+    memcpy(&out->port, (const uint8_t *)bytes + 2, 2);
+    memcpy(out->bytes, (const uint8_t *)bytes + (family == 2 ? 4U : 8U),
+           family == 17 ? 12U : (family == 2 ? 4U : 16U));
+    if (family == 10)
+        memcpy(&out->scope, (const uint8_t *)bytes + 24, 4);
+    if (family == 17) {
+        memcpy(&out->scope, (const uint8_t *)bytes + 4, 4);
+        memcpy(out->bytes, (const uint8_t *)bytes + 8, 12);
+    }
+    return AETHER_OK;
+}
+static size_t encode(const struct aether_net_address *address, void *bytes) {
+    size_t length =
+        address->family == 17 ? 20U : (address->family == 2 ? 16U : 28U);
+    memset(bytes, 0, length);
+    memcpy(bytes, &address->family, 2);
+    memcpy((uint8_t *)bytes + 2, &address->port, 2);
+    memcpy((uint8_t *)bytes + (address->family == 2 ? 4U : 8U), address->bytes,
+           address->family == 17 ? 12U : (address->family == 2 ? 4U : 16U));
+    if (address->family == 10)
+        memcpy((uint8_t *)bytes + 24, &address->scope, 4);
+    if (address->family == 17) {
+        memcpy((uint8_t *)bytes + 4, &address->scope, 4);
+        memcpy((uint8_t *)bytes + 8, address->bytes, 12);
+    }
+    return length;
+}
+int posix_inet_bind(struct posix_socket *socket, struct posix_process *process,
+                    const void *address, size_t length) {
+    if (socket->inet->route) {
+        uint16_t family;
+        uint32_t port, groups;
+        if (length < 12)
+            return AETHER_INVALID;
+        memcpy(&family, address, 2);
+        memcpy(&port, (const uint8_t *)address + 4, 4);
+        memcpy(&groups, (const uint8_t *)address + 8, 4);
+        if (family != 16)
+            return AETHER_INVALID;
+        ulock_lock(&lock);
+        socket->inet->groups = groups;
+        socket->inet->port = port != 0 ? port : process->pid;
+        ulock_unlock(&lock);
+        return AETHER_OK;
+    }
+    struct aether_net_control control = {.operation = AETHER_NET_BIND};
+    int result = decode(socket, address, length, &control.address);
+    if (result != AETHER_OK)
+        return result;
+    uint16_t port =
+        (uint16_t)((control.address.port >> 8) | (control.address.port << 8));
+    if (socket->domain != 17 && port != 0 && port < 1024 &&
+        !posix_capable(process, AETHER_POSIX_CAP_NET_BIND_SERVICE))
+        return AETHER_POSIX_ACCESS;
+    ulock_lock(&lock);
+    result = request(socket->inet, &control, 0, 0, 0);
+    ulock_unlock(&lock);
+    return result;
+}
+int posix_inet_connect(struct posix_socket *socket, const void *address,
+                       size_t length, struct posix_process *process,
+                       uint32_t descriptor) {
+    if (socket->inet->route)
+        return AETHER_NOT_SUPPORTED;
+    struct aether_net_control control = {.operation = AETHER_NET_CONNECT};
+    int result = decode(socket, address, length, &control.address);
+    if (result != AETHER_OK)
+        return result;
+    ulock_lock(&lock);
+    struct posix_inet_socket *inet = socket->inet;
+    if (inet->connecting) {
+        control.operation = AETHER_NET_STATUS;
+        result = request(inet, &control, 0, 0, 0);
+        if (result == AETHER_OK && control.value != 1)
+            result = AETHER_BUSY;
+        inet->connection = control.value;
+    } else {
+        result = request(inet, &control, 0, 0, 0);
+        if (result == AETHER_BUSY) {
+            inet->connecting = true;
+            inet->connection = 2;
+        } else if (result == AETHER_OK)
+            inet->connection = 1;
+    }
+    ulock_unlock(&lock);
+    if (result == AETHER_BUSY &&
+        (process->descriptors[descriptor].description->status &
+         AETHER_POSIX_NONBLOCK) != 0)
+        return AETHER_POSIX_IN_PROGRESS;
+    return result;
+}
+int posix_inet_listen(struct posix_socket *socket, uint32_t backlog) {
+    if (socket->inet->route)
+        return AETHER_NOT_SUPPORTED;
+    struct aether_net_control control = {.operation = AETHER_NET_LISTEN,
+                                         .value = backlog};
+    ulock_lock(&lock);
+    int result = request(socket->inet, &control, 0, 0, 0);
+    if (result == AETHER_OK)
+        socket->inet->listening = true;
+    ulock_unlock(&lock);
+    return result;
+}
+int posix_inet_accept(struct posix_socket *socket,
+                      struct posix_process *process, uint32_t status,
+                      uint32_t flags, uint32_t *descriptor, uint32_t *peer) {
+    if (socket->inet->route)
+        return AETHER_NOT_SUPPORTED;
+    struct aether_net_control control = {.operation = AETHER_NET_ACCEPT};
+    struct posix_socket shape = *socket;
+    ulock_lock(&lock);
+    int result = request(socket->inet, &control, 0, 0, 0);
+    if (result == AETHER_OK) {
+        shape.inet = adopt(control.socket, AETHER_NET_WRITABLE);
+        if (shape.inet == NULL) {
+            control.operation = AETHER_NET_CLOSE;
+            (void)request(NULL, &control, 0, 0, 0);
+            result = AETHER_NO_MEMORY;
+        } else
+            shape.inet->connection = 1;
+    }
+    ulock_unlock(&lock);
+    if (result != AETHER_OK)
+        return result;
+    result = posix_install_socket(
+        process, (UINT64_C(1) << 62) | shape.inet->id,
+        status | AETHER_POSIX_READ | AETHER_POSIX_WRITE, flags, &shape);
+    if (result < 0) {
+        posix_inet_close(&shape);
+        return result;
+    }
+    *descriptor = (uint32_t)result;
+    *peer = 0;
+    return AETHER_OK;
+}
+int posix_inet_address(const struct posix_socket *socket, bool peer,
+                       void *address, size_t capacity, size_t *length,
+                       bool *structured) {
+    if (socket->inet->route) {
+        struct {
+            uint16_t family, padding;
+            uint32_t port, groups;
+        } named = {16, 0, 0, 0};
+        ulock_lock(&lock);
+        if (!peer)
+            named.port = socket->inet->port;
+        if (!peer)
+            named.groups = socket->inet->groups;
+        ulock_unlock(&lock);
+        memcpy(address, &named,
+               capacity < sizeof(named) ? capacity : sizeof(named));
+        *length = sizeof(named);
+        *structured = true;
+        return AETHER_OK;
+    }
+    struct aether_net_control control = {.operation = AETHER_NET_ADDRESS,
+                                         .value = peer};
+    ulock_lock(&lock);
+    int result = request(socket->inet, &control, 0, 0, 0);
+    ulock_unlock(&lock);
+    if (result != AETHER_OK)
+        return result;
+    uint8_t bytes[28];
+    size_t size = encode(&control.address, bytes);
+    memcpy(address, bytes, capacity < size ? capacity : size);
+    *length = size;
+    *structured = true;
+    return AETHER_OK;
+}
+int posix_inet_shutdown(struct posix_socket *socket, uint32_t how) {
+    if (socket->inet->route)
+        return AETHER_NOT_SUPPORTED;
+    struct aether_net_control control = {.operation = AETHER_NET_SHUTDOWN,
+                                         .value = how};
+    ulock_lock(&lock);
+    int result = request(socket->inet, &control, 0, 0, 0);
+    ulock_unlock(&lock);
+    return result;
+}
+void posix_inet_close(struct posix_socket *socket) {
+    if (socket->inet == NULL)
+        return;
+    ulock_lock(&lock);
+    struct aether_net_control control = {.operation = AETHER_NET_CLOSE};
+    if (socket->inet->route) {
+        struct posix_inet_socket **link = &route_sockets;
+        while (*link != NULL && *link != socket->inet)
+            link = &(*link)->route_next;
+        if (*link != NULL)
+            *link = socket->inet->route_next;
+    }
+    if (socket->inet->id != 0) {
+        (void)request(socket->inet, &control, 0, 0, 0);
+        (void)uhashmap_remove(&sockets, socket->inet->id);
+    }
+    while (socket->inet->head != NULL) {
+        struct route_message *message = socket->inet->head;
+        socket->inet->head = message->next;
+        ufree(message);
+    }
+    ufree(socket->inet);
+    socket->inet = NULL;
+    ulock_unlock(&lock);
+}
+uint32_t posix_inet_events(const struct posix_socket *socket) {
+    ulock_lock(&lock);
+    uint32_t ready = socket->inet->ready;
+    ulock_unlock(&lock);
+    return ready;
+}
+bool posix_inet_ready(const struct posix_socket *socket, bool writing) {
+    uint32_t ready = posix_inet_events(socket);
+    return (ready & (writing ? AETHER_NET_WRITABLE : AETHER_NET_READABLE)) !=
+               0 ||
+           (ready & (AETHER_NET_ERROR | AETHER_NET_HANGUP)) != 0;
+}
+bool posix_inet_pending(const struct posix_socket *socket) {
+    return posix_inet_ready(socket, false);
+}
+bool posix_inet_connect_ready(const struct posix_socket *socket) {
+    ulock_lock(&lock);
+    bool ready = socket->inet->connection != 2 || socket->inet->error != 0;
+    ulock_unlock(&lock);
+    return ready;
+}
+bool posix_inet_watching(void) { return mapping != 0; }
+void posix_inet_observe(struct aether_queue_wait *wait) {
+    ulock_lock(&lock);
+    const struct aether_queue_header *header = (void *)mapping;
+    *wait = (struct aether_queue_wait){
+        queue, header != NULL
+                   ? atomic_load_explicit(&header->tail, memory_order_acquire)
+                   : 0};
+    ulock_unlock(&lock);
+}
+bool posix_inet_poll(void) {
+    if (!ulock_try(&lock))
+        return false;
+    bool work = false;
+    if (mapping != 0) {
+        if (aether_channel_status(session) != AETHER_OK) {
+            disconnect();
+            work = true;
+        } else {
+            struct aether_completion completion;
+            aether_handle_t capability = 0;
+            unsigned budget = 256;
+            while (budget-- != 0 &&
+                   aether_queue_receive(queue, (void *)mapping, &completion,
+                                        &capability) == AETHER_OK) {
+                struct aether_net_control control;
+                if (completion.control_length == sizeof(control)) {
+                    memcpy(&control, completion.control, sizeof(control));
+                    if (control.version == AETHER_NET_VERSION &&
+                        control.operation == AETHER_NET_EVENT &&
+                        completion.cookie == 0)
+                        event(&control);
+                }
+                if (capability != 0)
+                    (void)aether_destroy_handle(capability);
+                capability = 0;
+                work = true;
+            }
+        }
+    }
+    ulock_unlock(&lock);
+    return work;
+}
+/* Route queries are control traffic, so they own a reply buffer. Application
+   packet data continues to use the caller's capability directly. */
+static int route_enqueue(struct posix_inet_socket *socket, const void *bytes,
+                         size_t length) {
+    if (length > 256U * 1024U - socket->queued)
+        return AETHER_NO_SPACE;
+    struct route_message *message = umalloc(sizeof(*message) + length);
+    if (message == NULL)
+        return AETHER_NO_MEMORY;
+    message->next = NULL;
+    message->length = length;
+    memcpy(message->bytes, bytes, length);
+    if (socket->tail != NULL)
+        socket->tail->next = message;
+    else
+        socket->head = message;
+    socket->tail = message;
+    socket->queued += length;
+    socket->ready |= AETHER_NET_READABLE;
+    return AETHER_OK;
+}
+
+static int route_response(struct posix_inet_socket *sender,
+                          const uint8_t *bytes, size_t length, bool mutating) {
+    if (!mutating)
+        return route_enqueue(sender, bytes, length);
+    for (size_t offset = 0; offset < length;) {
+        if (length - offset < 16)
+            return AETHER_INVALID;
+        uint32_t size, sequence;
+        uint16_t type;
+        memcpy(&size, bytes + offset, 4);
+        memcpy(&type, bytes + offset + 4, 2);
+        memcpy(&sequence, bytes + offset + 8, 4);
+        if (size < 16 || size > length - offset)
+            return AETHER_INVALID;
+        if (sequence == 0 && sender->protocol == 0 &&
+            (type == 16 || type == 20 || type == 21 || type == 24 ||
+             type == 25)) {
+            uint32_t group =
+                type == 16
+                    ? 1U
+                    : ((type == 20 || type == 21)
+                           ? (size > 16 && bytes[offset + 16] == 10 ? 9U : 5U)
+                           : (size > 16 && bytes[offset + 16] == 10 ? 11U
+                                                                    : 7U));
+            uint32_t mask = 1U << (group - 1U);
+            for (struct posix_inet_socket *socket = route_sockets;
+                 socket != NULL; socket = socket->route_next)
+                if (socket->protocol == 0 && (socket->groups & mask) != 0) {
+                    int result = route_enqueue(socket, bytes + offset, size);
+                    if (result != AETHER_OK) {
+                        socket->error = result;
+                        socket->ready |= AETHER_NET_ERROR;
+                    }
+                }
+        } else {
+            int result = route_enqueue(sender, bytes + offset, size);
+            if (result != AETHER_OK)
+                return result;
+        }
+        offset += (size + 3U) & ~(size_t)3U;
+    }
+    return AETHER_OK;
+}
+
+static int route_message(struct posix_inet_socket *socket,
+                         struct aether_posix_control *control, uintptr_t window,
+                         size_t capacity, size_t payload, size_t address_length,
+                         bool send, bool peek) {
+    if (send) {
+        if (address_length != 0) {
+            if (address_length != 12)
+                return AETHER_INVALID;
+            uint16_t family;
+            uint32_t port, groups;
+            memcpy(&family, (uint8_t *)window + payload, 2);
+            memcpy(&port, (uint8_t *)window + payload + 4, 4);
+            memcpy(&groups, (uint8_t *)window + payload + 8, 4);
+            if (family != 16 || port != 0 || groups != 0)
+                return AETHER_POSIX_PERMISSION;
+        }
+        if (payload < 16 || payload > AETHER_NET_TRANSFER_MAX)
+            return AETHER_INVALID;
+        if (socket->queued > 256U * 1024U - AETHER_NET_TRANSFER_MAX)
+            return AETHER_BUSY;
+        int result = connect_service();
+        if (result != AETHER_OK)
+            return result;
+        size_t size = (AETHER_NET_TRANSFER_MAX + page_size - 1U) &
+                      ~((size_t)page_size - 1U);
+        int64_t memory =
+            aether_memory_create(size, AETHER_PROT_READ | AETHER_PROT_WRITE);
+        if (memory < 0)
+            return (int)memory;
+        int64_t mapped = aether_map_any(0, (aether_handle_t)memory, 0, size,
+                                        AETHER_PROT_READ | AETHER_PROT_WRITE);
+        if (mapped < 0) {
+            (void)aether_destroy_handle((aether_handle_t)memory);
+            return (int)mapped;
+        }
+        bool mutating = false;
+        for (size_t offset = 0; offset + 16U <= payload;) {
+            uint32_t length;
+            uint16_t type;
+            memcpy(&length, (const uint8_t *)window + offset, 4);
+            memcpy(&type, (const uint8_t *)window + offset + 4, 2);
+            if (length < 16 || length > payload - offset)
+                break;
+            if (type == 16 || type == 19 || type == 20 || type == 21 ||
+                type == 24 || type == 25)
+                mutating = true;
+            offset += (length + 3U) & ~(size_t)3U;
+        }
+        memcpy((void *)(uintptr_t)mapped, (void *)window, payload);
+        struct aether_net_control net = {.operation = AETHER_NET_ROUTING,
+                                         .flags = socket->protocol,
+                                         .value = (uint32_t)payload,
+                                         .reserved = socket->port};
+        result = request(
+            NULL, &net, (aether_handle_t)memory, AETHER_NET_TRANSFER_MAX,
+            AETHER_RIGHT_READ | AETHER_RIGHT_WRITE | AETHER_RIGHT_MAP);
+        if (result == AETHER_OK && net.length > AETHER_NET_TRANSFER_MAX)
+            result = AETHER_INVALID;
+        if (result == AETHER_OK && net.length != 0)
+            result = route_response(socket, (const void *)(uintptr_t)mapped,
+                                    net.length, mutating);
+        (void)aether_unmap(0, (uint64_t)mapped, size);
+        (void)aether_destroy_handle((aether_handle_t)memory);
+        if (result == AETHER_OK)
+            control->arguments[0] = payload;
+        return result;
+    }
+    if (socket->head == NULL)
+        return AETHER_BUSY;
+    struct route_message *message = socket->head;
+    size_t take = message->length < payload ? message->length : payload;
+    memcpy((void *)window, message->bytes, take);
+    memset(control->arguments, 0, sizeof(control->arguments));
+    control->arguments[0] = message->length;
+    control->arguments[3] =
+        take < message->length ? AETHER_POSIX_MESSAGE_PAYLOAD_TRUNCATED : 0U;
+    control->arguments[0] = take;
+    if (capacity >= payload + AETHER_POSIX_MESSAGE_SOURCE_MAX) {
+        control->arguments[3] |= AETHER_POSIX_MESSAGE_ADDRESS;
+        control->arguments[5] = 12;
+        control->arguments[0] = message->length;
+    }
+    struct {
+        uint16_t family, pad;
+        uint32_t pid, groups;
+    } source = {16, 0, 0, 0};
+    if (capacity >= payload + AETHER_POSIX_MESSAGE_SOURCE_MAX)
+        memcpy((uint8_t *)window + capacity - AETHER_POSIX_MESSAGE_SOURCE_MAX,
+               &source, sizeof(source));
+    control->flags = 0;
+    if (!peek) {
+        socket->head = message->next;
+        if (socket->head == NULL) {
+            socket->tail = NULL;
+            socket->ready &= ~AETHER_NET_READABLE;
+        }
+        socket->queued -= message->length;
+        ufree(message);
+    }
+    return AETHER_OK;
+}
+int posix_inet_message(struct posix_process *process,
+                       struct aether_posix_control *control,
+                       aether_handle_t memory,
+                       const struct aether_completion *completion,
+                       uint32_t page, bool send) {
+    uint64_t descriptor = control->arguments[0];
+    if (descriptor >= AETHER_POSIX_FD_LIMIT)
+        return AETHER_BAD_HANDLE;
+    struct posix_description *description =
+        process->descriptors[descriptor].description;
+    if (description == NULL || description->socket.inet == NULL)
+        return AETHER_BAD_HANDLE;
+    uint64_t payload = control->arguments[1], ancillary = control->arguments[2],
+             descriptors = control->arguments[3];
+    uint64_t address_length = send ? control->arguments[4] : 0;
+    uint64_t flags = control->arguments[send ? 5 : 4];
+    size_t address_at = (size_t)payload;
+    if (payload > AETHER_POSIX_TRANSFER_MAX ||
+        descriptors > AETHER_POSIX_MESSAGE_FD_MAX ||
+        ancillary > AETHER_POSIX_MESSAGE_CONTROL_MAX ||
+        address_length > AETHER_POSIX_MESSAGE_ADDRESS_MAX ||
+        (send && (ancillary != 0 || descriptors != 0)) ||
+        (flags & ~(uint64_t)(AETHER_POSIX_MESSAGE_NONBLOCK |
+                             (send ? 0U
+                                   : AETHER_POSIX_MESSAGE_PEEK |
+                                         AETHER_POSIX_MESSAGE_ERRQUEUE |
+                                         AETHER_POSIX_MESSAGE_CLOEXEC |
+                                         AETHER_POSIX_MESSAGE_CREDENTIALS))) !=
+            0 ||
+        completion->flags != AETHER_COMPLETION_MEMORY ||
+        completion->offset != 0 ||
+        completion->length > AETHER_POSIX_TRANSFER_MAX ||
+        completion->length < payload ||
+        (send && address_length != 0 &&
+         completion->length < address_at + address_length) ||
+        (!send && completion->length <
+                      payload + descriptors * sizeof(int32_t) + ancillary))
+        return AETHER_INVALID;
+    struct aether_net_control net = {
+        .operation = send ? AETHER_NET_SEND : AETHER_NET_RECEIVE,
+        .length = (uint32_t)payload,
+        .flags =
+            ((flags & AETHER_POSIX_MESSAGE_PEEK) != 0 ? AETHER_NET_PEEK : 0) |
+            ((flags & AETHER_POSIX_MESSAGE_ERRQUEUE) != 0 ? AETHER_NET_ERRQUEUE
+                                                          : 0)};
+    size_t size =
+        ((size_t)completion->length + page - 1U) & ~((size_t)page - 1U);
+    uintptr_t window = 0;
+    /* The netserver maps the transferred buffer itself. */
+    bool local_window =
+        address_length != 0 || description->socket.inet->route ||
+        (!send && (description->socket.type == POSIX_SOCKET_DGRAM ||
+                   description->socket.domain == 17));
+    if (local_window) {
+        uint32_t protection =
+            send ? AETHER_PROT_READ : AETHER_PROT_READ | AETHER_PROT_WRITE;
+        int64_t mapped = aether_map_any(0, memory, 0, size, protection);
+        if (mapped < 0)
+            return (int)mapped;
+        window = (uintptr_t)mapped;
+    }
+    int result = AETHER_OK;
+    if (!description->socket.inet->route && address_length != 0)
+        result = decode(&description->socket, (uint8_t *)window + address_at,
+                        (size_t)address_length, &net.address);
+    if (result == AETHER_OK) {
+        ulock_lock(&lock);
+        if (description->socket.inet->route) {
+            if (send && description->socket.protocol == 0 &&
+                !posix_capable(process, AETHER_POSIX_CAP_NET_ADMIN)) {
+                for (size_t offset = 0; offset + 16U <= payload;) {
+                    uint32_t length;
+                    uint16_t type;
+                    memcpy(&length, (const uint8_t *)window + offset, 4);
+                    memcpy(&type, (const uint8_t *)window + offset + 4, 2);
+                    if (length < 16 || length > payload - offset)
+                        break;
+                    if (type == 16 || type == 17 || type == 19 || type == 20 ||
+                        type == 21 || type == 24 || type == 25 || type == 32 ||
+                        type == 33) {
+                        result = AETHER_POSIX_PERMISSION;
+                        break;
+                    }
+                    offset += (length + 3U) & ~(size_t)3U;
+                }
+            }
+            if (send && description->socket.inet->port == 0)
+                description->socket.inet->port =
+                    process->pid != 0 ? process->pid : 1;
+            if (result == AETHER_OK)
+                result =
+                    route_message(description->socket.inet, control, window,
+                                  (size_t)completion->length, (size_t)payload,
+                                  (size_t)address_length, send,
+                                  (flags & AETHER_POSIX_MESSAGE_PEEK) != 0);
+            if (result == AETHER_OK && !send &&
+                (flags & AETHER_POSIX_MESSAGE_CREDENTIALS) != 0 &&
+                (description->socket.options & POSIX_SOCKET_PASSCRED) != 0) {
+                const size_t meaningful = sizeof(struct route_credentials);
+                const size_t aligned = route_control_align(meaningful);
+                if (ancillary >= aligned) {
+                    struct route_credentials credentials = {
+                        .length = meaningful,
+                        .level = 1, /* SOL_SOCKET */
+                        .type = 2,  /* SCM_CREDENTIALS */
+                        .pid = 0,   /* the netlink kernel port */
+                        .uid = 0,
+                        .gid = 0};
+                    uint8_t *control_bytes =
+                        (uint8_t *)window + (size_t)payload +
+                        (size_t)descriptors * sizeof(int32_t);
+                    memcpy(control_bytes, &credentials, meaningful);
+                    memset(control_bytes + meaningful, 0, aligned - meaningful);
+                    control->arguments[1] = aligned;
+                } else {
+                    control->arguments[3] |= AETHER_POSIX_MESSAGE_TRUNCATED;
+                }
+            }
+        } else
+            result = request(description->socket.inet, &net, memory,
+                             (size_t)completion->length,
+                             AETHER_RIGHT_READ | AETHER_RIGHT_MAP |
+                                 AETHER_RIGHT_TRANSFER |
+                                 (send ? 0U : AETHER_RIGHT_WRITE));
+        if (result == AETHER_BUSY)
+            description->socket.inet->ready &=
+                ~(send ? AETHER_NET_WRITABLE : AETHER_NET_READABLE);
+        ulock_unlock(&lock);
+    }
+    if (result == AETHER_OK && !description->socket.inet->route) {
+        struct aether_net_error error_info = {0};
+        if (!send && (net.flags & AETHER_NET_ERROR_INFO) != 0)
+            memcpy(&error_info, (uint8_t *)window + payload,
+                   sizeof(error_info));
+        memset(control->arguments, 0, sizeof(control->arguments));
+        control->arguments[0] = net.length;
+        control->flags = 0;
+        if (!send && net.address.family != 0) {
+            if (completion->length >=
+                payload + AETHER_POSIX_MESSAGE_SOURCE_MAX) {
+                size_t length = encode(&net.address,
+                                       (uint8_t *)window + completion->length -
+                                           AETHER_POSIX_MESSAGE_SOURCE_MAX);
+                control->arguments[3] = AETHER_POSIX_MESSAGE_ADDRESS;
+                control->arguments[5] = length;
+                if ((net.flags & AETHER_NET_TRUNCATED) != 0)
+                    control->arguments[3] |=
+                        AETHER_POSIX_MESSAGE_PAYLOAD_TRUNCATED;
+                control->arguments[0] = net.value;
+            }
+        }
+        if (!send && description->socket.domain != 17 &&
+            description->socket.type == POSIX_SOCKET_DGRAM) {
+            uint8_t *out =
+                (uint8_t *)window + payload + descriptors * sizeof(int32_t);
+            size_t used = 0;
+            struct posix_inet_socket *inet = description->socket.inet;
+            bool complete = true;
+            if ((flags & AETHER_POSIX_MESSAGE_ERRQUEUE) != 0) {
+                uint8_t extended[44] = {0};
+                struct {
+                    uint32_t error;
+                    uint8_t origin, type, code, padding;
+                    uint32_t info, data;
+                } details = {error_info.error,
+                             error_info.origin,
+                             error_info.type,
+                             error_info.code,
+                             0,
+                             error_info.info,
+                             0};
+                memcpy(extended, &details, sizeof(details));
+                struct aether_net_address offender = {
+                    .family = error_info.family, .scope = error_info.scope};
+                memcpy(offender.bytes, error_info.offender, 16);
+                size_t length = encode(&offender, extended + sizeof(details));
+                complete =
+                    (net.flags & AETHER_NET_ERROR_INFO) != 0 &&
+                    append_control(out, (size_t)ancillary, &used,
+                                   description->socket.domain == 2 ? 0 : 41,
+                                   description->socket.domain == 2 ? 11 : 25,
+                                   extended, sizeof(details) + length);
+            } else {
+                if (inet->receive_hop_limit) {
+                    int32_t hop_limit =
+                        (int32_t)(net.flags >> AETHER_NET_HOPLIMIT_SHIFT);
+                    complete =
+                        append_control(out, (size_t)ancillary, &used,
+                                       description->socket.domain == 2 ? 0 : 41,
+                                       description->socket.domain == 2 ? 2 : 52,
+                                       &hop_limit, sizeof(hop_limit));
+                }
+                if (inet->timestamp != 0) {
+                    struct {
+                        int64_t seconds, fraction;
+                    } time = {(int64_t)(net.reserved / UINT64_C(1000000000)),
+                              (int64_t)(net.reserved % UINT64_C(1000000000))};
+                    if (inet->timestamp == 29)
+                        time.fraction /= 1000;
+                    complete = append_control(out, (size_t)ancillary, &used, 1,
+                                              (int32_t)inet->timestamp, &time,
+                                              sizeof(time)) &&
+                               complete;
+                }
+            }
+            control->arguments[1] = used;
+            if (!complete)
+                control->arguments[3] |= AETHER_POSIX_MESSAGE_TRUNCATED;
+        }
+    }
+    if (result == AETHER_OK && !send && description->socket.domain == 17 &&
+        description->socket.inet->packet_auxiliary && ancillary != 0) {
+        struct {
+            size_t length;
+            int32_t level, type;
+            uint32_t status, length_on_wire, captured;
+            uint16_t mac_offset, network_offset, vlan_tci, vlan_tpid;
+        } auxiliary = {.length = 36,
+                       .level = 263,
+                       .type = 8,
+                       .status = 1,
+                       .length_on_wire = net.value,
+                       .captured = net.length,
+                       .network_offset =
+                           description->socket.type == POSIX_SOCKET_RAW ? 14U
+                                                                        : 0U};
+        size_t aligned = route_control_align(36);
+        if (ancillary >= aligned) {
+            memcpy((uint8_t *)window + payload, &auxiliary, aligned);
+            control->arguments[1] = aligned;
+        } else
+            control->arguments[3] |= AETHER_POSIX_MESSAGE_TRUNCATED;
+    }
+    if (window != 0)
+        (void)aether_unmap(0, window, size);
+    if (result == AETHER_BUSY && (flags & AETHER_POSIX_MESSAGE_NONBLOCK) == 0 &&
+        (description->status & AETHER_POSIX_NONBLOCK) == 0) {
+        if (send)
+            process->request->room_waiting = true;
+        else
+            process->request->message_waiting = true;
+        process->request->message_completion = *completion;
+        return AETHER_OK;
+    }
+    return result;
+}
+static int linux_error(int error) {
+    switch (error) {
+    case AETHER_OK:
+        return 0;
+    case AETHER_POSIX_CONNECTION_REFUSED:
+        return 111;
+    case AETHER_POSIX_CONNECTION_RESET:
+        return 104;
+    case AETHER_POSIX_NETWORK_UNREACHABLE:
+        return 101;
+    case AETHER_POSIX_MESSAGE_SIZE:
+        return 90;
+    case AETHER_TIMED_OUT:
+        return 110;
+    case AETHER_POSIX_NOT_CONNECTED:
+        return 107;
+    case AETHER_POSIX_IN_PROGRESS:
+        return 115;
+    default:
+        return 5;
+    }
+}
+int posix_inet_setsockopt(struct posix_socket *socket, uint32_t level,
+                          uint32_t option, const void *value, size_t length) {
+    if (socket->inet->route) {
+        /* Route and generic-netlink sockets use a fixed shared-memory transfer
+         * ring. */
+        if (length != sizeof(int32_t))
+            return AETHER_INVALID;
+        int32_t number;
+        memcpy(&number, value, sizeof(number));
+        if (level == 1 && option == 16) {
+            if (number != 0)
+                socket->options |= POSIX_SOCKET_PASSCRED;
+            else
+                socket->options &= ~POSIX_SOCKET_PASSCRED;
+            return AETHER_OK;
+        }
+        if (level == 270 && (option == 1 || option == 2)) {
+            if (number < 1 || number > 32)
+                return AETHER_INVALID;
+            ulock_lock(&lock);
+            if (option == 1)
+                socket->inet->groups |= 1U << ((uint32_t)number - 1U);
+            else
+                socket->inet->groups &= ~(1U << ((uint32_t)number - 1U));
+            ulock_unlock(&lock);
+            return AETHER_OK;
+        }
+        if (level == 1 && (option == 7 || option == 8 || option == 16 ||
+                           option == 32 || option == 33))
+            return AETHER_OK;
+        if (level == 270 && option >= 1 && option <= 12)
+            return AETHER_OK;
+        return AETHER_NOT_SUPPORTED;
+    }
+    if (level == 1 && option == 26) {
+        if (length == 0 || length > AETHER_POSIX_OPTION_MAX)
+            return AETHER_INVALID;
+        size_t size = (length + page_size - 1U) & ~((size_t)page_size - 1U);
+        int64_t memory =
+            aether_memory_create(size, AETHER_PROT_READ | AETHER_PROT_WRITE);
+        if (memory < 0)
+            return (int)memory;
+        int64_t window = aether_map_any(0, (aether_handle_t)memory, 0, size,
+                                        AETHER_PROT_READ | AETHER_PROT_WRITE);
+        int result = (int)window;
+        if (window >= 0) {
+            memcpy((void *)(uintptr_t)window, value, length);
+            struct aether_net_control control = {.operation = AETHER_NET_OPTION,
+                                                 .value = 26};
+            ulock_lock(&lock);
+            result = request(
+                socket->inet, &control, (aether_handle_t)memory, length,
+                AETHER_RIGHT_READ | AETHER_RIGHT_WRITE | AETHER_RIGHT_MAP);
+            ulock_unlock(&lock);
+            (void)aether_unmap(0, (uintptr_t)window, size);
+        }
+        (void)aether_destroy_handle((aether_handle_t)memory);
+        return result;
+    }
+    if (length == 1 && level == 0 && option == 33) {
+        int32_t ttl = *(const uint8_t *)value;
+        return posix_inet_setsockopt(socket, level, option, &ttl, sizeof(ttl));
+    }
+    if (length != sizeof(int32_t))
+        return AETHER_INVALID;
+    int32_t number;
+    memcpy(&number, value, sizeof(number));
+    if (((level == 1 && (option == 29 || option == 35)) ||
+         (level == 0 && (option == 11 || option == 12)) ||
+         (level == 41 && (option == 25 || option == 51))) &&
+        socket->type != POSIX_SOCKET_DGRAM)
+        return AETHER_NOT_SUPPORTED;
+    if ((level == 0 && option == 12) || (level == 41 && option == 51)) {
+        if ((level == 0 && socket->domain != 2) ||
+            (level == 41 && socket->domain != 10))
+            return AETHER_NOT_SUPPORTED;
+        socket->inet->receive_hop_limit = number != 0;
+        return AETHER_OK;
+    }
+    if ((socket->domain == 17 && level == 263 && option == 8) ||
+        (level == 1 &&
+         (option == 6 || option == 62 || option == 29 || option == 35)) ||
+        (level == 0 &&
+         (option == 1 || option == 2 || option == 11 || option == 33)) ||
+        (level == 41 &&
+         (option == 16 || option == 18 || option == 25 || option == 67))) {
+        struct aether_net_control control = {
+            .operation = AETHER_NET_OPTION,
+            .value = level == 1   ? option
+                     : level == 0 ? 0x20000U | option
+                                  : (level << 16) | option,
+            .flags = (uint32_t)number};
+        ulock_lock(&lock);
+        int result = request(socket->inet, &control, 0, 0, 0);
+        if (result == AETHER_OK && socket->domain == 17 && level == 263 &&
+            option == 8)
+            socket->inet->packet_auxiliary = number != 0;
+        if (result == AETHER_OK && level == 1 && (option == 29 || option == 35))
+            socket->inet->timestamp = number != 0 ? option : 0;
+        if (result == AETHER_OK &&
+            ((level == 0 && option == 11) || (level == 41 && option == 25)))
+            socket->inet->receive_errors = number != 0;
+        ulock_unlock(&lock);
+        return result;
+    }
+    uint32_t flag;
+    if (level == 1 && option == 2)
+        flag = POSIX_SOCKET_REUSEADDR;
+    else if (level == 1 && option == 9)
+        flag = POSIX_SOCKET_KEEPALIVE;
+    else if (level == 6 && option == 1)
+        flag = 0;
+    else
+        return AETHER_NOT_SUPPORTED;
+    struct aether_net_control control = {.operation = AETHER_NET_OPTION,
+                                         .value = flag != 0 ? option : 0x10001U,
+                                         .flags = number != 0};
+    ulock_lock(&lock);
+    int result = request(socket->inet, &control, 0, 0, 0);
+    if (result == AETHER_OK) {
+        if (flag != 0) {
+            if (number != 0)
+                socket->options |= flag;
+            else
+                socket->options &= ~flag;
+        } else
+            socket->inet->nodelay = number != 0;
+    }
+    ulock_unlock(&lock);
+    return result;
+}
+static int tcp_socket_info(struct posix_inet_socket *socket, void *value,
+                           size_t capacity, size_t *length, bool mss_only) {
+    int64_t memory =
+        aether_memory_create(page_size, AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (memory < 0)
+        return (int)memory;
+    int64_t window = aether_map_any(0, (aether_handle_t)memory, 0, page_size,
+                                    AETHER_PROT_READ | AETHER_PROT_WRITE);
+    int result = (int)window;
+    if (window >= 0) {
+        struct aether_net_control control = {.operation = AETHER_NET_TCP_INFO};
+        ulock_lock(&lock);
+        result =
+            request(socket, &control, (aether_handle_t)memory,
+                    sizeof(struct aether_net_tcp_info),
+                    AETHER_RIGHT_READ | AETHER_RIGHT_WRITE | AETHER_RIGHT_MAP);
+        ulock_unlock(&lock);
+        if (result == AETHER_OK) {
+            const struct aether_net_tcp_info *info = (void *)(uintptr_t)window;
+            if (mss_only) {
+                *length =
+                    capacity < sizeof(info->mss) ? capacity : sizeof(info->mss);
+                memcpy(value, &info->mss, *length);
+            } else {
+                /* Linux TCP_INFO prefix; cumulative counters are unavailable.
+                 */
+                struct {
+                    uint8_t state, ca_state, retransmits, probes, backoff;
+                    uint8_t options, window_scale, flags;
+                    uint32_t rto, ato, snd_mss, rcv_mss;
+                    uint32_t unacked, sacked, lost, retrans, fackets;
+                    uint32_t last_data_sent, last_ack_sent, last_data_recv,
+                        last_ack_recv;
+                    uint32_t pmtu, rcv_ssthresh, rtt, rttvar, snd_ssthresh,
+                        snd_cwnd;
+                    uint32_t advmss, reordering, rcv_rtt, rcv_space;
+                } out = {0};
+                static const uint8_t states[] = {7, 10, 2, 3,  1, 4,
+                                                 5, 8,  9, 11, 6};
+                out.state =
+                    info->state < sizeof(states) ? states[info->state] : 7;
+                out.retransmits = (uint8_t)info->retransmits;
+                out.options = (uint8_t)info->options;
+                out.window_scale = (uint8_t)info->window_scale;
+                out.rto = info->rto_us;
+                out.snd_mss = out.rcv_mss = out.advmss = info->mss;
+                out.unacked = info->unacked;
+                out.rtt = info->rtt_us;
+                out.rttvar = info->rttvar_us;
+                out.rcv_space = info->receive_window;
+                if (info->mss != 0) {
+                    out.snd_cwnd = info->congestion_window / info->mss;
+                    out.snd_ssthresh = info->slow_start_threshold / info->mss;
+                }
+                *length = capacity < sizeof(out) ? capacity : sizeof(out);
+                memcpy(value, &out, *length);
+            }
+        }
+        (void)aether_unmap(0, (uintptr_t)window, page_size);
+    }
+    (void)aether_destroy_handle((aether_handle_t)memory);
+    return result;
+}
+
+int posix_inet_getsockopt(struct posix_socket *socket, uint32_t level,
+                          uint32_t option, void *value, size_t capacity,
+                          size_t *length) {
+    if (level == 6 && (option == 2 || option == 11))
+        return tcp_socket_info(socket->inet, value, capacity, length,
+                               option == 2);
+    if (capacity < sizeof(int32_t))
+        return AETHER_INVALID;
+    ulock_lock(&lock);
+    int32_t number;
+    if ((level == 0 && option == 12) || (level == 41 && option == 51))
+        number = socket->inet->receive_hop_limit;
+    else if ((level == 0 && option == 11) || (level == 41 && option == 25))
+        number = socket->inet->receive_errors;
+    else if (socket->inet->route && level == 270 && option >= 1 && option <= 12)
+        number = 0;
+    else if (level == 6 && option == 1)
+        number = (int32_t)socket->inet->nodelay;
+    else if (level != 1) {
+        ulock_unlock(&lock);
+        return AETHER_NOT_SUPPORTED;
+    } else
+        switch (option) {
+        case 2:
+            number = (socket->options & POSIX_SOCKET_REUSEADDR) != 0;
+            break;
+        case 9:
+            number = (socket->options & POSIX_SOCKET_KEEPALIVE) != 0;
+            break;
+        case 3:
+            number = (int32_t)socket->type;
+            break;
+        case 4: {
+            if (socket->inet->route) {
+                number = 0;
+                break;
+            }
+            struct aether_net_control control = {.operation = AETHER_NET_STATUS,
+                                                 .flags = 1};
+            int result = request(socket->inet, &control, 0, 0, 0);
+            if (socket->inet->error == 0)
+                socket->inet->error = result;
+            number = linux_error(socket->inet->error);
+            socket->inet->error = 0;
+            break;
+        }
+        case 7:
+        case 8:
+            number = 256 * 1024;
+            break;
+        case 16:
+            number = (socket->options & POSIX_SOCKET_PASSCRED) != 0;
+            break;
+        case 29:
+        case 35:
+            number = socket->inet->timestamp == option;
+            break;
+        case 30:
+            number = socket->inet->listening;
+            break;
+        case 38:
+            number = (int32_t)socket->protocol;
+            break;
+        case 39:
+            number = (int32_t)socket->domain;
+            break;
+        default:
+            ulock_unlock(&lock);
+            return AETHER_NOT_SUPPORTED;
+        }
+    ulock_unlock(&lock);
+    memcpy(value, &number, sizeof(number));
+    *length = sizeof(number);
+    return AETHER_OK;
+}

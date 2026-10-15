@@ -1,0 +1,52 @@
+#include <aether/lock.h>
+
+#include <aether/syscall.h>
+
+/* A deadline that has not arrived and will not: the kernel reads the same
+ * value as "no deadline at all" when it is asked to wait. */
+#define ULOCK_FOREVER UINT64_MAX
+
+/* The word, as the kernel is given it. */
+static const uint32_t *word_of(const struct ulock *lock) {
+    return (const uint32_t *)&lock->word;
+}
+
+void ulock_init(struct ulock *lock) {
+    atomic_store_explicit(&lock->word, 0, memory_order_relaxed);
+}
+
+bool ulock_try(struct ulock *lock) {
+    /* The lock is free exactly when the word is zero, and taking it is
+     * replacing that zero with a one -- which either happens or does not, and
+     * the word that was there says which. */
+    unsigned int expected = 0;
+    bool taken = atomic_compare_exchange_strong_explicit(
+        &lock->word, &expected, 1, memory_order_acquire, memory_order_relaxed);
+    return taken;
+}
+
+void ulock_lock(struct ulock *lock) {
+    unsigned int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(&lock->word, &expected, 1,
+                                                memory_order_acquire,
+                                                memory_order_relaxed)) {
+        return;
+    }
+    /* Held. */
+    if (expected != 2)
+        expected =
+            atomic_exchange_explicit(&lock->word, 2, memory_order_acquire);
+    while (expected != 0) {
+        (void)aether_futex_wait(word_of(lock), 2, ULOCK_FOREVER);
+        expected =
+            atomic_exchange_explicit(&lock->word, 2, memory_order_acquire);
+    }
+}
+
+void ulock_unlock(struct ulock *lock) {
+    /* Giving the lock back is dropping the word to zero, and whether anyone has
+     * to be told is what the word was before that: one means nobody was
+     * waiting, two means somebody was. */
+    if (atomic_exchange_explicit(&lock->word, 0, memory_order_release) == 2)
+        (void)aether_futex_wake(word_of(lock), 1);
+}

@@ -1,0 +1,62 @@
+#ifndef POSIX_FSCLIENT_H
+#define POSIX_FSCLIENT_H
+
+#include <aether/archive.h>
+#include <aether/ipc.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "vfs.h"
+
+struct aether_bootstrap;
+
+/* ext2 numbers its inodes from the root at 2 inside a 32-bit space, so the
+ * client keeps the ones it hands out in a segment of its own. */
+#define POSIX_FSCLIENT_IDENTIFIER_BASE (UINT64_C(1) << 41)
+
+/* The longest bus name a filesystem service can be asked for by. */
+#define POSIX_FSCLIENT_SERVICE_MAX 16
+
+/* Ask for the filesystem served at `service` -- a bus name such as "fs/0" -- to
+ * be mounted at `path`, which is where the program that asked for it said it
+ * goes. */
+int posix_fsclient_request(aether_handle_t bus, const char *bus_name,
+                           const char *path, const char *source,
+                           uint32_t device, uint32_t flags);
+
+/* Carry a recorded request forward: keep asking the bus for the service, and
+ * mount at the path the request named once it answers. */
+int posix_fsclient_start(aether_handle_t bus);
+
+/* Whether the filesystem was reached and mounted. */
+bool posix_fsclient_ready(void);
+
+/* The client answers one request at a time, because the service does. */
+int posix_fsclient_begin(uint64_t cookie);
+/* The same hold for the one request that is starting a program, which is the
+ * one sequence of calls too long to replay. */
+int posix_fsclient_begin_serial(uint64_t cookie);
+/* Release the client once its request has been answered. */
+void posix_fsclient_finish(void);
+/* Let go of the client on behalf of a request that will never be run again,
+ * because the process that made it went away while it was parked. */
+void posix_fsclient_release(uint64_t cookie);
+/* Whether a request is part-way through, so that a caller which would have to
+ * wait can defer instead of starting a second one. */
+bool posix_fsclient_holding(void);
+/* Whether that request belongs to somebody other than `cookie`. */
+bool posix_fsclient_owned_by(uint64_t cookie);
+/* Whether a call is out and its answer has not arrived. Until it does there
+ * is nothing a waiting request can do but wait again. */
+bool posix_fsclient_pending(void);
+/* Whether the client is held for nothing: no call out and nothing collected. */
+bool posix_fsclient_idle(void);
+/* Whether there is a queue to wait on at all. */
+bool posix_fsclient_watching(void);
+
+void posix_fsclient_observe(struct aether_queue_wait *wait);
+bool posix_fsclient_poll(void);
+
+extern const struct posix_filesystem posix_fsclient_filesystem;
+
+#endif

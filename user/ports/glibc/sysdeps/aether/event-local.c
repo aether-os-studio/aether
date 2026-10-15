@@ -1,0 +1,565 @@
+/* The library's own descriptors: the tables, and the five calls that ask about
+   one before the server is asked.
+
+   `event-local.h` says what is here and why. This file is the part that has to
+   be in one place -- the tables themselves and the questions "is this number
+   one of ours" and "what is a read of it" -- while the calls that *make* one of
+   these objects live beside it in `epoll.c`, `eventfd.c`, `timerfd.c` and
+   `signalfd.c`, where the interface they answer to is named.
+
+   Nothing here locks. These tables are touched only by the calls above, and a
+   second thread that closed a descriptor under a waiting first is a program
+   racing with itself -- which is a thing Linux lets happen too. */
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <sys/signalfd.h>
+#include <sys/types.h>
+
+#include <aether/posix.h>
+#include <aether/syscall.h>
+
+#include "aether-card.h"
+#include "aether-libc.h"
+#include "event-local.h"
+#include "signal-session.h"
+
+/* The conditions the four kinds are waited on with. Each is a function of the
+   object alone, which is what `__aether_local_wait` asks over and over. */
+static int eventfd_ready(void *context) {
+    return ((struct aether_eventfd *)context)->count > 0;
+}
+
+static int timerfd_ready(void *context) {
+    return __aether_timerfd_expirations((struct aether_timerfd *)context) != 0;
+}
+
+static int signalfd_ready(void *context) {
+    uint64_t waiting = 0;
+    struct aether_signalfd *signals = context;
+    int error = __aether_signal_waiting(&waiting);
+    return error == 0 && (waiting & signals->mask) != 0;
+}
+
+struct aether_local_descriptor aether_local_descriptors[AETHER_LOCAL_FD_LIMIT];
+struct aether_epoll_set aether_local_epoll_sets[AETHER_EPOLL_SET_LIMIT];
+struct aether_eventfd aether_local_eventfds[AETHER_EVENTFD_LIMIT];
+struct aether_timerfd aether_local_timerfds[AETHER_TIMERFD_LIMIT];
+struct aether_signalfd aether_local_signalfds[AETHER_SIGNALFD_LIMIT];
+
+/* What a number names, or null when it is not one of the library's or names
+   one that was closed. */
+struct aether_local_descriptor *__aether_local_for(int descriptor) {
+    if (descriptor < AETHER_LOCAL_FIRST_FD)
+        return NULL;
+    size_t index = (size_t)(descriptor - AETHER_LOCAL_FIRST_FD);
+    if (index >= (size_t)AETHER_LOCAL_FD_LIMIT ||
+        !aether_local_descriptors[index].used)
+        return NULL;
+    return &aether_local_descriptors[index];
+}
+
+/* The four below are what the rest of this says -- "is this number one of ours,
+   and if so which object" -- and each is a question about the kind as well as
+   about the number, because the kind is not in the number. */
+struct aether_epoll_set *__aether_epoll_for(int descriptor) {
+    struct aether_local_descriptor *entry = __aether_local_for(descriptor);
+    if (entry == NULL || entry->kind != AETHER_LOCAL_EPOLL)
+        return NULL;
+    return &aether_local_epoll_sets[entry->index];
+}
+
+struct aether_eventfd *__aether_eventfd_for(int descriptor) {
+    struct aether_local_descriptor *entry = __aether_local_for(descriptor);
+    if (entry == NULL || entry->kind != AETHER_LOCAL_EVENTFD)
+        return NULL;
+    return &aether_local_eventfds[entry->index];
+}
+
+struct aether_timerfd *__aether_timerfd_for(int descriptor) {
+    struct aether_local_descriptor *entry = __aether_local_for(descriptor);
+    if (entry == NULL || entry->kind != AETHER_LOCAL_TIMERFD)
+        return NULL;
+    return &aether_local_timerfds[entry->index];
+}
+
+struct aether_signalfd *__aether_signalfd_for(int descriptor) {
+    struct aether_local_descriptor *entry = __aether_local_for(descriptor);
+    if (entry == NULL || entry->kind != AETHER_LOCAL_SIGNALFD)
+        return NULL;
+    return &aether_local_signalfds[entry->index];
+}
+
+/* A number for an object that already exists.
+ *
+ * `minimum` is the lowest number the caller will accept, and zero for a call
+ * that has no opinion. A number outside the library's own range is never
+ * returned, and a `minimum` past the end of the range is answered with -1
+ * rather than by ignoring it: an object kept here cannot be named by a number
+ * the server issued. */
+int __aether_local_allocate(enum aether_local_kind kind, size_t index,
+                            int minimum) {
+    size_t first = 0;
+    if (minimum > AETHER_LOCAL_FIRST_FD)
+        first = (size_t)(minimum - AETHER_LOCAL_FIRST_FD);
+    for (size_t slot = first; slot < (size_t)AETHER_LOCAL_FD_LIMIT; ++slot) {
+        if (aether_local_descriptors[slot].used)
+            continue;
+        aether_local_descriptors[slot].used = true;
+        /* A fresh number does not close on exec, which is the state every
+           descriptor is born in: the bit is set by the call that made it, from
+           the flag the caller passed, and by nothing else. */
+        aether_local_descriptors[slot].cloexec = false;
+        aether_local_descriptors[slot].kind = kind;
+        aether_local_descriptors[slot].index = index;
+        return AETHER_LOCAL_FIRST_FD + (int)slot;
+    }
+    return -1;
+}
+
+void __aether_local_hold(enum aether_local_kind kind, size_t index) {
+    switch (kind) {
+    case AETHER_LOCAL_EPOLL:
+        ++aether_local_epoll_sets[index].references;
+        break;
+    case AETHER_LOCAL_EVENTFD:
+        ++aether_local_eventfds[index].references;
+        break;
+    case AETHER_LOCAL_TIMERFD:
+        ++aether_local_timerfds[index].references;
+        break;
+    case AETHER_LOCAL_SIGNALFD:
+        ++aether_local_signalfds[index].references;
+        break;
+    }
+}
+
+/* Give back one of the numbers naming an object. The object goes when the last
+   of them does, and not before: the whole point of two numbers on one object
+   is that the two are closed by different holders at different times, and a
+   close that took the object with it would leave the other holder waiting on a
+   counter that had stopped counting. */
+void __aether_local_release(enum aether_local_kind kind, size_t index) {
+    switch (kind) {
+    case AETHER_LOCAL_EPOLL:
+        if (--aether_local_epoll_sets[index].references == 0)
+            memset(&aether_local_epoll_sets[index], 0,
+                   sizeof(aether_local_epoll_sets[index]));
+        break;
+    case AETHER_LOCAL_EVENTFD:
+        if (--aether_local_eventfds[index].references == 0)
+            memset(&aether_local_eventfds[index], 0,
+                   sizeof(aether_local_eventfds[index]));
+        break;
+    case AETHER_LOCAL_TIMERFD:
+        if (--aether_local_timerfds[index].references == 0)
+            memset(&aether_local_timerfds[index], 0,
+                   sizeof(aether_local_timerfds[index]));
+        break;
+    case AETHER_LOCAL_SIGNALFD:
+        if (--aether_local_signalfds[index].references == 0)
+            memset(&aether_local_signalfds[index], 0,
+                   sizeof(aether_local_signalfds[index]));
+        break;
+    }
+}
+
+/* Close a descriptor if the library owns it. Returns true when it did, which is
+   how `__close` knows to stop before asking the server about a number it never
+   issued. */
+int __aether_local_close(int descriptor) {
+    struct aether_local_descriptor *entry = __aether_local_for(descriptor);
+    if (entry == NULL)
+        return 0;
+    enum aether_local_kind kind = entry->kind;
+    size_t index = entry->index;
+    memset(entry, 0, sizeof(*entry));
+    /* The number is free from here, so nothing may still be watching it: the
+       next object to be given it would find itself in a set it never met. */
+    __aether_epoll_forget(descriptor);
+    __aether_local_release(kind, index);
+    return 1;
+}
+
+/* Read or write the close-on-exec bit of a number of the library's. A number
+   that is not one of ours is not answered for, and the caller asks the server
+   instead -- there is a bit there too, and it is the server's to keep. */
+int __aether_local_cloexec(int descriptor, int set, int *value) {
+    struct aether_local_descriptor *entry = __aether_local_for(descriptor);
+    if (entry == NULL)
+        return 0;
+    if (set)
+        entry->cloexec = *value != 0;
+    else
+        *value = entry->cloexec ? 1 : 0;
+    return 1;
+}
+
+/* A second number on an object the library made, for the calls that copy a
+   descriptor: `dup`, `dup2` and the two `fcntl` requests that do the same
+   thing. The answer is three-valued rather than two because "I do not know
+   this number" and "I know it and failed" are different things to tell a
+   caller that is about to hand the number to somebody else.
+ *
+ * `minimum` is what `F_DUPFD` names and what `dup2` names as the number the
+ * copy must have; the two are told apart by `exact`. An exact number outside
+ * the library's range cannot be honoured -- there is no place at 3 for an
+ * object kept here to be -- and is refused rather than quietly answered with a
+ * different number. */
+int __aether_local_dup(int descriptor, int minimum, int exact, int *value) {
+    struct aether_local_descriptor *entry = __aether_local_for(descriptor);
+    if (entry == NULL)
+        return 0;
+    if (exact && minimum < AETHER_LOCAL_FIRST_FD)
+        return -1;
+    if (!exact && minimum < AETHER_LOCAL_FIRST_FD)
+        minimum = 0;
+    int number = __aether_local_allocate(entry->kind, entry->index, minimum);
+    if (number < 0)
+        return -1;
+    /* The object is counted only once a number exists to count it for: a copy
+       that had no number would otherwise leave an object held by nobody. */
+    __aether_local_hold(entry->kind, entry->index);
+    *value = number;
+    return 1;
+}
+
+/* The same copy at the one number `dup2` names rather than at the lowest free
+   one at or above a floor. A number already taken is closed first, which is
+   what `dup2` is defined to do: the caller has said it does not care what was
+   there. */
+int __aether_local_dup_to(int descriptor, int target, int *value) {
+    struct aether_local_descriptor *entry = __aether_local_for(descriptor);
+    if (entry == NULL)
+        return 0;
+    if (target < AETHER_LOCAL_FIRST_FD ||
+        target >= AETHER_LOCAL_FIRST_FD + (int)AETHER_LOCAL_FD_LIMIT)
+        return -1;
+    if (target == descriptor) {
+        *value = target;
+        return 1;
+    }
+    if (aether_local_descriptors[target - AETHER_LOCAL_FIRST_FD].used)
+        (void)__aether_local_close(target);
+    int number = __aether_local_allocate(entry->kind, entry->index, target);
+    if (number != target) {
+        /* Unreachable -- the slot was just cleared, and the search begins at
+           it -- but a copy at a number other than the one asked for is the one
+           outcome this call exists to prevent, so the two are held against
+           each other rather than assumed equal. */
+        if (number >= 0)
+            (void)__aether_local_close(number);
+        return -1;
+    }
+    __aether_local_hold(entry->kind, entry->index);
+    *value = target;
+    return 1;
+}
+
+/* Whether a descriptor of ours is ready, in the direction asked about.
+ *
+ * A set is readable when the set inside it has something to report and is
+ * never writable: what a set is for is being waited on, and a wait on one
+ * answers with the watches in it.
+ *
+ * An eventfd is the one object here that has a readiness of its own, and it is
+ * what the caller set the counter to: readable once there is something to
+ * read, and writable until there is no room left to add to it.
+ *
+ * A descriptor that is none of ours is not answered for -- the caller says so
+ * and the server is asked instead. */
+int __aether_local_poll(int descriptor, int writing, int *ready) {
+    /* A card is readable when it has a flip the program has not been told
+       about, which is the question a compositor's event loop is asking. */
+    if (__aether_card_poll(descriptor, writing, ready))
+        return 1;
+    struct aether_epoll_set *set = __aether_epoll_for(descriptor);
+    if (set != NULL) {
+        *ready = !writing && __aether_epoll_pending(set, 0);
+        return 1;
+    }
+    struct aether_eventfd *counter = __aether_eventfd_for(descriptor);
+    if (counter != NULL) {
+        const uint64_t count = counter->count;
+        *ready = writing ? count < UINT64_MAX - 1 : count > 0;
+        return 1;
+    }
+    struct aether_timerfd *timer = __aether_timerfd_for(descriptor);
+    if (timer == NULL) {
+        struct aether_signalfd *signals = __aether_signalfd_for(descriptor);
+        if (signals == NULL)
+            return 0;
+        /* A signal descriptor is readable when one of the signals it is about
+           is waiting, and is never writable -- the same shape a timer has, and
+           for the same reason: what it reports is something that happened.
+           Asking the server each time is what makes a program that waits on
+           one wake up, because the wait is the library's own and this is the
+           question it asks over and over. */
+        if (writing) {
+            *ready = 0;
+            return 1;
+        }
+        uint64_t waiting = 0;
+        int error = __aether_signal_waiting(&waiting);
+        *ready = error == 0 && (waiting & signals->mask) != 0;
+        return 1;
+    }
+    /* A timer is only ever readable, and only once its time has come. Writing
+       to one is a mistake Linux answers by not being a thing that can
+       happen. */
+    *ready = !writing && __aether_timerfd_expirations(timer) != 0;
+    return 1;
+}
+
+/* A read of a descriptor of ours. `error` carries what the call answers when it
+   is not the bytes themselves, and the return value says whether this was a
+   descriptor of ours at all. */
+int __aether_local_read(int descriptor, void *buffer, size_t size,
+                        ssize_t *actual, int *error) {
+    /* The events a card reports are read off its connection, which is in this
+       address space, so a read of one is not a request either. */
+    if (__aether_card_read(descriptor, buffer, size, actual, error))
+        return 1;
+    /* An epoll set is not readable, and being told so is the same answer Linux
+       gives. */
+    if (__aether_epoll_for(descriptor) != NULL) {
+        *actual = 0;
+        *error = EINVAL;
+        return 1;
+    }
+    struct aether_eventfd *counter = __aether_eventfd_for(descriptor);
+    if (counter != NULL) {
+        *actual = 0;
+        if (size < sizeof(uint64_t)) {
+            *error = EINVAL;
+            return 1;
+        }
+        int taken = __aether_local_wait((counter->flags & EFD_NONBLOCK) != 0,
+                                        eventfd_ready, counter);
+        if (taken != 0) {
+            *error = taken;
+            return 1;
+        }
+        /* In semaphore mode a read takes one off the counter and says so,
+           however much is on it; otherwise it takes everything and returns
+           what it took. The two are the whole of the difference, and a caller
+           that chose the first is counting wakeups rather than events. */
+        uint64_t value;
+        if ((counter->flags & EFD_SEMAPHORE) != 0) {
+            value = 1;
+            --counter->count;
+        } else {
+            value = counter->count;
+            counter->count = 0;
+        }
+        memcpy(buffer, &value, sizeof(value));
+        *actual = (ssize_t)sizeof(value);
+        return 1;
+    }
+    struct aether_signalfd *signals = __aether_signalfd_for(descriptor);
+    if (signals != NULL) {
+        *actual = 0;
+        /* Linux refuses a buffer that cannot hold one report, and so does
+           this: a short read here would be a signal swallowed by a caller who
+           never saw which one it was. */
+        if (size < sizeof(struct signalfd_siginfo)) {
+            *error = EINVAL;
+            return 1;
+        }
+        unsigned int number = 0;
+        uint64_t source = 0;
+        for (;;) {
+            int ready =
+                __aether_local_wait(signals->nonblock, signalfd_ready, signals);
+            if (ready != 0) {
+                *error = ready;
+                return 1;
+            }
+            int taken = __aether_signal_accept(signals->mask, &number, &source);
+            if (taken != 0) {
+                *error = taken;
+                return 1;
+            }
+            /* Taken by another thread between the two questions above; the
+               signal is not lost, it is just no longer this read's, so the
+               question is asked again rather than a number nobody sent being
+               reported. */
+            if (number != 0)
+                break;
+        }
+        /* What one report carries is which signal it was and where it came
+           from, which is the whole of what this system knows about a signal:
+           the number, the sender's process identifier and how it was asked
+           for -- see `AETHER_SIGNAL_SOURCE`. The value a queued signal might
+           carry has no field here because the kernel has none, so the read
+           reports that it is zero rather than inventing one.
+
+           The sender is what a reader compares against its own idea of who
+           may signal it, and a report that left it out would be a signal a
+           reader could only take on trust: process identifiers and origins
+           are filled in for the same reason `siginfo_t` has them. */
+        struct signalfd_siginfo info;
+        memset(&info, 0, sizeof(info));
+        info.ssi_signo = number;
+        uint32_t origin = AETHER_SIGNAL_SOURCE_ORIGIN(source);
+        info.ssi_code = origin == AETHER_SIGNAL_FROM_THREAD    ? SI_TKILL
+                        : origin == AETHER_SIGNAL_FROM_PROCESS ? SI_USER
+                                                               : SI_KERNEL;
+        info.ssi_pid = AETHER_SIGNAL_SOURCE_PID(source);
+        memcpy(buffer, &info, sizeof(info));
+        *actual = (ssize_t)sizeof(info);
+        return 1;
+    }
+    struct aether_timerfd *timer = __aether_timerfd_for(descriptor);
+    if (timer == NULL)
+        return 0;
+    *actual = 0;
+    if (size < sizeof(uint64_t)) {
+        *error = EINVAL;
+        return 1;
+    }
+    int waiting = __aether_local_wait(timer->nonblock, timerfd_ready, timer);
+    if (waiting != 0) {
+        *error = waiting;
+        return 1;
+    }
+    /* What a read of a timer reports is how many times it went off since the
+       last one, which is a number the clock can be asked for rather than one
+       anything counted. The deadline then moves on by exactly as many
+       intervals as were reported, so a timer read late keeps its phase instead
+       of drifting by however late it was; a timer that does not repeat is
+       disarmed, because it has now gone off the once. */
+    uint64_t fired = __aether_timerfd_expirations(timer);
+    if (timer->interval == 0) {
+        timer->armed = false;
+        timer->deadline = 0;
+    } else {
+        timer->deadline += fired * timer->interval;
+    }
+    memcpy(buffer, &fired, sizeof(fired));
+    *actual = (ssize_t)sizeof(fired);
+    return 1;
+}
+
+/* A write to a descriptor of ours: for an eventfd, adding to the counter. What
+   the bytes are does not matter -- the value added is the eight bytes of the
+   buffer read as a number, which is what Linux reads there too, so a caller
+   that writes the same eight bytes it read back gets what it expects. */
+int __aether_local_write(int descriptor, const void *buffer, size_t size,
+                         ssize_t *actual, int *error) {
+    if (__aether_epoll_for(descriptor) != NULL) {
+        *actual = 0;
+        *error = EINVAL;
+        return 1;
+    }
+    struct aether_eventfd *counter = __aether_eventfd_for(descriptor);
+    if (counter == NULL)
+        return 0;
+    *actual = 0;
+    if (size < sizeof(uint64_t)) {
+        *error = EINVAL;
+        return 1;
+    }
+    uint64_t added;
+    memcpy(&added, buffer, sizeof(added));
+    /* The counter may not wrap, and the largest value is not one it can be
+       written to -- which is Linux's rule, and the same rule the readiness
+       above is written against: a counter at the largest value it can hold is
+       the one state that is not writable. A write that would take it past that
+       is refused without waiting, because a caller that filled the counter is
+       not going to find room by being asked again. */
+    if (added == UINT64_MAX) {
+        *error = EINVAL;
+        return 1;
+    }
+    if (UINT64_MAX - counter->count < added) {
+        *error = EAGAIN;
+        return 1;
+    }
+    counter->count += added;
+    *actual = (ssize_t)sizeof(added);
+    return 1;
+}
+
+/* Wait until `ready` says so, or say why it cannot be waited for. This is
+   poll's loop with one condition in place of an array, and for the same reason
+   it exists there: readiness here is not something a kernel wakes a process
+   for, so the condition is asked again rather than slept on, and the sleep
+   between asks is the one the wait-queue call imposes. */
+int __aether_local_wait(int nonblock, int (*ready)(void *), void *context) {
+    for (;;) {
+        if (ready(context))
+            return 0;
+        if (nonblock)
+            return EAGAIN;
+        int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
+        if (now < 0)
+            return __aether_errno((int)now);
+        int result =
+            aether_wait_queues(NULL, 0, (uint64_t)now + UINT64_C(1000000));
+        if (result == AETHER_INTERRUPTED)
+            return EINTR;
+        if (result != AETHER_OK && result != AETHER_TIMED_OUT &&
+            result != AETHER_BUSY)
+            return __aether_errno(result);
+    }
+}
+
+/* What a clock reads now, in nanoseconds, which is the unit every deadline
+   here is kept in. The wall clock counts whole seconds -- it is an RTC, and
+   that is all the resolution it has -- so the value is scaled rather than
+   invented: a caller reading a timer on it is being told the truth about a
+   clock that cannot do better. */
+int __aether_timerfd_now(int clock_kind, uint64_t *now) {
+    int64_t value =
+        aether_clock(clock_kind == CLOCK_REALTIME ? AETHER_CLOCK_RTC
+                                                  : AETHER_CLOCK_MONOTONIC);
+    if (value < 0)
+        return __aether_errno((int)value);
+    *now = clock_kind == CLOCK_REALTIME ? (uint64_t)value * UINT64_C(1000000000)
+                                        : (uint64_t)value;
+    return 0;
+}
+
+/* A time in seconds and nanoseconds as the nanoseconds every deadline here is
+   kept in. A time that does not fit is placed at the furthest time the clock
+   can hold rather than at what the arithmetic wraps to. That is not a nicety:
+   a caller arming a timer for the end of time -- which is exactly what a
+   program does when all it wants is the cancellation event and never the
+   expiry -- would otherwise be handed a deadline somewhere in the middle of
+   the range, and either go off at once or never at all depending on where the
+   wrap landed. */
+uint64_t __aether_timerfd_nanoseconds(int64_t seconds, uint64_t nanoseconds) {
+    if (seconds < 0)
+        return 0;
+    uint64_t scaled = (uint64_t)seconds;
+    if (scaled > UINT64_MAX / UINT64_C(1000000000))
+        return UINT64_MAX;
+    scaled *= UINT64_C(1000000000);
+    return scaled > UINT64_MAX - nanoseconds ? UINT64_MAX
+                                             : scaled + nanoseconds;
+}
+
+/* How many times a timer has gone off and not yet been read, and where the
+   deadline moves to once they have been. A repeating timer that has been unread
+   for several intervals reports all of them, as Linux does. */
+uint64_t __aether_timerfd_expirations(const struct aether_timerfd *timer) {
+    if (!timer->armed)
+        return 0;
+    uint64_t now = 0;
+    if (__aether_timerfd_now(timer->clock_kind, &now) != 0)
+        return 0;
+    if (now < timer->deadline)
+        return 0;
+    if (timer->interval == 0)
+        return 1;
+    uint64_t elapsed = now - timer->deadline;
+    uint64_t count = elapsed / timer->interval;
+    /* The largest count that fits, so a timer left unread for a very long time
+       cannot wrap the answer it is reported as. */
+    return count >= UINT64_MAX - 1 ? UINT64_MAX - 1 : count + 1;
+}

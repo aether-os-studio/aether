@@ -1,0 +1,21 @@
+# Aether is not one of the systems glibc ships a configuration for, so the
+# port declares itself configurable here. configure.ac refuses every
+# `$machine-$host_os` that is not `*-linux*` or `*-gnu*` unless this file has
+# said the configuration is understood, which is why `--host=x86_64-aether`
+# has to be named as an OS in the first place (scripts/config.sub).
+libc_config_ok=yes
+
+# Where the port's directory sits in the search order.
+#
+# configure.ac derives `base_os` from the OS name, and only for the two it was
+# written with: `linux*` becomes `unix/sysv` and `gnu*` becomes `mach/hurd`.
+# `base_os` is what makes a system's own directory come *before* the machine's,
+# which is where a port has to be -- `sysdep.h` is the file that says how a
+# system call is made, and a port that is searched after `sysdeps/x86_64` never
+# gets to say it. Linux's answer is `sysdeps/unix/sysv/linux/x86_64/64` and so
+# on down; this one is `sysdeps/aether` and `sysdeps/aether/x86_64`.
+#
+# A preconfigure fragment runs before the sysdep list is computed, so setting
+# it here is the documented way to do this -- the `case "$os"` that would have
+# set it is skipped when the variable already has a value.
+base_os=aether

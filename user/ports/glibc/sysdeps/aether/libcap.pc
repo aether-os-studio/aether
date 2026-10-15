@@ -1,0 +1,25 @@
+# libcap, declared by the C library that carries it.
+#
+# <sys/capability.h> in this port is libcap's interface, answered by the C
+# library rather than by a library beside it; that header explains why. What it
+# does not do is say so where a build system can hear it: libcap is normally
+# found through pkg-config, and `dependency('libcap')` has no way to learn that
+# the answer is in the C library already. This file is that answer, and it is
+# the whole of it -- no library to link, because every link against this C
+# library has -lc in it, and no include directory, because the header is where
+# a system header goes.
+#
+# `Version` is 0 rather than a release of libcap, and that is the honest number.
+# The version in a pkg-config file answers one question -- "is this at least
+# what I need?" -- and what is here is the part of libcap the programs in this
+# tree call: cap_get_proc, cap_set_proc, cap_init, cap_dup, cap_free, the flag
+# accessors, cap_compare, and the textual and numeric forms. A real release
+# number would answer "yes" for a consumer that wants cap_get_file or
+# cap_get_pid, which this is not. A consumer that needs a version has found a
+# library this is not, and is better told that than told a number.
+
+Name: libcap
+Description: POSIX capabilities, carried by the C library
+Version: 0
+Libs:
+Cflags:

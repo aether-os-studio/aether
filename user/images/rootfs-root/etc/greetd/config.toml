@@ -1,0 +1,10 @@
+[terminal]
+vt = 1
+switch = true
+
+[general]
+source_profile = false
+
+[default_session]
+command = "/usr/bin/env LIBSEAT_BACKEND=noop XDG_RUNTIME_DIR=/run/aether-greeter NOCTALIA_GREETER_LOG=stderr NOCTALIA_GREETER_ALLOW_ROOT=1 /usr/bin/noctalia-greeter-compositor -- --user root > /run/aether-greeter/session.log 2>&1"
+user = "greeter"

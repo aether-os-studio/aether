@@ -1,0 +1,88 @@
+#include <kernel/thread.h>
+#include <kernel/scheduler.h>
+#include <kernel/wait.h>
+#include <aether/interrupt.h>
+#include <arch/thread.h>
+
+_Static_assert(sizeof(struct aether_interrupt_gate) == 8 &&
+                   offsetof(struct aether_interrupt_gate, pending) == 4,
+               "interrupt gate ABI");
+
+int thread_interrupt_configure(uint64_t entry, uint64_t gate) {
+    struct thread *thread = thread_current();
+    if (entry != 0 || gate != 0) {
+        if (!arch_interrupt_entry_valid(entry) || gate < PAGE_SIZE ||
+            (gate & (_Alignof(struct aether_interrupt_gate) - 1)) != 0 ||
+            !range_valid(gate, sizeof(struct aether_interrupt_gate),
+                         USER_LIMIT))
+            return AETHER_INVALID;
+        struct aether_interrupt_gate state;
+        int result = address_space_read(thread_address_space(thread), &state,
+                                        gate, sizeof(state));
+        if (result != AETHER_OK)
+            return result;
+        state.pending = 0;
+        result = address_space_write(thread_address_space(thread), gate, &state,
+                                     sizeof(state));
+        if (result != AETHER_OK)
+            return result;
+    }
+    uint64_t flags = wait_lock();
+    thread->interrupt_entry = entry;
+    thread->interrupt_gate = gate;
+    thread->interrupt_wait_pending = false;
+    atomic_store_explicit(&thread->interrupt_pending, false,
+                          memory_order_release);
+    wait_unlock(flags);
+    return AETHER_OK;
+}
+
+int thread_context_restore(const struct aether_registers *registers) {
+    if (!arch_registers_valid(registers))
+        return AETHER_INVALID;
+    struct thread *thread = thread_current();
+    thread->registers = *registers;
+    thread->restore_pending = true;
+    return AETHER_OK;
+}
+
+bool thread_interrupt_prepare(struct thread *thread,
+                              struct aether_registers *registers) {
+    if (!atomic_load_explicit(&thread->interrupt_pending, memory_order_acquire))
+        return true;
+    struct address_space *space = thread_address_space(thread);
+    struct aether_interrupt_gate state;
+    uint64_t gate = thread->interrupt_gate;
+    int result = address_space_read(space, &state, gate, sizeof(state));
+    if (result == AETHER_OK && state.disabled != 0) {
+        uint32_t pending = 1;
+        result = address_space_write(
+            space, gate + offsetof(struct aether_interrupt_gate, pending),
+            &pending, sizeof(pending));
+        if (result == AETHER_OK)
+            return true;
+    } else if (result == AETHER_OK) {
+        uint64_t flags = wait_lock();
+        atomic_store_explicit(&thread->interrupt_pending, false,
+                              memory_order_release);
+        thread->interrupt_wait_pending = false;
+        wait_unlock(flags);
+        struct aether_registers saved = *registers;
+        uint64_t address;
+        if (!arch_thread_interrupt(registers, thread->interrupt_entry,
+                                   &address)) {
+            result = AETHER_FAULT;
+        } else {
+            result = address_space_write(space, address, &saved, sizeof(saved));
+            if (result == AETHER_OK) {
+                state = (struct aether_interrupt_gate){.disabled = 1};
+                result =
+                    address_space_write(space, gate, &state, sizeof(state));
+            }
+        }
+    }
+    if (result == AETHER_OK)
+        return true;
+    thread_stop(thread, AETHER_EXIT_FAULT, result);
+    return false;
+}

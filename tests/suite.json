@@ -1,0 +1,2858 @@
+{
+  "host": {
+    "fdt": {
+      "sources": [
+        "tests/host/fdt_test.c",
+        "kernel/boot/fdt.c",
+        "kernel/lib/string.c"
+      ],
+      "includes": [
+        "kernel/include"
+      ]
+    },
+    "page": {
+      "sources": [
+        "tests/host/page_test.c",
+        "kernel/mm/page.c",
+        "kernel/lib/string.c"
+      ],
+      "includes": [
+        "kernel/include",
+        "tests/include",
+        "kernel/arch/{arch}/include",
+        "sys/include"
+      ]
+    },
+    "fscache": {
+      "sources": [
+        "tests/host/fscache_test.c",
+        "posix/fscache.c",
+        "sys/libnative/hashmap.c"
+      ],
+      "includes": [
+        "posix",
+        "sys/include",
+        "sys/libdriver/include",
+        "sys/libnative/include"
+      ]
+    },
+    "resource": {
+      "sources": [
+        "tests/host/resource_test.c",
+        "@resource",
+        "kernel/resource/device.c",
+        "kernel/sched/wait.c"
+      ],
+      "includes": [
+        "tests/include",
+        "kernel/include",
+        "kernel/arch/{arch}/include",
+        "sys/include"
+      ]
+    },
+    "ipc": {
+      "sources": [
+        "tests/host/ipc_test.c",
+        "@resource",
+        "tests/host/wait_mock.c"
+      ],
+      "includes": [
+        "tests/include",
+        "kernel/include",
+        "kernel/arch/{arch}/include",
+        "sys/include"
+      ]
+    },
+    "gpu_queue": {
+      "sources": [
+        "tests/host/gpu_queue_test.c"
+      ],
+      "includes": [
+        "sys/include",
+        "drivers"
+      ]
+    },
+    "blk_queue": {
+      "sources": [
+        "tests/host/blk_queue_test.c"
+      ],
+      "includes": [
+        "sys/include",
+        "drivers"
+      ]
+    },
+    "block_cache": {
+      "sources": [
+        "tests/host/block_cache_test.c",
+        "drivers/blockserver/cache.c",
+        "drivers/blockserver/device.c",
+        "sys/libnative/hashmap.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "drivers"
+      ]
+    },
+    "hashmap": {
+      "sources": [
+        "tests/host/hashmap_test.c",
+        "sys/libnative/hashmap.c"
+      ],
+      "includes": [
+        "sys/libnative/include"
+      ]
+    },
+    "bpf": {
+      "sources": [
+        "tests/host/bpf_test.c",
+        "sys/libnative/bpf.c"
+      ],
+      "includes": [
+        "sys/libnative/include"
+      ]
+    },
+    "net_queue": {
+      "sources": [
+        "tests/host/net_queue_test.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "drivers"
+      ]
+    },
+    "net_device": {
+      "sources": [
+        "tests/host/net_device_test.c",
+        "drivers/netserver/device.c"
+      ],
+      "includes": [
+        "sys/include",
+        "drivers",
+        "sys/libnative/include"
+      ]
+    },
+    "riscv_random": {
+      "sources": [
+        "tests/host/riscv_random_test.c"
+      ],
+      "includes": [
+        "kernel/include",
+        "kernel/arch/riscv64/include",
+        "sys/include"
+      ]
+    },
+    "package_tree": {
+      "python": "tests/host/checks.py",
+      "class": "PackageImages"
+    },
+    "framework": {
+      "python": "tests/host/checks.py",
+      "class": "FrameworkTests"
+    }
+  },
+  "kernel": [
+    "boot",
+    "release"
+  ],
+  "tsan": [
+    "resource",
+    "ipc"
+  ],
+  "checks": {
+    "network": {
+      "mode": "poweroff",
+      "expect": "network: loopback, rtnetlink and virtio-net passed",
+      "timeout": "90",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/network.elf @build/tests/network.elf",
+          "file /network.sh @repo/tests/fixtures/network.sh",
+          "@shell",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib",
+          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf"
+        ],
+        "boot": "network"
+      },
+      "network": "echo"
+    },
+    "user-boot": {
+      "mode": "smoke",
+      "expect": "init: initramfs mounted; native services started",
+      "image": "$(USER_INITRAMFS)"
+    },
+    "posix": {
+      "mode": "smoke",
+      "expect": "posix: spawn/exec/wait/fork, argv/env and SysV startup passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/posix.elf @build/tests/posix.elf",
+          "file /tests/startup.elf @build/tests/startup.elf",
+          "file /tests/interpreter.elf @build/tests/interpreter.elf",
+          "file /tests/shebang.sh @repo/tests/fixtures/shebang.sh",
+          "file /tests/shebang-bare.sh @repo/tests/fixtures/shebang-bare.sh",
+          "file /tests/shebang-missing.sh @repo/tests/fixtures/shebang-missing.sh"
+        ],
+        "boot": "posix"
+      }
+    },
+    "block": {
+      "mode": "smoke",
+      "disk_required": true,
+      "expect": "block: read/write/flush and ring wrap passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/block.elf @build/tests/block.elf"
+        ],
+        "boot": "block"
+      },
+      "disk_spec": {
+        "size": "16M"
+      }
+    },
+    "fs": {
+      "mode": "smoke",
+      "disk_required": true,
+      "expect": "fs: ext2 lookup/read/readdir/symlink passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/fs.elf @build/tests/fs.elf"
+        ],
+        "boot": "fs"
+      },
+      "disk_spec": {
+        "filesystem": "ext2",
+        "payload": true,
+        "size": "16M"
+      }
+    },
+    "fs-write": {
+      "mode": "smoke",
+      "disk_required": true,
+      "expect": "fs: ext2 create/write/mkdir/unlink/truncate passed",
+      "verify": "tests/run.py verify ext2",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/fswrite.elf @build/tests/fswrite.elf"
+        ],
+        "boot": "fs-write"
+      },
+      "disk_spec": {
+        "filesystem": "ext2",
+        "payload": false,
+        "size": "32M"
+      }
+    },
+    "rootfs": {
+      "mode": "smoke",
+      "disk_required": true,
+      "expect": "init: initramfs mounted; native services started",
+      "disk": "$(USER_ROOTFS)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "rootfs"
+      }
+    },
+    "diskfs": {
+      "mode": "poweroff",
+      "disk_required": true,
+      "expect": "diskfs: a program held on the disk was loaded and ran",
+      "verify": "tests/run.py verify ext2 --pattern-file /var/tmp/diskfs.txt 70000",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/diskfs.elf @build/tests/diskfs.elf",
+          "@loader",
+          "libs /usr/lib @sysroot/lib",
+          "closure /usr/lib"
+        ],
+        "boot": "diskfs"
+      },
+      "disk_spec": {
+        "copy": "{rootfs}",
+        "inject": [
+          {
+            "destination": "/usr/bin/diskruns.elf",
+            "source": "{output}/diskruns.elf"
+          }
+        ]
+      }
+    },
+    "switchroot": {
+      "mode": "poweroff",
+      "disk_required": true,
+      "expect": "switchroot: the root is the filesystem on the disk and its programs run",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "@shell",
+          "file /bin/mount @sysroot/usr/bin/mount",
+          "file /bin/switch_root @sysroot/usr/bin/switch_root",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "switchroot"
+      },
+      "disk_spec": {
+        "copy": "{rootfs}",
+        "inject": [
+          {
+            "destination": "/usr/bin/rootran.elf",
+            "source": "{output}/rootran.elf"
+          }
+        ]
+      }
+    },
+    "mounts": {
+      "mode": "poweroff",
+      "disk_required": true,
+      "expect": "mounts: findmnt reports [/mnt2 /dev/vda ext2]",
+      "disk": "$(USER_ROOTFS)",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "dir /mnt2 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "link /etc/mtab /proc/self/mounts",
+          "file /mounts.sh @repo/tests/fixtures/mounts.sh",
+          "@shell",
+          "file /bin/mount @sysroot/usr/bin/mount",
+          "file /bin/readlink @sysroot/usr/bin/readlink",
+          "file /bin/findmnt @sysroot/usr/bin/findmnt",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "mounts"
+      }
+    },
+    "df": {
+      "mode": "poweroff",
+      "disk_required": true,
+      "expect": "df: the disk and the tmpfs have room",
+      "verify": "tests/run.py verify df --log $(BUILD)/$(CHECK).log",
+      "disk": "$(USER_ROOTFS)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "link /etc/mtab /proc/self/mounts",
+          "file /df.sh @repo/tests/fixtures/df.sh",
+          "@shell",
+          "file /bin/mount @sysroot/usr/bin/mount",
+          "file /bin/df @sysroot/usr/bin/df",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "df"
+      }
+    },
+    "cmdline": {
+      "mode": "poweroff",
+      "disk_required": true,
+      "expect": "cmdline: the command line named the root that was mounted",
+      "verify": "tests/run.py verify cmdline --log $(BUILD)/$(CHECK).log --expect '$(AETHER_BOOTARGS)'",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "@shell",
+          "file /bin/mount @sysroot/usr/bin/mount",
+          "file /bin/switch_root @sysroot/usr/bin/switch_root",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "cmdline"
+      },
+      "disk_spec": {
+        "copy": "{rootfs}",
+        "inject": [
+          {
+            "destination": "/cmdline.sh",
+            "source": "tests/fixtures/cmdline.sh"
+          }
+        ]
+      }
+    },
+    "libc": {
+      "mode": "poweroff",
+      "console": true,
+      "expect": "posix: spawn/exec/wait/fork, argv/env and SysV startup passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/stdio.elf @build/tests/libc.elf",
+          "file /tests/posix.elf @build/tests/posix.elf",
+          "file /tests/startup.elf @build/tests/libc.elf",
+          "file /tests/shebang.sh @repo/tests/fixtures/shebang.sh",
+          "file /tests/shebang-bare.sh @repo/tests/fixtures/shebang-bare.sh",
+          "file /tests/shebang-missing.sh @repo/tests/fixtures/shebang-missing.sh",
+          "link /tests/boot-link ../etc/aether/boot.conf",
+          "link /tests/loop loop"
+        ],
+        "boot": "console"
+      }
+    },
+    "libc-shared": {
+      "mode": "poweroff",
+      "console": true,
+      "expect": "posix: spawn/exec/wait/fork, argv/env and SysV startup passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "@loader",
+          "libs /usr/lib @sysroot/lib",
+          "file /usr/lib/libgcc_s.so.1 @sysroot/usr/lib/libgcc_s.so.1",
+          "closure /usr/lib",
+          "file /tests/stdio.elf @build/tests/libc-shared.elf",
+          "file /tests/posix.elf @build/tests/posix.elf",
+          "file /tests/startup.elf @build/tests/libc-shared.elf",
+          "file /tests/shebang.sh @repo/tests/fixtures/shebang.sh",
+          "file /tests/shebang-bare.sh @repo/tests/fixtures/shebang-bare.sh",
+          "file /tests/shebang-missing.sh @repo/tests/fixtures/shebang-missing.sh",
+          "link /tests/boot-link ../etc/aether/boot.conf",
+          "link /tests/loop loop"
+        ],
+        "boot": "console"
+      }
+    },
+    "clone": {
+      "mode": "poweroff",
+      "expect": "libc: fork, clone and clone3 passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/clone.elf @build/tests/libc.elf",
+          "file /tests/startup.elf @build/tests/libc.elf"
+        ],
+        "boot": "clone"
+      }
+    },
+    "clone-shared": {
+      "mode": "poweroff",
+      "expect": "libc: fork, clone and clone3 passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/clone.elf @build/tests/libc-shared.elf",
+          "file /tests/startup.elf @build/tests/libc-shared.elf",
+          "@loader",
+          "libs /usr/lib @sysroot/lib",
+          "closure /usr/lib"
+        ],
+        "boot": "clone"
+      }
+    },
+    "file-times": {
+      "mode": "poweroff",
+      "expect": "libc: utime and utimes passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/libc.elf @build/tests/libc-shared.elf",
+          "file /lib/ld.so @sysroot/lib/ld-linux-x86-64.so.2",
+          "file /lib64/ld-linux-x86-64.so.2 @sysroot/lib/ld-linux-x86-64.so.2",
+          "libs /usr/lib @sysroot/lib",
+          "closure /usr/lib"
+        ],
+        "boot": "file-times"
+      }
+    },
+    "supervision": {
+      "mode": "poweroff",
+      "expect": "libc: child supervision and credentials passed",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/libc.elf @build/tests/libc-shared.elf",
+          "@loader",
+          "libs /usr/lib @sysroot/lib",
+          "closure /usr/lib"
+        ],
+        "boot": "supervision"
+      }
+    },
+    "file-paths": {
+      "mode": "poweroff",
+      "expect": "libc: creation rejects missing parents and preserves paths passed",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/libc.elf @build/tests/libc-shared.elf",
+          "@loader",
+          "libs /usr/lib @sysroot/lib",
+          "closure /usr/lib"
+        ],
+        "boot": "file-paths"
+      }
+    },
+    "record-lock": {
+      "mode": "poweroff",
+      "expect": "libc: record lock conflicts, ranges, fork and close passed",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/libc.elf @build/tests/libc-shared.elf",
+          "@loader",
+          "libs /usr/lib @sysroot/lib",
+          "closure /usr/lib"
+        ],
+        "boot": "record-lock"
+      }
+    },
+    "segment-bases": {
+      "mode": "poweroff",
+      "expect": "libc: GS access, scheduling, signals and fork passed",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/libc.elf @build/tests/libc-shared.elf",
+          "@loader",
+          "libs /usr/lib @sysroot/lib",
+          "closure /usr/lib"
+        ],
+        "boot": "segment-bases"
+      }
+    },
+    "jit-memory": {
+      "mode": "poweroff",
+      "expect": "libc: JIT execution, permission transitions and fork isolation passed",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/libc.elf @build/tests/libc-shared.elf",
+          "@loader",
+          "libs /usr/lib @sysroot/lib",
+          "closure /usr/lib"
+        ],
+        "boot": "jit-memory"
+      }
+    },
+    "signal-stack": {
+      "mode": "poweroff",
+      "expect": "libc: alternate signal stack, nesting and inheritance passed",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/libc.elf @build/tests/libc-shared.elf",
+          "@loader",
+          "libs /usr/lib @sysroot/lib",
+          "closure /usr/lib"
+        ],
+        "boot": "signal-stack"
+      }
+    },
+    "thread-stacks": {
+      "mode": "poweroff",
+      "expect": "libc: initial, pthread and custom stacks across fork passed",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/libc.elf @build/tests/libc-shared.elf",
+          "@loader",
+          "libs /usr/lib @sysroot/lib",
+          "closure /usr/lib"
+        ],
+        "boot": "thread-stacks"
+      }
+    },
+    "unix-messages": {
+      "mode": "poweroff",
+      "expect": "libc: partial SCM_RIGHTS and anonymous inode namespaces passed",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/libc.elf @build/tests/libc-shared.elf",
+          "@loader",
+          "libs /usr/lib @sysroot/lib",
+          "closure /usr/lib"
+        ],
+        "boot": "unix-messages"
+      }
+    },
+    "blockdev": {
+      "mode": "poweroff",
+      "disk_required": true,
+      "expect": "blockdev: the disk is published as a block device node and reads as the disk",
+      "disk": "$(USER_ROOTFS)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/blockdev.elf @build/tests/blockdev.elf"
+        ],
+        "boot": "blockdev"
+      }
+    },
+    "poweroff": {
+      "mode": "poweroff",
+      "expect": "init: bootstrap program exited; powering off",
+      "qemu_extra": "-action reboot=reset",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /bin/true @sysroot/usr/bin/true",
+          "@loader",
+          "libs /usr/lib @sysroot/lib",
+          "closure /usr/lib"
+        ],
+        "boot": "poweroff"
+      }
+    },
+    "dbus": {
+      "mode": "poweroff",
+      "expect": "dbus: a session bus answered and named process",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /dbus.sh @repo/tests/fixtures/dbus.sh",
+          "@shell",
+          "file /bin/dbus-daemon @sysroot/usr/bin/dbus-daemon",
+          "file /bin/dbus-send @sysroot/usr/bin/dbus-send",
+          "file /bin/dbus-run-session @sysroot/usr/bin/dbus-run-session",
+          "tree /usr/share/dbus-1 @sysroot/usr/share/dbus-1 0755",
+          "dir /tmp 1777",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "dbus"
+      }
+    },
+    "ipc-latency": {
+      "mode": "poweroff",
+      "expect": "ipc-latency: done",
+      "verify": "tests/run.py verify ipc-latency --output $(BUILD)/$(CHECK).latency.json",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "timeout": "300",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/ipc-latency.elf @build/tests/ipc-latency.elf"
+        ],
+        "boot": "ipc-latency"
+      }
+    },
+    "bench": {
+      "mode": "poweroff",
+      "disk_required": true,
+      "expect": "bench: done",
+      "timeout": "600",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/console.elf @sysroot/drivers/console.elf",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "dir /tmp 1777",
+          "file /tests/bench.elf @build/tests/bench.elf"
+        ],
+        "boot": "bench"
+      },
+      "disk_spec": {
+        "size": "{bench_size}"
+      }
+    },
+    "sched": {
+      "mode": "poweroff",
+      "expect": "sched: the threads were spread across every processor",
+      "timeout": "120",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/sched.elf @build/tests/sched.elf"
+        ],
+        "boot": "sched"
+      }
+    },
+    "systemd": {
+      "mode": "smoke",
+      "disk_required": true,
+      "expect": "multi-user.target: Job 1 multi-user.target/start finished, result=done",
+      "timeout": "120",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "@shell",
+          "file /bin/mount @sysroot/usr/bin/mount",
+          "file /bin/switch_root @sysroot/usr/bin/switch_root",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "systemd"
+      },
+      "disk_spec": {
+        "copy": "{rootfs}",
+        "inject": []
+      }
+    },
+    "display": {
+      "mode": "smoke",
+      "expect": "display: ready",
+      "verify": "tests/run.py verify display",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_display_screendump)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "display"
+      }
+    },
+    "fbcon": {
+      "mode": "smoke",
+      "expect": "fbcon: the log is on the screen",
+      "verify": "tests/run.py verify fbcon",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_fbcon_screendump)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "fbcon"
+      }
+    },
+    "drm": {
+      "mode": "smoke",
+      "expect": "drm: resources, dumb buffers and page flip passed",
+      "verify": "tests/run.py verify drm",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_drm_screendump)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /tests/drm.elf @build/tests/drm.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "drm"
+      }
+    },
+    "scroll": {
+      "mode": "smoke",
+      "expect": "scroll: the log is long enough to scroll",
+      "verify": "tests/run.py verify scroll",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_scroll_screendump)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf",
+          "file /tests/scroll.elf @build/tests/scroll.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "scroll"
+      }
+    },
+    "vt": {
+      "mode": "poweroff",
+      "expect": "vt: the virtual terminals are published, switch and are taken over",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/vt.elf @build/tests/vt.elf"
+        ],
+        "boot": "vt"
+      }
+    },
+    "weston": {
+      "mode": "smoke",
+      "expect": "weston: the compositor is up and has painted",
+      "verify": "tests/run.py verify weston",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_weston_screendump)",
+      "timeout": "60",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
+          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
+          "file /drivers/console.elf @sysroot/drivers/console.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /weston.sh @repo/tests/fixtures/weston.sh",
+          "file /weston.ini @repo/tests/fixtures/weston.ini",
+          "@shell",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "file /bin/chmod @sysroot/usr/bin/chmod",
+          "file /bin/mkdir @sysroot/usr/bin/mkdir",
+          "file /bin/rm @sysroot/usr/bin/rm",
+          "file /bin/sleep @sysroot/usr/bin/sleep",
+          "file /bin/readlink @sysroot/usr/bin/readlink",
+          "file /tests/card.elf @build/tests/card.elf",
+          "@wayland",
+          "file /usr/bin/weston @sysroot/usr/bin/weston",
+          "file /usr/bin/weston-terminal @sysroot/usr/bin/weston-terminal",
+          "@weston",
+          "dir /tmp 1777",
+          "@loader",
+          "tree /usr/lib/gbm @sysroot/usr/lib/gbm 0755",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "weston"
+      }
+    },
+    "weston-gpu": {
+      "mode": "smoke",
+      "gl": "1",
+      "expect": "weston: the compositor is up and has painted",
+      "timeout": "90",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
+          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
+          "file /drivers/console.elf @sysroot/drivers/console.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /weston.sh @repo/tests/fixtures/weston.sh",
+          "file /weston.ini @repo/tests/fixtures/weston.ini",
+          "@shell",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "file /bin/chmod @sysroot/usr/bin/chmod",
+          "file /bin/mkdir @sysroot/usr/bin/mkdir",
+          "file /bin/rm @sysroot/usr/bin/rm",
+          "file /bin/sleep @sysroot/usr/bin/sleep",
+          "file /bin/readlink @sysroot/usr/bin/readlink",
+          "@wayland",
+          "file /usr/bin/weston @sysroot/usr/bin/weston",
+          "file /usr/bin/weston-terminal @sysroot/usr/bin/weston-terminal",
+          "@weston",
+          "dir /tmp 1777",
+          "@loader",
+          "file /tests/card.elf @build/tests/card.elf",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib",
+          "tree /usr/lib/gbm @sysroot/usr/lib/gbm 0755",
+          "tree /usr/share/glvnd @sysroot/usr/share/glvnd 0755",
+          "file /usr/lib/libEGL_mesa.so.0 @sysroot/usr/lib/libEGL_mesa.so.0 0755"
+        ],
+        "boot": "weston-gpu"
+      }
+    },
+    "weston-desktop": {
+      "mode": "smoke",
+      "expect": "weston: the compositor is up and has painted",
+      "verify": "tests/run.py verify weston-desktop",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_weston-desktop_screendump)",
+      "timeout": "90",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
+          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
+          "file /drivers/console.elf @sysroot/drivers/console.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /weston.sh @repo/tests/fixtures/weston.sh",
+          "file /weston.ini @repo/tests/fixtures/weston.ini",
+          "@shell",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "file /bin/chmod @sysroot/usr/bin/chmod",
+          "file /bin/mkdir @sysroot/usr/bin/mkdir",
+          "file /bin/rm @sysroot/usr/bin/rm",
+          "file /bin/sleep @sysroot/usr/bin/sleep",
+          "file /bin/readlink @sysroot/usr/bin/readlink",
+          "tree /usr/share/X11/xkb @sysroot/usr/share/X11/xkb 0755",
+          "tree /usr/share/weston @sysroot/usr/share/weston 0755",
+          "tree /usr/share/libinput @sysroot/usr/share/libinput 0755",
+          "file /usr/bin/weston @sysroot/usr/bin/weston",
+          "file /usr/bin/weston-terminal @sysroot/usr/bin/weston-terminal",
+          "@weston",
+          "tree /usr/libexec @sysroot/usr/libexec 0755",
+          "dir /tmp 1777",
+          "@loader",
+          "tree /usr/lib/gbm @sysroot/usr/lib/gbm 0755",
+          "file /tests/card.elf @build/tests/card.elf",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "weston-desktop"
+      }
+    },
+    "weston-input": {
+      "mode": "smoke",
+      "expect": "state: released",
+      "sendkey": "a",
+      "sendkey_hold": "1500",
+      "sendkey_after": "weston-input: the compositor is up and a client has the keyboard",
+      "verify": "tests/run.py verify weston-input",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "timeout": "180",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
+          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
+          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
+          "file /drivers/console.elf @sysroot/drivers/console.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /weston-input.sh @repo/tests/fixtures/weston-input.sh",
+          "file /termshell.sh @repo/tests/fixtures/termshell.sh 0755",
+          "file /weston.ini @repo/tests/fixtures/weston.ini",
+          "@shell",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "file /bin/chmod @sysroot/usr/bin/chmod",
+          "file /bin/mkdir @sysroot/usr/bin/mkdir",
+          "file /bin/rm @sysroot/usr/bin/rm",
+          "file /bin/sleep @sysroot/usr/bin/sleep",
+          "file /bin/mount @sysroot/usr/bin/mount",
+          "file /bin/readlink @sysroot/usr/bin/readlink",
+          "file /usr/lib/systemd/systemd-udevd @sysroot/usr/lib/systemd/systemd-udevd",
+          "file /usr/bin/udevadm @sysroot/usr/bin/udevadm",
+          "tree /usr/lib/udev @sysroot/usr/lib/udev 0755",
+          "@wayland",
+          "file /usr/bin/weston @sysroot/usr/bin/weston",
+          "@weston",
+          "tree /usr/share/weston @sysroot/usr/share/weston 0755",
+          "file /usr/bin/weston-eventdemo @sysroot/usr/bin/weston-eventdemo",
+          "file /usr/bin/weston-terminal @sysroot/usr/bin/weston-terminal",
+          "dir /tmp 1777",
+          "dir /run 0755",
+          "@loader",
+          "tree /usr/lib/gbm @sysroot/usr/lib/gbm 0755",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib",
+          "libs /usr/lib/systemd @sysroot/usr/lib/systemd"
+        ],
+        "boot": "weston-input"
+      }
+    },
+    "frames": {
+      "mode": "smoke",
+      "expect": "frames: the compositor drew every frame the client asked for",
+      "timeout": "90",
+      "large": "1",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
+          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
+          "file /drivers/console.elf @sysroot/drivers/console.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/frames.elf @build/tests/frames.elf",
+          "file /frames.sh @repo/tests/fixtures/frames.sh",
+          "file /weston.ini @repo/tests/fixtures/weston.ini",
+          "@shell",
+          "file /bin/chmod @sysroot/usr/bin/chmod",
+          "file /bin/mkdir @sysroot/usr/bin/mkdir",
+          "file /bin/rm @sysroot/usr/bin/rm",
+          "file /bin/sleep @sysroot/usr/bin/sleep",
+          "tree /usr/share/X11/xkb @sysroot/usr/share/X11/xkb 0755",
+          "file /usr/bin/weston @sysroot/usr/bin/weston",
+          "@weston",
+          "dir /tmp 1777",
+          "@loader",
+          "tree /usr/lib/gbm @sysroot/usr/lib/gbm 0755",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "frames"
+      }
+    },
+    "frames-gpu": {
+      "mode": "smoke",
+      "gl": "1",
+      "expect": "frames: the compositor drew every frame the client asked for",
+      "timeout": "90",
+      "large": "1",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
+          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
+          "file /drivers/console.elf @sysroot/drivers/console.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/frames.elf @build/tests/frames.elf",
+          "file /frames.sh @repo/tests/fixtures/frames.sh",
+          "file /weston.ini @repo/tests/fixtures/weston.ini",
+          "@shell",
+          "file /bin/chmod @sysroot/usr/bin/chmod",
+          "file /bin/mkdir @sysroot/usr/bin/mkdir",
+          "file /bin/rm @sysroot/usr/bin/rm",
+          "file /bin/sleep @sysroot/usr/bin/sleep",
+          "tree /usr/share/X11/xkb @sysroot/usr/share/X11/xkb 0755",
+          "file /usr/bin/weston @sysroot/usr/bin/weston",
+          "@weston",
+          "dir /tmp 1777",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib",
+          "tree /usr/lib/gbm @sysroot/usr/lib/gbm 0755",
+          "tree /usr/share/glvnd @sysroot/usr/share/glvnd 0755",
+          "file /usr/lib/libEGL_mesa.so.0 @sysroot/usr/lib/libEGL_mesa.so.0 0755"
+        ],
+        "boot": "frames-gpu"
+      }
+    },
+    "virgl": {
+      "mode": "smoke",
+      "gl": "1",
+      "expect": "virgl: the machine described its renderer to a client",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /tests/virgl.elf @build/tests/virgl.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "virgl"
+      }
+    },
+    "ps2": {
+      "mode": "smoke",
+      "expect": "input: a client read a keystroke through the protocol",
+      "sendkey": "a",
+      "sendkey_after": "ps2: keyboard scanning on",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
+          "file /tests/input.elf @build/tests/input.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "ps2"
+      }
+    },
+    "ps2mouse": {
+      "mode": "smoke",
+      "expect": "input: the pointer moved, x -5",
+      "sendkey_after": "ps2: mouse reporting on",
+      "mousemove": "-5,0",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
+          "file /tests/input.elf @build/tests/input.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "ps2mouse"
+      }
+    },
+    "ps2wheel": {
+      "mode": "smoke",
+      "expect": "input: the wheel turned, -1",
+      "sendkey_after": "ps2: mouse reporting on, with a wheel",
+      "mousewheel": "-1",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
+          "file /tests/input.elf @build/tests/input.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "ps2mouse"
+      }
+    },
+    "evdev": {
+      "mode": "smoke",
+      "expect": "evdev: the event nodes are published and a keystroke is read from one",
+      "sendkey": "a",
+      "sendkey_after": "evdev: reading, press a key",
+      "sendkey_hold": "1500",
+      "mousemove": "-5,0",
+      "verify": "tests/run.py verify evdev",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/evdev.elf @build/tests/evdev.elf"
+        ],
+        "boot": "evdev"
+      }
+    },
+    "udev": {
+      "mode": "smoke",
+      "expect": "udev: udev found the input devices this machine publishes",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "@console",
+          "file /tests/libc.elf @build/tests/libc-shared.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /udev.sh @repo/tests/fixtures/udev.sh",
+          "@shell",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "file /bin/mkdir @sysroot/usr/bin/mkdir",
+          "file /bin/sleep @sysroot/usr/bin/sleep",
+          "file /bin/mount @sysroot/usr/bin/mount",
+          "file /usr/lib/systemd/systemd-udevd @sysroot/usr/lib/systemd/systemd-udevd",
+          "file /usr/bin/udevadm @sysroot/usr/bin/udevadm",
+          "tree /usr/lib/udev @sysroot/usr/lib/udev 0755",
+          "dir /run 0755",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib",
+          "libs /usr/lib/systemd @sysroot/usr/lib/systemd"
+        ],
+        "boot": "udev"
+      }
+    },
+    "libinput": {
+      "mode": "smoke",
+      "expect": "libinput: the input library found the keyboard and mouse on this machine, and read a keystroke from the keyboard",
+      "sendkey": "a",
+      "sendkey_after": "libinput: reading, press a key",
+      "sendkey_hold": "1500",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "timeout": "90",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /libinput.sh @repo/tests/fixtures/libinput.sh",
+          "@shell",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "file /bin/mkdir @sysroot/usr/bin/mkdir",
+          "file /bin/sleep @sysroot/usr/bin/sleep",
+          "file /bin/mount @sysroot/usr/bin/mount",
+          "file /usr/lib/systemd/systemd-udevd @sysroot/usr/lib/systemd/systemd-udevd",
+          "file /usr/bin/udevadm @sysroot/usr/bin/udevadm",
+          "tree /usr/lib/udev @sysroot/usr/lib/udev 0755",
+          "tree /usr/share/libinput @sysroot/usr/share/libinput 0755",
+          "file /tests/libinput.elf @build/tests/libinput.elf",
+          "dir /run 0755",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib",
+          "libs /usr/lib/systemd @sysroot/usr/lib/systemd"
+        ],
+        "boot": "libinput"
+      }
+    },
+    "weston-terminal": {
+      "mode": "poweroff",
+      "expect": "weston-input: the key went up and the characters stopped",
+      "sendkey": "a",
+      "sendkey_hold": "1500",
+      "sendkey_after": "weston-input: the compositor is up and a client has the keyboard",
+      "verify": "tests/run.py verify weston-terminal",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "timeout": "180",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
+          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
+          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
+          "file /drivers/console.elf @sysroot/drivers/console.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /weston-input.sh @repo/tests/fixtures/weston-input.sh",
+          "file /termshell.sh @repo/tests/fixtures/termshell.sh 0755",
+          "file /weston.ini @repo/tests/fixtures/weston.ini",
+          "@shell",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "file /bin/chmod @sysroot/usr/bin/chmod",
+          "file /bin/mkdir @sysroot/usr/bin/mkdir",
+          "file /bin/rm @sysroot/usr/bin/rm",
+          "file /bin/sleep @sysroot/usr/bin/sleep",
+          "file /bin/mount @sysroot/usr/bin/mount",
+          "file /bin/readlink @sysroot/usr/bin/readlink",
+          "file /usr/lib/systemd/systemd-udevd @sysroot/usr/lib/systemd/systemd-udevd",
+          "file /usr/bin/udevadm @sysroot/usr/bin/udevadm",
+          "tree /usr/lib/udev @sysroot/usr/lib/udev 0755",
+          "@wayland",
+          "file /usr/bin/weston @sysroot/usr/bin/weston",
+          "@weston",
+          "tree /usr/share/weston @sysroot/usr/share/weston 0755",
+          "file /usr/bin/weston-terminal @sysroot/usr/bin/weston-terminal",
+          "file /usr/bin/weston-eventdemo @sysroot/usr/bin/weston-eventdemo",
+          "dir /tmp 1777",
+          "dir /run 0755",
+          "@loader",
+          "tree /usr/lib/gbm @sysroot/usr/lib/gbm 0755",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib",
+          "libs /usr/lib/systemd @sysroot/usr/lib/systemd"
+        ],
+        "boot": "weston-terminal"
+      }
+    },
+    "pty": {
+      "mode": "poweroff",
+      "expect": "pty: a terminal pair is named, locked, sized, edited, echoed and hung up",
+      "timeout": "45",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/pty.elf @build/tests/pty.elf"
+        ],
+        "boot": "pty"
+      }
+    },
+    "inputload": {
+      "mode": "smoke",
+      "expect": "inputload: the keyboard stays readable while a program is being loaded",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "timeout": "90",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/inputload.elf @build/tests/inputload.elf"
+        ],
+        "boot": "inputload"
+      }
+    },
+    "timer": {
+      "mode": "poweroff",
+      "expect": "timer: timeout stopped a program it was told to stop",
+      "timeout": "120",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/timer.elf @build/tests/timer.elf",
+          "file /timer.sh @repo/tests/fixtures/timer.sh",
+          "@shell",
+          "file /bin/timeout @sysroot/usr/bin/timeout",
+          "file /bin/sleep @sysroot/usr/bin/sleep",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "timer"
+      }
+    },
+    "link": {
+      "mode": "poweroff",
+      "expect": "link: a second name for a file is the same file, and removing one leaves the other",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/link.elf @build/tests/link.elf",
+          "file /link.sh @repo/tests/fixtures/link.sh",
+          "@shell",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "link"
+      }
+    },
+    "mesa-demos": {
+      "mode": "smoke",
+      "gl": "1",
+      "expect": "mesa-demos: the compositor is up and the GL client has drawn",
+      "timeout": "120",
+      "verify": "tests/run.py verify mesa-demos",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
+          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
+          "file /drivers/console.elf @sysroot/drivers/console.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /mesa-demos.sh @repo/tests/fixtures/mesa-demos.sh",
+          "file /weston.ini @repo/tests/fixtures/weston.ini",
+          "@shell",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "file /bin/chmod @sysroot/usr/bin/chmod",
+          "file /bin/mkdir @sysroot/usr/bin/mkdir",
+          "file /bin/rm @sysroot/usr/bin/rm",
+          "file /bin/sleep @sysroot/usr/bin/sleep",
+          "file /bin/readlink @sysroot/usr/bin/readlink",
+          "@wayland",
+          "file /usr/bin/weston @sysroot/usr/bin/weston",
+          "file /usr/bin/weston-terminal @sysroot/usr/bin/weston-terminal",
+          "@weston",
+          "dir /tmp 1777",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib",
+          "tree /usr/lib/gbm @sysroot/usr/lib/gbm 0755",
+          "tree /usr/share/glvnd @sysroot/usr/share/glvnd 0755",
+          "file /usr/lib/libEGL_mesa.so.0 @sysroot/usr/lib/libEGL_mesa.so.0 0755",
+          "tree /usr/lib/libdecor @sysroot/usr/lib/libdecor 0755",
+          "tree /usr/share/fonts @sysroot/usr/share/fonts 0755",
+          "tree /etc/fonts @sysroot/etc/fonts 0755",
+          "file /usr/bin/es2gears_wayland @sysroot/usr/bin/es2gears_wayland",
+          "file /usr/bin/eglinfo @sysroot/usr/bin/eglinfo"
+        ],
+        "boot": "mesa-demos"
+      }
+    },
+    "session-clients": {
+      "mode": "smoke",
+      "disk_required": true,
+      "expect": "session-check: terminal and GL client survived 60 seconds",
+      "gl": "1",
+      "timeout": "180",
+      "verify": "tests/run.py verify session-clients",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
+          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
+          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /drivers/console.elf @sysroot/drivers/console.elf",
+          "file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "@shell",
+          "file /bin/mount @sysroot/usr/bin/mount",
+          "file /bin/switch_root @sysroot/usr/bin/switch_root",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "session-clients"
+      },
+      "disk_spec": {
+        "copy": "{rootfs}",
+        "inject": [
+          {
+            "destination": "/session-clients.sh",
+            "source": "tests/fixtures/session-clients.sh"
+          },
+          {
+            "destination": "/usr/lib/libaether-test-stdio.so",
+            "source": "{sysroot}/usr/lib/coreutils/libstdbuf.so",
+            "mode": "0100644"
+          },
+          {
+            "destination": "/usr/bin/aether-frame-check",
+            "source": "{output}/frames.elf"
+          }
+        ]
+      }
+    },
+    "umbriel-clients": {
+      "mode": "smoke",
+      "disk_required": true,
+      "expect": "session-check: terminal and GL client survived 60 seconds",
+      "gl": "1",
+      "timeout": "180",
+      "verify": "tests/run.py verify session-clients",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
+          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
+          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /drivers/console.elf @sysroot/drivers/console.elf",
+          "file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "@shell",
+          "file /bin/mount @sysroot/usr/bin/mount",
+          "file /bin/switch_root @sysroot/usr/bin/switch_root",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "umbriel-clients"
+      },
+      "disk_spec": {
+        "copy": "{rootfs}",
+        "inject": [
+          {
+            "destination": "/session-clients.sh",
+            "source": "tests/fixtures/session-clients.sh"
+          },
+          {
+            "destination": "/usr/lib/libaether-test-stdio.so",
+            "source": "{sysroot}/usr/lib/coreutils/libstdbuf.so",
+            "mode": "0100644"
+          },
+          {
+            "destination": "/usr/bin/aether-frame-check",
+            "source": "{output}/frames.elf"
+          }
+        ]
+      }
+    },
+    "greeter-clients": {
+      "mode": "smoke",
+      "disk_required": true,
+      "expect": "greeter-check: login cycle finished",
+      "gl": "1",
+      "timeout": "240",
+      "verify": "tests/run.py verify greeter-clients",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
+          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
+          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /drivers/console.elf @sysroot/drivers/console.elf",
+          "file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "@shell",
+          "file /bin/mount @sysroot/usr/bin/mount",
+          "file /bin/switch_root @sysroot/usr/bin/switch_root",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "greeter-clients"
+      },
+      "disk_spec": {
+        "copy": "{rootfs}",
+        "inject": [
+          {
+            "destination": "/greeter-clients.sh",
+            "source": "tests/fixtures/greeter-clients.sh"
+          },
+          {
+            "destination": "/greeter-desktop.sh",
+            "source": "tests/fixtures/greeter-desktop.sh"
+          },
+          {
+            "destination": "/usr/bin/aether-greetd-check",
+            "source": "{output}/greetd.elf"
+          }
+        ]
+      }
+    },
+    "meminfo": {
+      "mode": "poweroff",
+      "expect": "meminfo: memory is reported, it agrees with the count the kernel keeps, and it moves with what a program holds",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/meminfo.elf @build/tests/meminfo.elf"
+        ],
+        "boot": "meminfo"
+      }
+    },
+    "credential": {
+      "mode": "poweroff",
+      "expect": "credential: a process becomes only what it already is, gives the privilege up when it says to, and hands what it has to its children",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/credential.elf @build/tests/credential.elf",
+          "file /tests/setid-owner @build/tests/setid.elf 4755",
+          "file /tests/setid-plain @build/tests/setid.elf 0755",
+          "file /tests/setid-group @build/tests/setid.elf 2755",
+          "file /tests/setid-locked @build/tests/setid.elf 2645"
+        ],
+        "boot": "credential"
+      }
+    },
+    "capability": {
+      "mode": "poweroff",
+      "expect": "capability: permission checks, fork and ambient exec passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/capability.elf @build/tests/capability.elf"
+        ],
+        "boot": "capability"
+      }
+    },
+    "linux-dist": {
+      "mode": "poweroff",
+      "distro": true,
+      "expect": "linux-dist: yes",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /lib/ld-linux-x86-64.so.2 @sysroot/lib/ld-linux-x86-64.so.2",
+          "link /lib64/ld-linux-x86-64.so.2 ../lib/ld-linux-x86-64.so.2",
+          "libs /usr/lib @sysroot/lib",
+          "closure /usr/lib",
+          "file /usr/bin/sed @dist/usr/bin/sed",
+          "file /tests/input @repo/tests/fixtures/linux-dist.input"
+        ],
+        "boot": "linux-dist"
+      }
+    },
+    "curl": {
+      "mode": "poweroff",
+      "distro": true,
+      "expect": "curl: HTTP client passed",
+      "timeout": "90",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/console.elf @sysroot/drivers/console.elf",
+          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf",
+          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /etc/resolv.conf @repo/tests/fixtures/curl-resolv.conf",
+          "file /curl.sh @repo/tests/fixtures/curl.sh",
+          "file /tests/curlwait.elf @build/tests/curlwait.elf",
+          "file /tests/dns.elf @build/tests/dns.elf",
+          "file /usr/bin/ping @dist/usr/bin/ping",
+          "@shell",
+          "file /usr/bin/curl @dist/usr/bin/curl",
+          "@loader",
+          "libs /usr/lib @sysroot/lib",
+          "closure /usr/lib"
+        ],
+        "boot": "curl"
+      },
+      "network": "http"
+    },
+    "networkmanager": {
+      "mode": "poweroff",
+      "distro": true,
+      "expect": "networkmanager: NetworkManager, D-Bus and HTTP passed",
+      "timeout": "120",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "link /etc/resolv.conf /run/NetworkManager/resolv.conf",
+          "dir /run 0755",
+          "dir /var 0755",
+          "file /networkmanager.sh @repo/tests/fixtures/networkmanager.sh",
+          "@shell",
+          "file /bin/mount @sysroot/usr/bin/mount",
+          "file /bin/mkdir @sysroot/usr/bin/mkdir",
+          "file /bin/sleep @sysroot/usr/bin/sleep",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "file /bin/sed @dist/usr/bin/sed",
+          "file /usr/bin/NetworkManager @dist/usr/bin/NetworkManager",
+          "file /usr/bin/nmcli @dist/usr/bin/nmcli",
+          "file /usr/bin/dbus-daemon @dist/usr/bin/dbus-daemon",
+          "file /usr/bin/curl @dist/usr/bin/curl",
+          "tree /etc/NetworkManager @dist/etc/NetworkManager",
+          "tree /etc/NetworkManager @repo/user/images/rootfs-root/etc/NetworkManager",
+          "file /usr/lib/systemd/systemd-udevd @sysroot/usr/lib/systemd/systemd-udevd",
+          "file /usr/bin/udevadm @sysroot/usr/bin/udevadm",
+          "tree /usr/lib/udev @sysroot/usr/lib/udev",
+          "libs /usr/lib/systemd @sysroot/usr/lib/systemd",
+          "tree /usr/lib/NetworkManager @dist/usr/lib/NetworkManager",
+          "tree /usr/share/NetworkManager @dist/usr/share/NetworkManager",
+          "tree /usr/share/dbus-1 @dist/usr/share/dbus-1",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "networkmanager"
+      },
+      "network": "http"
+    },
+    "bash": {
+      "mode": "poweroff",
+      "expect": "bash: the script reached its end",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /bash.sh @repo/tests/fixtures/bash.sh",
+          "@shell",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "file /bin/mkdir @sysroot/usr/bin/mkdir",
+          "file /bin/mount @sysroot/usr/bin/mount",
+          "dir /run 0755",
+          "@loader",
+          "libs /usr/lib @sysroot/lib",
+          "closure /usr/lib"
+        ],
+        "boot": "bash"
+      }
+    },
+    "statx": {
+      "mode": "poweroff",
+      "expect": "libc: statx mount metadata passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/statx.elf @build/tests/statx.elf",
+          "file /lib/ld.so @sysroot/lib/ld-linux-x86-64.so.2",
+          "file /lib/ld-linux-x86-64.so.2 @sysroot/lib/ld-linux-x86-64.so.2",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "statx"
+      }
+    },
+    "iperf": {
+      "mode": "poweroff",
+      "distro": true,
+      "expect": "iperf: TCP and UDP passed",
+      "timeout": "90",
+      "server": {
+        "command": [
+          "iperf3",
+          "-s",
+          "-B",
+          "{host}",
+          "-p",
+          "5201",
+          "--forceflush"
+        ],
+        "port": 5201
+      },
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/curlwait.elf @build/tests/curlwait.elf",
+          "file /network.sh @repo/tests/fixtures/network.sh",
+          "dir /tmp 1777",
+          "@shell",
+          "@loader",
+          "file /usr/bin/iperf3 @dist/usr/bin/iperf3",
+          "file /usr/lib/libgcc_s.so.1 @dist/usr/lib/libgcc_s.so.1",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib",
+          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf"
+        ],
+        "boot": "iperf"
+      }
+    },
+    "paged-fork": {
+      "mode": "poweroff",
+      "disk_required": true,
+      "expect": "libc: lazy file pages, fork isolation and parent exit passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/libc.elf @build/tests/libc-shared.elf",
+          "@loader",
+          "libs /usr/lib @sysroot/lib",
+          "closure /usr/lib",
+          "dir /disk 0755"
+        ],
+        "boot": "paged-fork"
+      },
+      "disk_spec": {
+        "filesystem": "ext2",
+        "size": "16M"
+      }
+    }
+  },
+  "native": {
+    "block": {
+      "check": "block",
+      "architectures": [
+        "riscv64"
+      ],
+      "image_name": "block",
+      "qemu_extra": [
+        "-object",
+        "rng-random,id=rng,filename=/dev/urandom",
+        "-device",
+        "virtio-rng-device,rng=rng"
+      ]
+    },
+    "fs": {
+      "check": "fs",
+      "architectures": [
+        "riscv64"
+      ],
+      "image_name": "fs",
+      "qemu_extra": [
+        "-object",
+        "rng-random,id=rng,filename=/dev/urandom",
+        "-device",
+        "virtio-rng-device,rng=rng"
+      ]
+    },
+    "fs-write": {
+      "check": "fs-write",
+      "architectures": [
+        "riscv64"
+      ],
+      "image_name": "fs-write",
+      "qemu_extra": [
+        "-object",
+        "rng-random,id=rng,filename=/dev/urandom",
+        "-device",
+        "virtio-rng-device,rng=rng"
+      ]
+    },
+    "entropy": {
+      "expect": "entropy: bounded reads, SMP and SysV AT_RANDOM passed",
+      "architectures": [
+        "riscv64"
+      ],
+      "image_name": "entropy",
+      "qemu_extra": [
+        "-object",
+        "rng-random,id=rng,filename=/dev/urandom",
+        "-device",
+        "virtio-rng-device,rng=rng"
+      ]
+    },
+    "entropy-absent": {
+      "expect": "entropy: absent source rejected; no AT_RANDOM fabricated",
+      "architectures": [
+        "riscv64"
+      ],
+      "image_name": "entropy",
+      "qemu_extra": []
+    },
+    "entropy-throttled": {
+      "expect": "entropy: throttled short completions and retry passed",
+      "architectures": [
+        "riscv64"
+      ],
+      "image_name": "entropy",
+      "qemu_extra": [
+        "-object",
+        "rng-random,id=rng,filename=/dev/urandom",
+        "-device",
+        "virtio-rng-device,rng=rng,max-bytes=32,period=30",
+        "-append",
+        "entropy-throttled"
+      ]
+    }
+  },
+  "images": {
+    "linuxswap": {
+      "files": [
+        "@native",
+        "@console",
+        "file /etc/aether/boot.conf @generated/boot.conf",
+        "@loader",
+        "libs /usr/lib @sysroot/lib",
+        "closure /usr/lib",
+        "file /linuxswap.elf @build/linuxswap-probe",
+        "file /native.elf @build/native-probe.elf"
+      ],
+      "boot": "linuxswap"
+    },
+    "entropy": {
+      "files": [
+        "tree / @repo/user/images/initramfs-root 0755",
+        "file /sbin/init.elf @sysroot/sbin/init.elf",
+        "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+        "file /etc/aether/boot.conf @generated/boot.conf",
+        "file /tests/entropy.elf @build/tests/entropy.elf"
+      ],
+      "boot": "entropy"
+    }
+  },
+  "profiles": {
+    "files": {
+      "native": [
+        "tree / @repo/user/images/initramfs-root 0755",
+        "file /sbin/init.elf @sysroot/sbin/init.elf",
+        "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+        "file /drivers/dtb.elf @sysroot/drivers/dtb.elf"
+      ],
+      "loader": [
+        "file /lib/ld.so @sysroot/lib/ld-linux-x86-64.so.2",
+        "file /lib/ld-linux-x86-64.so.2 @sysroot/lib/ld-linux-x86-64.so.2",
+        "file /lib64/ld-linux-x86-64.so.2 @sysroot/lib/ld-linux-x86-64.so.2"
+      ],
+      "console": [
+        "file /drivers/console.elf @sysroot/drivers/console.elf",
+        "file /sbin/posix.elf @sysroot/sbin/posix.elf"
+      ],
+      "shell": [
+        "file /bin/bash @sysroot/usr/bin/bash",
+        "link /bin/sh bash"
+      ],
+      "wayland": [
+        "tree /usr/share/X11/xkb @sysroot/usr/share/X11/xkb 0755",
+        "tree /usr/share/libinput @sysroot/usr/share/libinput 0755"
+      ],
+      "weston": [
+        "tree /usr/lib/weston @sysroot/usr/lib/weston 0755",
+        "tree /usr/lib/libweston-15 @sysroot/usr/lib/libweston-15 0755"
+      ]
+    },
+    "boot": {
+      "native": [
+        "bus /sbin/ambus.elf",
+        "dtb service /drivers/dtb.elf",
+        "dtb await platform/dtb"
+      ],
+      "console": [
+        "admin driver /drivers/console.elf",
+        "await console/0",
+        "admin service /sbin/posix.elf",
+        "await system/posix",
+        "stdio /dev/console"
+      ],
+      "desktop-env": [
+        "env PATH=/bin:/usr/bin",
+        "env HOME=/root",
+        "env TERM=vt100"
+      ],
+      "network": [
+        "@native",
+        "admin driver /drivers/console.elf",
+        "await console/0",
+        "driver /drivers/netserver.elf --dhcp",
+        "await net/0",
+        "admin service /sbin/posix.elf",
+        "await system/posix",
+        "stdio /dev/console",
+        "env PATH=/bin"
+      ]
+    }
+  },
+  "boots": {
+    "block": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await block/0",
+      "service /tests/block.elf"
+    ],
+    "blockdev": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await block/0",
+      "@console",
+      "session /tests/blockdev.elf"
+    ],
+    "console": [
+      "@native",
+      "admin driver /drivers/console.elf",
+      "await console/0",
+      "admin service /sbin/posix.elf",
+      "await system/posix",
+      "service /tests/posix.elf",
+      "wait /tests/posix.elf",
+      "stdio /dev/console",
+      "env AETHER_STDIO=replace",
+      "env AETHER_STDIO=ready",
+      "session /tests/stdio.elf boot argument"
+    ],
+    "df": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await fs/0",
+      "@console",
+      "env PATH=/bin",
+      "session /bin/bash /df.sh"
+    ],
+    "diskfs": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await fs/0",
+      "@console",
+      "session /tests/diskfs.elf"
+    ],
+    "fs-write": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await fs/0",
+      "service /tests/fswrite.elf"
+    ],
+    "fs": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await fs/0",
+      "service /tests/fs.elf"
+    ],
+    "libc": [
+      "sysv bus /sbin/ambus.elf",
+      "dtb sysv service /drivers/dtb.elf",
+      "dtb await platform/dtb",
+      "sysv service /tests/libc.elf"
+    ],
+    "mounts": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await fs/0",
+      "@console",
+      "env PATH=/bin",
+      "session /bin/bash /mounts.sh"
+    ],
+    "posix": [
+      "@native",
+      "admin driver /drivers/console.elf",
+      "await console/0",
+      "admin service /sbin/posix.elf",
+      "await system/posix",
+      "service /tests/posix.elf"
+    ],
+    "poweroff": [
+      "@native",
+      "@console",
+      "session /bin/true"
+    ],
+    "rootfs": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await fs/0"
+    ],
+    "cmdline": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await fs/0",
+      "@console",
+      "env PATH=/bin:/usr/bin",
+      "session /bin/bash /init /bin/bash /cmdline.sh"
+    ],
+    "dbus": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "@console",
+      "env PATH=/bin:/usr/bin",
+      "env HOME=/root",
+      "env TMPDIR=/tmp",
+      "session /bin/bash /dbus.sh"
+    ],
+    "fbcon": [
+      "@native",
+      "driver /drivers/display.elf",
+      "service /drivers/fbcon.elf"
+    ],
+    "display": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "driver /drivers/display.elf"
+    ],
+    "drm": [
+      "@native",
+      "driver /drivers/display.elf",
+      "await display/0",
+      "service /tests/drm.elf"
+    ],
+    "scroll": [
+      "@native",
+      "driver /drivers/display.elf",
+      "service /drivers/fbcon.elf",
+      "service /tests/scroll.elf"
+    ],
+    "vt": [
+      "@native",
+      "@console",
+      "session /tests/vt.elf"
+    ],
+    "weston": [
+      "@native",
+      "driver /drivers/display.elf",
+      "@console",
+      "@desktop-env",
+      "session /bin/bash /weston.sh"
+    ],
+    "frames": [
+      "@native",
+      "driver /drivers/display.elf",
+      "@console",
+      "@desktop-env",
+      "session /bin/bash /frames.sh"
+    ],
+    "virgl": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "driver /drivers/display.elf",
+      "await display/0",
+      "service /tests/virgl.elf"
+    ],
+    "ps2": [
+      "bus /sbin/ambus.elf",
+      "driver /drivers/ps2.elf",
+      "service /tests/input.elf"
+    ],
+    "ps2mouse": [
+      "bus /sbin/ambus.elf",
+      "driver /drivers/ps2.elf",
+      "service /tests/input.elf"
+    ],
+    "evdev": [
+      "@native",
+      "driver /drivers/ps2.elf",
+      "@console",
+      "session /tests/evdev.elf"
+    ],
+    "udev": [
+      "@native",
+      "driver /drivers/ps2.elf",
+      "driver /drivers/display.elf",
+      "@console",
+      "@desktop-env",
+      "session /bin/bash /udev.sh"
+    ],
+    "weston-desktop": [
+      "@native",
+      "driver /drivers/display.elf",
+      "@console",
+      "@desktop-env",
+      "env WESTON_SHELL=desktop",
+      "session /bin/bash /weston.sh"
+    ],
+    "libinput": [
+      "@native",
+      "driver /drivers/ps2.elf",
+      "@console",
+      "@desktop-env",
+      "session /bin/bash /libinput.sh"
+    ],
+    "pty": [
+      "@native",
+      "@console",
+      "session /tests/pty.elf"
+    ],
+    "inputload": [
+      "@native",
+      "driver /drivers/ps2.elf",
+      "@console",
+      "session /tests/inputload.elf"
+    ],
+    "weston-input": [
+      "@native",
+      "driver /drivers/ps2.elf",
+      "driver /drivers/display.elf",
+      "@console",
+      "@desktop-env",
+      "session /bin/bash /weston-input.sh"
+    ],
+    "weston-terminal": [
+      "@native",
+      "driver /drivers/ps2.elf",
+      "driver /drivers/display.elf",
+      "@console",
+      "@desktop-env",
+      "env WESTON_CLIENT=terminal",
+      "session /bin/bash /weston-input.sh"
+    ],
+    "sched": [
+      "@native",
+      "@console",
+      "session /tests/sched.elf"
+    ],
+    "timer": [
+      "@native",
+      "@console",
+      "env PATH=/bin",
+      "session /bin/bash /timer.sh"
+    ],
+    "mesa-demos": [
+      "@native",
+      "driver /drivers/display.elf",
+      "@console",
+      "@desktop-env",
+      "session /bin/bash /mesa-demos.sh"
+    ],
+    "weston-gpu": [
+      "@native",
+      "driver /drivers/display.elf",
+      "@console",
+      "@desktop-env",
+      "env WESTON_RENDERER=gl",
+      "session /bin/bash /weston.sh"
+    ],
+    "frames-gpu": [
+      "@native",
+      "driver /drivers/display.elf",
+      "@console",
+      "@desktop-env",
+      "env WESTON_RENDERER=gl",
+      "session /bin/bash /frames.sh"
+    ],
+    "link": [
+      "@native",
+      "@console",
+      "env PATH=/bin",
+      "session /bin/bash /link.sh"
+    ],
+    "meminfo": [
+      "@native",
+      "@console",
+      "session /tests/meminfo.elf"
+    ],
+    "credential": [
+      "@native",
+      "@console",
+      "session /tests/credential.elf"
+    ],
+    "bench": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await block/0",
+      "@console",
+      "session /tests/bench.elf"
+    ],
+    "linuxswap": [
+      "@native",
+      "@console",
+      "env AETHER_STDIO=replace",
+      "env AETHER_STDIO=ready",
+      "service /native.elf",
+      "session /linuxswap.elf"
+    ],
+    "linux-dist": [
+      "@native",
+      "@console",
+      "session /usr/bin/sed s/no/yes/ /tests/input"
+    ],
+    "bash": [
+      "@native",
+      "@console",
+      "@desktop-env",
+      "session /bin/bash /bash.sh"
+    ],
+    "switchroot": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await fs/0",
+      "@console",
+      "env PATH=/bin:/usr/bin",
+      "session /bin/bash /init /usr/bin/rootran.elf"
+    ],
+    "systemd": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await fs/0",
+      "@console",
+      "env PATH=/bin:/usr/bin",
+      "env SYSTEMD_LOG_LEVEL=debug",
+      "env SYSTEMD_LOG_TARGET=console",
+      "env SYSTEMD_LOG_COLOR=0",
+      "session /bin/bash /init /usr/lib/systemd/systemd --system --unit=multi-user.target"
+    ],
+    "statx": [
+      "@native",
+      "@console",
+      "session /tests/statx.elf"
+    ],
+    "clone": [
+      "@native",
+      "@console",
+      "session /tests/clone.elf clone-check"
+    ],
+    "capability": [
+      "@native",
+      "@console",
+      "session /tests/capability.elf"
+    ],
+    "file-times": [
+      "@native",
+      "@console",
+      "session /tests/libc.elf file-times-check"
+    ],
+    "supervision": [
+      "bus /sbin/ambus.elf",
+      "@console",
+      "session /tests/libc.elf supervision-check"
+    ],
+    "session-clients": [
+      "@native",
+      "driver /drivers/ps2.elf",
+      "driver /drivers/blockserver.elf",
+      "await fs/0",
+      "driver /drivers/display.elf",
+      "admin driver /drivers/console.elf",
+      "await console/0",
+      "service /drivers/fbcon.elf",
+      "admin service /sbin/posix.elf",
+      "await system/posix",
+      "stdio /dev/console",
+      "@desktop-env",
+      "env AETHER_CLIENT=/bin/bash /session-clients.sh",
+      "env AETHER_COMPOSITOR=weston",
+      "session /bin/bash /init"
+    ],
+    "network": [
+      "@network",
+      "session /bin/bash /network.sh"
+    ],
+    "curl": [
+      "@native",
+      "admin driver /drivers/console.elf",
+      "await console/0",
+      "driver /drivers/netserver.elf --dhcp",
+      "await net/0",
+      "admin service /sbin/posix.elf",
+      "await system/posix",
+      "stdio /dev/console",
+      "env PATH=/bin:/usr/bin",
+      "session /bin/bash /curl.sh"
+    ],
+    "networkmanager": [
+      "@native",
+      "admin driver /drivers/console.elf",
+      "await console/0",
+      "driver /drivers/netserver.elf",
+      "await net/0",
+      "admin service /sbin/posix.elf",
+      "await system/posix",
+      "stdio /dev/console",
+      "env PATH=/bin:/usr/bin",
+      "env HOME=/root",
+      "env TMPDIR=/tmp",
+      "session /bin/bash /networkmanager.sh"
+    ],
+    "umbriel-clients": [
+      "@native",
+      "driver /drivers/ps2.elf",
+      "driver /drivers/blockserver.elf",
+      "await fs/0",
+      "driver /drivers/netserver.elf",
+      "await net/0",
+      "driver /drivers/display.elf",
+      "admin driver /drivers/console.elf",
+      "await console/0",
+      "service /drivers/fbcon.elf",
+      "admin service /sbin/posix.elf",
+      "await system/posix",
+      "stdio /dev/console",
+      "@desktop-env",
+      "env AETHER_CLIENT=/bin/bash /session-clients.sh",
+      "env AETHER_COMPOSITOR=umbriel",
+      "session /bin/bash /init"
+    ],
+    "file-paths": [
+      "bus /sbin/ambus.elf",
+      "@console",
+      "session /tests/libc.elf file-paths-check"
+    ],
+    "record-lock": [
+      "bus /sbin/ambus.elf",
+      "@console",
+      "session /tests/libc.elf record-lock-check"
+    ],
+    "segment-bases": [
+      "bus /sbin/ambus.elf",
+      "@console",
+      "session /tests/libc.elf segment-bases-check"
+    ],
+    "jit-memory": [
+      "bus /sbin/ambus.elf",
+      "@console",
+      "session /tests/libc.elf jit-memory-check"
+    ],
+    "signal-stack": [
+      "bus /sbin/ambus.elf",
+      "@console",
+      "session /tests/libc.elf signal-stack-check"
+    ],
+    "thread-stacks": [
+      "bus /sbin/ambus.elf",
+      "@console",
+      "session /tests/libc.elf thread-stacks-check"
+    ],
+    "unix-messages": [
+      "bus /sbin/ambus.elf",
+      "@console",
+      "session /tests/libc.elf unix-messages-check"
+    ],
+    "greeter-clients": [
+      "@native",
+      "driver /drivers/ps2.elf",
+      "driver /drivers/blockserver.elf",
+      "await fs/0",
+      "driver /drivers/netserver.elf",
+      "await net/0",
+      "driver /drivers/display.elf",
+      "admin driver /drivers/console.elf",
+      "await console/0",
+      "service /drivers/fbcon.elf",
+      "admin service /sbin/posix.elf",
+      "await system/posix",
+      "stdio /dev/console",
+      "@desktop-env",
+      "env AETHER_COMPOSITOR=greeter",
+      "env AETHER_CLIENT=/bin/bash /greeter-clients.sh",
+      "env WLR_LOG=info",
+      "session /bin/bash /init"
+    ],
+    "entropy": [
+      "bus /sbin/ambus.elf",
+      "service /tests/entropy.elf"
+    ],
+    "ipc-latency": [
+      "@native",
+      "@console",
+      "session /tests/ipc-latency.elf"
+    ],
+    "iperf": [
+      "@network",
+      "env AETHER_NETWORK_BENCH=1",
+      "session /bin/bash /network.sh"
+    ],
+    "paged-fork": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await fs/0",
+      "@console",
+      "session /tests/libc.elf paged-fork-check"
+    ]
+  },
+  "source_groups": {
+    "resource": [
+      "tests/host/user_memory_mock.c",
+      "kernel/mm/page.c",
+      "kernel/mm/heap.c",
+      "kernel/mm/address_space.c",
+      "kernel/resource/resource.c",
+      "kernel/resource/handle.c",
+      "kernel/resource/memory.c",
+      "kernel/resource/clone.c",
+      "kernel/resource/ipc.c",
+      "kernel/lib/string.c"
+    ]
+  },
+  "programs": {
+    "block": {
+      "profile": "native",
+      "sources": [
+        "tests/user/block.c"
+      ],
+      "libraries": [
+        "driver",
+        "sys"
+      ]
+    },
+    "fs": {
+      "profile": "native",
+      "sources": [
+        "tests/user/fs.c"
+      ],
+      "libraries": [
+        "driver",
+        "sys"
+      ]
+    },
+    "fswrite": {
+      "profile": "native",
+      "sources": [
+        "tests/user/fswrite.c"
+      ],
+      "libraries": [
+        "driver",
+        "sys"
+      ]
+    },
+    "drm": {
+      "profile": "native",
+      "sources": [
+        "tests/user/drm.c"
+      ],
+      "libraries": [
+        "drmdrv",
+        "native",
+        "driver",
+        "sys"
+      ]
+    },
+    "virgl": {
+      "profile": "native",
+      "sources": [
+        "tests/user/virgl.c"
+      ],
+      "libraries": [
+        "drmdrv",
+        "native",
+        "driver",
+        "sys"
+      ]
+    },
+    "input": {
+      "profile": "native",
+      "sources": [
+        "tests/user/input.c"
+      ],
+      "libraries": [
+        "driver",
+        "sys"
+      ]
+    },
+    "entropy": {
+      "profile": "native",
+      "sources": [
+        "tests/user/entropy.c"
+      ],
+      "libraries": [
+        "driver",
+        "sys"
+      ]
+    },
+    "posix": {
+      "profile": "native",
+      "sources": [
+        "tests/user/posix.c"
+      ],
+      "libraries": [
+        "posix",
+        "driver",
+        "sys"
+      ]
+    },
+    "scroll": {
+      "profile": "native",
+      "sources": [
+        "tests/user/scroll.c"
+      ],
+      "libraries": [
+        "sys"
+      ]
+    },
+    "libc": {
+      "profile": "static",
+      "sources": [
+        "tests/user/libc.c"
+      ]
+    },
+    "diskfs": {
+      "profile": "static",
+      "sources": [
+        "tests/user/diskfs.c"
+      ]
+    },
+    "blockdev": {
+      "profile": "static",
+      "sources": [
+        "tests/user/blockdev.c"
+      ]
+    },
+    "bench": {
+      "profile": "static",
+      "sources": [
+        "tests/user/bench.c"
+      ]
+    },
+    "ipc-latency": {
+      "profile": "static",
+      "sources": [
+        "tests/user/ipc_latency.c"
+      ],
+      "cflags": [
+        "-fno-stack-protector"
+      ]
+    },
+    "sched": {
+      "profile": "static",
+      "sources": [
+        "tests/user/sched.c"
+      ]
+    },
+    "vt": {
+      "profile": "static",
+      "sources": [
+        "tests/user/vt.c"
+      ]
+    },
+    "evdev": {
+      "profile": "static",
+      "sources": [
+        "tests/user/evdev.c"
+      ]
+    },
+    "inputload": {
+      "profile": "static",
+      "sources": [
+        "tests/user/inputload.c"
+      ]
+    },
+    "pty": {
+      "profile": "static",
+      "sources": [
+        "tests/user/pty.c"
+      ]
+    },
+    "timer": {
+      "profile": "static",
+      "sources": [
+        "tests/user/timer.c"
+      ]
+    },
+    "meminfo": {
+      "profile": "static",
+      "sources": [
+        "tests/user/meminfo.c"
+      ]
+    },
+    "credential": {
+      "profile": "static",
+      "sources": [
+        "tests/user/credential.c"
+      ]
+    },
+    "capability": {
+      "profile": "static",
+      "sources": [
+        "tests/user/capability.c"
+      ]
+    },
+    "setid": {
+      "profile": "static",
+      "sources": [
+        "tests/user/setid.c"
+      ]
+    },
+    "link": {
+      "profile": "static",
+      "sources": [
+        "tests/user/link.c"
+      ]
+    },
+    "diskruns": {
+      "profile": "shared",
+      "sources": [
+        "tests/user/diskruns.c"
+      ]
+    },
+    "rootran": {
+      "profile": "shared",
+      "sources": [
+        "tests/user/rootran.c"
+      ]
+    },
+    "statx": {
+      "profile": "shared",
+      "sources": [
+        "tests/user/statx.c"
+      ]
+    },
+    "network": {
+      "profile": "shared",
+      "sources": [
+        "tests/user/network.c"
+      ]
+    },
+    "greetd": {
+      "profile": "shared",
+      "sources": [
+        "tests/user/greetd.c"
+      ]
+    },
+    "curlwait": {
+      "profile": "shared",
+      "sources": [
+        "tests/user/curlwait.c"
+      ]
+    },
+    "libinput": {
+      "profile": "shared",
+      "sources": [
+        "tests/user/libinput.c"
+      ],
+      "libraries": [
+        "input",
+        "udev"
+      ]
+    },
+    "card": {
+      "profile": "shared",
+      "sources": [
+        "tests/user/card.c"
+      ],
+      "cflags": [
+        "-isystem",
+        "{sysroot}/usr/include/libdrm"
+      ],
+      "libraries": [
+        "drm",
+        "udev"
+      ]
+    },
+    "frames": {
+      "profile": "shared",
+      "sources": [
+        "tests/user/frames.c",
+        "{output}/xdg-shell-client-protocol.c"
+      ],
+      "generate": [
+        {
+          "tool": "{host_tools}/bin/wayland-scanner",
+          "args": [
+            "client-header",
+            "{sysroot}/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml",
+            "{output}/xdg-shell-client-protocol.h"
+          ]
+        },
+        {
+          "tool": "{host_tools}/bin/wayland-scanner",
+          "args": [
+            "private-code",
+            "{sysroot}/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml",
+            "{output}/xdg-shell-client-protocol.c"
+          ]
+        }
+      ],
+      "libraries": [
+        "wayland-client",
+        "ffi"
+      ]
+    },
+    "main": {
+      "profile": "main",
+      "sources": [
+        "tests/user/main.c",
+        "tests/arch/{arch}/user.S"
+      ]
+    },
+    "startup": {
+      "profile": "startup",
+      "sources": [
+        "tests/user/startup.c",
+        "tests/arch/{arch}/startup.S"
+      ],
+      "libraries": [
+        "posix",
+        "driver",
+        "sys"
+      ]
+    },
+    "interpreter": {
+      "profile": "interpreter",
+      "sources": [
+        "tests/arch/{arch}/interpreter.S"
+      ]
+    },
+    "libc-shared": {
+      "profile": "shared",
+      "sources": [
+        "tests/user/libc.c"
+      ]
+    },
+    "dns": {
+      "profile": "shared",
+      "sources": [
+        "tests/user/dns.c"
+      ]
+    }
+  },
+  "platforms": {
+    "x86_64": {},
+    "riscv64": {
+      "mmu_arguments": [
+        "RISCV_MMU={mode}",
+        "SELFTEST_BUILD=build/{arch}/test-{mode}"
+      ],
+      "mmu_modes": [
+        "sv39",
+        "sv48",
+        "sv57"
+      ],
+      "native": {
+        "components": [
+          "libsys",
+          "libnative",
+          "libdriver",
+          "libposix",
+          "libvirtio",
+          "virtio-blk",
+          "ambus",
+          "init",
+          "dtb",
+          "blockserver"
+        ],
+        "programs": [
+          "block",
+          "fs",
+          "fswrite",
+          "entropy"
+        ],
+        "output": "build/{arch}/native-check",
+        "kernel_build": "build/{arch}/native-kernel",
+        "qemu": [
+          "-machine",
+          "virt",
+          "-cpu",
+          "{cpu}",
+          "-bios",
+          "default",
+          "-kernel",
+          "{kernel}",
+          "-initrd",
+          "{image}",
+          "-smp",
+          "{cpus}",
+          "-m",
+          "2G",
+          "-serial",
+          "mon:stdio",
+          "-display",
+          "none",
+          "-no-reboot",
+          "-global",
+          "virtio-mmio.force-legacy=false"
+        ],
+        "disk_device": [
+          "-drive",
+          "if=none,id=blk,file={disk},format=raw",
+          "-device",
+          "virtio-blk-device,drive=blk"
+        ],
+        "emulator": "qemu-system-riscv64",
+        "cpu": "rv64"
+      }
+    }
+  }
+}

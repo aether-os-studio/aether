@@ -1,0 +1,75 @@
+#ifndef AETHER_DEVICE_H
+#define AETHER_DEVICE_H
+
+#include <aether/types.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+#define AETHER_DEVICE_VIRTIO_MMIO 1U
+#define AETHER_DEVICE_PL011 2U
+#define AETHER_DEVICE_NS16550 3U
+#define AETHER_DEVICE_PCI_HOST 4U
+#define AETHER_DEVICE_PCI_BAR 5U
+#define AETHER_DEVICE_PS2 6U
+
+#define AETHER_DEVICE_RESOURCE_MMIO 1U
+#define AETHER_DEVICE_RESOURCE_IOPORT 2U
+#define AETHER_DEVICE_RESOURCE_PCI_CONFIG 3U
+
+/* The DMA domain guarantees CPU/device cache coherence. Publication still
+ * requires the driver's normal memory ordering barriers. */
+#define AETHER_DEVICE_DMA_COHERENT 1U
+
+#define AETHER_DMA_TO_DEVICE 1U
+#define AETHER_DMA_FROM_DEVICE 2U
+#define AETHER_DMA_BIDIRECTIONAL 3U
+
+struct aether_device_info {
+    uint64_t address;
+    uint64_t size;
+    uint32_t kind;
+    uint32_t index;
+    uint32_t resource;
+    uint32_t flags;
+    uint16_t pci_segment;
+    uint8_t pci_bus;
+    uint8_t pci_slot;
+    uint8_t pci_function;
+    uint8_t pci_bar;
+    uint16_t pci_vendor;
+    uint16_t pci_device;
+    uint32_t interrupt_count;
+    /* The two identifiers a function carries besides its own, which are the
+     * pair a subsystem -- a card, a board, a virtual machine's own name for the
+     * function -- puts there. */
+    uint16_t pci_subsystem_vendor;
+    uint16_t pci_subsystem_device;
+};
+
+struct aether_dma_info {
+    uint64_t address;
+    uint64_t size;
+};
+
+/* What a caller may ask of an allocation. */
+#define AETHER_DMA_ONE_BLOCK 0U
+#define AETHER_DMA_ANY_RUNS 1U
+
+/* One stretch of device memory a DMA object is made of. */
+struct aether_dma_run {
+    uint64_t address;
+    uint64_t length;
+};
+
+int aether_dma_run(aether_handle_t memory, uint32_t index,
+                   struct aether_dma_run *run);
+
+int64_t aether_dma_create_runs(aether_handle_t device, size_t size);
+int64_t aether_device_open(aether_handle_t authority, uint32_t index);
+int aether_device_access(aether_handle_t device, bool enable);
+int64_t aether_dma_create(aether_handle_t device, size_t size);
+int aether_dma_info(aether_handle_t memory, struct aether_dma_info *info);
+int aether_dma_sync(aether_handle_t memory, size_t offset, size_t length,
+                    uint32_t direction);
+
+#endif

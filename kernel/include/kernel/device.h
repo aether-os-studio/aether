@@ -1,0 +1,69 @@
+#ifndef KERNEL_DEVICE_H
+#define KERNEL_DEVICE_H
+
+#include <kernel/memory.h>
+#include <aether/device.h>
+
+struct boot_info;
+struct device_descriptor;
+
+#define DEVICE_EXCLUSIVE 1U
+
+/* What the kernel can do to a device without knowing what it is. */
+struct device_ops {
+    bool (*present)(const struct device_descriptor *descriptor);
+    bool (*quiesce)(const struct device_descriptor *descriptor);
+    bool (*resume)(const struct device_descriptor *descriptor);
+};
+
+struct device_dma_ops {
+    bool coherent;
+    int (*map)(void *context, uint64_t physical, size_t size,
+               uint64_t *address);
+    void (*unmap)(void *context, uint64_t address, size_t size);
+    void (*sync)(void *context, void *address, size_t size, uint32_t direction);
+};
+
+/* How many interrupt lines a device may declare. */
+#define DEVICE_IRQ_LIMIT 8U
+
+struct device_descriptor {
+    struct aether_device_info info;
+    /* The lines themselves, which stay on this side. */
+    uint32_t interrupts[DEVICE_IRQ_LIMIT];
+    const struct device_ops *ops;
+    void *context;
+    struct device_dma_domain *dma_domain;
+    uint32_t flags;
+    uint32_t protections;
+};
+
+/* What a bus may have mapped at once. */
+size_t device_dma_budget(void);
+
+struct device_dma_domain *
+device_dma_domain_create(size_t limit, const struct device_dma_ops *ops,
+                         void *context);
+int device_register(const struct device_descriptor *descriptor);
+
+int device_init(const struct boot_info *boot);
+const struct aether_device_info *device_catalog(size_t *size);
+struct memory *device_authority_create(void);
+struct memory *device_open(struct memory *authority, uint32_t index,
+                           int *error);
+/* Device memory for a caller that reads it by address: one range, rounded up to
+ * the power of two that holds it, which is what a device register or a queue
+ * read at its own address needs. */
+struct memory *device_dma_create(struct memory *device, size_t size,
+                                 int *error);
+
+/* Device memory for a caller that is *given* it rather than told about it: what
+ * the pixels behind a resource are, which the device is handed as a list of
+ * runs (see `aether_dma_run`) and reads as one array. */
+struct memory *device_dma_create_runs(struct memory *device, size_t size,
+                                      int *error);
+int device_dma_sync(struct memory *memory, size_t offset, size_t length,
+                    uint32_t direction);
+int device_access(struct memory *memory, bool enable);
+
+#endif

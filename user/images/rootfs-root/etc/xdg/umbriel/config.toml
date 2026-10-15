@@ -1,0 +1,16 @@
+# Session owns startup and process supervision. Render through GLES and GBM;
+# keep Xwayland lazy rather than starting an X server on every boot.
+[general]
+autostart = []
+
+[input.keyboard]
+layout = "us"
+
+[keybinds]
+"Mod+Return" = "spawn:alacritty"
+"Mod+Q" = "window-close"
+"Mod" = "spawn:noctalia msg panel-toggle launcher"
+"Mod+F" = "window-toggle-fullscreen"
+
+[appearance.blur]
+radius = 3

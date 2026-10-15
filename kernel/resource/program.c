@@ -1,0 +1,492 @@
+#include <kernel/thread.h>
+#include <kernel/scheduler.h>
+#include <kernel/cpu.h>
+#include <kernel/heap.h>
+
+#define ABORT_BATCH 32
+
+struct program {
+    struct program *next;
+    struct address_space *space;
+    struct handle_space *handles;
+    struct thread *threads;
+    size_t members;
+    size_t references;
+    uint64_t identifier;
+    int64_t exit_code;
+    uint32_t exit_reason;
+    bool aborted;
+    bool bootstrap;
+    atomic_bool paused;
+    atomic_uint_fast64_t linux_gateway;
+    atomic_uint_fast64_t runtime_ns;
+    atomic_uint_fast64_t ipc_calls;
+    atomic_uint *placement;
+};
+
+static struct program *programs;
+static struct program_snapshot *snapshots;
+static struct spinlock program_lock;
+static uint64_t next_identifier = 1;
+
+static void unlink_program(struct program *program) {
+    struct program **link = &programs;
+    while (*link != program)
+        link = &(*link)->next;
+    *link = program->next;
+}
+
+int program_attach(struct thread *thread, struct address_space *space,
+                   struct handle_space *handles) {
+    uint64_t flags = spin_lock_irqsave(&program_lock);
+    for (struct program_snapshot *snapshot = snapshots; snapshot != NULL;
+         snapshot = snapshot->next) {
+        if (snapshot->space == space || snapshot->handles == handles) {
+            spin_unlock_irqrestore(&program_lock, flags);
+            return AETHER_BUSY;
+        }
+    }
+    struct program *program = programs;
+    while (program != NULL &&
+           (program->space != space || program->handles != handles))
+        program = program->next;
+    if (program != NULL && program->aborted) {
+        spin_unlock_irqrestore(&program_lock, flags);
+        return AETHER_CLOSED;
+    }
+    if (program != NULL && program->references == SIZE_MAX) {
+        spin_unlock_irqrestore(&program_lock, flags);
+        return AETHER_LIMIT;
+    }
+    if (program == NULL) {
+        if (next_identifier == UINT64_MAX) {
+            spin_unlock_irqrestore(&program_lock, flags);
+            return AETHER_LIMIT;
+        }
+        program = heap_alloc(sizeof(*program));
+        if (program == NULL) {
+            spin_unlock_irqrestore(&program_lock, flags);
+            return AETHER_NO_MEMORY;
+        }
+        program->placement =
+            heap_alloc(cpu_count() * sizeof(*program->placement));
+        if (program->placement == NULL) {
+            (void)heap_free(program);
+            spin_unlock_irqrestore(&program_lock, flags);
+            return AETHER_NO_MEMORY;
+        }
+        if (!resource_get(address_space_resource(space))) {
+            (void)heap_free(program->placement);
+            (void)heap_free(program);
+            spin_unlock_irqrestore(&program_lock, flags);
+            return AETHER_LIMIT;
+        }
+        if (!resource_get(handle_space_resource(handles))) {
+            resource_put(address_space_resource(space));
+            (void)heap_free(program->placement);
+            (void)heap_free(program);
+            spin_unlock_irqrestore(&program_lock, flags);
+            return AETHER_LIMIT;
+        }
+        program->space = space;
+        program->bootstrap = false;
+        atomic_init(&program->paused, false);
+        atomic_init(&program->linux_gateway, 0);
+        atomic_init(&program->runtime_ns, 0);
+        atomic_init(&program->ipc_calls, 0);
+        for (size_t index = 0; index < cpu_count(); ++index)
+            atomic_init(&program->placement[index], 0);
+        program->handles = handles;
+        program->identifier = next_identifier++;
+        program->next = programs;
+        programs = program;
+    }
+    thread->program = program;
+    thread->group = program;
+    ++program->references;
+    /* The thread was placed before this program was known, which is what makes
+     * the count here the first one rather than a correction: a program's
+     * threads are spread as they arrive, and this is the arrival. */
+    atomic_fetch_add_explicit(
+        &program->placement
+             [atomic_load_explicit(&thread->cpu, memory_order_relaxed)->index],
+        1, memory_order_relaxed);
+    thread->program_next = program->threads;
+    if (program->threads != NULL)
+        program->threads->program_previous = thread;
+    program->threads = thread;
+    ++program->members;
+    spin_unlock_irqrestore(&program_lock, flags);
+    return AETHER_OK;
+}
+
+uint64_t program_linux_gateway(const struct thread *thread) {
+    return thread->group != NULL
+               ? atomic_load_explicit(&thread->group->linux_gateway,
+                                      memory_order_acquire)
+               : 0;
+}
+
+int program_set_linux_gateway(struct thread *thread, uint64_t entry) {
+    if (thread == NULL || thread->group == NULL ||
+        (entry != 0 && !arch_interrupt_entry_valid(entry)))
+        return AETHER_INVALID;
+    atomic_store_explicit(&thread->group->linux_gateway, entry,
+                          memory_order_release);
+    return AETHER_OK;
+}
+
+int program_snapshot_begin(struct thread *thread,
+                           struct program_snapshot *snapshot) {
+    uint64_t flags = spin_lock_irqsave(&program_lock);
+    struct program *source = thread->program;
+    int result = AETHER_OK;
+    if (source == NULL || source->aborted)
+        result = AETHER_CLOSED;
+    else if (source->references == SIZE_MAX)
+        result = AETHER_LIMIT;
+    if (result == AETHER_OK) {
+        for (struct program *program = programs; program != NULL;
+             program = program->next) {
+            if (program != source && (program->space == source->space ||
+                                      program->handles == source->handles)) {
+                result = AETHER_BUSY;
+                break;
+            }
+        }
+    }
+    if (result == AETHER_OK) {
+        for (struct program_snapshot *other = snapshots; other != NULL;
+             other = other->next) {
+            if (other->space == source->space ||
+                other->handles == source->handles) {
+                result = AETHER_BUSY;
+                break;
+            }
+        }
+    }
+    if (result == AETHER_OK) {
+        if (!resource_get(address_space_resource(source->space))) {
+            result = AETHER_LIMIT;
+        } else if (!resource_get(handle_space_resource(source->handles))) {
+            resource_put(address_space_resource(source->space));
+            result = AETHER_LIMIT;
+        } else {
+            *snapshot = (struct program_snapshot){
+                .next = snapshots,
+                .space = source->space,
+                .handles = source->handles,
+                .program = source,
+                .was_paused = atomic_load_explicit(&source->paused,
+                                                   memory_order_relaxed)};
+            ++source->references;
+            atomic_store_explicit(&source->paused, true, memory_order_release);
+            snapshots = snapshot;
+        }
+    }
+    spin_unlock_irqrestore(&program_lock, flags);
+    if (result == AETHER_OK) {
+        /* The snapshot blocks new threads from attaching. */
+        scheduler_kick_all();
+        uint64_t deadline = arch_time_ns() + UINT64_C(100000000);
+        while (!scheduler_program_quiescent(thread)) {
+            if (arch_time_ns() >= deadline) {
+                program_snapshot_end(snapshot);
+                return AETHER_BUSY;
+            }
+            arch_relax();
+        }
+    }
+    return result;
+}
+
+void program_snapshot_end(struct program_snapshot *snapshot) {
+    uint64_t flags = spin_lock_irqsave(&program_lock);
+    struct program_snapshot **link = &snapshots;
+    while (*link != NULL && *link != snapshot)
+        link = &(*link)->next;
+    if (*link == NULL) {
+        spin_unlock_irqrestore(&program_lock, flags);
+        return;
+    }
+    *link = snapshot->next;
+    struct program *program = snapshot->program;
+    atomic_store_explicit(&program->paused, snapshot->was_paused,
+                          memory_order_release);
+    bool empty = --program->references == 0;
+    spin_unlock_irqrestore(&program_lock, flags);
+    scheduler_kick_all();
+    resource_put(address_space_resource(snapshot->space));
+    resource_put(handle_space_resource(snapshot->handles));
+    if (empty) {
+        (void)heap_free(program->placement);
+        (void)heap_free(program);
+    }
+    *snapshot = (struct program_snapshot){0};
+}
+
+void program_detach(struct thread *thread) {
+    uint64_t flags = spin_lock_irqsave(&program_lock);
+    struct program *program = thread->program;
+    if (program == NULL) {
+        spin_unlock_irqrestore(&program_lock, flags);
+        return;
+    }
+    struct cpu *cpu = atomic_load_explicit(&thread->cpu, memory_order_relaxed);
+    if (cpu != NULL && cpu->index < cpu_count())
+        atomic_fetch_sub_explicit(&program->placement[cpu->index], 1,
+                                  memory_order_relaxed);
+    if (thread->program_previous != NULL)
+        thread->program_previous->program_next = thread->program_next;
+    else
+        program->threads = thread->program_next;
+    if (thread->program_next != NULL)
+        thread->program_next->program_previous = thread->program_previous;
+    thread->program = NULL;
+    thread->program_next = NULL;
+    thread->program_previous = NULL;
+    --program->members;
+    struct address_space *space = NULL;
+    struct handle_space *handles = NULL;
+    if (program->members == 0) {
+        unlink_program(program);
+        space = program->space;
+        handles = program->handles;
+        program->space = NULL;
+        program->handles = NULL;
+        if (!program->aborted) {
+            program->exit_reason = thread->exit_reason;
+            program->exit_code = thread->exit_code;
+        }
+    }
+    spin_unlock_irqrestore(&program_lock, flags);
+    if (space != NULL)
+        resource_put(address_space_resource(space));
+    if (handles != NULL)
+        resource_put(handle_space_resource(handles));
+}
+
+void program_release(struct thread *thread) {
+    uint64_t flags = spin_lock_irqsave(&program_lock);
+    struct program *program = thread->group;
+    thread->group = NULL;
+    bool empty = program != NULL && --program->references == 0;
+    spin_unlock_irqrestore(&program_lock, flags);
+    if (empty) {
+        (void)heap_free(program->placement);
+        (void)heap_free(program);
+    }
+}
+
+/* What the scheduler asks a program about itself. */
+uint64_t program_runtime_ns(const struct program *program) {
+    return program != NULL ? atomic_load_explicit(&program->runtime_ns,
+                                                  memory_order_relaxed)
+                           : 0;
+}
+
+uint64_t program_ipc_calls(const struct program *program) {
+    return program != NULL
+               ? atomic_load_explicit(&program->ipc_calls, memory_order_relaxed)
+               : 0;
+}
+
+size_t program_placement(const struct program *program, size_t cpu) {
+    if (program == NULL || cpu >= cpu_count())
+        return 0;
+    return atomic_load_explicit(&program->placement[cpu], memory_order_relaxed);
+}
+
+/* Charge a thread's finished turn to the program it belongs to, which is what
+ * makes the program's own load add up rather than having to be derived from a
+ * list walk that would need a lock the scheduler cannot take. */
+void program_account(struct thread *thread, uint64_t runtime_ns,
+                     uint64_t ipc_calls) {
+    struct program *program = thread->group;
+    if (program == NULL)
+        return;
+    atomic_fetch_add_explicit(&program->runtime_ns, runtime_ns,
+                              memory_order_relaxed);
+    atomic_fetch_add_explicit(&program->ipc_calls, ipc_calls,
+                              memory_order_relaxed);
+}
+
+/* Move a thread's place in its program's per-processor count. */
+void program_placement_move(struct thread *thread, size_t from, size_t to) {
+    struct program *program = thread->group;
+    if (program == NULL || from == to)
+        return;
+    if (from < cpu_count())
+        atomic_fetch_sub_explicit(&program->placement[from], 1,
+                                  memory_order_relaxed);
+    if (to < cpu_count())
+        atomic_fetch_add_explicit(&program->placement[to], 1,
+                                  memory_order_relaxed);
+}
+
+uint64_t thread_program_identifier(const struct thread *thread) {
+    return thread->group != NULL ? thread->group->identifier : 0;
+}
+
+int program_get_info(struct thread *anchor, struct aether_program_info *info) {
+    uint64_t flags = spin_lock_irqsave(&program_lock);
+    struct program *program = anchor->group;
+    if (program == NULL) {
+        spin_unlock_irqrestore(&program_lock, flags);
+        return AETHER_CLOSED;
+    }
+    *info = (struct aether_program_info){
+        .identifier = program->identifier,
+        .members = program->members,
+        .state = program->members == 0 ? AETHER_PROGRAM_DEAD
+                 : program->aborted    ? AETHER_PROGRAM_STOPPING
+                                       : AETHER_PROGRAM_RUNNING};
+    if (info->state == AETHER_PROGRAM_RUNNING &&
+        atomic_load_explicit(&program->paused, memory_order_acquire)) {
+        info->state = AETHER_PROGRAM_PAUSED;
+        for (struct thread *thread = program->threads; thread != NULL;
+             thread = thread->program_next) {
+            if (scheduler_thread_active(thread)) {
+                info->state = AETHER_PROGRAM_PAUSING;
+                break;
+            }
+        }
+    }
+    if (info->state == AETHER_PROGRAM_DEAD) {
+        info->exit_reason = program->exit_reason;
+        info->exit_code = program->exit_code;
+    }
+    spin_unlock_irqrestore(&program_lock, flags);
+    return AETHER_OK;
+}
+
+bool program_paused(const struct thread *thread) {
+    return thread->group != NULL &&
+           atomic_load_explicit(&thread->group->paused, memory_order_acquire);
+}
+
+void program_mark_bootstrap(struct thread *thread) {
+    uint64_t flags = spin_lock_irqsave(&program_lock);
+    if (thread->group != NULL)
+        thread->group->bootstrap = true;
+    spin_unlock_irqrestore(&program_lock, flags);
+}
+
+bool program_is_bootstrap(const struct thread *thread) {
+    uint64_t flags = spin_lock_irqsave(&program_lock);
+    bool bootstrap = thread->group != NULL && thread->group->bootstrap;
+    spin_unlock_irqrestore(&program_lock, flags);
+    return bootstrap;
+}
+
+int program_set_paused(struct thread *anchor, bool paused) {
+    uint64_t flags = spin_lock_irqsave(&program_lock);
+    struct program *program = anchor->group;
+    if (program == NULL || program->members == 0 || program->aborted) {
+        spin_unlock_irqrestore(&program_lock, flags);
+        return AETHER_CLOSED;
+    }
+    for (struct program_snapshot *snapshot = snapshots; snapshot != NULL;
+         snapshot = snapshot->next) {
+        if (snapshot->program == program) {
+            spin_unlock_irqrestore(&program_lock, flags);
+            return AETHER_BUSY;
+        }
+    }
+    atomic_store_explicit(&program->paused, paused, memory_order_release);
+    spin_unlock_irqrestore(&program_lock, flags);
+    scheduler_kick_all();
+    return AETHER_OK;
+}
+
+struct address_space *thread_address_space(const struct thread *thread) {
+    return thread->program != NULL ? thread->program->space : NULL;
+}
+
+struct handle_space *thread_handle_space(const struct thread *thread) {
+    return thread->program != NULL ? thread->program->handles : NULL;
+}
+
+struct thread *program_thread(struct thread *anchor, uint64_t identifier,
+                              int *error) {
+    uint64_t flags = spin_lock_irqsave(&program_lock);
+    struct program *program = anchor->group;
+    struct thread *selected = NULL;
+    *error = program == NULL || program->members == 0 || program->aborted
+                 ? AETHER_CLOSED
+                 : AETHER_NOT_FOUND;
+    if (*error == AETHER_NOT_FOUND) {
+        for (struct thread *thread = program->threads; thread != NULL;
+             thread = thread->program_next) {
+            if (thread->identifier == identifier) {
+                unsigned int state =
+                    atomic_load_explicit(&thread->state, memory_order_acquire);
+                if (state == AETHER_THREAD_DEAD ||
+                    state == AETHER_THREAD_STOPPING)
+                    *error = AETHER_CLOSED;
+                else if (!resource_get(&thread->resource))
+                    *error = AETHER_LIMIT;
+                else {
+                    selected = thread;
+                    *error = AETHER_OK;
+                }
+                break;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&program_lock, flags);
+    return selected;
+}
+
+int program_stop(struct thread *anchor, enum aether_exit_reason reason,
+                 int64_t code) {
+    uint64_t flags = spin_lock_irqsave(&program_lock);
+    struct program *program = anchor->group;
+    if (program == NULL || program->members == 0) {
+        spin_unlock_irqrestore(&program_lock, flags);
+        return AETHER_CLOSED;
+    }
+    if (!program->aborted) {
+        program->exit_reason = reason;
+        program->exit_code = code;
+    }
+    reason = program->exit_reason;
+    code = program->exit_code;
+    program->aborted = true;
+    spin_unlock_irqrestore(&program_lock, flags);
+    int result = AETHER_OK;
+    for (;;) {
+        struct thread *targets[ABORT_BATCH];
+        size_t count = 0;
+        flags = spin_lock_irqsave(&program_lock);
+        for (struct thread *thread = program->threads;
+             thread != NULL && count < ABORT_BATCH;
+             thread = thread->program_next) {
+            if (!thread->abort_notified) {
+                if (resource_get(&thread->resource)) {
+                    thread->abort_notified = true;
+                    targets[count++] = thread;
+                } else {
+                    result = AETHER_LIMIT;
+                    break;
+                }
+            }
+        }
+        spin_unlock_irqrestore(&program_lock, flags);
+        if (count == 0)
+            break;
+        for (size_t index = 0; index < count; ++index) {
+            thread_stop(targets[index], reason, code);
+            resource_put(&targets[index]->resource);
+        }
+    }
+    return result;
+}
+
+void program_exit_current(enum aether_exit_reason reason, int64_t code) {
+    (void)program_stop(thread_current(), reason, code);
+}
+
+void thread_panic_current(int64_t code) {
+    program_exit_current(AETHER_EXIT_PANIC, code);
+}

@@ -1,0 +1,42 @@
+#ifndef KERNEL_WAIT_H
+#define KERNEL_WAIT_H
+
+#include <kernel/resource.h>
+
+#define WAIT_SOURCE_LIMIT 64U
+
+struct thread;
+struct wait_link;
+
+struct wait_source {
+    struct wait_link *first;
+    atomic_uint listeners;
+    atomic_uint notifier_cpu; /* CPU index + 1; zero is unknown. */
+    const _Atomic uint64_t *sequence;
+    const _Atomic uint32_t *closed;
+};
+
+struct wait_target {
+    struct resource *resource;
+    struct wait_source *source;
+    uint64_t sequence;
+};
+
+uint64_t wait_lock(void);
+void wait_unlock(uint64_t flags);
+/* Release this CPU's unused cached wait groups. Active waits are untouched. */
+void wait_cache_release(void);
+bool wait_cancel_locked(struct thread *thread);
+void wait_interrupt_locked(struct thread *thread);
+void wait_notify(struct wait_source *source);
+void wait_expire(uint64_t now);
+int wait_current(const struct wait_target *targets, size_t count,
+                 uint64_t deadline);
+int wait_current_preserving(const struct wait_target *targets, size_t count,
+                            uint64_t deadline);
+/* Whether the current thread still has a registered wait. */
+bool wait_current_installed(void);
+int futex_wait(uint64_t address, uint32_t expected, uint64_t deadline);
+int64_t futex_wake(uint64_t address, uint32_t count);
+
+#endif

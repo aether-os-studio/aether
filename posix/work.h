@@ -1,0 +1,32 @@
+#ifndef POSIX_WORK_H
+#define POSIX_WORK_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+enum posix_work_kind {
+    POSIX_WORK_FRESH,
+    POSIX_WORK_FILE,
+    POSIX_WORK_MESSAGE,
+    POSIX_WORK_MOUNT,
+    POSIX_WORK_VT,
+    POSIX_WORK_ANSWER,
+    POSIX_WORK_MONITOR,
+    POSIX_WORK_PROBE,
+    POSIX_WORK_SERVICES,
+    POSIX_WORK_CONNECT
+};
+
+struct posix_work {
+    uintptr_t argument;
+    uint32_t kind;
+};
+
+void posix_work_init(void (*run)(const struct posix_work *),
+                     void (*done)(size_t));
+bool posix_work_prepare(size_t slot);
+bool posix_work_try_post(size_t slot, uintptr_t argument, uint32_t kind);
+void posix_work_retire(size_t slot);
+
+#endif

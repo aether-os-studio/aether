@@ -1,0 +1,121 @@
+#ifndef KERNEL_THREAD_H
+#define KERNEL_THREAD_H
+
+#include <arch/thread.h>
+#include <aether/thread.h>
+#include <kernel/resource.h>
+#include <kernel/address_space.h>
+#include <kernel/handle.h>
+
+struct cpu;
+struct program;
+struct wait_group;
+
+struct program_snapshot {
+    struct program_snapshot *next;
+    struct address_space *space;
+    struct handle_space *handles;
+    struct program *program;
+    bool was_paused;
+};
+
+struct thread {
+    struct resource resource;
+    struct aether_registers registers;
+    _Atomic(struct cpu *) cpu;
+    atomic_uint state;
+    struct program *program;
+    struct program *group;
+    struct wait_group *wait;
+    struct thread *program_next;
+    struct thread *program_previous;
+    struct thread *queue_next;
+    struct thread *queue_previous;
+    uint64_t identifier;
+    uint64_t runtime_ns;
+    uint64_t started_ns;
+    uint64_t switches;
+    uint64_t syndrome;
+    uint64_t fault_address;
+    int64_t exit_code;
+    uint32_t exit_reason;
+    uint32_t affinity;
+    uint64_t demand_ns;
+    uint64_t ipc_rate;
+    uint64_t queued_ns;
+    uint64_t ipc_calls;
+    /* What this thread adds to the queue it is in, fixed at the moment it is
+     * queued so that what the queue adds and what it later subtracts are the
+     * same number even though the measurement it comes from keeps changing. */
+    uint64_t weight;
+    uint32_t ipc_turn;
+    uint32_t level;
+    bool abort_notified;
+    bool wait_result_pending;
+    bool wait_keeps_registers;
+    bool wait_poll;
+    bool snapshot_active;
+    bool restore_pending;
+    bool interrupt_wait_pending;
+    atomic_bool interrupt_pending;
+    uint64_t interrupt_entry;
+    uint64_t interrupt_gate;
+    struct arch_thread arch;
+    int wait_result;
+};
+
+struct thread *thread_create(struct address_space *space,
+                             struct handle_space *handles,
+                             const struct aether_thread_options *options,
+                             int *error);
+struct thread *thread_clone(struct thread *source, int *error);
+int thread_snapshot_begin(struct thread *thread,
+                          struct aether_registers *registers);
+int thread_snapshot_end(struct thread *thread);
+int thread_get_registers(struct thread *thread,
+                         struct aether_registers *registers);
+int thread_set_registers(struct thread *thread,
+                         const struct aether_registers *registers);
+int thread_get_info(struct thread *thread, struct aether_thread_info *info);
+int thread_set_tls(uint64_t pointer);
+int thread_block(struct thread *thread);
+int thread_unblock(struct thread *thread);
+int thread_interrupt(struct thread *thread);
+int thread_interrupt_configure(uint64_t entry, uint64_t gate);
+int thread_context_restore(const struct aether_registers *registers);
+bool thread_interrupt_prepare(struct thread *thread,
+                              struct aether_registers *registers);
+void thread_stop(struct thread *thread, enum aether_exit_reason reason,
+                 int64_t code);
+void thread_fault_current(uint64_t syndrome, uint64_t address, uint64_t pc);
+void thread_panic_current(int64_t code);
+void program_exit_current(enum aether_exit_reason reason, int64_t code);
+int program_stop(struct thread *anchor, enum aether_exit_reason reason,
+                 int64_t code);
+int program_get_info(struct thread *anchor, struct aether_program_info *info);
+uint64_t thread_program_identifier(const struct thread *thread);
+bool program_paused(const struct thread *thread);
+uint64_t program_linux_gateway(const struct thread *thread);
+int program_set_linux_gateway(struct thread *thread, uint64_t entry);
+void program_mark_bootstrap(struct thread *thread);
+bool program_is_bootstrap(const struct thread *thread);
+int program_set_paused(struct thread *anchor, bool paused);
+struct thread *program_thread(struct thread *anchor, uint64_t identifier,
+                              int *error);
+struct address_space *thread_address_space(const struct thread *thread);
+struct handle_space *thread_handle_space(const struct thread *thread);
+int program_attach(struct thread *thread, struct address_space *space,
+                   struct handle_space *handles);
+void program_detach(struct thread *thread);
+void program_release(struct thread *thread);
+uint64_t program_runtime_ns(const struct program *program);
+uint64_t program_ipc_calls(const struct program *program);
+size_t program_placement(const struct program *program, size_t cpu);
+void program_account(struct thread *thread, uint64_t runtime_ns,
+                     uint64_t ipc_calls);
+void program_placement_move(struct thread *thread, size_t from, size_t to);
+int program_snapshot_begin(struct thread *thread,
+                           struct program_snapshot *snapshot);
+void program_snapshot_end(struct program_snapshot *snapshot);
+
+#endif

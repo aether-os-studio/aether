@@ -1,0 +1,20 @@
+# Sonames for the Aether port.
+#
+# Nothing supplies them otherwise: the top-level shlib-versions names `libc`
+# and `libm` only for the systems glibc already knows, and a configuration it
+# does not know gets no soname for either -- which is not a missing library but
+# a missing `MODULE_libc`, and the build reports it as `'MODULE_libc' is not
+# defined` from inside libc-symbols.h, a long way from the file that decides it.
+#
+# The symbol set is the one glibc's Versions.def already defines for a port
+# that starts fresh, and it applies to every library here because no library
+# has an older interface to stay compatible with.
+DEFAULT			GLIBC_2.0
+
+libc=6
+libm=6
+# glibc's own headers ask `IS_IN (libpthread)` -- the hidden-visibility macros
+# are defined per library and that branch is in libc-symbols.h itself -- so the
+# module has to exist even before there is a thread implementation to put in
+# it.  Version 0 is what a libpthread with nothing in it carries.
+libpthread=0

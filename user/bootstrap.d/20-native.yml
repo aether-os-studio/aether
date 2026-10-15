@@ -1,0 +1,250 @@
+# Native Aether components.
+#
+packages:
+  - name: aether-libsys
+    architecture: "@OPTION:arch@"
+    from_source: sys
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "libsys"]
+  # The lock and the allocator, for a native component that is more than one
+  # thread. Apart from `libsys` rather than in it: `libsys` is what a program
+  - name: aether-libnative
+    architecture: "@OPTION:arch@"
+    from_source: sys
+    pkgs_required: ["aether-libsys"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "libnative"]
+  - name: aether-libdriver
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libsys"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "libdriver"]
+  - name: aether-libposix
+    architecture: "@OPTION:arch@"
+    from_source: sys
+    pkgs_required: ["aether-libsys"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "libposix"]
+  - name: aether-ambus
+    architecture: "@OPTION:arch@"
+    from_source: ambus
+    pkgs_required: ["aether-libdriver"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "ambus"]
+  - name: aether-init
+    architecture: "@OPTION:arch@"
+    from_source: user
+    pkgs_required: ["aether-libposix", "aether-libdriver"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "init"]
+  - name: aether-session
+    architecture: "@OPTION:arch@"
+    from_source: user
+    pkgs_required: ["glibc", "aether-libsys"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-session.sh"]
+  - name: aether-console
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libdriver"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "console"]
+  - name: aether-dtb
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libdriver"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "dtb"]
+  # The virtio transport, which every virtio driver links and none of them
+  # owns: a machine's virtio devices are reached the same way whatever is on
+  - name: aether-libvirtio
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libsys"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "libvirtio"]
+  # The Direct Rendering Manager, which is a library for the same reason the
+  # virtio transport is one: the thing it speaks to is a service, and what
+  - name: aether-libdrmdrv
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libsys", "aether-libdriver", "aether-libnative"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "libdrmdrv"]
+  - name: aether-virtio-blk
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libdriver", "aether-libvirtio", "aether-libnative"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "virtio-blk"]
+  - name: aether-blockserver
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libdriver", "aether-libnative", "aether-virtio-blk"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "blockserver"]
+  - name: aether-virtio-net
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libdriver", "aether-libvirtio", "aether-libnative"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "virtio-net"]
+  - name: aether-netserver
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libdriver", "aether-libnative", "aether-virtio-net", "aether-lwip"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "netserver"]
+  - name: aether-virtio-gpu
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libdriver", "aether-libvirtio", "aether-libnative"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "virtio-gpu"]
+  - name: aether-display
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libdriver", "aether-virtio-gpu", "aether-libnative"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "display"]
+  - name: aether-fbcon
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libdriver"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "fbcon"]
+  # The PS/2 controller, which is the machine's own keyboard and mouse rather
+  # than anything on a bus. Only x86 machines have an i8042; on any other the
+  - name: aether-ps2
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libdriver"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "ps2"]
+  - name: aether-posixd
+    architecture: "@OPTION:arch@"
+    from_source: posix
+    pkgs_required: ["aether-libdriver", "aether-libnative"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "posixd"]

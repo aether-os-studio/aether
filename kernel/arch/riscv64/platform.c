@@ -1,0 +1,101 @@
+#include <arch/platform.h>
+#include <arch/sbi.h>
+#include <aether/types.h>
+#include <kernel/scheduler.h>
+
+static volatile uint8_t *uart;
+static volatile uint32_t *rtc;
+static uint64_t frequency;
+static uint64_t origin;
+static uint64_t interval;
+
+bool arch_console_init(const struct boot_info *info) {
+    const struct boot_device *device =
+        boot_device_find(info, BOOT_DEVICE_SERIAL);
+    if (device == NULL || device->resource_count != 1 ||
+        device->resources[0].size < 8 ||
+        !range_valid(device->resources[0].base, device->resources[0].size,
+                     PHYSICAL_LIMIT))
+        return false;
+    uart = phys_to_virt(device->resources[0].base);
+    uart[1] = 0;
+    return true;
+}
+
+void arch_console_putc(char character) {
+    if (uart == NULL)
+        return;
+    if (character == '\n')
+        arch_console_putc('\r');
+    while ((uart[5] & 0x20) == 0)
+        arch_relax();
+    arch_barrier();
+    uart[0] = (uint8_t)character;
+    arch_barrier();
+}
+
+bool arch_interrupt_cpu_init(void) {
+    __asm__ volatile("csrw sie, %0" ::"r"(UINT64_C(0x22)) : "memory");
+    return true;
+}
+bool arch_interrupt_init(const struct boot_info *info) {
+    (void)info;
+    return arch_interrupt_cpu_init();
+}
+uint32_t arch_interrupt_ack(void) { return UINT32_MAX; }
+void arch_interrupt_end(uint32_t interrupt) { (void)interrupt; }
+void arch_interrupt_disable(uint32_t interrupt) { (void)interrupt; }
+bool arch_interrupt_is_timer(uint32_t interrupt) { return interrupt == 5; }
+
+static uint64_t time_read(void) {
+    uint64_t value;
+    __asm__ volatile("rdtime %0" : "=r"(value));
+    return value;
+}
+bool arch_timer_init(const struct boot_info *info) {
+    frequency = info->timebase_frequency;
+    if (frequency < SCHED_TICK_HZ || frequency > UINT32_MAX)
+        return false;
+    origin = time_read();
+    interval = frequency / SCHED_TICK_HZ;
+    arch_timer_rearm();
+    return true;
+}
+void arch_timer_rearm(void) {
+    (void)sbi_call(SBI_TIME, 0, time_read() + interval, 0, 0, 0);
+}
+uint64_t arch_time_ns(void) {
+    if (frequency == 0)
+        return 0;
+    uint64_t elapsed = time_read() - origin;
+    return elapsed / frequency * UINT64_C(1000000000) +
+           elapsed % frequency * UINT64_C(1000000000) / frequency;
+}
+
+bool arch_rtc_init(const struct boot_info *info) {
+    const struct boot_device *device = boot_device_find(info, BOOT_DEVICE_RTC);
+    if (device == NULL || device->resource_count != 1 ||
+        device->resources[0].size < 8)
+        return false;
+    rtc = phys_to_virt(device->resources[0].base);
+    return true;
+}
+bool arch_rtc_seconds(uint64_t *seconds) {
+    if (rtc == NULL)
+        return false;
+    uint32_t low = rtc[0];
+    arch_barrier();
+    uint32_t high = rtc[1];
+    *seconds = (((uint64_t)high << 32) | low) / UINT64_C(1000000000);
+    return true;
+}
+void arch_power_init(const struct boot_info *info) { (void)info; }
+NORETURN void arch_shutdown(void) {
+    (void)sbi_call(SBI_SRST, 0, 0, 0, 0, 0);
+    arch_halt();
+}
+NORETURN void arch_halt(void) {
+    (void)arch_irq_save();
+    for (;;)
+        __asm__ volatile("wfi" ::: "memory");
+}

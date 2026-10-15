@@ -1,0 +1,112 @@
+#!/bin/sh
+# The POSIX init.
+#
+
+newroot=${AETHER_ROOT:-/mnt}
+
+# The command line, if the kernel had one to give. Booting without one is a
+# boot, not a failure, so an unreadable or empty file leaves every default
+cmdline=
+if [ -r /proc/cmdline ]; then
+	cmdline="$(cat /proc/cmdline)"
+fi
+
+# The value of a `word=value` on the command line, or nothing.
+cmdline_value() {
+	for word in $cmdline; do
+		case "$word" in
+		"$1"=*)
+			printf '%s\n' "${word#*=}"
+			return 0
+			;;
+		esac
+	done
+	printf '\n'
+}
+
+# Whether a bare word -- `ro`, `rw` -- is on the command line.
+cmdline_has() {
+	for word in $cmdline; do
+		if [ "$word" = "$1" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+device=$(cmdline_value root)
+if [ -z "$device" ]; then
+	device=/dev/vda
+fi
+
+roottype=$(cmdline_value rootfstype)
+if [ -z "$roottype" ]; then
+	roottype=ext2
+fi
+
+# What the machine is handed to when nothing has said otherwise. There are two
+# answers to that, and which one applies is not known yet: a machine whose disk
+# else. The heavier answer is still on the disk and is still one word away --
+# `init=/usr/lib/systemd/systemd` -- and so is every other program a boot might
+# want to be handed to.
+default_handover=no
+if [ "$#" -eq 0 ]; then
+	handover=$(cmdline_value init)
+	if [ -n "$handover" ]; then
+		# Split on whitespace, because `init=/bin/bash -i` names a program and
+		# the arguments it is to be given.
+		set -- $handover
+	else
+		default_handover=yes
+		set -- /bin/bash --noprofile --norc -i
+	fi
+fi
+
+# A read-only root is a word a Linux command line may carry and which this
+# system cannot honour: the one call the state server serves for mounting takes
+if cmdline_has ro; then
+	echo "init: mounting the root read-write; 'ro' is not supported yet"
+fi
+
+# The device node is published by the state server rather than made by the
+# kernel, and it is published late: the server starts the drivers as programs,
+if [ ! -e "$device" ]; then
+	waited=0
+	while [ ! -e "$device" ] && [ "$waited" -lt 100 ]; do
+		sleep 0.1
+		waited=$((waited + 1))
+	done
+fi
+
+# -n is what keeps mount(8) from writing a mount table of its own. That table
+# is /etc/mtab, and on this system it is not where the truth lives: the state
+if ! mount -n -t "$roottype" "$device" "$newroot"; then
+	echo "init: cannot mount $device on $newroot; the initramfs stays the root"
+	exec "$@"
+fi
+
+# The mount is made, but that only says the filesystem answered. This is the
+# part that says it is the system this boot was meant to run: a root without
+if [ ! -d "$newroot/usr" ]; then
+	echo "init: $newroot is mounted but has no /usr; the initramfs stays the root"
+	exec "$@"
+fi
+
+# Keep sysfs with the new root: udev resolves DEVPATH under /sys, and Weston
+# enumerates /sys/class/drm even when the device nodes and udev database exist.
+for name in dev proc sys tmp; do
+	if [ -d "$newroot/$name" ]; then
+		if ! mount --move "/$name" "$newroot/$name"; then
+			echo "init: could not move /$name under $newroot; leaving it where it is"
+		fi
+	fi
+done
+
+# The disk answered and it is the system this boot was looking for, so that is
+# what the machine is handed to -- unless something named another program, in
+if [ "$default_handover" = yes ]; then
+	set -- /usr/sbin/aether-session
+fi
+
+echo "init: handing the root to the filesystem on the disk"
+exec switch_root "$newroot" "$@"

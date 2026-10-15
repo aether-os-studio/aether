@@ -1,0 +1,5 @@
+NAME=Aether
+ID=aether
+PRETTY_NAME="Aether OS"
+VERSION_ID=0.1
+HOME_URL="https://github.com/aether-os-studio/aether"

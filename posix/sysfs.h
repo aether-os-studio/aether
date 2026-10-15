@@ -1,0 +1,19 @@
+#ifndef POSIX_SYSFS_H
+#define POSIX_SYSFS_H
+
+#include "vfs.h"
+
+/* sysfs: the filesystem a Linux program looks at to ask the kernel what
+ * hardware and what subsystems there are. */
+#define POSIX_SYSFS_IDENTIFIER_BASE (UINT64_C(1) << 42)
+/* Where the filesystem is mounted changes the names it answers under -- a path
+ * is turned into one of its entries by taking off the name the mount was given
+ * -- so each mount carries its own set of them. */
+
+/* Mount sysfs at `path`. `origin` is what the table will report the mount as;
+ * `NULL` takes the name the filesystem calls itself. */
+int posix_sysfs_network_path(uint32_t index, char *path, size_t capacity);
+int posix_sysfs_mount(const char *path,
+                      const struct posix_mount_origin *origin);
+
+#endif

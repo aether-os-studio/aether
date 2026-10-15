@@ -1,0 +1,59 @@
+# The two userland images.
+#
+tasks:
+  - name: initramfs
+    containerless: true
+    pkgs_required:
+      - aether-init
+      - aether-ambus
+      - aether-dtb
+      - aether-console
+      - aether-blockserver
+      - aether-netserver
+      - aether-display
+      - aether-fbcon
+      - aether-posixd
+      - glibc
+    args:
+      - "@SOURCE_ROOT@/tools/mkimage.py"
+      - initramfs
+      - --output
+      - "@BUILD_ROOT@/initramfs.cpio"
+      - --manifest
+      - "@SOURCE_ROOT@/images/initramfs.list"
+      - --sysroot
+      - "@SYSROOT_DIR@"
+  - name: rootfs
+    containerless: true
+    pkgs_required:
+      - aether-init
+      - aether-ambus
+      - aether-dtb
+      - aether-console
+      - aether-blockserver
+      - aether-netserver
+      - aether-display
+      - aether-fbcon
+      - aether-posixd
+      - glibc
+    args:
+      - "@SOURCE_ROOT@/tools/mkimage.py"
+      - rootfs
+      - --output
+      - "@BUILD_ROOT@/rootfs.ext2"
+      - --manifest
+      - "@SOURCE_ROOT@/images/rootfs.list"
+      - --sysroot
+      - "@SYSROOT_DIR@"
+      - --block-size
+      - "4096"
+      - --minimum-blocks
+      - "32768"
+      - --runtime-root
+      - "@BUILD_ROOT@/distro-runtime"
+      - --packages-root
+      - "@BUILD_ROOT@/packages"
+      - --package-list
+      - "@BUILD_ROOT@/native-packages.list"
+      - --state
+      - "@BUILD_ROOT@/rootfs.state"

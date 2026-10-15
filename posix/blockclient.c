@@ -1,0 +1,434 @@
+#include "blockclient.h"
+
+#include "nodes.h"
+
+#include <aether/ambus.h>
+#include <aether/block.h>
+#include <aether/string.h>
+#include <aether/syscall.h>
+#include <stdatomic.h>
+
+/* A request moves whole sectors, and says how much it moves in bytes. */
+#define BLOCK_SECTOR 512U
+
+/* How far the walk over the bus names goes. */
+#define BLOCK_NAME_LIMIT 10U
+
+/* How often the walk asks about a name nothing has answered to. */
+#define BLOCK_RETRY_INTERVAL UINT64_C(1000000000)
+
+/* The cookies the bus and the connect use live below the range the requests
+ * carry, and the connect's is one the walk never takes, so that a reply can be
+ * told apart by its cookie alone. */
+#define BLOCK_CONNECT_COOKIE UINT64_C(1)
+#define BLOCK_LOOKUP_COOKIE (BLOCK_CONNECT_COOKIE + 1)
+#define BLOCK_COOKIE_BASE (UINT64_C(1) << 32)
+
+/* How long an answered transfer is kept for the request that asked for it. */
+#define BLOCK_ANSWER_TIMEOUT UINT64_C(1000000000)
+
+enum blockclient_phase {
+    BLOCK_IDLE,
+    BLOCK_RESOLVING,
+    BLOCK_CONNECTING,
+};
+
+enum block_job_state {
+    BLOCK_JOB_NONE,
+    BLOCK_JOB_OUT,
+    BLOCK_JOB_DONE,
+};
+
+struct block_device {
+    /* The pool these live in links them through here, which is why it comes
+     * first: see `sessions.h`. */
+    struct session_link link;
+    aether_handle_t endpoint;
+    aether_handle_t session;
+    uint64_t sectors;
+    uint32_t max_transfer;
+    bool readonly;
+};
+
+/* One transfer, from the call that starts it to the call that takes its answer.
+ */
+struct block_job {
+    uint64_t request;
+    uint64_t wire;
+    uint64_t sector;
+    uint32_t index;
+    uint32_t skip;
+    uint32_t span;
+    uint32_t served;
+    bool write;
+    bool merging;
+    int status;
+};
+
+static aether_handle_t bus;
+static aether_handle_t queue;
+static aether_handle_t reply;
+static uintptr_t queue_mapping;
+static aether_handle_t memory;
+static uint8_t *scratch;
+static uint64_t retry_at;
+static uint64_t lookup_cookie = BLOCK_LOOKUP_COOKIE;
+static uint64_t next_cookie = BLOCK_COOKIE_BASE;
+static enum blockclient_phase phase;
+/* The block devices found so far, in a pool rather than a table of fixed
+ * length. */
+static struct session_pool device_pool = {.live = NULL,
+                                          .free = NULL,
+                                          .table = NULL,
+                                          .table_capacity = 0,
+                                          .next_id = 0,
+                                          .id_limit = BLOCK_NAME_LIMIT,
+                                          .element_size =
+                                              sizeof(struct block_device),
+                                          .chunk = 1U,
+                                          .live_count = 0};
+/* The channel to the device being connected to, held between the bus naming it
+ * and its session answering. */
+static aether_handle_t connecting;
+static struct block_job job;
+static _Atomic enum block_job_state job_state;
+static uint64_t job_deadline;
+static struct ulock job_lock;
+
+/* The device a number names, read under the pool's lock and handed back as the
+ * room it is: no reference, because nothing here gives a device back. */
+static const struct block_device *device_of(size_t index) {
+    ulock_lock(&device_pool.lock);
+    const struct block_device *device =
+        (const struct block_device *)session_pool_find_locked(&device_pool,
+                                                              index);
+    ulock_unlock(&device_pool.lock);
+    return device;
+}
+
+/* The queue, the scratch and the channel every answer comes back on. */
+static bool open_ends(void) {
+    int64_t handle = aether_queue_create(16);
+    if (handle < 0)
+        return false;
+    queue = (aether_handle_t)handle;
+    handle = aether_queue_map(queue, 0, 0);
+    if (handle < 0)
+        return false;
+    queue_mapping = (uintptr_t)handle;
+    handle = aether_memory_create(AETHER_BLOCK_MAX_TRANSFER,
+                                  AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (handle < 0)
+        return false;
+    memory = (aether_handle_t)handle;
+    handle = aether_map_any(0, memory, 0, AETHER_BLOCK_MAX_TRANSFER,
+                            AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (handle < 0)
+        return false;
+    scratch = (uint8_t *)handle;
+    /* Everything said to this client comes back here: the request for a device
+     * goes out with this as its reply, and the session the device names carries
+     * on the same queue. */
+    handle = aether_channel_create(queue);
+    if (handle < 0)
+        return false;
+    reply = (aether_handle_t)handle;
+    return true;
+}
+
+/* Ask the bus about the next name. The answer is caught by the poll, so a
+ * name nothing answers to costs a message and no waiting at all. */
+static int ask(void) {
+    if (phase != BLOCK_IDLE || device_pool.live_count >= BLOCK_NAME_LIMIT)
+        return AETHER_BUSY;
+    uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
+    if (now < retry_at)
+        return AETHER_BUSY;
+    retry_at = now + BLOCK_RETRY_INTERVAL;
+    /* The next name to ask about is the one after the devices already found:
+     * a device's place in the walk is the number it will be given. */
+    char name[] = "block/0";
+    name[6] = (char)('0' + (int)device_pool.live_count);
+    ++lookup_cookie;
+    if (lookup_cookie == BLOCK_CONNECT_COOKIE ||
+        lookup_cookie >= BLOCK_COOKIE_BASE)
+        lookup_cookie = BLOCK_LOOKUP_COOKIE;
+    int result = ambus_lookup(bus, reply, name, lookup_cookie);
+    if (result != AETHER_OK)
+        return result;
+    phase = BLOCK_RESOLVING;
+    return AETHER_BUSY;
+}
+
+int posix_blockclient_start(aether_handle_t endpoint) {
+    bus = endpoint;
+    if (queue_mapping == 0 && !open_ends())
+        return AETHER_LIMIT;
+    return ask();
+}
+
+bool posix_blockclient_pending(void) { return job_state == BLOCK_JOB_OUT; }
+
+bool posix_blockclient_busy(void) { return job_state != BLOCK_JOB_NONE; }
+
+bool posix_blockclient_watching(void) { return queue_mapping != 0; }
+
+bool posix_blockclient_owns(uint64_t device) {
+    if (AETHER_DEVICE_MAJOR(device) != AETHER_MAJOR_BLOCK)
+        return false;
+    const struct block_device *found = device_of(AETHER_DEVICE_MINOR(device));
+    return found != NULL && found->session != 0;
+}
+
+void posix_blockclient_observe(struct aether_queue_wait *wait) {
+    if (queue_mapping == 0) {
+        *wait = (struct aether_queue_wait){0, 0};
+        return;
+    }
+    const struct aether_queue_header *header =
+        (const struct aether_queue_header *)queue_mapping;
+    *wait = (struct aether_queue_wait){
+        queue, atomic_load_explicit(&header->tail, memory_order_acquire)};
+}
+
+/* A device has answered with a session, and said how big it is. */
+static void found(const struct aether_block_control *control,
+                  aether_handle_t session) {
+    size_t number = 0;
+    struct block_device *device = session_pool_acquire(&device_pool, &number);
+    if (device == NULL) {
+        /* No room to record it, so nothing is recorded: the device is given up
+         * and the walk asks its name again, which is what a device that did not
+         * answer looks like. */
+        (void)aether_destroy_handle(session);
+        if (connecting != 0) {
+            (void)aether_destroy_handle(connecting);
+            connecting = 0;
+        }
+        return;
+    }
+    device->endpoint = connecting;
+    connecting = 0;
+    device->session = session;
+    device->sectors = control->sectors;
+    device->max_transfer = control->max_transfer > AETHER_BLOCK_MAX_TRANSFER
+                               ? AETHER_BLOCK_MAX_TRANSFER
+                               : control->max_transfer;
+    device->readonly = (control->flags & AETHER_BLOCK_READONLY) != 0;
+    if (device->max_transfer < BLOCK_SECTOR)
+        device->max_transfer = BLOCK_SECTOR;
+    struct posix_device node = {
+        .mode = 0060666U,
+        .device = AETHER_DEVICE(AETHER_MAJOR_BLOCK, (uint32_t)number),
+        .size = control->sectors * BLOCK_SECTOR,
+        .subsystem = "block"};
+    node.name[0] = 'v';
+    node.name[1] = 'd';
+    node.name[2] = (char)('a' + (int)number);
+    node.name[3] = 0;
+    (void)posix_nodes_devtmpfs_publish(&node);
+}
+
+/* The bus has answered with a channel to the device. Ask it for a session on
+ * the same queue; the answer says how big the device is. */
+static void resolved(aether_handle_t capability) {
+    connecting = capability;
+    int result = aether_block_connect(capability, reply, BLOCK_CONNECT_COOKIE);
+    if (result != AETHER_OK) {
+        (void)aether_destroy_handle(capability);
+        connecting = 0;
+        phase = BLOCK_IDLE;
+        return;
+    }
+    phase = BLOCK_CONNECTING;
+}
+
+static bool poll_locked(void) {
+    if (queue_mapping == 0)
+        return false;
+    bool work = false;
+    for (size_t count = 0; count < 8; ++count) {
+        struct aether_completion completion;
+        aether_handle_t capability;
+        int result = aether_queue_receive(
+            queue, (const struct aether_queue_header *)queue_mapping,
+            &completion, &capability);
+        if (result != AETHER_OK)
+            break;
+        work = true;
+        if (phase == BLOCK_RESOLVING && completion.cookie == lookup_cookie) {
+            struct ambus_control control;
+            if (capability != 0 &&
+                completion.flags == AETHER_COMPLETION_CHANNEL &&
+                ambus_decode(&completion, &control) == AETHER_OK &&
+                control.operation == AMBUS_LOOKUP &&
+                control.status == AETHER_OK) {
+                resolved(capability);
+            } else {
+                /* Nothing answers to that name yet, so the walk stays where it
+                 * is: a device registered later is still found, and a machine
+                 * that has none pays one message per interval. */
+                if (capability != 0)
+                    (void)aether_destroy_handle(capability);
+                phase = BLOCK_IDLE;
+            }
+            continue;
+        }
+        if (phase == BLOCK_CONNECTING &&
+            completion.cookie == BLOCK_CONNECT_COOKIE) {
+            struct aether_block_control control;
+            if (capability != 0 &&
+                aether_block_decode(&completion, &control) == AETHER_OK &&
+                control.operation == AETHER_BLOCK_CONNECT &&
+                control.status == 0 && control.sectors != 0) {
+                phase = BLOCK_IDLE;
+                found(&control, capability);
+            } else {
+                if (capability != 0)
+                    (void)aether_destroy_handle(capability);
+                if (connecting != 0)
+                    (void)aether_destroy_handle(connecting);
+                connecting = 0;
+                phase = BLOCK_IDLE;
+            }
+            continue;
+        }
+        if (job_state == BLOCK_JOB_OUT && completion.cookie == job.wire) {
+            struct aether_block_control control;
+            job.status = aether_block_decode(&completion, &control) == AETHER_OK
+                             ? control.status
+                             : AETHER_INVALID;
+            /* An answer to a request answers it and carries nothing: a handle
+             * that came with one is the caller's to let go of, and a receive
+             * that installed it is the only place that can. */
+            if (capability != 0)
+                (void)aether_destroy_handle(capability);
+            job_state = BLOCK_JOB_DONE;
+            job_deadline = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
+                           BLOCK_ANSWER_TIMEOUT;
+            continue;
+        }
+        if (capability != 0)
+            (void)aether_destroy_handle(capability);
+    }
+    return work;
+}
+
+/* Put one request of the job that is being built on the wire. */
+static int submit(uint32_t operation) {
+    const struct block_device *device = device_of(job.index);
+    if (device == NULL)
+        return AETHER_POSIX_NO_DEVICE;
+    uint64_t wire = next_cookie++;
+    job.wire = wire;
+    job_state = BLOCK_JOB_OUT;
+    int result = aether_block_request(device->session, operation, job.sector,
+                                      memory, 0, job.span, wire);
+    if (result != AETHER_OK) {
+        /* Nothing went out, so there is nothing to wait for and nothing that
+         * can answer. */
+        job_state = BLOCK_JOB_NONE;
+        return result;
+    }
+    return AETHER_BUSY;
+}
+
+static int transfer_locked(uint64_t cookie, bool write, uint64_t device,
+                           uint64_t position, uint8_t *bytes, size_t count,
+                           size_t *actual) {
+    *actual = 0;
+    uint32_t index = AETHER_DEVICE_MINOR(device);
+    const struct block_device *target = device_of(index);
+    if (target == NULL || target->session == 0)
+        return AETHER_POSIX_NO_DEVICE;
+    if (write && target->readonly)
+        return AETHER_POSIX_READ_ONLY;
+    /* Whatever is out is one request, and nothing else can act on the device
+     * until it is answered. */
+    if (job_state == BLOCK_JOB_OUT)
+        return AETHER_BUSY;
+    if (job_state == BLOCK_JOB_DONE) {
+        if (job.request != cookie) {
+            /* The answer belongs to a request that has not come back for it. */
+            if ((uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) < job_deadline)
+                return AETHER_BUSY;
+            job_state = BLOCK_JOB_NONE;
+        } else if (job.merging) {
+            /* What came back was the read half of a read-modify-write: the
+             * caller's bytes go over the old ones in the scratch and the whole
+             * span goes out again. */
+            memcpy(scratch + job.skip, bytes, job.served);
+            job.merging = false;
+            return submit(AETHER_BLOCK_WRITE);
+        } else {
+            int status = job.status;
+            if (status == AETHER_OK) {
+                if (!job.write)
+                    memcpy(bytes, scratch + job.skip, job.served);
+                *actual = job.served;
+            }
+            job_state = BLOCK_JOB_NONE;
+            return status;
+        }
+    }
+    /* Nothing has been asked yet: work out what one request can cover of what
+     * the caller asked for. */
+    uint64_t first = position / BLOCK_SECTOR;
+    uint32_t skip = (uint32_t)(position % BLOCK_SECTOR);
+    /* Past the end of the device, where there is nothing to read and nowhere to
+     * write. */
+    uint64_t left = first < target->sectors ? target->sectors - first : 0;
+    uint64_t sectors = (skip + count + BLOCK_SECTOR - 1) / BLOCK_SECTOR;
+    uint64_t carry = target->max_transfer / BLOCK_SECTOR;
+    if (sectors > carry)
+        sectors = carry;
+    if (sectors > left)
+        sectors = left;
+    if (sectors == 0) {
+        if (!write)
+            return AETHER_OK;
+        return AETHER_POSIX_IO_ERROR;
+    }
+    job = (struct block_job){.request = cookie,
+                             .write = write,
+                             .index = index,
+                             .sector = first,
+                             .skip = skip,
+                             .span = (uint32_t)(sectors * BLOCK_SECTOR)};
+    job.served = job.span - skip;
+    if (job.served > count)
+        job.served = (uint32_t)count;
+    if (!write) {
+        /* A read takes the sectors its range touches and drops the bytes
+         * before it; the caller gets `served` of them. */
+        return submit(AETHER_BLOCK_READ);
+    }
+    if (skip == 0 && job.span == job.served) {
+        /* Whole sectors, and the caller named all of them: nothing of what
+         * the sectors held is kept. */
+        memcpy(scratch, bytes, job.served);
+        return submit(AETHER_BLOCK_WRITE);
+    }
+    /* A write that does not cover whole sectors is read back first, or the ends
+     * of its sectors would take whatever happened to lie beside the caller's
+     * bytes. */
+    job.merging = true;
+    return submit(AETHER_BLOCK_READ);
+}
+
+bool posix_blockclient_poll(void) {
+    ulock_lock(&job_lock);
+    bool work = poll_locked();
+    ulock_unlock(&job_lock);
+    return work;
+}
+
+int posix_blockclient_transfer(uint64_t cookie, bool write, uint64_t device,
+                               uint64_t position, uint8_t *bytes, size_t count,
+                               size_t *actual) {
+    ulock_lock(&job_lock);
+    int result =
+        transfer_locked(cookie, write, device, position, bytes, count, actual);
+    ulock_unlock(&job_lock);
+    return result;
+}

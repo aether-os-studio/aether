@@ -1,0 +1,39 @@
+# The loader's name on x86_64, and the version every symbol starts at.
+#
+# The second line is the one that decides whether a program built elsewhere
+# can be loaded at all, and it is the same line Linux has: on x86_64 every
+# symbol whose earliest declared version is older than `GLIBC_2.2.5` is raised
+# to it. Without the line the baseline is the top-level `GLIBC_2.0`, and a
+# distribution's binary -- compiled against a library whose `free` is
+# `free@@GLIBC_2.2.5` -- is refused by the loader with
+#
+#   symbol lookup error: libattr.so.1: undefined symbol: free, version
+#   GLIBC_2.2.5
+#
+# even though `free` is right there in this library, one version number away.
+# `free`, `malloc` and `strlen` are `GLIBC_2.0` in `malloc/Versions` and
+# `string/Versions`, which are read; the raising is what the architecture's
+# own `shlib-versions` does, and Linux keeps it in
+# `sysdeps/unix/sysv/linux/x86_64/64/`, a directory this port does not read.
+#
+# It is applied by `scripts/firstversions.awk` while `Versions.v` is written,
+# so it decides the version script's first version for every symbol at once,
+# and not one symbol at a time.
+DEFAULT			GLIBC_2.2.5
+
+# The loader's name on x86_64.
+#
+# It lives here, under the architecture, for the reason Linux keeps it there
+# rather than at the top of the tree: the top-level default is `ld.so.1`, the
+# generic unix name, and a system that has its own name for the loader says so
+# in its architecture's file.
+#
+# What makes this line worth a file of its own is that it decides more than a
+# filename. `PT_INTERP` is a path baked into every executable at link time, so a
+# program built against this library asks the kernel for whichever name is in
+# force here; and a program built *elsewhere* has already asked for
+# `/lib64/ld-linux-x86-64.so.2` and nothing this port does can change that. With
+# the default in force the loader is built and installed as `ld.so.1`, so
+# running a Linux binary fails in `exec` -- before a single instruction of it
+# runs, and with the whole of the port's work never reached.
+ld=ld-linux-x86-64.so.2

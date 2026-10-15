@@ -1,0 +1,69 @@
+# Third-party packages.
+#
+packages:
+  - name: umbriel
+    architecture: "@OPTION:arch@"
+    from_source: umbriel
+    pkgs_required: ["glibc"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-desktop.sh", "umbriel"]
+  - name: noctalia-greeter
+    architecture: "@OPTION:arch@"
+    from_source: noctalia-greeter
+    pkgs_required: ["glibc"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-desktop.sh", "noctalia-greeter"]
+  # The kernel's headers, as a system root carries them. Nothing links against
+  # this package: what it installs is a directory of headers, and what needs it
+  - name: linux-headers
+    architecture: "@OPTION:arch@"
+    from_source: linux
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-linux-headers.sh"]
+  - name: glibc
+    architecture: "@OPTION:arch@"
+    from_source: glibc
+    pkgs_required: ["linux-headers"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-glibc.sh"]
+  - name: aether-lwip
+    architecture: "@OPTION:arch@"
+    from_source: lwip
+    pkgs_required: ["aether-libsys", "aether-libnative"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "liblwip"]

@@ -1,0 +1,716 @@
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "user/tools"))
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+
+import qemu
+import mkimage
+import run as runner
+import suite as catalog
+from qemu import EXCHANGES, REQUIRED, Console, command, execute, write
+from package_tree import (
+    OWNERSHIP_FILE,
+    fingerprint,
+    image_path,
+    merge_tree,
+    package_roots,
+    read_ownership,
+    write_ownership,
+)
+
+
+class FrameworkTests(unittest.TestCase):
+    def test_affinity_inventory_checked_before_resuming(self):
+        with patch.object(qemu, "qmp", return_value=[{"return": []}]) as monitor:
+            with self.assertRaises(RuntimeError):
+                qemu.pin_cpus("fixture", 1, [2], None)
+            self.assertEqual(monitor.call_count, 1)
+
+    def test_affinity_is_applied_before_resuming(self):
+        processors = [
+            {"cpu-index": 1, "thread-id": 102},
+            {"cpu-index": 0, "thread-id": 101},
+        ]
+
+        def affinity(tid):
+            return {3} if tid == 102 else {2} if tid == 101 else {6}
+
+        with (
+            patch.object(qemu, "qmp", return_value=[{"return": processors}]) as monitor,
+            patch.object(qemu.os, "sched_setaffinity") as apply,
+            patch.object(qemu.os, "sched_getaffinity", side_effect=affinity),
+        ):
+            result = qemu.pin_cpus("fixture", 100, [2, 3], None)
+            self.assertEqual(apply.call_args_list[0].args, (101, {2}))
+            self.assertEqual(apply.call_args_list[1].args, (102, {3}))
+            self.assertEqual(monitor.call_args.args, ("fixture", {"execute": "cont"}))
+            self.assertEqual(result["vcpus"][1]["host_cpu"], 3)
+
+    def test_profiles_are_ordered_and_reject_cycles(self):
+        profiles = {"base": ["bus", "dtb"], "console": ["@base", "console"]}
+        self.assertEqual(
+            catalog.expand(["@console", "session"], profiles),
+            ["bus", "dtb", "console", "session"],
+        )
+        for values, definitions in [
+            (["@missing"], {}),
+            (["@loop"], {"loop": ["@loop"]}),
+        ]:
+            with self.assertRaises(ValueError):
+                catalog.expand(values, definitions)
+
+    def test_every_scenario_generates_boot_files(self):
+        data = catalog.inventory()
+        names = [
+            name for name, case in data["checks"].items() if case.get("image_spec")
+        ]
+        names += list(data["images"])
+        with tempfile.TemporaryDirectory() as temporary:
+            for name in names:
+                directory = Path(temporary) / name
+                manifest = catalog.generate_image(name, directory)
+                text = manifest.read_text()
+                self.assertIn("file /etc/aether/boot.conf @repo/", text, name)
+                self.assertNotIn("@generated", text, name)
+                self.assertTrue((directory / "boot.conf").read_text().strip(), name)
+        self.assertTrue(
+            all(
+                name in data["programs"]
+                for case in data["native"].values()
+                for name in data["platforms"][case["architectures"][0]]["native"][
+                    "programs"
+                ]
+            )
+        )
+        rules = catalog.make_config()
+        for name in data["programs"]:
+            self.assertIn(name, rules)
+        self.assertIn("check_ipc-latency_programs := ipc-latency", rules)
+        self.assertIn("check_greeter-clients_programs := greetd", rules)
+
+    def test_shared_disk_fixture_and_verifiers(self):
+        import suite as disk
+        import verify
+
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / "test.raw"
+            disk.prepare({"size": "1M"}, image, {})
+            self.assertEqual(image.stat().st_size, 1024 * 1024)
+            picture = Path(temporary) / "pixel.ppm"
+            picture.write_bytes(b"P6\n1 1\n255\n\x00\x11\x22")
+            self.assertEqual(verify.read_ppm(picture), (1, 1, b"\x00\x11\x22"))
+            picture.write_bytes(b"P6\n1 1\n255\n")
+            self.assertIsNone(verify.read_ppm(picture))
+            self.assertEqual(verify.ext2_pattern(3), bytes([7, 36, 65]))
+        self.assertEqual(
+            set(verify.CHECKERS),
+            {
+                Path(case["verify"].split()[2]).name
+                for case in catalog.inventory()["checks"].values()
+                if case.get("verify")
+            },
+        )
+
+    @unittest.skipUnless(
+        shutil.which("mke2fs") and shutil.which("debugfs"),
+        "host ext2 tools are unavailable",
+    )
+    def test_disk_overlay_preserves_the_source(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            original = directory / "base.img"
+            overlay = directory / "overlay.img"
+            payload = directory / "payload"
+            payload.write_bytes(b"fixture bytes\n")
+            catalog.prepare({"size": "8M", "filesystem": "ext2"}, original, {})
+            before = original.read_bytes()
+            catalog.prepare(
+                {
+                    "copy": str(original),
+                    "inject": [
+                        {
+                            "source": str(payload),
+                            "destination": "/fixture",
+                            "mode": "0100644",
+                        }
+                    ],
+                },
+                overlay,
+                {},
+            )
+            self.assertEqual(original.read_bytes(), before)
+            found = subprocess.run(
+                ["debugfs", "-R", "cat /fixture", str(overlay)],
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(found.stdout, payload.read_bytes())
+
+    def test_catalog_selection(self):
+        cases = catalog.load()
+        self.assertEqual(len(catalog.select(["host.fdt", "host.fdt"])), 1)
+        self.assertTrue(
+            all(
+                name.startswith("native.entropy")
+                for name in catalog.select(["native.entropy*"])
+            )
+        )
+        self.assertEqual(
+            cases["native.block"]["expect"], cases["check.block"]["expect"]
+        )
+        with self.assertRaises(ValueError):
+            catalog.select(["does-not-exist"])
+        with self.assertRaises(ValueError):
+            catalog.select(["check.toolchain"])
+        self.assertIn("check_libc_expect :=", catalog.make_config())
+
+    def test_removed_architecture_is_rejected(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            runner.main(["run", "host", "--arch", "aarch64"])
+        self.assertEqual(error.exception.code, 2)
+
+    def test_console_is_only_a_stimulus(self):
+        console = Console()
+        stdin = io.BytesIO()
+        transcript = b""
+        for marker, payload in EXCHANGES:
+            transcript += marker.replace(b"\n", b"\r\n")
+            console.advance(transcript, stdin)
+        self.assertEqual(
+            stdin.getvalue(), b"".join(payload for _, payload in EXCHANGES)
+        )
+        with self.assertRaises(RuntimeError):
+            console.verify(transcript)
+        console.verify(transcript + b"".join(REQUIRED))
+
+    def test_command_timeout_and_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "timeout.log"
+            with self.assertRaises(RuntimeError):
+                command(
+                    [sys.executable, "-c", "import time; time.sleep(5)"],
+                    log,
+                    timeout=0.05,
+                )
+            self.assertTrue(log.exists())
+            with self.assertRaises(RuntimeError):
+                command([sys.executable, "-c", "raise SystemExit(7)"])
+
+    def test_result_failure_not_hidden_by_verifier(self):
+        def fail():
+            raise RuntimeError("verifier failed")
+
+        result = execute("fixture", fail)
+        self.assertEqual(result.status, "FAIL")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.json"
+            write(path, [result])
+            self.assertEqual(json.loads(path.read_text())["failed"], 1)
+
+    def guest(self, program, mode="--test", extra=()):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "guest.log"
+            status = qemu.main(
+                [
+                    "--log",
+                    str(log),
+                    "--boot-command",
+                    "",
+                    mode,
+                    "--cpus",
+                    "1",
+                    "--timeout",
+                    "0.8",
+                    *extra,
+                    "--",
+                    sys.executable,
+                    "-u",
+                    "-c",
+                    program,
+                ]
+            )
+            self.assertTrue(log.exists())
+            return status, log.read_bytes()
+
+    def test_guest_failure_even_after_success(self):
+        status, log = self.guest(
+            "print('KTEST SUMMARY: 7 passed, 0 failed, 1 CPUs'); print('KTEST FAIL: fixture')"
+        )
+        self.assertEqual(status, 1)
+        self.assertIn(b"KTEST FAIL", log)
+
+    def test_guest_complete_summary_required(self):
+        status, _ = self.guest("print('KTEST SUMMARY: 7 passed, 0 failed, 1 CPUs')")
+        self.assertEqual(status, 0)
+        for output in (
+            "KTEST PASS: a-case",
+            "KTEST SUMMARY: 0 passed, 0 failed, 1 CPUs",
+            "KTEST SUMMARY: 7 passed, 0 failed, 2 CPUs",
+        ):
+            status, _ = self.guest(f"print({output!r})")
+            self.assertEqual(status, 1)
+
+    def test_guest_poweroff_requires_marker_and_zero_exit(self):
+        status, _ = self.guest(
+            "print('finished')", "--poweroff", ("--expect", "finished")
+        )
+        self.assertEqual(status, 0)
+        status, _ = self.guest(
+            "print('finished'); raise SystemExit(7)",
+            "--poweroff",
+            ("--expect", "finished"),
+        )
+        self.assertEqual(status, 1)
+
+    def test_guest_marker_without_poweroff_times_out(self):
+        status, _ = self.guest(
+            "import time; print('finished'); time.sleep(5)",
+            "--poweroff",
+            ("--expect", "finished"),
+        )
+        self.assertEqual(status, 1)
+
+    def test_guest_smoke_requires_live_process(self):
+        status, _ = self.guest("print('Aether: 1/1 CPUs online, fixture')", "--smoke")
+        self.assertEqual(status, 1)
+        status, _ = self.guest(
+            "import time; print('Aether: 1/1 CPUs online, fixture'); time.sleep(5)",
+            "--smoke",
+        )
+        self.assertEqual(status, 0)
+
+
+spec = importlib.util.spec_from_file_location(
+    "fetch_distro", Path(__file__).resolve().parents[2] / "user/tools/fetch-distro.py"
+)
+fetch_distro = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fetch_distro)
+
+
+class PackageImages(unittest.TestCase):
+    @unittest.skipUnless(
+        all(shutil.which(tool) for tool in ("trust", "openssl")),
+        "host certificate tools are unavailable",
+    )
+    def test_tls_trust_uses_image_anchors_and_local_distrust(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            anchors = root / "usr/share/ca-certificates/trust-source/anchors"
+            anchors.mkdir(parents=True)
+            certificate = anchors / "test.pem"
+            subprocess.run([
+                "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
+                "-subj", "/CN=Aether image trust test", "-keyout", str(root / "key"),
+                "-out", str(certificate),
+            ], check=True, capture_output=True)
+            mkimage.extract_tls_trust(root)
+            bundle = root / "etc/ca-certificates/extracted/tls-ca-bundle.pem"
+            self.assertEqual(bundle.read_bytes(), certificate.read_bytes())
+            blocked = root / "etc/ca-certificates/trust-source/blocklist"
+            blocked.mkdir(parents=True)
+            shutil.copyfile(certificate, blocked / "test.pem")
+            mkimage.extract_tls_trust(root)
+            self.assertNotIn(b"BEGIN CERTIFICATE", bundle.read_bytes())
+            (blocked / "test.pem").unlink()
+            certificate.unlink()
+            mkimage.extract_tls_trust(root)
+            self.assertNotIn(b"BEGIN CERTIFICATE", bundle.read_bytes())
+
+    @unittest.skipUnless(
+        shutil.which("glib-compile-schemas"), "host GSettings compiler is unavailable"
+    )
+    def test_merged_schemas_and_removed_package_cache(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root = base / "image"
+            directory = Path("usr/share/glib-2.0/schemas")
+            for name in ("first", "second"):
+                package = base / name
+                (package / directory).mkdir(parents=True)
+                (package / directory / f"{name}.gschema.xml").write_text(
+                    f'<schemalist><schema id="org.aether.{name}" '
+                    f'path="/org/aether/{name}/">'
+                    '<key name="enabled" type="b"><default>true</default></key>'
+                    "</schema></schemalist>"
+                )
+                merge_tree(package, root)
+            mkimage.compile_schemas(root, "glib-compile-schemas")
+            cache = root / directory / "gschemas.compiled"
+            self.assertIn(b"org.aether.first", cache.read_bytes())
+            self.assertIn(b"org.aether.second", cache.read_bytes())
+            (root / directory / "second.gschema.xml").unlink()
+            mkimage.compile_schemas(root, "glib-compile-schemas")
+            self.assertIn(b"org.aether.first", cache.read_bytes())
+            self.assertNotIn(b"org.aether.second", cache.read_bytes())
+            (root / directory / "first.gschema.xml").unlink()
+            mkimage.compile_schemas(root, "glib-compile-schemas")
+            self.assertFalse(cache.exists())
+
+    @unittest.skipUnless(
+        all(shutil.which(tool) for tool in ("mkfs.ext2", "debugfs", "e2fsck")),
+        "ext2 image tools are unavailable",
+    )
+    def test_complete_rootfs_and_incremental_build(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            runtime = base / "runtime"
+            (runtime / "usr/lib").mkdir(parents=True)
+            helper = runtime / "usr/lib/helper"
+            helper.write_bytes(b"execute-only helper")
+            helper.chmod(0o4110)
+            write_ownership(runtime, {"usr/lib/helper": [0, 81]})
+            (runtime / "etc").mkdir()
+            (runtime / "etc/package.conf").write_bytes(b"complete config")
+            manifest = base / "rootfs.list"
+            manifest.write_text("dir /tmp 1777\n")
+            output = base / "rootfs.ext2"
+            args = [
+                "mkimage",
+                "rootfs",
+                "--manifest",
+                str(manifest),
+                "--sysroot",
+                str(runtime),
+                "--runtime-root",
+                str(runtime),
+                "--output",
+                str(output),
+                "--state",
+                str(base / "state"),
+                "--block-size",
+                "4096",
+                "--minimum-blocks",
+                "512",
+            ]
+            with patch.object(sys, "argv", args):
+                mkimage.main()
+            result = subprocess.run(
+                ["debugfs", "-R", "stat /usr/lib/helper", str(output)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertRegex(result.stdout, r"Mode:\s+04110")
+            self.assertRegex(result.stdout, r"User:\s+0\s+Group:\s+81")
+            result = subprocess.run(
+                ["debugfs", "-R", "stat /" + OWNERSHIP_FILE, str(output)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("File not found", result.stderr)
+            result = subprocess.run(
+                ["debugfs", "-R", "cat /etc/package.conf", str(output)],
+                check=True,
+                capture_output=True,
+            )
+            self.assertEqual(result.stdout, b"complete config")
+            before = output.stat().st_mtime_ns
+            with (
+                patch.object(sys, "argv", args),
+                patch.object(
+                    mkimage,
+                    "build_rootfs",
+                    side_effect=AssertionError("unnecessary rebuild"),
+                ),
+            ):
+                mkimage.main()
+            self.assertEqual(output.stat().st_mtime_ns, before)
+            self.assertEqual(helper.stat().st_mode & 0o7777, 0o4110)
+            (runtime / "etc/package.conf").write_bytes(b"changed config")
+            with (
+                patch.object(sys, "argv", args),
+                patch.object(
+                    mkimage, "build_rootfs", side_effect=RuntimeError("failed build")
+                ),
+            ):
+                with self.assertRaises(RuntimeError):
+                    mkimage.main()
+            self.assertEqual(output.stat().st_mtime_ns, before)
+
+    def test_undeclared_libraries_and_later_dependency_rounds(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            cache = base / "cache"
+            cache.mkdir()
+            packages = {
+                "app": {"usr/bin/app": b"app"},
+                "bundled": {"opt/bundled/lib/liboptional.so": b"private copy"},
+                "helper": {
+                    "usr/lib/libhelper.so": b"helper",
+                    "usr/lib/liblate.so": b"late",
+                },
+                "optional": {"usr/lib/liboptional.so": b"optional"},
+            }
+            entries = []
+            with tarfile.open(cache / "core.files", "w:gz") as database:
+                for name, files in packages.items():
+                    path = cache / (name + ".pkg.tar.zst")
+                    with tarfile.open(path, "w:zst") as archive:
+                        for filename, data in files.items():
+                            info = tarfile.TarInfo(filename)
+                            info.size = len(data)
+                            archive.addfile(info, io.BytesIO(data))
+                    entries.append(
+                        {
+                            "name": name,
+                            "version": "1",
+                            "filename": path.name,
+                            "sha256": None,
+                            "repo": "core",
+                            "depends": [],
+                            "provides": ["libhelper.so"] if name == "helper" else [],
+                        }
+                    )
+                    for suffix, data in {
+                        "desc": f"%NAME%\n{name}\n".encode(),
+                        "files": (
+                            "%FILES%\n"
+                            + "\n".join(
+                                filename
+                                for filename in files
+                                if not filename.endswith("/liblate.so")
+                            )
+                            + "\n"
+                        ).encode(),
+                    }.items():
+                        info = tarfile.TarInfo(f"{name}-1/{suffix}")
+                        info.size = len(data)
+                        database.addfile(info, io.BytesIO(data))
+
+            # liblate is resolved after libhelper introduces its package.
+            def needed(path):
+                return (
+                    ["libhelper.so", "liblate.so", "liboptional.so"]
+                    if path.name == "app"
+                    else []
+                )
+
+            args = [
+                "fetch-distro",
+                "--root",
+                str(base / "sdk"),
+                "--runtime-root",
+                str(base / "runtime"),
+                "--cache",
+                str(cache),
+                "--repo",
+                "core",
+                "app",
+            ]
+            with (
+                patch.object(sys, "argv", args),
+                patch.object(
+                    fetch_distro,
+                    "fetch",
+                    side_effect=lambda url, cache, name, timeout: cache / name,
+                ),
+                patch.object(fetch_distro, "read_repo", return_value=entries),
+                patch.object(fetch_distro, "elf_needed", side_effect=needed),
+            ):
+                self.assertEqual(fetch_distro.main(), 0)
+            self.assertTrue((base / "runtime/usr/lib/liboptional.so").exists())
+            self.assertTrue((base / "runtime/usr/lib/liblate.so").exists())
+            self.assertFalse((base / "runtime/opt/bundled").exists())
+
+    def test_complete_install_and_removal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            sdk, runtime, cache = [base / name for name in ("sdk", "runtime", "cache")]
+            (sdk / "usr/lib").mkdir(parents=True)
+            (sdk / "usr/lib/libc.so.6").write_bytes(b"Aether libc")
+            cache.mkdir()
+            packages = {
+                "resources": {
+                    "usr/share/terminfo/x/xterm": b"terminfo",
+                    "usr/share/fixture/": b"",
+                    "usr/share/noctalia/wallpapers/sky.png": b"wallpaper",
+                },
+                "one": {
+                    "usr/bin/one": b"program",
+                    "etc/one.conf": b"config",
+                    "usr/share/fixture/one": b"private data",
+                    "usr/lib/helper": b"helper",
+                    "usr/lib/libc.so.6": b"foreign libc",
+                },
+                "two": {"usr/bin/two": b"program two"},
+            }
+            entries = []
+            for name, files in packages.items():
+                path = cache / (name + ".pkg.tar.zst")
+                with tarfile.open(path, "w:zst") as archive:
+                    for filename, data in files.items():
+                        info = tarfile.TarInfo(filename)
+                        info.size, info.mode = len(data), 0o644
+                        if filename.endswith("/"):
+                            info.type = tarfile.DIRTYPE
+                            info.uid, info.gid, info.mode = 81, 81, 0o2770
+                        if filename == "usr/lib/helper":
+                            info.uid, info.gid, info.mode = 0, 81, 0o4110
+                        archive.addfile(info, io.BytesIO(data))
+                entries.append(
+                    {
+                        "name": name,
+                        "version": "1",
+                        "filename": path.name,
+                        "sha256": None,
+                        "repo": "core",
+                        "provides": [],
+                        "depends": [] if name == "resources" else ["resources"],
+                    }
+                )
+
+            def install(name):
+                args = [
+                    "fetch-distro",
+                    "--root",
+                    str(sdk),
+                    "--runtime-root",
+                    str(runtime),
+                    "--cache",
+                    str(cache),
+                    "--repo",
+                    "core",
+                    name,
+                ]
+                with (
+                    patch.object(sys, "argv", args),
+                    patch.object(
+                        fetch_distro,
+                        "fetch",
+                        side_effect=lambda url, cache, name, timeout: cache / name,
+                    ),
+                    patch.object(fetch_distro, "read_repo", return_value=entries),
+                ):
+                    return fetch_distro.main()
+
+            self.assertEqual(install("one"), 0)
+            self.assertEqual((runtime / "etc/one.conf").read_bytes(), b"config")
+            self.assertEqual(
+                (runtime / "usr/share/terminfo/x/xterm").read_bytes(), b"terminfo"
+            )
+            self.assertEqual(
+                (runtime / "usr/share/noctalia/wallpapers/sky.png").read_bytes(),
+                b"wallpaper",
+            )
+            self.assertEqual((sdk / "usr/lib/libc.so.6").read_bytes(), b"Aether libc")
+            self.assertFalse((runtime / "usr/lib/libc.so.6").exists())
+            self.assertEqual(
+                read_ownership(runtime),
+                {"usr/lib/helper": [0, 81], "usr/share/fixture": [81, 81]},
+            )
+            self.assertEqual(
+                (runtime / "usr/lib/helper").stat().st_mode & 0o7777, 0o4110
+            )
+            self.assertEqual(
+                (runtime / "usr/share/fixture").stat().st_mode & 0o7777, 0o2770
+            )
+            self.assertEqual(install("two"), 0)
+            self.assertEqual(read_ownership(runtime), {"usr/share/fixture": [81, 81]})
+            self.assertFalse((runtime / "usr/bin/one").exists())
+            self.assertFalse((runtime / "etc/one.conf").exists())
+            self.assertTrue((sdk / "usr/bin/one").exists())
+            self.assertTrue((runtime / "usr/bin/two").exists())
+            self.assertTrue((runtime / "usr/share/terminfo/x/xterm").exists())
+            before = (runtime / ".distro-packages").read_bytes()
+            with (
+                patch.object(fetch_distro, "install", return_value=1),
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "fetch-distro",
+                        "--root",
+                        str(sdk),
+                        "--runtime-root",
+                        str(runtime),
+                        "missing",
+                    ],
+                ),
+            ):
+                self.assertEqual(fetch_distro.main(), 1)
+            self.assertEqual((runtime / ".distro-packages").read_bytes(), before)
+
+    def test_native_merge_and_guest_symlinks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            runtime, native, image = [
+                base / name for name in ("runtime", "native", "image")
+            ]
+            (runtime / "usr/lib").mkdir(parents=True)
+            (runtime / "lib").symlink_to("/usr/lib")
+            (runtime / "lib64").symlink_to("usr/lib")
+            (runtime / "usr/lib64").symlink_to("lib")
+            (native / "lib").mkdir(parents=True)
+            (native / "lib/ld-linux-x86-64.so.2").write_bytes(b"native loader")
+            (runtime / "usr/lib/helper").write_bytes(b"old helper")
+            write_ownership(runtime, {"usr/lib/helper": [81, 81]})
+            helper = native / "lib/helper"
+            helper.write_bytes(b"execute-only helper")
+            helper.chmod(0o4510)
+            image.mkdir()
+            self.assertEqual(image_path(image, "//"), image)
+            self.assertEqual(image_path(image, "//usr/lib"), image / "usr/lib")
+            ownership = {}
+            merge_tree(runtime, image, ownership=ownership)
+            self.assertEqual(ownership[image / "usr/lib/helper"], [81, 81])
+            merge_tree(native, image, ownership=ownership)
+            self.assertEqual(ownership[image / "usr/lib/helper"], (0, 0))
+            self.assertEqual(
+                (image / "usr/lib/helper").read_bytes(), b"execute-only helper"
+            )
+            self.assertEqual(os.readlink(image / "lib"), "/usr/lib")
+            self.assertEqual(helper.stat().st_mode & 0o7777, 0o4510)
+            self.assertEqual((image / "usr/lib/helper").stat().st_mode & 0o7777, 0o4510)
+            repository = Path(__file__).resolve().parents[2]
+            entries = mkimage.parse_manifest(
+                repository / "user/images/rootfs.list",
+                {"@repo": repository, "@sysroot": native},
+            )
+            aliases = [
+                entry for entry in entries if entry[0] == "link" and "ld" in entry[1]
+            ]
+            mkimage.stage(aliases, image)
+            for name in ("/lib64/ld-linux-x86-64.so.2", "/usr/lib/ld.so"):
+                loader = image_path(image, name, follow_last=True)
+                self.assertEqual(loader.read_bytes(), b"native loader")
+            (image / "escape").symlink_to("../../outside")
+            with self.assertRaises(ValueError):
+                image_path(image, "escape/file")
+
+    def test_current_packages_and_incremental_signature(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            for name in ("current", "removed"):
+                (base / name).mkdir()
+                (base / name / "file").write_text(name)
+            software = base / "software.list"
+            software.write_text("current\n")
+            roots = package_roots(base, software)
+            self.assertEqual(roots, [base / "current"])
+            first = fingerprint([], roots, b"settings")
+            self.assertEqual(first, fingerprint([], roots, b"settings"))
+            (roots[0] / "file").write_text("changed")
+            self.assertNotEqual(first, fingerprint([], roots, b"settings"))
+            software.write_text("../removed\n")
+            with self.assertRaises(ValueError):
+                package_roots(base, software)
+
+
+if __name__ == "__main__":
+    unittest.main()

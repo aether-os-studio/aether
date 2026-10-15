@@ -1,0 +1,33 @@
+#include <aether/device.h>
+#include <aether/syscall.h>
+
+int64_t aether_device_open(aether_handle_t authority, uint32_t index) {
+    return aether_call6(AETHER_SYS_DEVICE_OPEN, authority, index, 0, 0, 0, 0);
+}
+int aether_device_access(aether_handle_t device, bool enable) {
+    return (int)aether_call6(AETHER_SYS_DEVICE_ACCESS, device, enable, 0, 0, 0,
+                             0);
+}
+int64_t aether_dma_create(aether_handle_t device, size_t size) {
+    return aether_call6(AETHER_SYS_DMA_CREATE, device, size, 0, 0, 0, 0);
+}
+int aether_dma_info(aether_handle_t memory, struct aether_dma_info *info) {
+    return (int)aether_call6(AETHER_SYS_DMA_INFO, memory, (uintptr_t)info, 0, 0,
+                             0, 0);
+}
+int64_t aether_dma_create_runs(aether_handle_t device, size_t size) {
+    return aether_call6(AETHER_SYS_DMA_CREATE, device, size,
+                        AETHER_DMA_ANY_RUNS, 0, 0, 0);
+}
+
+int aether_dma_run(aether_handle_t memory, uint32_t index,
+                   struct aether_dma_run *run) {
+    return (int)aether_call6(AETHER_SYS_DMA_RUN, memory, index, (uintptr_t)run,
+                             0, 0, 0);
+}
+
+int aether_dma_sync(aether_handle_t memory, size_t offset, size_t length,
+                    uint32_t direction) {
+    return (int)aether_call6(AETHER_SYS_DMA_SYNC, memory, offset, length,
+                             direction, 0, 0);
+}

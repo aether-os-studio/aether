@@ -1,0 +1,19 @@
+# What the Aether port is layered on.
+#
+# A port's Implies file is what a base_os would have supplied. configure.ac
+# derives `unix/sysv` (and with it `unix` and `posix`) only from a `$host_os` it
+# already knows, and `aether` is not one of them, so every layer below the port
+# has to be named here.
+#
+# This list is Linux's, from `sysdeps/unix/sysv/linux/Implies` and the two
+# `Implies` under `sysdeps/unix/sysv/linux/x86_64`. The Hurd's is not the same
+# one and was tried first: it names `unix/bsd`, and taking that brought the
+# 4.4BSD layer with it -- `bits/sockaddr.h` became the BSD one, whose
+# `struct sockaddr` begins with a length byte this system's addresses do not
+# have. Naming `unix/inet` gets `unix` as its parent and `posix` from
+# `sysdeps/unix/Implies`, which is the whole of what the layer was for. `gnu` is
+# the directory the Hurd and Linux both take.
+#
+nptl
+gnu
+unix/inet

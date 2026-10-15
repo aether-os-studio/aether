@@ -1,0 +1,64 @@
+"""The names one object asks the loader to load, read out of the object.
+
+A distribution's `depend` list is a package manager's record of an install, and
+it is not the same thing: Arch's `sed` declares `glibc` and `acl` and asks for
+`libattr.so.1`, which is in a third package that nothing names. A root built
+from the declared dependencies alone is therefore a root that looks complete
+and does not load, so what is asked for is read out of the objects instead --
+which is also the only reading that stays true as the packages change
+underneath it.
+
+Both tools here need it: `fetch-distro.py` to find out what a package's files
+pull in, and `mkimage.py` to carry the libraries an image's own programs need
+rather than the whole directory they sit in. What it is called and what it says
+is what `readelf -d` says for the same object.
+"""
+
+import struct
+
+def needed(path):
+    """The `DT_NEEDED` names of one ELF object, or an empty list."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return []
+    # 64-bit little-endian, or nothing here can be read: the images are x86_64.
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return []
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum, _ = struct.unpack_from("<HHH", data, 0x3A)
+    if shoff == 0 or shnum == 0 or shentsize != 64:
+        return []
+    sections = [
+        struct.unpack_from("<IIQQQQIIQQ", data, shoff + index * shentsize)
+        for index in range(shnum)
+    ]
+    # A header unpacks as (name, type, flags, addr, offset, size, link, ...),
+    # so `[4]` is where the section starts and `[6]` is what it links to.
+    dynamic = next((s for s in sections if s[1] == 6), None)  # SHT_DYNAMIC
+    if dynamic is None:
+        return []
+    strings_off = sections[dynamic[6]][4]  # its string table
+
+    def string(offset):
+        return data[offset : data.index(b"\0", offset)].decode()
+
+    found = []
+    for offset in range(dynamic[4], dynamic[4] + dynamic[5], 16):
+        tag, value = struct.unpack_from("<qQ", data, offset)
+        if tag == 0:  # DT_NULL ends the list
+            break
+        if tag == 1:  # DT_NEEDED
+            found.append(string(strings_off + value))
+    return found
+
+
+def is_elf(path):
+    """Whether `path` is a 64-bit little-endian ELF object."""
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(6)
+    except OSError:
+        return False
+    return len(head) == 6 and head[:4] == b"\x7fELF" and head[4] == 2 and head[5] == 1

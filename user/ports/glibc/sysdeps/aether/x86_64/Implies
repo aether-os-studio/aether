@@ -1,0 +1,4 @@
+# Architecture NPTL accessors must precede the generic thread layer.
+x86_64/64/nptl
+x86_64/nptl
+x86/nptl

@@ -1,0 +1,11 @@
+/build/
+/result
+__pycache__/
+*.pyc
+# Third-party checkouts and download cache; the configuration cache directory
+# is covered by the pattern below.
+/user/sources/
+# xbstrap bookkeeping: a marker per source, a cache directory per build tree.
+*.xbstrap
+# Log files
+*.log

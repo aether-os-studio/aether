@@ -1,0 +1,4 @@
+# System-wide shell initialisation. This file lives on the root filesystem,
+# so it is only read once /usr is mounted.
+export PATH=/bin:/usr/bin:/usr/sbin
+export PS1='aether:\w\$ '

@@ -1,0 +1,750 @@
+#!/usr/bin/env python3
+"""Unpack a distribution's packages into a directory, for this system to run.
+
+The tree's own packages are built from source, which is the right way to build
+a program against a C library that is being written at the same time. It is
+the wrong way to answer a different question: **does a program compiled
+elsewhere, against Linux's C library, run on this one?** The program that
+answers it is one no compiler here has seen, so it has to come from somewhere
+else, and the place it comes from is a distribution's package.
+
+This is the mechanical half of that: given package names, fetch them and
+everything they depend on, and unpack the result into one directory. There are
+two ways the tree uses it and they differ only in which directory that is. A
+root of its own -- `--root build/<arch>/distroot`, laid out the way a
+distribution lays one out, beside the tree's -- is what a check reads when it
+asks whether one foreign binary runs. The tree's *own* system root is what the
+image manifests read, so unpacking there is how a program this tree used to
+build is replaced by the distribution's; the skips below are what makes that
+safe, since this tree's C library is the thing under test.
+
+Two things are deliberately not unpacked.
+
+The first is the distribution's C library. This tree's *is* a C library -- the
+port in `user/ports/glibc` -- and unpacking Arch's over it would replace the
+thing under test with the thing it is being compared to, which is the one way
+to make the answer meaningless while still looking like a success. Packages
+that depend on it are fetched by name and then skipped; their `libc.so.6` is
+answered by the tree.
+
+The second is the loader, for the same reason and one more: a distribution's
+binaries name `/lib64/ld-linux-x86-64.so.2`, and that name must resolve to the
+loader *here*, because the point is what this system does with a foreign
+binary's `DT_NEEDED` list. It ships in the same package as the C library, so
+excluding that one excludes both. An image supplies the name with a symlink.
+
+usage: fetch-distro.py --root DIR package [package ...]
+"""
+
+import argparse
+import hashlib
+import http.client
+import os
+import re
+import shutil
+import socket
+import struct
+import sys
+import tarfile
+import tempfile
+import urllib.request
+from pathlib import Path
+
+# The ELF reader this file shares with `mkimage.py`, which is a plain module
+# beside it rather than a package.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import elf  # noqa: E402
+from package_tree import OWNERSHIP_FILE, image_path, write_ownership
+
+DEFAULT_MIRROR = "https://geo.mirror.pkgbuild.com"
+DEFAULT_REPOS = ("core", "extra")
+
+# The distribution's C library, and the loader inside it. See the docstring.
+UNPACKED_ELSEWHERE = {"glibc"}
+
+# A package's own bookkeeping, which belongs to the package manager that
+# installed it and not to the system root.
+SKIPPED_FILES = re.compile(r"^\.(PKGINFO|BUILDINFO|MTREE|INSTALL)$|^\.INSTALL/")
+
+
+
+class LookupError_(Exception):
+    """A package or a dependency of one is not in any repository read."""
+
+
+def open_url(url, timeout):
+    request = urllib.request.Request(url, headers={"User-Agent": "aether-fetch"})
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
+def progress(message):
+    """What a run is doing, as it does it.
+
+    The report at the end is the *result* and goes to standard output; this is
+    the other half of a tool whose slowest part is a network it would otherwise
+    say nothing about. A run that is downloading a hundred packages looks
+    exactly like a run that has stopped, and the one thing that tells them
+    apart is the name of what it is on. It flushes: a caller's pipe buffers,
+    and the difference between the two is only worth anything while the run is
+    still going.
+    """
+    print(f"fetch-distro: {message}", file=sys.stderr, flush=True)
+
+
+# How long an address is given to answer before the next one is asked. It is
+# not the download's timeout and has nothing to do with how large the file is:
+REACH_SECONDS = 5.0
+
+
+def racing_connector(timeout):
+    """`socket.create_connection`, with the addresses raced instead of ordered.
+
+    A name resolves to every address it has, and the host may have a route to
+    some of them and none at all to the others, with nothing in the order
+    saying which. Taken in turn, the first address tried can sit in `SYN-SENT`
+    until the *read* timeout, which is minutes for a file of any size, and
+    every file pays it again -- the mirror here answers on IPv4 and the host
+    has no IPv6 route, so a fetch of a dozen packages took a quarter of an
+    hour and looked like a hang. Racing them is what `curl` does, and this is
+    the same idea with less patience: each address gets `REACH_SECONDS`, and
+    the connection that works is the one that answers first.
+    """
+
+    def connect(address, _timeout=timeout, source_address=None, **_):
+        errors = []
+        for family, kind, proto, _, sockaddr in socket.getaddrinfo(
+            address[0], address[1], 0, socket.SOCK_STREAM
+        ):
+            candidate = socket.socket(family, kind, proto)
+            candidate.settimeout(REACH_SECONDS)
+            try:
+                if source_address is not None:
+                    candidate.bind(source_address)
+                candidate.connect(sockaddr)
+            except OSError as error:
+                errors.append(error)
+                candidate.close()
+                continue
+            # The connection is made; what follows it is the download, and
+            # that gets the timeout the caller asked for.
+            candidate.settimeout(_timeout)
+            return candidate
+        raise errors[-1] if errors else OSError(f"no address for {address[0]}")
+
+    return connect
+
+
+def fetch(url, cache, name, timeout):
+    """A file, downloaded once and asked for more than once.
+
+    The second attempt covers the timeout's other end: a body that did not
+    finish arriving leaves nothing behind -- the file is written only once it
+    is whole -- so the retry is a download and not a repair of one.
+    """
+    path = cache / name
+    if path.exists():
+        progress(f"{name} is cached")
+        return path
+    progress(f"downloading {name}")
+    failure = None
+    for _ in range(2):
+        try:
+            with open_url(url, timeout) as response:
+                data = response.read()
+        except urllib.error.HTTPError as error:
+            if error.code != 404 or '.pkg.tar.' not in name:
+                failure = error
+                continue
+            # A cached repository index can outlive a package on a rolling
+            # mirror. The archive preserves that exact file; callers still
+            package = name.rsplit('-', 3)[0]
+            archive_url = (f'https://archive.archlinux.org/packages/'
+                           f'{package[0]}/{package}/{name}')
+            progress(f'{name} left the mirror; trying the package archive')
+            try:
+                with open_url(archive_url, timeout) as response:
+                    data = response.read()
+            except OSError as archive_error:
+                failure = archive_error
+                continue
+        except OSError as error:
+            failure = error
+            continue
+        path.write_bytes(data)
+        return path
+    raise failure
+
+
+def read_repo(path, repo):
+    """The `desc` entries of a repository database, as a list of dicts.
+
+    The database is a tar of one directory per package holding a `desc` file,
+    and the file is a sequence of `%FIELD%` headers over lines of values --
+    the same shape `pacman` reads.
+    """
+    entries = []
+    with tarfile.open(path, "r:gz") as archive:
+        for member in archive.getmembers():
+            if not member.name.endswith("/desc"):
+                continue
+            text = archive.extractfile(member).read().decode()
+            fields, current = {}, None
+            for line in text.splitlines():
+                if line.startswith("%") and line.endswith("%"):
+                    current = line.strip("%")
+                    fields[current] = []
+                elif current is not None and line:
+                    fields[current].append(line)
+            if fields.get("NAME"):
+                entries.append(
+                    {
+                        "name": fields["NAME"][0],
+                        "version": fields.get("VERSION", [""])[0],
+                        "filename": fields["FILENAME"][0],
+                        "sha256": fields.get("SHA256SUM", [None])[0],
+                        "depends": fields.get("DEPENDS", []),
+                        "provides": fields.get("PROVIDES", []),
+                        "repo": repo,
+                    }
+                )
+    return entries
+
+
+def index(entries):
+    """Names and provided names, both mapped to the package that answers them.
+
+    A dependency is written either as a package name or as one of the names a
+    package says it provides -- `libacl.so=1-64` is how `acl` is reached by
+    the programs that link it -- so both have to be looked up the same way.
+    """
+    by_name, by_provide = {}, {}
+    for entry in entries:
+        by_name.setdefault(entry["name"], entry)
+        for provided in entry["provides"]:
+            by_provide.setdefault(dependency_name(provided), entry)
+    return by_name, by_provide
+
+
+def file_providers(path, by_name):
+    """Resolve undeclared runtime libraries through repository file lists.
+
+    Optional helpers and plugins often link libraries omitted from DEPENDS
+    and PROVIDES. The files database identifies their actual owning package.
+    """
+    providers = {}
+    scores = {}
+    with tarfile.open(path, 'r:gz') as archive:
+        members = {member.name: member for member in archive.getmembers()}
+        for name, member in members.items():
+            if not name.endswith('/desc'):
+                continue
+            description = archive.extractfile(member).read().decode()
+            match = re.search(r'^%NAME%\n([^\n]+)', description, re.MULTILINE)
+            files = members.get(name.rsplit('/', 1)[0] + '/files')
+            if match is None or files is None:
+                continue
+            entry = by_name.get(match[1])
+            if entry is None:
+                continue
+            for filename in archive.extractfile(files).read().decode().splitlines():
+                basename = filename.rsplit('/', 1)[-1]
+                if '.so' in basename:
+                    # Prefer the system library over copies bundled under
+                    # /opt or in an application's private library directory.
+                    public = filename in (f'usr/lib/{basename}', f'lib/{basename}')
+                    score = (not public, len(Path(filename).parts), entry['name'])
+                    if basename not in scores or score < scores[basename]:
+                        scores[basename] = score
+                        providers[basename] = entry
+    return providers
+
+
+def dependency_name(requirement):
+    """`glibc>=2.38` and `libacl.so=1-64` name `glibc` and `libacl.so`."""
+    return re.split(r"[<>=]", requirement, maxsplit=1)[0].strip()
+
+
+def closure(wanted, by_name, by_provide):
+    """Everything `wanted` needs, in the order it is safe to unpack.
+
+    The order is the dependency order, because a package's files are unpacked
+    over the ones it depends on and nothing should land first and be replaced
+    -- which matters for the few packages that ship the same path twice.
+    """
+    resolved, missing = {}, set()
+    visiting = set()
+
+    def visit(name):
+        if name in resolved or name in visiting:
+            return
+        entry = by_name.get(name) or by_provide.get(name)
+        if entry is None:
+            missing.add(name)
+            return
+        visiting.add(name)
+        for requirement in entry["depends"]:
+            visit(dependency_name(requirement))
+        visiting.discard(name)
+        resolved.setdefault(entry["name"], entry)
+
+    for name in wanted:
+        visit(name)
+    return list(resolved.values()), missing
+
+
+def elf_needed(path):
+    """The names one object asks the loader to load, in its own words.
+
+    The reader itself is `user/tools/elf.py`, which `mkimage.py` uses for the
+    same question about the same objects; this name is what the rest of this
+    file has always called it.
+    """
+    return elf.needed(path)
+
+
+def sonames_in(root):
+    """The names the objects under a directory answer to, by file name."""
+    return {path.name for path in root.rglob("*.so*")}
+
+
+def resolves_inside(root, link):
+    """Whether following `link` from the root lands on something that exists.
+
+    Both spellings of a link are walked the same way: an absolute one is read
+    against the root rather than against `/`, and a relative one against the
+    directory it is in -- which is what makes this a question about the root
+    and not about the host the root happens to be sitting on. A target that
+    walks *outside* the root is left alone: an image that carries it has a link
+    to the machine it was built for, which is the one case where the absolute
+    form is the only one that means anything.
+    """
+    current = link
+    for _ in range(40):
+        if not current.is_symlink():
+            return current.exists()
+        target = os.readlink(current)
+        if target.startswith("/"):
+            current = Path(os.path.normpath(root / target.lstrip("/")))
+        else:
+            current = Path(os.path.normpath(current.parent / target))
+        if root != current and root not in current.parents:
+            return True
+    return False
+
+
+def drop_dangling_links(root):
+    """Remove the links that point at nothing in the root, and name them.
+
+    The build sysroot can retain links from older package installations.
+    Runtime trees keep package links intact, including links resolved by
+    native packages or by virtual filesystems after boot.
+    """
+    gone = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_symlink():
+            continue
+        # A link written as an absolute path names a path in the *machine* the
+        # image becomes rather than a file in the root: `/etc/mtab` is
+        if os.readlink(path).startswith("/"):
+            continue
+        if not resolves_inside(root, path):
+            os.unlink(path)
+            gone.append(path)
+    return gone
+
+
+def missing_sonames(root, answered):
+    """What the root's objects ask for that nothing in it or the tree answers.
+
+    The second half of the answer is the objects that could not be *asked*.
+    A distribution ships files whose mode is deliberate and unreadable --
+    `dbus-daemon-launch-helper` is `--x--x---`, setuid -- and a scan that
+    stopped at one would end the run there, on a `PermissionError` naming a
+    file that is only doing what it was packaged to do. What such a file asks
+    for is left unresolved rather than guessed at, and the file is named, which
+    is the difference between a gap and a silent one.
+    """
+    wanted, unreadable = {}, []
+    for path in root.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            needed = elf_needed(path)
+        except OSError:
+            unreadable.append(path)
+            continue
+        for soname in needed:
+            if soname not in answered:
+                wanted.setdefault(soname, path)
+    return wanted, unreadable
+
+
+def provider_of(soname, by_name, by_provide):
+    """The package that answers a soname, if one of them says so.
+
+    A distribution writes a provide as `libattr.so=1-64` -- a name, a soname
+    version and a package version run together -- and the loader asks for
+    `libattr.so.1`, so the lookup is on the name with the last version taken
+    off. Packages that provide the soname outright are asked first.
+    """
+    stem = re.sub(r"\.\d+$", "", soname)
+    return by_provide.get(soname) or by_provide.get(stem) or by_name.get(soname)
+
+
+def safe_members(archive):
+    """The members worth unpacking, refusing anything that escapes the root."""
+    for member in archive.getmembers():
+        if member.name.startswith("/") or ".." in Path(member.name).parts:
+            raise LookupError_(f"archive names a path outside the root: {member.name}")
+        if SKIPPED_FILES.match(member.name):
+            continue
+        yield member
+
+
+def clear_the_way(root, member):
+    """Make the path a member is about to be written to writable.
+
+    An installed system's files are often not writable by their owner --
+    `/usr/bin/bashbug` is 0555 -- and a package carries the mode its files have
+    there. Unpacking over one of them is what a second run of this tool over a
+    root it has already filled does, and it is the one path a root has for
+    finishing a run that stopped part way: without this it fails on the mode,
+    with a `PermissionError` naming a file the package itself made read-only.
+    The extraction puts the mode back, because the archive's is what it sets.
+
+    A symbolic link is left alone: the mode belongs to what it points at, and
+    what it points at may be outside the root.
+    """
+    target = root / member.name
+    directories = [p for p in target.parents if p != root and root in p.parents]
+    for path in list(reversed(directories)) + [target]:
+        if path.is_symlink():
+            continue
+        try:
+            if path.is_dir():
+                os.chmod(path, 0o755)
+            elif path.exists():
+                os.chmod(path, 0o600)
+        except OSError:
+            # Nothing here is worth stopping for: the extraction is about to
+            # say the same thing, about the same path, in its own words.
+            pass
+
+
+def absolute_link(root, member):
+    """A member that is a link the extraction will not write, made from where
+    the link stands.
+
+    `libkeyutils.so` is a link to `/usr/lib/libkeyutils.so.1`, which says what
+    it means on the machine the package was installed on and nothing at all in
+    a root that is not `/`: the path resolves against whatever filesystem the
+    root is unpacked into, so it dangles on the host and, once an image has
+    copied it, dangles in the image too. Named from its own directory it means
+    the same thing and means it wherever the root is.
+
+    The extraction cannot be asked for it: `tarfile`'s filter refuses any
+    member whose resolved target leaves the destination, which is exactly the
+    right rule for an archive and is the rule this member breaks, so the link
+    is made here instead. A target outside the root is the one case where the
+    absolute form is the only one that means anything, and it is left as it is.
+    """
+    # Where the target lands is what decides whether the link stays inside:
+    # one written from the link's own directory (`../proc/self/mounts`) names
+    target = Path(os.path.normpath(root / member.linkname.lstrip("/")))
+    link = root / member.name
+    clear_the_way(root, member)
+    # What is in the way can be a *directory*: a root this tool has filled
+    # before, or the tree's own install of the package this one replaces, may
+    if link.is_symlink() or link.is_file():
+        os.unlink(link)
+    elif link.is_dir():
+        shutil.rmtree(link)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if target != root and root not in target.parents:
+        os.symlink(member.linkname, link)
+    else:
+        os.symlink(os.path.relpath(target, link.parent), link)
+
+
+def leaves(root, member):
+    """Whether the extraction would refuse this member's destination.
+
+    `tarfile` resolves the path it is about to write and refuses one that
+    leaves the destination, and a name that is ordinary in the distribution
+    can land outside in a root this tool has filled before: a root still
+    holding `etc/mtab` as a link to `/proc/self/mounts` is a root where the
+    distribution's own `etc/mtab`, a link written from its own directory, is
+    refused. Such a member is made by hand instead, which also replaces the
+    link that was in the way.
+    """
+    root = os.path.realpath(root)
+    path = os.path.realpath(os.path.join(root, member.name))
+    return path != root and not path.startswith(root + os.sep)
+
+
+def unpack(path, root, written, ownership=None, directory_modes=None):
+    """One package into the root, minus the paths it must not overwrite.
+
+    Skips are by *file* as well as by package, because a package that depends
+    on the C library is not itself the C library, and one of them may carry a
+    file with one of the names above; what was left out is reported rather
+    than left to be discovered later.
+
+    Every name the package puts in the root goes into `written`, which is how
+    a later pass tells an object this run unpacked from one an earlier fetch
+    left behind.
+    """
+    skipped = []
+    links = []
+    with tarfile.open(path, "r:zst") as archive:
+        members = []
+        for member in safe_members(archive):
+            if Path(member.name).as_posix() == OWNERSHIP_FILE:
+                raise ValueError(f'package uses reserved metadata path: {member.name}')
+            # The C library itself: `usr/lib/libc.so.6` and the symlink that
+            # points at it, whatever either is called.
+            if member.name.startswith(("usr/lib/ld-", "usr/lib/libc.so", "usr/lib/libc-")):
+                skipped.append(member.name)
+                continue
+            if member.issym() and (
+                member.linkname.startswith("/") or leaves(root, member)
+            ):
+                links.append(member)
+                continue
+            clear_the_way(root, member)
+            members.append(member)
+        def package_filter(member, destination):
+            # Retain tar's containment checks, but install guest permissions
+            # faithfully. Never chown files on the build host: guest IDs are
+            filtered = tarfile.tar_filter(member, destination)
+            return filtered.replace(mode=member.mode & 0o7777, uid=None, gid=None,
+                                    uname=None, gname=None)
+
+        archive.extractall(root, members=members, filter=package_filter)
+    for member in links:
+        absolute_link(root, member)
+    written.update(member.name for member in members)
+    written.update(member.name for member in links)
+    if ownership is not None:
+        for member in members + links:
+            name = Path(member.name).as_posix()
+            if member.uid or member.gid:
+                ownership[name] = [member.uid, member.gid]
+            else:
+                ownership.pop(name, None)
+    if directory_modes is not None:
+        for member in members:
+            if member.isdir():
+                directory_modes[Path(member.name).as_posix()] = member.mode & 0o7777
+    return skipped
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("packages", nargs="+", help="the packages to unpack")
+    parser.add_argument("--root", type=Path, required=True, help="where to unpack them")
+    parser.add_argument("--mirror", default=DEFAULT_MIRROR)
+    parser.add_argument("--repo", action="append", default=None, help="default: core, extra")
+    parser.add_argument("--cache", type=Path, help="default: beside the root")
+    parser.add_argument(
+        "--sysroot",
+        type=Path,
+        help="the tree built here; what it answers is not fetched",
+    )
+    parser.add_argument(
+        "--leave", action="append", default=[], help="a package not to unpack"
+    )
+    parser.add_argument("--timeout", type=float, default=60, help="seconds per request")
+    parser.add_argument('--runtime-root', type=Path,
+                        help='replace this tree with only the selected packages')
+    parser.add_argument('--packages-root', type=Path)
+    parser.add_argument('--package-list', type=Path,
+                        help='native packages providing libraries at runtime')
+    options = parser.parse_args()
+    if options.runtime_root is None:
+        return install(options)
+    destination = options.runtime_root.resolve()
+    if destination == options.root.resolve():
+        parser.error('--runtime-root must differ from the build sysroot')
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent,
+                                     prefix='.distro-runtime-') as temporary:
+        runtime = Path(temporary) / 'root'
+        runtime.mkdir()
+        result = install(options, runtime)
+        if result != 0:
+            return result
+        previous = Path(temporary) / 'previous'
+        if destination.exists():
+            os.replace(destination, previous)
+        try:
+            os.replace(runtime, destination)
+        except OSError:
+            if previous.exists():
+                os.replace(previous, destination)
+            raise
+    return 0
+
+
+def install(options, runtime=None):
+
+    # Installed for the whole run, because it is every request that has to make
+    # a connection and not one of them. It has to be *this* name: `http.client`
+    socket.create_connection = racing_connector(options.timeout)
+
+    repos = options.repo or list(DEFAULT_REPOS)
+    root = options.root.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    cache = options.cache or root.parent / (root.name + "-cache")
+    cache.mkdir(parents=True, exist_ok=True)
+
+    entries = []
+    for repo in repos:
+        url = f"{options.mirror}/{repo}/os/x86_64/{repo}.db"
+        entries += read_repo(fetch(url, cache, f"{repo}.db", options.timeout), repo)
+    by_name, by_provide = index(entries)
+
+    excluded = UNPACKED_ELSEWHERE | set(options.leave)
+    # An excluded package is still followed: what it depends on is wanted, and
+    # `tzdata` arrives that way. Asking for one by name, though, is asking for
+    for name in options.packages:
+        if name in excluded:
+            print(f"fetch-distro: {name} is answered by this tree", file=sys.stderr)
+            return 1
+
+    ordered, missing = closure(options.packages, by_name, by_provide)
+    if missing:
+        print(
+            "fetch-distro: no package provides " + ", ".join(sorted(missing)),
+            file=sys.stderr,
+        )
+        return 1
+
+    if all(entry["name"] in excluded for entry in ordered):
+        print("fetch-distro: nothing to unpack", file=sys.stderr)
+        return 1
+
+    # What this tree already answers counts as answered: the whole point is
+    # that a foreign binary resolves against the C library here, so a package
+    if options.package_list is not None:
+        from package_tree import package_roots
+        if options.packages_root is None:
+            raise ValueError('--package-list requires --packages-root')
+        providers = package_roots(options.packages_root, options.package_list)
+    else:
+        providers = [options.sysroot] if options.sysroot else []
+    answered = {path.name for tree in providers for path in tree.rglob('*.so*')}
+    scan_root = runtime if runtime is not None else root
+    ownership = {}
+    directory_modes = {}
+
+    def install_archive(path):
+        skipped = unpack(path, root, written)
+        if runtime is not None:
+            unpack(path, runtime, set(), ownership, directory_modes)
+        return skipped
+
+    unpacked, wanted, written = {}, [], set()
+    for entry in ordered:
+        if entry["name"] in excluded:
+            continue
+        url = f"{options.mirror}/{entry['repo']}/os/x86_64/{entry['filename']}"
+        path = fetch(url, cache, entry["filename"], options.timeout)
+        if entry["sha256"]:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            if digest != entry["sha256"]:
+                print(f"fetch-distro: {entry['filename']} is not the file named", file=sys.stderr)
+                return 1
+        skipped = install_archive(path)
+        progress(f"unpacked {entry['name']} {entry['version']}")
+        unpacked[entry["name"]] = entry
+        wanted += [(entry, skipped)]
+
+    # Then the objects are asked what they need. A package pulled in here is
+    # one nothing declared, which is the case the first pass cannot see.
+    progress("the declared packages are unpacked; asking the objects what they need")
+    unreadable = []
+    by_file = None
+    for _ in range(len(by_name)):
+        absent, unreadable = missing_sonames(scan_root, answered | sonames_in(scan_root))
+        if not absent:
+            break
+        if by_file is None and any(
+            provider_of(soname, by_name, by_provide) is None for soname in absent
+        ):
+            by_file = {}
+            for repo in repos:
+                filename = f'{repo}.files'
+                url = f'{options.mirror}/{repo}/os/x86_64/{filename}'
+                providers = file_providers(
+                    fetch(url, cache, filename, options.timeout), by_name)
+                for soname, provider in providers.items():
+                    by_file.setdefault(soname, provider)
+        following = []
+        for soname, where in absent.items():
+            provider = (provider_of(soname, by_name, by_provide) or
+                        (by_file or {}).get(soname))
+            if provider is not None and provider["name"] not in unpacked and provider["name"] not in excluded:
+                following += closure([provider["name"]], by_name, by_provide)[0]
+        if not following:
+            break
+        for entry in following:
+            if entry["name"] in unpacked or entry["name"] in excluded:
+                continue
+            url = f"{options.mirror}/{entry['repo']}/os/x86_64/{entry['filename']}"
+            path = fetch(url, cache, entry["filename"], options.timeout)
+            if entry["sha256"]:
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                if digest != entry["sha256"]:
+                    print(f"fetch-distro: {entry['filename']} is not the file named", file=sys.stderr)
+                    return 1
+            unpacked[entry["name"]] = entry
+            wanted += [(entry, install_archive(path))]
+            progress(f"unpacked {entry['name']} {entry['version']}")
+
+    for entry, skipped in wanted:
+        note = f", {len(skipped)} path(s) not unpacked" if skipped else ""
+        print(f"fetch-distro: {entry['name']} {entry['version']}{note}")
+    for path in drop_dangling_links(root):
+        print(f"fetch-distro: {path.relative_to(root)} points at nothing in"
+              " this root; removed", file=sys.stderr)
+    # A dependency installed in a later round can answer an earlier gap.
+    # Only report what is still absent from the completed installation.
+    unresolved, unreadable = missing_sonames(
+        scan_root, answered | sonames_in(scan_root))
+    # A root filled by an earlier fetch carries objects this list does not
+    # name, and one of those may ask for a library nothing here provides. That
+    missing_here, left_over = {}, {}
+    for soname, where in unresolved.items():
+        name = where.relative_to(scan_root).as_posix()
+        (missing_here if name in written else left_over)[soname] = where
+    for soname, where in sorted(missing_here.items()):
+        print(f"fetch-distro: nothing in these repositories provides {soname}", file=sys.stderr)
+        print(f"fetch-distro:   {where.relative_to(scan_root)} asks for it", file=sys.stderr)
+    for soname, where in sorted(left_over.items()):
+        print(f"fetch-distro: {where.relative_to(scan_root)} was left in this root by"
+              f" an earlier fetch and asks for {soname}", file=sys.stderr)
+    for path in unreadable:
+        print(
+            f"fetch-distro: {path.relative_to(scan_root)} cannot be read, so what it"
+            " asks for is not known",
+            file=sys.stderr,
+        )
+
+    (root / ".distro-packages").write_text(
+        "".join(f"{e['name']} {e['version']}\n" for e in sorted(unpacked.values(), key=lambda e: e["name"]))
+    )
+    if runtime is not None:
+        # Later archives make existing parents writable during extraction.
+        # Restore the final package directory modes once installation ends.
+        for name, mode in sorted(directory_modes.items(), reverse=True):
+            path = image_path(runtime, name)
+            if path.is_dir() and not path.is_symlink():
+                path.chmod(mode)
+        shutil.copyfile(root / '.distro-packages', runtime / '.distro-packages')
+        write_ownership(runtime, ownership)
+    return 1 if missing_here else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
