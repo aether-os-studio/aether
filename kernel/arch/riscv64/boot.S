@@ -4,7 +4,7 @@
 _start:
     j boot_entry
     .balign 8
-    .quad 0x200000
+    .quad AETHER_TEXT_OFFSET
     .quad _image_end - _start
     .quad 0
     .word 2

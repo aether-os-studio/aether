@@ -41,6 +41,10 @@ bool address_space_activate(struct address_space *space);
 /* Give an address that is mapped but has no page yet the page it reads as. */
 bool address_space_demand(struct address_space *space, uint64_t address,
                           bool missing, uint32_t needed, bool *parked);
+/* Refresh every alias after sharing or replacing an object's physical pages.
+ * count == 0 covers the whole object. No memory lock may be held. */
+void address_space_memory_refresh(struct memory *memory, size_t index,
+                                  size_t count);
 
 int page_cursor_open(struct page_cursor *cursor, struct address_space *space,
                      uint64_t start, uint64_t length);

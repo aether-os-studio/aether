@@ -20,27 +20,12 @@
 #define SIGNAL_VTALRM 26U
 #define SIGNAL_PROF 27U
 
-#define SIGNAL_PROBE_INTERVAL 64U
-
-/* Atomic because this poll runs on two threads: the loop's own turn, and a turn
- * that has finished a request and comes back through the job-retry path
- * (`posix/terminal_events.c`). */
-static _Atomic uint32_t signals_countdown;
-static _Atomic uint32_t stops_work;
-static _Atomic uint32_t timers_work;
-static _Atomic uint32_t signals_work;
-
-/* What the three parts of `posix_signal_poll` are for, and why each of them
- * runs only when it has something to do. */
-
-/* The timers: the three a program sets with `setitimer`, and the ones it makes
- * with `timer_create`. */
-
 struct signal_session {
     /* First, because the pool's list runs through it. See `posix/sessions.h`.
      */
     struct session_link link;
     struct posix_process *process;
+    struct signal_session *process_next;
     aether_handle_t thread;
     aether_handle_t channel;
     aether_handle_t reply;
@@ -82,54 +67,41 @@ static bool ignored(struct posix_process *process, unsigned int number) {
              number == 23 || number == 28));
 }
 
-/* The two questions the walks below ask of a session when they take the list
- * rather than walking it in place -- see `session_pool_collect`. */
-static bool every_session(const void *element, void *context) {
-    (void)element;
-    (void)context;
-    return true;
-}
-
-static bool session_of(const void *element, void *context) {
-    const struct signal_session *session = element;
-    return session->process == (const struct posix_process *)context;
-}
-
-/* Everything a session holds is let go of and its room goes back, with the
- * pool's lock held by the caller. */
-static void close_session_locked(struct signal_session *session) {
-    if (session->channel != 0) {
-        (void)aether_channel_close(session->channel);
-        (void)aether_destroy_handle(session->channel);
-    }
-    if (session->reply != 0)
-        (void)aether_destroy_handle(session->reply);
-    if (session->thread != 0)
-        (void)aether_destroy_handle(session->thread);
-    session_pool_release_locked(&sessions, session);
-}
-
+/* The process lock owns the session's fields. Only list bookkeeping needs
+ * the pool lock; closing kernel handles must not serialize other processes. */
 static void close_session(struct signal_session *session) {
+    aether_handle_t channel = session->channel;
+    aether_handle_t reply = session->reply;
+    aether_handle_t thread = session->thread;
     ulock_lock(&sessions.lock);
-    close_session_locked(session);
+    struct signal_session **at = &session->process->signal_sessions;
+    while (*at != NULL && *at != session)
+        at = &(*at)->process_next;
+    if (*at == session)
+        *at = session->process_next;
+    session->channel = session->reply = session->thread = 0;
+    session_pool_release_locked(&sessions, session);
     ulock_unlock(&sessions.lock);
+    if (channel != 0) {
+        (void)aether_channel_close(channel);
+        (void)aether_destroy_handle(channel);
+    }
+    if (reply != 0)
+        (void)aether_destroy_handle(reply);
+    if (thread != 0)
+        (void)aether_destroy_handle(thread);
+}
+
+static void signal_close(struct posix_process *process) {
+    atomic_store_explicit(&process->signal_work, 1, memory_order_release);
+    while (process->signal_sessions != NULL)
+        close_session(process->signal_sessions);
 }
 
 void posix_signal_close(struct posix_process *process) {
-    /* The pending signals a session was holding are the process's again, and
-     * the pass is what delivers them. */
-    atomic_store_explicit(&signals_work, 1, memory_order_release);
-    /* The walk holds the lock for its length, so the close is the locked one.
-     */
-    ulock_lock(&sessions.lock);
-    for (struct session_link *link = sessions.live; link != NULL;) {
-        struct session_link *next = link->next;
-        struct signal_session *session = (struct signal_session *)link;
-        if (session->process == process)
-            close_session_locked(session);
-        link = next;
-    }
-    ulock_unlock(&sessions.lock);
+    ulock_lock(&process->signal_lock);
+    signal_close(process);
+    ulock_unlock(&process->signal_lock);
 }
 
 static void respond(struct signal_session *session,
@@ -145,12 +117,14 @@ static void respond(struct signal_session *session,
     session->responding = true;
     session->deadline =
         (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + SIGNAL_TIMEOUT;
+    atomic_store_explicit(&session->process->signal_work, 1,
+                          memory_order_release);
 }
 
-void posix_signal_connect(struct posix_process *process,
-                          const struct aether_posix_control *request,
-                          const struct aether_completion *completion,
-                          aether_handle_t reply) {
+static void signal_connect(struct posix_process *process,
+                           const struct aether_posix_control *request,
+                           const struct aether_completion *completion,
+                           aether_handle_t reply) {
     uint64_t cookie = completion->cookie;
     struct aether_posix_control control = *request;
     int result = AETHER_OK;
@@ -215,16 +189,29 @@ void posix_signal_connect(struct posix_process *process,
     uint64_t mask = (control.arguments[2] & AETHER_SIGNAL_INHERIT) != 0
                         ? process->signal_initial_mask
                         : control.arguments[1];
+    ulock_lock(&sessions.lock);
     session->process = process;
+    session->process_next = process->signal_sessions;
+    process->signal_sessions = session;
     session->thread = (uint64_t)thread;
     session->channel = (uint64_t)channel;
     session->reply = reply;
     session->identifier = control.arguments[0];
     session->tag = tag;
     session->mask = clean_mask(mask);
+    ulock_unlock(&sessions.lock);
     memset(control.arguments, 0, sizeof(control.arguments));
     control.arguments[0] = session->mask;
     respond(session, &control, AETHER_OK, cookie, true);
+}
+
+void posix_signal_connect(struct posix_process *process,
+                          const struct aether_posix_control *request,
+                          const struct aether_completion *completion,
+                          aether_handle_t reply) {
+    ulock_lock(&process->signal_lock);
+    signal_connect(process, request, completion, reply);
+    ulock_unlock(&process->signal_lock);
 }
 
 static int terminate(struct posix_process *process, unsigned int number) {
@@ -271,7 +258,7 @@ static int pause_process(struct posix_process *process, unsigned int number) {
     /* Raised before the ask rather than after it: what the pass does is watch
      * for the kernel to say the program has stopped, and a program that was
      * asked and did not stop is one it has to keep watching. */
-    atomic_store_explicit(&stops_work, 1, memory_order_release);
+    atomic_store_explicit(&process->signal_work, 1, memory_order_release);
     int result = aether_pause_program(process->thread);
     if (result == AETHER_OK) {
         process->stop_signal = number;
@@ -282,7 +269,7 @@ static int pause_process(struct posix_process *process, unsigned int number) {
 
 static int resume_process(struct posix_process *process) {
     /* What was held back while the program was stopped may be takeable now. */
-    atomic_store_explicit(&signals_work, 1, memory_order_release);
+    atomic_store_explicit(&process->signal_work, 1, memory_order_release);
     (void)observe_stop(process);
     if (process->stop_signal != 0) {
         resume_pending(process);
@@ -323,14 +310,14 @@ static void remember_source(struct posix_process *process, unsigned int number,
 
 static bool announced(struct posix_process *process, unsigned int number);
 
-static int generate(struct posix_process *process, unsigned int number,
-                    struct signal_session *target, uint32_t sender,
-                    uint8_t origin) {
+static int generate_locked(struct posix_process *process, unsigned int number,
+                           struct signal_session *target, uint32_t sender,
+                           uint8_t origin) {
     /* Whether this ends in a signal put on a process, one put on a session, or
      * an action taken here and now, the pass over the sessions is what finishes
      * the job -- and it is cheaper to wake it once for every signal than to
      * keep the several paths below in step with three words. */
-    atomic_store_explicit(&signals_work, 1, memory_order_release);
+    atomic_store_explicit(&process->signal_work, 1, memory_order_release);
     if (process->state != AETHER_POSIX_RUNNING || process->thread == 0)
         return AETHER_NOT_FOUND;
     if (number == 0)
@@ -364,31 +351,31 @@ static int generate(struct posix_process *process, unsigned int number,
     return AETHER_OK;
 }
 
+static int generate(struct posix_process *process, unsigned int number,
+                    struct signal_session *target, uint32_t sender,
+                    uint8_t origin) {
+    ulock_lock(&process->signal_lock);
+    int result = target != NULL && target->thread == 0
+                     ? AETHER_NOT_FOUND
+                     : generate_locked(process, number, target, sender, origin);
+    ulock_unlock(&process->signal_lock);
+    return result;
+}
+
 /* Whether the signal is one this process would be told about at all. */
 static bool announced(struct posix_process *process, unsigned int number) {
     if (ignored(process, number))
         return false;
-    /* The question is about the sessions' masks, so it is asked under the lock
-     * the masks are written under. */
-    bool told = false;
-    ulock_lock(&sessions.lock);
-    for (struct session_link *link = sessions.live; link != NULL;
-         link = link->next) {
-        const struct signal_session *session =
-            (const struct signal_session *)link;
-        if (session->process == process &&
-            (session->mask & signal_bit(number)) == 0) {
-            told = true;
-            break;
-        }
-    }
-    ulock_unlock(&sessions.lock);
-    return told;
+    for (struct signal_session *session = process->signal_sessions;
+         session != NULL; session = session->process_next)
+        if ((session->mask & signal_bit(number)) == 0)
+            return true;
+    return false;
 }
 
 /* And the same question asked of everything the process has waiting rather than
  * of one signal: is there anything here it would be told about. */
-bool posix_signal_announced(struct posix_process *process) {
+static bool signal_announced(struct posix_process *process) {
     uint64_t pending = process->signal_pending;
     while (pending != 0) {
         unsigned int number = (unsigned int)__builtin_ctzll(pending) + 1;
@@ -397,6 +384,13 @@ bool posix_signal_announced(struct posix_process *process) {
             return true;
     }
     return false;
+}
+
+bool posix_signal_announced(struct posix_process *process) {
+    ulock_lock(&process->signal_lock);
+    bool result = signal_announced(process);
+    ulock_unlock(&process->signal_lock);
+    return result;
 }
 
 static uint64_t timer_clock(struct posix_process *process, unsigned int which) {
@@ -464,7 +458,7 @@ int posix_signal_timer_request(struct posix_process *process,
         timer_value(remaining, wire);
         timer->interval_ns = interval;
         timer->deadline_ns = value == 0 ? 0 : now + value;
-        atomic_store_explicit(&timers_work, 1, memory_order_release);
+        atomic_store_explicit(&process->signal_work, 2, memory_order_release);
     } else {
         (void)aether_unmap(0, (uint64_t)window, size);
         return AETHER_INVALID;
@@ -550,7 +544,7 @@ int posix_signal_named_timer_request(struct posix_process *process,
         /* Armed or disarmed, the pass is told: it is the pass that finds out
          * whether anything is still armed, and a disarmed timer costs it one
          * walk that finds nothing. */
-        atomic_store_explicit(&timers_work, 1, memory_order_release);
+        atomic_store_explicit(&process->signal_work, 2, memory_order_release);
     }
     *wire = previous;
     return aether_unmap(0, (uint64_t)window, size);
@@ -566,6 +560,19 @@ static bool signal_permitted(const struct signal_session *source,
            sender->uid == target->uid || sender->uid == target->suid ||
            sender->euid == target->uid || sender->euid == target->suid ||
            (number == SIGNAL_CONTINUE && sender->sid == target->sid);
+}
+
+/* Pin a process before leaving the pool. Reaping may retire it while a
+ * different worker sends a signal, but its slot must not be reused. */
+static struct posix_process *signal_process(size_t slot) {
+    ulock_lock(&posix_process_pool.lock);
+    struct posix_process *process = posix_processes[slot];
+    if (process == NULL || process->pid == 0 || process->tearing_down ||
+        process->state != AETHER_POSIX_RUNNING)
+        process = NULL;
+    session_pool_hold_locked(&posix_process_pool, process);
+    ulock_unlock(&posix_process_pool.lock);
+    return process;
 }
 
 static int send_signal(struct signal_session *source, int64_t pid,
@@ -587,6 +594,8 @@ static int send_signal(struct signal_session *source, int64_t pid,
         for (struct session_link *link = sessions.live; link != NULL;
              link = link->next) {
             struct signal_session *candidate = (struct signal_session *)link;
+            if (candidate->process == NULL)
+                continue;
             bool matches = candidate->identifier == identifier;
             if (candidate->process->pid == (uint32_t)pid &&
                 identifier == AETHER_SIGNAL_INITIAL_THREAD) {
@@ -601,6 +610,8 @@ static int send_signal(struct signal_session *source, int64_t pid,
             }
         }
         session_pool_hold_locked(&sessions, target);
+        if (target != NULL)
+            session_pool_hold(&posix_process_pool, target->process);
         ulock_unlock(&sessions.lock);
         if (target == NULL)
             return AETHER_NOT_FOUND;
@@ -608,15 +619,15 @@ static int send_signal(struct signal_session *source, int64_t pid,
             signal_permitted(source, target->process, number)
                 ? generate(target->process, number, target, sender, origin)
                 : AETHER_POSIX_PERMISSION;
+        session_pool_put(&posix_process_pool, target->process);
         session_pool_put(&sessions, target);
         return result;
     }
     int result = AETHER_NOT_FOUND;
     bool sent = false;
     for (size_t index = 0; index < posix_process_capacity; ++index) {
-        struct posix_process *process = posix_processes[index];
-        if (process == NULL || process->pid == 0 ||
-            process->state != AETHER_POSIX_RUNNING)
+        struct posix_process *process = signal_process(index);
+        if (process == NULL)
             continue;
         bool match = pid > 0    ? process->pid == (uint32_t)pid
                      : pid == 0 ? process->pgid == source->process->pgid
@@ -629,6 +640,7 @@ static int send_signal(struct signal_session *source, int64_t pid,
                          : AETHER_POSIX_PERMISSION;
             sent = sent || result == AETHER_OK;
         }
+        session_pool_put(&posix_process_pool, process);
     }
     return sent ? AETHER_OK : result;
 }
@@ -637,9 +649,10 @@ void posix_signal_group(uint32_t group, unsigned int number) {
     if (group == 0 || number == 0 || number > AETHER_SIGNAL_LIMIT)
         return;
     for (size_t index = 0; index < posix_process_capacity; ++index) {
-        struct posix_process *process = posix_processes[index];
-        if (process != NULL && process->pid != 0 && process->pgid == group)
+        struct posix_process *process = signal_process(index);
+        if (process != NULL && process->pgid == group)
             (void)generate(process, number, NULL, 0, AETHER_SIGNAL_FROM_KERNEL);
+        session_pool_put(&posix_process_pool, process);
     }
 }
 
@@ -652,40 +665,50 @@ void posix_signal_parent_died(struct posix_process *child) {
                    AETHER_SIGNAL_FROM_KERNEL);
 }
 
-int posix_signal_suppressed(struct posix_process *process, uint64_t identifier,
-                            unsigned int number, bool *suppressed) {
+static int signal_suppressed(struct posix_process *process, uint64_t identifier,
+                             unsigned int number, bool *suppressed) {
     if (number == 0 || number > AETHER_SIGNAL_LIMIT)
         return AETHER_INVALID;
-    int answer = AETHER_POSIX_NO_PROCESS;
-    ulock_lock(&sessions.lock);
-    for (struct session_link *link = sessions.live; link != NULL;
-         link = link->next) {
-        struct signal_session *session = (struct signal_session *)link;
-        if (session->process == process && session->identifier == identifier &&
-            !session->closing) {
+    for (struct signal_session *session = process->signal_sessions;
+         session != NULL; session = session->process_next) {
+        if (session->identifier == identifier && !session->closing) {
             *suppressed = ignored(process, number) ||
                           (session->mask & signal_bit(number)) != 0;
-            answer = AETHER_OK;
-            break;
+            return AETHER_OK;
         }
     }
-    ulock_unlock(&sessions.lock);
-    return answer;
+    return AETHER_POSIX_NO_PROCESS;
+}
+
+int posix_signal_suppressed(struct posix_process *process, uint64_t identifier,
+                            unsigned int number, bool *suppressed) {
+    ulock_lock(&process->signal_lock);
+    int result = signal_suppressed(process, identifier, number, suppressed);
+    ulock_unlock(&process->signal_lock);
+    return result;
 }
 
 static void discard_pending(struct posix_process *process,
                             unsigned int number) {
     process->signal_pending &= ~signal_bit(number);
-    /* A session's pending word is one of the fields the pool's lock is for, so
-     * clearing it is done under that lock. */
+    for (struct signal_session *session = process->signal_sessions;
+         session != NULL; session = session->process_next)
+        session->pending &= ~signal_bit(number);
+}
+
+struct posix_process *posix_signal_owner(uint64_t tag) {
+    struct posix_process *process = NULL;
     ulock_lock(&sessions.lock);
     for (struct session_link *link = sessions.live; link != NULL;
          link = link->next) {
-        struct signal_session *session = (struct signal_session *)link;
-        if (session->process == process)
-            session->pending &= ~signal_bit(number);
+        struct signal_session *session = (void *)link;
+        if (session->tag == tag && session->process != NULL) {
+            process = session_pool_hold(&posix_process_pool, session->process);
+            break;
+        }
     }
     ulock_unlock(&sessions.lock);
+    return process;
 }
 
 void posix_signal_request(const struct aether_posix_control *request,
@@ -713,6 +736,9 @@ void posix_signal_request(const struct aether_posix_control *request,
     }
     struct aether_posix_control control = *request;
     struct posix_process *process = session->process;
+    bool sending = control.operation == AETHER_SIGNAL_SEND;
+    if (!sending)
+        ulock_lock(&process->signal_lock);
     uint64_t *arguments = control.arguments;
     int result = AETHER_INVALID;
     switch (control.operation) {
@@ -733,19 +759,14 @@ void posix_signal_request(const struct aether_posix_control *request,
                 break;
             process->actions[number - 1] = (struct aether_signal_action){
                 arguments[2], clean_mask(arguments[3]), arguments[4]};
+            if (number == SIGNAL_CHILD) {
+                atomic_store_explicit(&process->signal_child_flags,
+                                      arguments[4], memory_order_release);
+                atomic_store_explicit(&process->signal_child_handler,
+                                      arguments[2], memory_order_release);
+            }
             if (ignored(process, number))
                 discard_pending(process, number);
-            if (number == SIGNAL_CHILD &&
-                process->actions[number - 1].handler == AETHER_SIGNAL_IGNORE) {
-                for (size_t index = 0; index < posix_process_capacity;
-                     ++index) {
-                    struct posix_process *child = posix_processes[index];
-                    if (child != NULL && child->pid != 0 &&
-                        child->ppid == process->pid &&
-                        child->state == AETHER_POSIX_ZOMBIE)
-                        posix_reap(child);
-                }
-            }
         }
         memset(arguments, 0, sizeof(control.arguments));
         arguments[0] = previous.handler;
@@ -767,7 +788,7 @@ void posix_signal_request(const struct aether_posix_control *request,
             session->mask &= ~arguments[1];
         /* What a signal may be delivered through just changed, which is what
          * decides whether one that is already waiting can be taken now. */
-        atomic_store_explicit(&signals_work, 1, memory_order_release);
+        atomic_store_explicit(&process->signal_work, 1, memory_order_release);
         memset(arguments, 0, sizeof(control.arguments));
         arguments[0] = previous;
         arguments[1] = session->mask;
@@ -868,7 +889,27 @@ void posix_signal_request(const struct aether_posix_control *request,
         result = AETHER_NOT_SUPPORTED;
         break;
     }
+    bool reap_children = control.operation == AETHER_SIGNAL_ACTION &&
+                         result == AETHER_OK &&
+                         process->signal_child_handler == AETHER_SIGNAL_IGNORE;
+    if (!sending) {
+        process->signal_child_handler =
+            process->actions[SIGNAL_CHILD - 1].handler;
+        process->signal_child_flags = process->actions[SIGNAL_CHILD - 1].flags;
+        ulock_unlock(&process->signal_lock);
+    }
+    if (reap_children) {
+        for (size_t index = 0; index < posix_process_capacity; ++index) {
+            struct posix_process *child = posix_processes[index];
+            if (child != NULL && child->pid != 0 &&
+                child->ppid == process->pid &&
+                child->state == AETHER_POSIX_ZOMBIE)
+                (void)posix_reap(child);
+        }
+    }
+    ulock_lock(&process->signal_lock);
     respond(session, &control, result, cookie, false);
+    ulock_unlock(&process->signal_lock);
     session_pool_put(&sessions, session);
 }
 
@@ -907,12 +948,8 @@ static bool dispatch_pending(struct posix_process *process,
 static void resume_pending(struct posix_process *process) {
     uint64_t claimed = 0;
     bool active = false;
-    /* A process is coming back from a stop and its waiting signals are handed
-     * to each session in turn. */
-    size_t count = 0;
-    void **taken = session_pool_collect(&sessions, session_of, process, &count);
-    for (size_t at = 0; at < count; ++at) {
-        struct signal_session *session = taken[at];
+    for (struct signal_session *session = process->signal_sessions;
+         session != NULL; session = session->process_next) {
         if (session->closing || !session_live(session))
             continue;
         active = true;
@@ -922,118 +959,103 @@ static void resume_pending(struct posix_process *process) {
         available |= session->pending & ~session->mask;
         (void)dispatch_pending(process, session, available, true);
     }
-    for (size_t at = 0; at < count; ++at)
-        session_pool_put(&sessions, taken[at]);
-    ufree(taken);
     if (!active)
         (void)dispatch_pending(
             process, NULL,
             process->signal_pending & ~process->signal_initial_mask, true);
 }
 
-static bool signal_timers(uint64_t now) {
+static bool signal_timers(struct posix_process *process, uint64_t now) {
     bool work = false;
     bool armed = false;
-    for (size_t index = 0; index < posix_process_capacity; ++index) {
-        struct posix_process *process = posix_processes[index];
-        if (process == NULL || process->pid == 0 ||
-            process->state != AETHER_POSIX_RUNNING)
+    for (unsigned int which = 0; which < 3; ++which) {
+        struct posix_timer *timer = &process->timers[which];
+        if (timer->deadline_ns == 0)
             continue;
-        for (unsigned int which = 0; which < 3; ++which) {
-            struct posix_timer *timer = &process->timers[which];
-            if (timer->deadline_ns == 0)
-                continue;
-            armed = true;
-            /* The timer's own clock and not the turn's: `ITIMER_VIRTUAL` and
-             * `ITIMER_PROF` are counted on the process's runtime, which is a
-             * different clock from the monotonic one the loop reads -- see
-             * `timer_clock` -- so this is the one place a turn has to ask. */
-            uint64_t timer_now = timer_clock(process, which);
-            if (timer_now < timer->deadline_ns)
-                continue;
-            (void)generate(process, timer_signal(which), NULL, 0,
-                           AETHER_SIGNAL_FROM_KERNEL);
-            work = true;
-            if (timer->interval_ns == 0) {
-                timer->deadline_ns = 0;
+        armed = true;
+        /* The timer's own clock and not the turn's: `ITIMER_VIRTUAL` and
+         * `ITIMER_PROF` are counted on the process's runtime, which is a
+         * different clock from the monotonic one the loop reads -- see
+         * `timer_clock` -- so this is the one place a turn has to ask. */
+        uint64_t timer_now = timer_clock(process, which);
+        if (timer_now < timer->deadline_ns)
+            continue;
+        (void)generate_locked(process, timer_signal(which), NULL, 0,
+                              AETHER_SIGNAL_FROM_KERNEL);
+        work = true;
+        if (timer->interval_ns == 0) {
+            timer->deadline_ns = 0;
+        } else {
+            do {
+                timer->deadline_ns += timer->interval_ns;
+            } while (timer->deadline_ns <= timer_now);
+        }
+    }
+    /* And the ones this process made for itself, which are counted on the
+     * one clock everything here counts on: what a program asked for as an
+     * absolute time was turned into a distance before it was sent, so there
+     * is nothing left to tell them apart by. */
+    for (unsigned int made = 0; made < POSIX_NAMED_TIMER_LIMIT; ++made) {
+        struct posix_timer_named *timer = &process->named_timers[made];
+        if (!timer->live || timer->deadline_ns == 0)
+            continue;
+        armed = true;
+        /* `now` is the turn's own read of the monotonic clock, which is the
+         * clock these deadlines are counted on -- see `posix_signal_poll`.
+         */
+        if (now < timer->deadline_ns)
+            continue;
+        work = true;
+        if (timer->signal != 0) {
+            /* A signal that is already waiting is one this expiration
+             * cannot be told apart from -- the second says nothing the
+             * first did not -- so it is counted as missed rather than
+             * raised again, and the count is what `timer_getoverrun` is
+             * for. */
+            if ((process->signal_pending & signal_bit(timer->signal)) != 0) {
+                ++timer->overrun;
             } else {
-                do {
-                    timer->deadline_ns += timer->interval_ns;
-                } while (timer->deadline_ns <= timer_now);
+                timer->overrun = 0;
+                (void)generate_locked(process, timer->signal, NULL, 0,
+                                      AETHER_SIGNAL_FROM_KERNEL);
             }
         }
-        /* And the ones this process made for itself, which are counted on the
-         * one clock everything here counts on: what a program asked for as an
-         * absolute time was turned into a distance before it was sent, so there
-         * is nothing left to tell them apart by. */
-        for (unsigned int made = 0; made < POSIX_NAMED_TIMER_LIMIT; ++made) {
-            struct posix_timer_named *timer = &process->named_timers[made];
-            if (!timer->live || timer->deadline_ns == 0)
-                continue;
-            armed = true;
-            /* `now` is the turn's own read of the monotonic clock, which is the
-             * clock these deadlines are counted on -- see `posix_signal_poll`.
-             */
-            if (now < timer->deadline_ns)
-                continue;
-            work = true;
-            if (timer->signal != 0) {
-                /* A signal that is already waiting is one this expiration
-                 * cannot be told apart from -- the second says nothing the
-                 * first did not -- so it is counted as missed rather than
-                 * raised again, and the count is what `timer_getoverrun` is
-                 * for. */
-                if ((process->signal_pending & signal_bit(timer->signal)) !=
-                    0) {
-                    ++timer->overrun;
-                } else {
-                    timer->overrun = 0;
-                    (void)generate(process, timer->signal, NULL, 0,
-                                   AETHER_SIGNAL_FROM_KERNEL);
-                }
-            }
-            if (timer->interval_ns == 0) {
-                timer->deadline_ns = 0;
-            } else {
-                /* Moved on by whole intervals at once rather than a tick at a
-                 * time. */
-                uint64_t missed =
-                    (now - timer->deadline_ns) / timer->interval_ns + 1;
-                timer->deadline_ns += missed * timer->interval_ns;
-            }
+        if (timer->interval_ns == 0) {
+            timer->deadline_ns = 0;
+        } else {
+            /* Moved on by whole intervals at once rather than a tick at a
+             * time. */
+            uint64_t missed =
+                (now - timer->deadline_ns) / timer->interval_ns + 1;
+            timer->deadline_ns += missed * timer->interval_ns;
         }
     }
     /* Anything still armed brings this back next turn; nothing armed anywhere
      * is what lets every later turn skip the whole of the above. */
     if (armed)
-        atomic_store_explicit(&timers_work, 1, memory_order_release);
+        atomic_store_explicit(&process->signal_work, 2, memory_order_release);
     return work;
 }
 
 /* The signals themselves: what every session is owed, and what every process
  * with no session is owed. */
-static bool signal_sessions(uint64_t now) {
-    bool work = false;
-    bool owed = false;
-    uint64_t claimed[POSIX_PROCESS_LIMIT] = {0};
-    bool active[POSIX_PROCESS_LIMIT] = {0};
-    /* Every session, taken out of the pool once with a reference on each and
-     * worked through with the lock given up. */
-    size_t count = 0;
-    void **taken = session_pool_collect(&sessions, every_session, NULL, &count);
-    for (size_t at = 0; at < count; ++at) {
-        struct signal_session *session = taken[at];
-        struct posix_process *process = session->process;
+static bool signal_sessions(struct posix_process *process, uint64_t now) {
+    bool work = false, active = false, owed = false;
+    uint64_t claimed = 0;
+    struct signal_session *session = process->signal_sessions;
+    while (session != NULL) {
+        struct signal_session *next = session->process_next;
         if (!session_live(session) ||
             (session->closing && !session->responding)) {
             close_session(session);
             work = true;
+            session = next;
             continue;
         }
-        active[process->slot] = true;
+        active = true;
         uint64_t available =
-            process->signal_pending & ~session->mask & ~claimed[process->slot];
-        claimed[process->slot] |= available;
+            process->signal_pending & ~session->mask & ~claimed;
+        claimed |= available;
         available |= session->pending & ~session->mask;
         work = dispatch_pending(process, session, available, false) || work;
         if (session->responding) {
@@ -1045,132 +1067,93 @@ static bool signal_sessions(uint64_t now) {
             } else if (result != AETHER_BUSY || now >= session->deadline) {
                 close_session(session);
                 work = true;
+                session = next;
+                continue;
             }
         }
-        /* What is still owed after that: a signal the session's mask keeps out,
-         * or an answer that could not be sent. */
         owed = owed || (process->signal_pending & ~session->mask) != 0 ||
                (session->pending & ~session->mask) != 0 || session->responding;
+        session = next;
     }
-    for (size_t at = 0; at < count; ++at)
-        session_pool_put(&sessions, taken[at]);
-    ufree(taken);
-    for (size_t index = 0; index < posix_process_capacity; ++index) {
-        struct posix_process *process = posix_processes[index];
-        if (process == NULL || process->pid == 0 ||
-            process->state != AETHER_POSIX_RUNNING || active[index])
-            continue;
-        /* A signal this process can take, and one the pass is not allowed to
-         * deliver yet -- the program is stopped, or already on its way out --
-         * both count as owed: the first is delivered below, and the second is
-         * why the pass has to come back. */
+    if (!active && process->signal_exit == 0 && process->stop_signal == 0) {
         uint64_t available =
             process->signal_pending & ~process->signal_initial_mask;
-        owed = owed || available != 0;
-        if (process->signal_exit != 0 || process->stop_signal != 0)
-            continue;
         work = dispatch_pending(process, NULL, available, false) || work;
     }
     if (owed)
-        atomic_store_explicit(&signals_work, 1, memory_order_release);
+        atomic_fetch_or_explicit(&process->signal_work, 1,
+                                 memory_order_release);
     return work;
 }
 
-bool posix_signal_poll(uint64_t now) {
-    bool work = false;
-    if (atomic_load_explicit(&stops_work, memory_order_acquire) != 0 &&
-        atomic_exchange_explicit(&stops_work, 0, memory_order_acq_rel)) {
-        bool waiting = false;
-        for (size_t index = 0; index < posix_process_capacity; ++index) {
-            struct posix_process *process = posix_processes[index];
-            if (process == NULL || process->pid == 0 ||
-                process->state != AETHER_POSIX_RUNNING)
-                continue;
-            work = observe_stop(process) || work;
-            /* Asked to stop and not yet seen to have: what this pass is for,
-             * and the only thing that can bring it back next turn. */
-            waiting =
-                waiting || (process->stop_signal != 0 && !process->stopped);
-        }
-        if (waiting)
-            atomic_store_explicit(&stops_work, 1, memory_order_release);
-    }
-    /* The turn's `now` again, and not a second read of the clock: what follows
-     * compares it against deadlines and ages answers with it, and a signature's
-     * worth of skew between two reads of the same clock in one turn is not
-     * worth a system call. */
-    /* A pass every so many turns whatever the words say: what the walk also
-     * does is find a session whose program has gone without closing it, and
-     * nothing raises a word for a program that has stopped being there. */
-    uint32_t countdown =
-        atomic_load_explicit(&signals_countdown, memory_order_relaxed);
-    bool periodic = countdown == 0;
-    atomic_store_explicit(&signals_countdown,
-                          periodic ? SIGNAL_PROBE_INTERVAL : countdown - 1,
-                          memory_order_relaxed);
-    if (atomic_load_explicit(&timers_work, memory_order_acquire) != 0 &&
-        atomic_exchange_explicit(&timers_work, 0, memory_order_acq_rel))
-        work = signal_timers(now) || work;
-    if (periodic ||
-        (atomic_load_explicit(&signals_work, memory_order_acquire) != 0 &&
-         atomic_exchange_explicit(&signals_work, 0, memory_order_acq_rel)))
-        work = signal_sessions(now) || work;
+bool posix_signal_poll(struct posix_process *process, uint64_t now) {
+    ulock_lock(&process->signal_lock);
+    atomic_store_explicit(&process->signal_work, 0, memory_order_relaxed);
+    if (atomic_exchange_explicit(&process->signal_child_pending, false,
+                                 memory_order_acq_rel))
+        (void)generate_locked(process, SIGNAL_CHILD, NULL, 0,
+                              AETHER_SIGNAL_FROM_KERNEL);
+    bool work = observe_stop(process);
+    work = signal_timers(process, now) || work;
+    work = signal_sessions(process, now) || work;
+    if (process->stop_signal != 0 && !process->stopped)
+        atomic_fetch_or_explicit(&process->signal_work, 1,
+                                 memory_order_release);
+    ulock_unlock(&process->signal_lock);
     return work;
 }
 
 static uint64_t initial_mask(struct posix_process *process) {
-    uint64_t mask = process->signal_initial_mask;
-    ulock_lock(&sessions.lock);
-    for (struct session_link *link = sessions.live; link != NULL;
-         link = link->next)
-        if (((struct signal_session *)link)->process == process) {
-            mask = ((struct signal_session *)link)->mask;
-            break;
-        }
-    ulock_unlock(&sessions.lock);
-    return mask;
+    return process->signal_sessions != NULL ? process->signal_sessions->mask
+                                            : process->signal_initial_mask;
 }
 
 void posix_signal_inherit(struct posix_process *child,
                           struct posix_process *parent, bool forked) {
     if (parent == NULL)
         return;
+    ulock_lock(&parent->signal_lock);
     child->signal_initial_mask = initial_mask(parent);
     for (size_t index = 0; index < AETHER_SIGNAL_LIMIT; ++index)
         if (forked || parent->actions[index].handler == AETHER_SIGNAL_IGNORE)
             child->actions[index] = parent->actions[index];
+    child->signal_child_handler = child->actions[SIGNAL_CHILD - 1].handler;
+    child->signal_child_flags = child->actions[SIGNAL_CHILD - 1].flags;
+    ulock_unlock(&parent->signal_lock);
 }
 
 void posix_signal_exec(struct posix_process *process) {
+    ulock_lock(&process->signal_lock);
     process->signal_initial_mask = initial_mask(process);
-    /* What was waiting on the sessions is carried over to the process before
-     * they go, and the two are one critical section: a signal arriving between
-     * the reading and the closing would be arriving on a session that is about
-     * to be closed, which is a signal that would be lost. */
-    ulock_lock(&sessions.lock);
-    for (struct session_link *link = sessions.live; link != NULL;
-         link = link->next) {
-        struct signal_session *session = (struct signal_session *)link;
-        if (session->process == process)
-            process->signal_pending |= session->pending;
-    }
-    ulock_unlock(&sessions.lock);
-    posix_signal_close(process);
+    for (struct signal_session *session = process->signal_sessions;
+         session != NULL; session = session->process_next)
+        process->signal_pending |= session->pending;
+    signal_close(process);
     for (size_t index = 0; index < AETHER_SIGNAL_LIMIT; ++index)
         if (process->actions[index].handler != AETHER_SIGNAL_IGNORE)
             process->actions[index] = (struct aether_signal_action){0};
+    process->signal_child_handler = process->actions[SIGNAL_CHILD - 1].handler;
+    process->signal_child_flags = process->actions[SIGNAL_CHILD - 1].flags;
+    ulock_unlock(&process->signal_lock);
 }
 
 bool posix_signal_child(struct posix_process *child, bool stopped) {
+    bool ignored_child = false;
+    ulock_lock(&posix_process_pool.lock);
     struct posix_process *parent = posix_find(child->ppid);
-    if (parent == NULL)
-        return false;
-    /* A parent that asked not to hear about its children stopping is not told
-     * when one does -- nor when it starts again, which is the same event seen
-     * from the other side. */
-    if (!stopped || (parent->actions[SIGNAL_CHILD - 1].flags &
-                     AETHER_SIGNAL_NOCLDSTOP) == 0)
-        (void)generate(parent, SIGNAL_CHILD, NULL, 0,
-                       AETHER_SIGNAL_FROM_KERNEL);
-    return parent->actions[SIGNAL_CHILD - 1].handler == AETHER_SIGNAL_IGNORE;
+    if (parent != NULL && parent->state == AETHER_POSIX_RUNNING) {
+        uint64_t flags = atomic_load_explicit(&parent->signal_child_flags,
+                                              memory_order_acquire);
+        if (!stopped || (flags & AETHER_SIGNAL_NOCLDSTOP) == 0) {
+            atomic_store_explicit(&parent->signal_child_pending, true,
+                                  memory_order_release);
+            atomic_fetch_or_explicit(&parent->signal_work, 1,
+                                     memory_order_release);
+        }
+        ignored_child =
+            atomic_load_explicit(&parent->signal_child_handler,
+                                 memory_order_acquire) == AETHER_SIGNAL_IGNORE;
+    }
+    ulock_unlock(&posix_process_pool.lock);
+    return ignored_child;
 }

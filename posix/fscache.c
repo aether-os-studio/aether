@@ -1,6 +1,7 @@
 #include "fscache.h"
 #include <aether/string.h>
 #include <aether/umalloc.h>
+#include <aether/syscall.h>
 
 #define METADATA_CACHE_BYTES (8U * 1024U * 1024U)
 
@@ -63,7 +64,17 @@ void fs_metadata_put(struct fs_metadata_cache *cache, uint32_t operation,
     if (status != AETHER_OK &&
         !(operation == AETHER_FS_LOOKUP && status == AETHER_NOT_FOUND))
         return;
-    if (cache->bytes >= METADATA_CACHE_BYTES)
+    if (cache->limit == 0) {
+        struct aether_kernel_info info;
+        cache->limit = METADATA_CACHE_BYTES;
+        if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &info, sizeof(info)) ==
+            sizeof(info)) {
+            uint64_t budget = info.total_pages * info.page_size / 128;
+            if (budget < cache->limit)
+                cache->limit = budget > 4096 ? (size_t)budget : 4096;
+        }
+    }
+    if (cache->bytes >= cache->limit)
         fs_metadata_clear(cache);
     if (status == AETHER_OK) {
         struct aether_fs_stat *known = uhashmap_get(&cache->stats, stat->inode);

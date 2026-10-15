@@ -1,0 +1,6 @@
+# The runtime currently targets the RV64GC, LP64D psABI.
+if test "$xlen" != 64 || test "$abi_flen" != 64; then
+    as_fn_error 1 "Aether requires the riscv64 LP64D ABI" "$LINENO" 5
+fi
+config_vars="$config_vars
+default-abi = lp64d"

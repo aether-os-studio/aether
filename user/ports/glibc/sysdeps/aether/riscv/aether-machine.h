@@ -1,0 +1,7 @@
+#ifndef AETHER_LIBC_MACHINE_H
+#define AETHER_LIBC_MACHINE_H
+
+#define AETHER_UNAME_MACHINE "riscv64"
+#define AETHER_LINUX_SA_RESTORER 0
+
+#endif

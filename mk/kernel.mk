@@ -11,6 +11,7 @@ KERNEL_CFLAGS += -flto$(if $(filter 1,$(LTO)),,=$(LTO))
 endif
 KERNEL_ASFLAGS := -g $(filter-out -mgeneral-regs-only,$(ARCH_CFLAGS)) -MMD -MP
 KERNEL_LDFLAGS := -nostdlib -static --build-id=none \
+	$(if $(AETHER_PHYSICAL_BASE),--defsym=AETHER_PHYSICAL_BASE=$(AETHER_PHYSICAL_BASE)) \
 	-T kernel/arch/$(ARCH)/kernel.ld
 
 KERNEL_SOURCES := $(shell find kernel -name '*.c' -not -path 'kernel/arch/*' | sort)
@@ -42,8 +43,17 @@ $(BUILD)/kernel.elf: $(KERNEL_OBJECTS) kernel/arch/$(ARCH)/kernel.ld $(BUILD)/co
 	$(LD) $(KERNEL_LDFLAGS) $(KERNEL_EXTRA_LDFLAGS) \
 		-Map=$(BUILD)/kernel.map -o $@ $(KERNEL_OBJECTS) $(KERNEL_EXTRA_OBJECTS)
 
+ifneq ($(and $(BOARD_INITRAMFS_OFFSET),$(filter 1,$(WITH_USER))),)
+$(BUILD)/kernel.bin: $(BUILD)/kernel.elf
+	$(OBJCOPY) -O binary $< $@
+
+$(KERNEL_IMAGE): $(BUILD)/kernel.bin $(INITRAMFS) tools/riscv-image.py
+	$(PYTHON) tools/riscv-image.py --kernel $< --initramfs $(INITRAMFS) \
+		--offset $(BOARD_INITRAMFS_OFFSET) --limit $(BOARD_IMAGE_LIMIT) --output $@
+else
 $(KERNEL_IMAGE): $(BUILD)/kernel.elf
 	$(OBJCOPY) -O binary $< $@
+endif
 
 .PHONY: kernel
 kernel: $(KERNEL_IMAGE)

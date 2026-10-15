@@ -17,7 +17,11 @@
 static uint8_t read_register(const struct serial_device *device,
                              uint16_t offset) {
     if (device->mapping != 0) {
-        uint8_t value = *(volatile uint8_t *)(device->registers + offset);
+        uintptr_t address =
+            device->registers + ((uintptr_t)offset << device->register_shift);
+        uint8_t value = device->registers32
+                            ? (uint8_t)*(volatile uint32_t *)address
+                            : *(volatile uint8_t *)address;
         aether_io_barrier();
         return value;
     }
@@ -28,7 +32,12 @@ static void write_register(const struct serial_device *device, uint16_t offset,
                            uint8_t value) {
     if (device->mapping != 0) {
         aether_io_barrier();
-        *(volatile uint8_t *)(device->registers + offset) = value;
+        uintptr_t address =
+            device->registers + ((uintptr_t)offset << device->register_shift);
+        if (device->registers32)
+            *(volatile uint32_t *)address = value;
+        else
+            *(volatile uint8_t *)address = value;
         aether_io_barrier();
         return;
     }
@@ -40,7 +49,12 @@ int serial_open(struct serial_device *device, aether_handle_t authority,
     if (info->kind != AETHER_DEVICE_NS16550)
         return AETHER_NOT_SUPPORTED;
     if (info->resource == AETHER_DEVICE_RESOURCE_MMIO) {
-        if (page == 0 || (page & (page - 1)) != 0 || info->size < 8 ||
+        unsigned int shift = (info->flags & AETHER_DEVICE_SERIAL_SHIFT_MASK) >>
+                             AETHER_DEVICE_SERIAL_SHIFT_BITS;
+        bool wide = (info->flags & AETHER_DEVICE_SERIAL_WIDTH32) != 0;
+        if (shift > 4 || (wide && (shift < 2 || (info->address & 3) != 0)) ||
+            page == 0 || (page & (page - 1)) != 0 ||
+            info->size < (UINT64_C(7) << shift) + (wide ? 4U : 1U) ||
             page > SIZE_MAX / 2 || info->size > SIZE_MAX - 2 * page)
             return AETHER_INVALID;
         size_t prefix = info->address & (page - 1);
@@ -58,7 +72,12 @@ int serial_open(struct serial_device *device, aether_handle_t authority,
             (struct serial_device){.memory = (uint64_t)memory,
                                    .mapping = (uintptr_t)address,
                                    .registers = (uintptr_t)address + prefix,
+                                   .register_shift = shift,
+                                   .registers32 = wide,
                                    .size = size};
+        write_register(device, UART_LINE_CONTROL,
+                       read_register(device, UART_LINE_CONTROL) &
+                           (uint8_t)~UART_LINE_DLAB);
         write_register(device, UART_INTERRUPT_ENABLE, 0);
         return AETHER_OK;
     }

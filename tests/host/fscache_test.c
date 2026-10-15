@@ -2,6 +2,17 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <aether/syscall.h>
+
+int64_t aether_get_kernel_info(uint64_t selector, uint64_t offset, void *data,
+                               size_t size) {
+    (void)offset;
+    assert(selector == AETHER_INFO_BASIC &&
+           size == sizeof(struct aether_kernel_info));
+    *(struct aether_kernel_info *)data =
+        (struct aether_kernel_info){.total_pages = 4096, .page_size = 4096};
+    return (int64_t)size;
+}
 
 static bool fail_allocation;
 void *umalloc(size_t size) { return fail_allocation ? NULL : malloc(size); }
@@ -45,6 +56,13 @@ int main(void) {
     fs_metadata_invalidate(&cache, AETHER_FS_CHMOD, 18);
     assert(!fs_metadata_get(&cache, AETHER_FS_LOOKUP, 2, "file", &status,
                             &observed));
+    fs_metadata_clear(&cache);
+    assert(cache.limit == 128 * 1024);
+    for (uint64_t inode = 100; inode < 10000; ++inode) {
+        first.inode = inode;
+        fs_metadata_put(&cache, AETHER_FS_STAT, inode, NULL, AETHER_OK, &first);
+        assert(cache.bytes <= cache.limit + sizeof(first));
+    }
     fs_metadata_clear(&cache);
     puts("metadata cache: alias freshness, negative lookup, namespace and OOM "
          "passed");

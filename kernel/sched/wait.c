@@ -509,6 +509,28 @@ static int futex_mapping(uint64_t address, struct page_mapping *mapping) {
     return AETHER_OK;
 }
 
+/* Read the current page under its owner's lock. A saved physical pointer may
+ * be retired by a concurrent COW write between the two futex checks. */
+static bool futex_value(const struct page_mapping *mapping, uint32_t *value) {
+    struct memory *memory = mapping->memory;
+    size_t index = mapping->offset / PAGE_SIZE;
+    while (memory != NULL) {
+        uint64_t flags = spin_lock_irqsave(&memory->lock);
+        const void *page = memory_page_owned(memory, index);
+        struct memory *backing = memory->backing;
+        if (page != NULL)
+            *value =
+                __atomic_load_n((const uint32_t *)((const char *)page +
+                                                   mapping->offset % PAGE_SIZE),
+                                __ATOMIC_SEQ_CST);
+        spin_unlock_irqrestore(&memory->lock, flags);
+        if (page != NULL)
+            return true;
+        memory = backing;
+    }
+    return false;
+}
+
 int futex_wait(uint64_t address, uint32_t expected, uint64_t deadline) {
     struct thread *thread = thread_current();
     struct page_mapping mapping;
@@ -516,16 +538,13 @@ int futex_wait(uint64_t address, uint32_t expected, uint64_t deadline) {
     if (UNLIKELY(result != AETHER_OK))
         return result;
     /* Untouched anonymous futex words still require a zero-filled page. */
-    const uint8_t *page =
-        memory_page(mapping.memory, mapping.offset / PAGE_SIZE);
-    if (page == NULL) {
+    if (memory_page_read(mapping.memory, mapping.offset / PAGE_SIZE) == NULL) {
         resource_put(&mapping.memory->resource);
         return AETHER_NO_MEMORY;
     }
-    const uint32_t *word =
-        (const uint32_t *)(page + mapping.offset % PAGE_SIZE);
+    uint32_t value;
     /* Rechecked under the wait lock before publishing a sleeper. */
-    if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != expected) {
+    if (!futex_value(&mapping, &value) || value != expected) {
         resource_put(&mapping.memory->resource);
         return AETHER_BUSY;
     }
@@ -539,7 +558,7 @@ int futex_wait(uint64_t address, uint32_t expected, uint64_t deadline) {
     group->futex_memory = mapping.memory;
     group->futex_offset = mapping.offset;
     uint64_t flags = wait_lock();
-    if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != expected)
+    if (!futex_value(&mapping, &value) || value != expected)
         result = AETHER_BUSY;
     else if (deadline <= arch_time_ns())
         result = AETHER_TIMED_OUT;

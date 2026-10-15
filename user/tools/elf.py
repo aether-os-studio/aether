@@ -16,6 +16,11 @@ is what `readelf -d` says for the same object.
 
 import struct
 
+INTERPRETERS = {
+    "x86_64": "ld-linux-x86-64.so.2",
+    "riscv64": "ld-linux-riscv64-lp64d.so.1",
+}
+
 def needed(path):
     """The `DT_NEEDED` names of one ELF object, or an empty list."""
     try:
@@ -23,7 +28,7 @@ def needed(path):
             data = handle.read()
     except OSError:
         return []
-    # 64-bit little-endian, or nothing here can be read: the images are x86_64.
+    # Both supported targets use 64-bit little-endian ELF objects.
     if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
         return []
     shoff, = struct.unpack_from("<Q", data, 0x28)

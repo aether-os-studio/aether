@@ -36,6 +36,13 @@ struct virtio_blk {
     bool flush;
     bool failed;
     struct virtio_blk_request requests[VIRTIO_BLK_SLOTS];
+    /* Allocate a transfer buffer when its slot is first used; keep all slots
+     * available, so parallel I/O can grow to the full queue depth. */
+    struct {
+        aether_handle_t dma;
+        uintptr_t mapping;
+        uint64_t physical;
+    } buffers[VIRTIO_BLK_SLOTS];
 };
 
 /* Maps the DMA pool wherever the kernel finds room and records the address in

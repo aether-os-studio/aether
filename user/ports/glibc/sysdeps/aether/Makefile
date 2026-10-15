@@ -136,7 +136,6 @@ sysdep_headers += \
 	bits/socket_type.h \
 	bits/struct_stat.h \
 	sys/prctl.h \
-	sys/reg.h \
 	sys/rseq.h \
 	# sysdep_headers
 endif
@@ -562,7 +561,7 @@ endif
 # compiles.
 ifeq ($(subdir),misc)
 sysdep_routines += cmsg_nxthdr gettid tgkill prctl closefrom_fallback \
-	clone-internal mq-notify-fork linux-syscall-init linux-open-flags linux-ioctl linux-clone-args
+	clone-internal mq-notify-fork linux-syscall-init linux-open-flags linux-ioctl linux-clone-args linux-machine-syscall
 endif
 
 # The calls a program reaches for that this system answers in a way of its
@@ -590,7 +589,7 @@ ifeq ($(subdir),misc)
 sysdep_routines += sched_getcpu getcpu readahead setfsuid setfsgid sync_file_range openat2 \
 	fanotify_init fanotify_mark pidfd_open pidfd_send_signal pidfd_getfd \
 	pidfd_getpid pidfd_spawnp sched_getattr sched_setattr delete_module \
-	init_module ioperm iopl
+	init_module ioperm iopl pivot_root
 endif
 
 # The library's `errno` entry point, and it is named for the reason above:

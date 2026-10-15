@@ -91,6 +91,8 @@ enum boot_device_kind {
 struct boot_device {
     enum boot_device_kind kind;
     uint32_t flags;
+    uint8_t register_shift;
+    uint8_t register_width;
     struct boot_resource resources[BOOT_MAX_DEVICE_RESOURCES];
     size_t resource_count;
     struct boot_interrupt interrupts[BOOT_MAX_DEVICE_INTERRUPTS];

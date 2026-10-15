@@ -311,7 +311,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                                 : init_program_start(path, is_session);
             if (result != AETHER_OK) {
                 if (!optional) {
-                    report("init: cannot configure or start POSIX program");
+                    report_error("init: cannot configure or start POSIX program", result);
                     report(path);
                     return result;
                 }
@@ -372,7 +372,9 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             .argument_count = service_argument_count,
             .argv = service_arguments,
             .abi = sysv ? AETHER_EXEC_SYSV : AETHER_EXEC_NATIVE,
-            .archive = bootstrap->initramfs,
+            .archive = same(service_arguments[0], "/sbin/posix.elf")
+                           ? bootstrap->initramfs : 0,
+            .image_memory = bootstrap->initramfs,
             .devices = is_driver ? bootstrap->devices : 0,
             .management = admin ? management_channel : 0,
             .endpoint = is_bus ? bus_queue : bus_channel,
@@ -431,7 +433,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         uint32_t reaped;
         result = init_program_poll(&failed, &session_failed, &reaped);
         if (result != AETHER_OK) {
-            report("init: cannot supervise POSIX programs");
+            report_error("init: cannot supervise POSIX programs", result);
             return result;
         }
         /* The bootstrap program is the first one this configuration started, and the machine exists to run it: when it exits there is nothing left to supervise, so init powers the machine off. */

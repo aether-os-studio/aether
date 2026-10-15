@@ -1,6 +1,7 @@
 #include <kernel/boot.h>
 #include <kernel/thread.h>
 #include <kernel/device.h>
+#include <kernel/page.h>
 #include <arch/elf.h>
 #include <aether/archive.h>
 #include <aether/image.h>
@@ -54,6 +55,21 @@ static int load_segments(struct address_space *space,
     return AETHER_OK;
 }
 
+static struct memory *initramfs_memory(const struct aether_archive *archive) {
+    struct memory *memory = memory_create(archive->size, AETHER_PROT_READ);
+    if (memory == NULL)
+        return NULL;
+    if (!memory_take_initramfs(memory, virt_to_phys(archive->data),
+                               archive->size)) {
+        resource_put(&memory->resource);
+        return copy_memory(archive->data, archive->size, 0, archive->size,
+                           AETHER_PROT_READ);
+    }
+    memset((uint8_t *)archive->data + archive->size, 0,
+           memory->size - archive->size);
+    return memory;
+}
+
 int boot_userspace(const struct boot_info *info) {
     if (info->initramfs.size == 0)
         return AETHER_NOT_FOUND;
@@ -101,8 +117,7 @@ int boot_userspace(const struct boot_info *info) {
     struct aether_bootstrap bootstrap = {.version = AETHER_BOOT_VERSION,
                                          .size = sizeof(bootstrap),
                                          .initramfs_size = archive.size};
-    memory = copy_memory(archive.data, archive.size, 0, archive.size,
-                         AETHER_PROT_READ);
+    memory = initramfs_memory(&archive);
     if (memory == NULL) {
         result = AETHER_NO_MEMORY;
         goto release;

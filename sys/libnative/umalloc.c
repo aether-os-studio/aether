@@ -189,6 +189,29 @@ static void give(void *pointer) {
         block = block->previous;
         absorb(block);
     }
+    /* A coalesced chunk can return its resident pages to the kernel. Keep one
+     * small chunk hot, but do not retain temporary exec and I/O allocations. */
+    if (block->previous != NULL && block->previous->size == 0 &&
+        block->next != NULL && block->next->size == 0) {
+        struct uchunk *chunk = (void *)((uint8_t *)block->previous -
+                                        offsetof(struct uchunk, block));
+        if (chunk->size > UMALLOC_CHUNK || mapped > chunk->size) {
+            struct ublock *before = chunk->block.previous;
+            struct ublock *after = block->next->next;
+            if (before != NULL)
+                before->next = after;
+            else
+                heap = after;
+            if (after != NULL)
+                after->previous = before;
+            aether_handle_t memory = chunk->memory;
+            uintptr_t mapping = chunk->mapping;
+            size_t size = chunk->size;
+            mapped -= size;
+            (void)aether_unmap(0, mapping, size);
+            (void)aether_destroy_handle(memory);
+        }
+    }
 }
 
 void *umalloc(size_t size) {

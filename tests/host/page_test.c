@@ -4,11 +4,69 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #define TEST_POOL_SIZE (48 * 1024 * 1024)
 #define TEST_WORKERS 8
 
 unsigned char *test_memory;
+
+static void archive_test(unsigned int variant) {
+    struct boot_info info = {0};
+    info.memory_count = 1;
+    info.memory[0] = (struct boot_region){TEST_PHYSICAL_BASE, TEST_POOL_SIZE};
+    struct boot_region image = {TEST_PHYSICAL_BASE + 0x80000, 0x20000};
+    info.initramfs =
+        (struct boot_region){TEST_PHYSICAL_BASE + 0x400000, PAGE_SIZE + 17};
+    if (variant == 1)
+        ++info.initramfs.base;
+    if (variant == 2) {
+        info.reserved_count = 1;
+        info.reserved[0] = info.initramfs;
+    }
+    if (variant == 3) {
+        info.firmware.base = info.initramfs.base + info.initramfs.size;
+        info.firmware.size = 1;
+    }
+    if (variant == 4) {
+        info.reserved_count = 1;
+        info.reserved[0] =
+            (struct boot_region){info.initramfs.base + info.initramfs.size, 1};
+    }
+    if (variant == 5)
+        image = (struct boot_region){info.initramfs.base + info.initramfs.size,
+                                     PAGE_SIZE};
+    if (variant == 6) {
+        info.initramfs.base = TEST_PHYSICAL_BASE + TEST_POOL_SIZE - PAGE_SIZE;
+        info.initramfs.size = 17;
+        info.memory[0].size -= PAGE_SIZE - 17;
+    }
+    unsigned char *data = phys_to_virt(info.initramfs.base);
+    assert(page_init(&info, image));
+    size_t available = page_available(), total = page_total();
+    assert(!page_take_initramfs(info.initramfs.base, info.initramfs.size - 1));
+    assert(!page_take_initramfs(info.initramfs.base + PAGE_SIZE,
+                                info.initramfs.size));
+    assert(!page_free(data));
+    bool adopted =
+        page_take_initramfs(info.initramfs.base, info.initramfs.size);
+    assert(adopted == (variant == 0));
+    assert(page_available() == available);
+    assert(page_total() == total);
+    assert(total == available + (adopted ? 2 : 0));
+    assert(!page_take_initramfs(info.initramfs.base, info.initramfs.size));
+    for (size_t index = 0; index < info.initramfs.size; ++index)
+        assert(data[index] == 0xcc);
+    if (adopted) {
+        assert(page_allocation_size(data) == PAGE_SIZE);
+        assert(page_allocation_size(data + PAGE_SIZE) == PAGE_SIZE);
+        assert(page_free(data));
+        assert(!page_free(data));
+        assert(page_free(data + PAGE_SIZE));
+        assert(page_available() == available + 2);
+    }
+}
 
 static void *worker(void *argument) {
     uintptr_t worker_id = (uintptr_t)argument;
@@ -37,6 +95,17 @@ int main(void) {
     test_memory = aligned_alloc((size_t)PAGE_SIZE, TEST_POOL_SIZE);
     assert(test_memory != NULL);
     memset(test_memory, 0xcc, TEST_POOL_SIZE);
+    for (unsigned int variant = 0; variant < 7; ++variant) {
+        pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+            archive_test(variant);
+            _exit(0);
+        }
+        int status;
+        assert(waitpid(child, &status, 0) == child);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
     assert(page_alloc(0) == NULL);
     assert(!page_free(test_memory));
     struct boot_info info = {0};
@@ -72,6 +141,13 @@ int main(void) {
     for (size_t index = 0; index < TEST_WORKERS; ++index)
         assert(pthread_join(threads[index], NULL) == 0);
     assert(page_available() == initial);
+    void *shared = page_alloc(0);
+    assert(shared != NULL && page_references(shared) == 1);
+    assert(page_retain(shared) && page_references(shared) == 2);
+    assert(page_free(shared) && page_references(shared) == 1);
+    assert(page_available() == initial - 1);
+    assert(page_free(shared) && page_references(shared) == 0);
+    assert(!page_retain(shared) && page_available() == initial);
     void **allocations = calloc(initial, sizeof(void *));
     assert(allocations != NULL);
     for (size_t index = 0; index < initial; ++index) {
@@ -100,7 +176,8 @@ int main(void) {
     assert(page_free(large));
     free(allocations);
     free(test_memory);
-    puts("PAGE TEST PASS: reservations, alignment, 8-thread stress, "
+    puts("PAGE TEST PASS: archive ownership, reservations, alignment, 8-thread "
+         "stress, "
          "exhaustion, coalescing");
     return 0;
 }

@@ -317,6 +317,9 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             continue;
         if (result != AETHER_OK)
             return result;
+        uint64_t budget = kernel.total_pages * kernel.page_size / 64;
+        if (budget < service->block.cache_limit)
+            service->block.cache_limit = (size_t)budget;
         int64_t handle = aether_queue_create(32);
         if (handle < 0)
             return (int)handle;

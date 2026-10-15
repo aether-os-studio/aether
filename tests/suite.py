@@ -158,7 +158,7 @@ def make_config():
     return "\n".join(lines) + "\n"
 
 
-def generate_image(name, directory):
+def generate_image(name, directory, arch="x86_64"):
     data = inventory()
     case = data["checks"].get(name, {})
     spec = case.get("image_spec", data["images"].get(name))
@@ -168,11 +168,14 @@ def generate_image(name, directory):
         raise ValueError(f"{name}: no generated image specification")
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    boot = expand(data["boots"][spec["boot"]], data["profiles"]["boot"])
-    (directory / "boot.conf").write_text("\n".join(boot) + "\n")
-    files = expand(spec["files"], data["profiles"]["files"])
+    if "boot" in spec:
+        boot = expand(data["boots"][spec["boot"]], data["profiles"]["boot"])
+        (directory / "boot.conf").write_text("\n".join(boot) + "\n")
+    files = (ROOT / spec["manifest"]).read_text().splitlines() if "manifest" in spec else []
+    files += expand(spec["files"], data["profiles"]["files"])
     files = [
         line.replace("@generated", "@repo/" + os.path.relpath(directory, ROOT))
+        .replace("{loader}", data["platforms"][arch]["loader"])
         for line in files
     ]
     manifest = directory / "image.list"
@@ -259,6 +262,7 @@ def build_programs(args):
         "-O3",
         "-fno-builtin",
         "-fstack-protector-strong",
+        "-fasynchronous-unwind-tables",
         "-ffreestanding",
         "-nostdinc",
         "-I" + str(ROOT / "sys/include"),
@@ -345,6 +349,7 @@ def build_programs(args):
             )
         else:
             libdir = sysroot / "usr/lib"
+            crtdir = Path(tc["AETHER_CRT_DIR"])
             flags = [
                 *common,
                 "--eh-frame-hdr",
@@ -375,11 +380,15 @@ def build_programs(args):
                         "-o",
                         elf,
                         libdir / "crt1.o",
+                        libdir / "crti.o",
+                        crtdir / "crtbeginS.o",
                         *objects,
                         *("-l" + lib for lib in libraries),
                         "-lc",
                         "-lm",
                         tc["AETHER_BUILTINS"],
+                        crtdir / "crtendS.o",
+                        libdir / "crtn.o",
                     ]
                 )
             else:
@@ -393,15 +402,17 @@ def build_programs(args):
                         elf,
                         libdir / "crt1.o",
                         libdir / "crti.o",
+                        crtdir / "crtbeginT.o",
                         *objects,
                         "--start-group",
                         libdir / "libc.a",
                         libdir / "libc_nonshared.a",
                         *("-l" + lib for lib in libraries),
-                        *sorted(libdir.glob("libm-[0-9]*.a")),
+                        "-lm",
                         tc["AETHER_BUILTINS"],
                         Path(tc["AETHER_CRT_DIR"]) / "libgcc_eh.a",
                         "--end-group",
+                        crtdir / "crtend.o",
                         libdir / "crtn.o",
                     ]
                 )
@@ -462,11 +473,14 @@ def run_native(name, args, output, sysroot, step, case, settings):
         prepare(case["disk_spec"], disk, {}, 4096)
         devices += [arg.format(disk=disk) for arg in settings["disk_device"]]
     image = output / (name + ".cpio")
-    manifest = generate_image(case["image_name"], output / "scenarios" / name)
+    manifest = generate_image(case["image_name"], output / "scenarios" / name,
+                              args.arch)
     step(
         sys.executable,
         "user/tools/mkimage.py",
         "initramfs",
+        "--arch",
+        args.arch,
         "--output",
         image,
         "--manifest",
@@ -554,6 +568,11 @@ def prepare(spec, image, context, block_size=1024):
         if spec.get("filesystem"):
             with tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
+                for directory in spec.get("directories", []):
+                    relative = directory.lstrip("/")
+                    if ".." in Path(relative).parts:
+                        raise ValueError("disk directory escapes its root")
+                    (root / relative).mkdir(parents=True, exist_ok=True)
                 if spec.get("payload"):
                     (root / "payload").write_bytes(
                         bytes((i * 29 + 7) & 255 for i in range(400000))
@@ -580,7 +599,8 @@ def prepare(spec, image, context, block_size=1024):
                 )
     for entry in spec.get("inject", []):
         source = entry["source"].format(**context)
-        inject(image, entry["destination"], source, entry.get("mode", "0100755"))
+        inject(image, entry["destination"].format(**context), source,
+               entry.get("mode", "0100755"))
 
 
 def http_echo():

@@ -4,9 +4,7 @@
 The userland is split by *when it is needed*, not by which package provides it:
 
   initramfs  the kernel loads this archive itself. It carries the native
-             drivers, the system servers and the programs whose work is their
-             arguments and their standard streams, which is the set that can
-             do that work with nothing mounted but this archive.
+             drivers, the system servers and basic boot and recovery tools.
   rootfs     an ext2 filesystem on the virtio disk. It carries the whole
              installed tree, because it is what "/" becomes.
 
@@ -168,10 +166,11 @@ def resolve_source(specification, roots):
     raise ManifestError(f"unsupported source '{specification}' (expected one of {known})")
 
 
-def parse_manifest(path, roots):
+def parse_manifest(path, roots, arch="x86_64"):
     """Return a list of (kind, destination, payload, mode) tuples."""
     entries = []
-    for number, raw in enumerate(path.read_text().splitlines(), start=1):
+    content = path.read_text().replace("{loader}", elf.INTERPRETERS[arch])
+    for number, raw in enumerate(content.splitlines(), start=1):
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
@@ -385,6 +384,20 @@ def extract_tls_trust(root, compiler="trust"):
 
 
 def write_cpio_entry(output, name, data, mode, inode):
+    if stat.S_ISREG(mode) and data.startswith(b"\x7fELF"):
+        # Standard newc permits leading ./ components. Use these rather than
+        # nonstandard gaps between records to align ELF bytes for page sharing.
+        if len(name.encode()) + 1 > 4096:
+            raise ManifestError(f"archive path is too long: {name}")
+        while True:
+            position = (output.tell() + 110 + len(name.encode()) + 1 + 3) & ~3
+            padding = -position % 4096
+            if len(name.encode()) + padding + 1 <= 4096:
+                break
+            # A standard './' directory record advances by 116 bytes without
+            # creating a padding file. It normalizes to the archive root.
+            write_cpio_entry(output, "./", b"", stat.S_IFDIR | 0o755, 0)
+        name = "./" * (padding // 2) + name
     encoded = name.encode() + b"\0"
     fields = (inode, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(encoded), 0)
     if any(value < 0 or value > 0xFFFFFFFF for value in fields):
@@ -396,11 +409,16 @@ def write_cpio_entry(output, name, data, mode, inode):
     output.write(b"\0" * (-output.tell() % 4))
 
 
-def build_initramfs(entries, output):
+def build_initramfs(entries, output, strip="llvm-strip"):
     """Write a deterministic uncompressed newc archive."""
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         stage(entries, root)
+        # Non-runtime symbols are never loaded, but every archive byte occupies RAM.
+        # Strip only these staged copies, retaining symbols in the build tree.
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and not path.is_symlink() and elf.is_elf(path):
+                subprocess.run([strip, "--strip-unneeded", str(path)], check=True)
         records = {}
         for path in sorted(root.rglob("*")):
             name = path.relative_to(root).as_posix()
@@ -564,6 +582,7 @@ def main():
         type=Path,
         help="the tree unpacked from a distribution, reachable as @dist",
     )
+    parser.add_argument("--arch", choices=elf.INTERPRETERS, default="x86_64")
     parser.add_argument("--block-size", type=int, default=1024)
     parser.add_argument(
         "--minimum-blocks",
@@ -574,6 +593,8 @@ def main():
     parser.add_argument("--mkfs", default="mkfs.ext2")
     parser.add_argument("--e2fsck", default="e2fsck")
     parser.add_argument("--debugfs", default="debugfs")
+    parser.add_argument("--strip", default=os.environ.get("AETHER_STRIP", "llvm-strip"),
+                        help="host ELF strip tool for initramfs non-runtime symbols")
     parser.add_argument("--schema-compiler",
                         default=os.environ.get("GLIB_COMPILE_SCHEMAS", "glib-compile-schemas"),
                         help="host glib-compile-schemas for installed GSettings XML")
@@ -594,7 +615,7 @@ def main():
         roots["@build"] = options.build_root.resolve()
     if options.dist_root is not None:
         roots["@dist"] = options.dist_root.resolve()
-    entries = parse_manifest(options.manifest, roots)
+    entries = parse_manifest(options.manifest, roots, options.arch)
     package_trees = []
     if options.runtime_root is not None:
         if not options.runtime_root.is_dir():
@@ -607,8 +628,9 @@ def main():
                                        options.package_list)
     if package_trees and options.kind != 'rootfs':
         parser.error('complete package trees are only supported for rootfs')
-    settings = repr((options.kind, options.block_size, options.minimum_blocks,
-                     options.mkfs, options.debugfs, options.schema_compiler)).encode()
+    settings = repr((options.kind, options.arch, options.block_size, options.minimum_blocks,
+                     options.mkfs, options.debugfs, options.schema_compiler,
+                     options.strip)).encode()
     settings += options.manifest.read_bytes()
     for script in ('mkimage.py', 'package_tree.py', 'elf.py'):
         settings += Path(__file__).with_name(script).read_bytes()
@@ -618,7 +640,7 @@ def main():
         print(f'{options.output}: installed packages unchanged')
         return
     if options.kind == "initramfs":
-        size = build_initramfs(entries, options.output)
+        size = build_initramfs(entries, options.output, options.strip)
         print(f"{options.output}: {len(entries)} directives, {size} bytes of payload")
     else:
         options.output.parent.mkdir(parents=True, exist_ok=True)

@@ -44,6 +44,9 @@ static inline bool session_pool_grow(struct session_pool *pool) {
     if (pool->next_id >= pool->id_limit)
         return false;
     size_t count = pool->chunk;
+    /* Large process records must not commit several unused records at once. */
+    if (count > 1 && pool->element_size > 4096 / count)
+        count = pool->element_size < 4096 ? 4096 / pool->element_size : 1;
     if (count > pool->id_limit - pool->next_id)
         count = pool->id_limit - pool->next_id;
     if (pool->next_id + count > pool->table_capacity) {

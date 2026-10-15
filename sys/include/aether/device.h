@@ -20,6 +20,11 @@
  * requires the driver's normal memory ordering barriers. */
 #define AETHER_DEVICE_DMA_COHERENT 1U
 
+/* NS16550 MMIO layout; zero flags describe byte-wide consecutive registers. */
+#define AETHER_DEVICE_SERIAL_SHIFT_BITS 8U
+#define AETHER_DEVICE_SERIAL_SHIFT_MASK (15U << AETHER_DEVICE_SERIAL_SHIFT_BITS)
+#define AETHER_DEVICE_SERIAL_WIDTH32 (1U << 12)
+
 #define AETHER_DMA_TO_DEVICE 1U
 #define AETHER_DMA_FROM_DEVICE 2U
 #define AETHER_DMA_BIDIRECTIONAL 3U

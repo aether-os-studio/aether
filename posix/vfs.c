@@ -1,6 +1,7 @@
 #include "vfs.h"
 #include "files.h"
 #include <aether/string.h>
+#include <aether/syscall.h>
 
 /* The mount table. */
 struct posix_mount {
@@ -420,6 +421,17 @@ bool posix_vfs_image_of(const uint8_t *data) {
     if (image_source == NULL || data == NULL)
         return false;
     return data >= image_source && data < image_source + image_bytes;
+}
+
+int64_t posix_vfs_image_view(const void *data, size_t file_size, size_t total,
+                             size_t prefix, uint32_t protections) {
+    if (!posix_vfs_image_of(data))
+        return AETHER_NOT_SUPPORTED;
+    size_t offset = (uintptr_t)data - (uintptr_t)image_source;
+    if (file_size > image_bytes - offset)
+        return AETHER_INVALID;
+    return aether_memory_view(image_memory, offset, file_size, total, prefix,
+                              protections);
 }
 
 bool posix_vfs_image_is_root(void) {

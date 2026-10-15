@@ -4,7 +4,8 @@
 bool posix_group_exists(uint32_t group, uint32_t session) {
     for (size_t index = 0; index < posix_process_capacity; ++index) {
         struct posix_process *member = posix_processes[index];
-        if (member != NULL && member->pid != 0 && member->pgid == group &&
+        if (member != NULL && member->pid != 0 && !member->reap_pending &&
+            member->state != AETHER_POSIX_REAPED && member->pgid == group &&
             member->sid == session)
             return true;
     }
@@ -96,7 +97,9 @@ int posix_setpgid(struct posix_process *process, uint32_t pid, uint32_t group) {
 int64_t posix_setsid(struct posix_process *process) {
     for (size_t index = 0; index < posix_process_capacity; ++index) {
         struct posix_process *member = posix_processes[index];
-        if (member != NULL && member->pid != 0 && member->pgid == process->pid)
+        if (member != NULL && member->pid != 0 && !member->reap_pending &&
+            member->state != AETHER_POSIX_REAPED &&
+            member->pgid == process->pid)
             return AETHER_POSIX_PERMISSION;
     }
     struct posix_group_snapshot snapshot;

@@ -62,7 +62,10 @@ int device_register(const struct device_descriptor *descriptor) {
     if (!discovering)
         return AETHER_BUSY;
     if (descriptor == NULL || descriptor->info.size == 0 ||
-        descriptor->info.flags != 0 ||
+        (descriptor->info.flags &
+         ~(descriptor->info.kind == AETHER_DEVICE_NS16550
+               ? AETHER_DEVICE_SERIAL_SHIFT_MASK | AETHER_DEVICE_SERIAL_WIDTH32
+               : 0U)) != 0 ||
         (descriptor->flags & ~DEVICE_EXCLUSIVE) != 0 ||
         (descriptor->dma_domain != NULL &&
          (descriptor->ops == NULL || descriptor->ops->quiesce == NULL ||

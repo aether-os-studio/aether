@@ -148,7 +148,7 @@ static int shared_memory(int fd, void *addr, size_t len, int prot, int flags,
                                      &used, &capacity, &maximum_access);
     if (error != 0)
         /* Filesystem regular files are handled by the pager below. */
-        return ENOSYS;
+        return error;
     if (len > SIZE_MAX - (AETHER_PAGE_SIZE - 1)) {
         (void)aether_destroy_handle(memory);
         return ENOMEM;
@@ -251,8 +251,7 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
         /* A regular filesystem file has no direct memory object. Let the
            pager-backed MAP_SHARED path below answer it; only fixed argument
            errors are final here. */
-        if (error != ENOSYS && error != EOPNOTSUPP && error != EACCES &&
-            error != EPERM)
+        if (error != ENOSYS && error != EOPNOTSUPP)
             return failed(error);
     }
 

@@ -8,8 +8,6 @@
 #define AVAILABLE_OFFSET 4096U
 #define USED_OFFSET 8192U
 #define SLOT_OFFSET 12288U
-#define SLOT_SIZE (VIRTIO_GPU_COMMAND_CAPACITY + VIRTIO_GPU_RESPONSE_CAPACITY)
-#define POOL_SIZE (SLOT_OFFSET + VIRTIO_GPU_SLOTS * SLOT_SIZE)
 
 /* Every ring entry is a 16-byte descriptor, and there are two per slot: the
  * command the device reads and the response it writes. */
@@ -32,8 +30,6 @@ struct descriptor {
 #define DESCRIPTOR_WRITE 2U
 #define DESCRIPTOR_INDIRECT 4U
 #define INDIRECT_ENTRIES 128U
-#define INDIRECT_OFFSET                                                        \
-    (VIRTIO_GPU_COMMAND_CAPACITY - INDIRECT_ENTRIES * DESCRIPTOR_SIZE)
 #define VIRTIO_F_INDIRECT (UINT64_C(1) << 28)
 
 struct available_ring {
@@ -58,9 +54,25 @@ struct used_ring {
 #define CONFIG_SCANOUTS 8U
 #define CONFIG_CAPSETS 12U
 
-static uint64_t slot_offset(unsigned int slot) {
-    return SLOT_OFFSET + slot * SLOT_SIZE;
+static size_t pool_size(const struct virtio_gpu *gpu) {
+    return SLOT_OFFSET + VIRTIO_GPU_SLOTS * ((size_t)gpu->command_capacity +
+                                             VIRTIO_GPU_RESPONSE_CAPACITY);
 }
+
+static uint64_t slot_offset(const struct virtio_gpu *gpu, unsigned int slot) {
+    return SLOT_OFFSET + slot * ((uint64_t)gpu->command_capacity +
+                                 VIRTIO_GPU_RESPONSE_CAPACITY);
+}
+
+static size_t indirect_offset(const struct virtio_gpu *gpu) {
+    return gpu->command_capacity - INDIRECT_ENTRIES * DESCRIPTOR_SIZE;
+}
+
+_Static_assert(sizeof(struct virtio_gpu_resource_attach_backing) +
+                       VIRTIO_GPU_BACKING_ENTRIES *
+                           sizeof(struct virtio_gpu_memory_entry) <=
+                   VIRTIO_GPU_2D_COMMAND_CAPACITY,
+               "2D command pool must fit every backing entry");
 
 uint64_t virtio_gpu_address(const struct virtio_gpu *gpu, uint64_t offset) {
     return gpu->physical + offset;
@@ -69,7 +81,7 @@ uint64_t virtio_gpu_address(const struct virtio_gpu *gpu, uint64_t offset) {
 /* Gives back everything the pool was made of. */
 static void discard_pool(struct virtio_gpu *gpu) {
     if (gpu->mapping != 0) {
-        (void)aether_unmap(0, gpu->mapping, POOL_SIZE);
+        (void)aether_unmap(0, gpu->mapping, pool_size(gpu));
         gpu->mapping = 0;
     }
     if (gpu->dma != 0) {
@@ -106,12 +118,16 @@ int virtio_gpu_start(struct virtio_gpu *gpu) {
     if ((transport->ops->status(transport) & VIRTIO_STATUS_FEATURES_OK) == 0)
         return AETHER_NOT_SUPPORTED;
     gpu->virgl = virgl;
+    /* The large virgl stream buffers serve 3D devices. A 2D GPU needs only
+     * enough room for the largest backing list, with the same queue depth. */
+    gpu->command_capacity =
+        virgl ? VIRTIO_GPU_COMMAND_CAPACITY : VIRTIO_GPU_2D_COMMAND_CAPACITY;
     gpu->scanouts = transport->ops->config(transport, CONFIG_SCANOUTS);
     gpu->capsets =
         virgl ? transport->ops->config(transport, CONFIG_CAPSETS) : 0U;
     if (gpu->scanouts == 0 || gpu->scanouts > VIRTIO_GPU_SCANOUT_LIMIT)
         return AETHER_INVALID;
-    int64_t memory = aether_dma_create(transport->device, POOL_SIZE);
+    int64_t memory = aether_dma_create(transport->device, pool_size(gpu));
     if (memory < 0)
         return (int)memory;
     gpu->dma = (uint64_t)memory;
@@ -119,19 +135,20 @@ int virtio_gpu_start(struct virtio_gpu *gpu) {
     result = aether_dma_info(gpu->dma, &info);
     if (result != AETHER_OK)
         return discard_pool(gpu), result;
-    int64_t address = aether_map_any(0, gpu->dma, 0, POOL_SIZE,
+    int64_t address = aether_map_any(0, gpu->dma, 0, pool_size(gpu),
                                      AETHER_PROT_READ | AETHER_PROT_WRITE);
     if (address < 0)
         return discard_pool(gpu), (int)address;
     gpu->mapping = (uintptr_t)address;
     gpu->physical = info.address;
-    memset((void *)gpu->mapping, 0, POOL_SIZE);
+    memset((void *)gpu->mapping, 0, pool_size(gpu));
     struct available_ring *available =
         (void *)(gpu->mapping + AVAILABLE_OFFSET);
     /* The device must never interrupt, because this driver has no way to be
      * interrupted: it polls. */
     available->flags = 1;
-    result = aether_dma_sync(gpu->dma, 0, POOL_SIZE, AETHER_DMA_BIDIRECTIONAL);
+    result =
+        aether_dma_sync(gpu->dma, 0, pool_size(gpu), AETHER_DMA_BIDIRECTIONAL);
     if (result != AETHER_OK)
         return discard_pool(gpu), result;
     result = transport->ops->queue(
@@ -168,14 +185,14 @@ static int submit(struct virtio_gpu *gpu,
     if (gpu->failed)
         return AETHER_CLOSED;
     if (length < sizeof(struct virtio_gpu_ctrl_hdr) ||
-        length > VIRTIO_GPU_COMMAND_CAPACITY)
+        length > gpu->command_capacity)
         return AETHER_INVALID;
     unsigned int slot = 0;
     while (slot < VIRTIO_GPU_SLOTS && gpu->requests[slot].active)
         ++slot;
     if (slot == VIRTIO_GPU_SLOTS)
         return AETHER_BUSY;
-    size_t offset = slot_offset(slot);
+    size_t offset = slot_offset(gpu, slot);
     memcpy((void *)(gpu->mapping + offset), command, length);
     struct descriptor *descriptors = (void *)(gpu->mapping + DESCRIPTOR_OFFSET);
     uint16_t head = (uint16_t)(slot * 2U);
@@ -184,14 +201,14 @@ static int submit(struct virtio_gpu *gpu,
                                             .flags = DESCRIPTOR_NEXT,
                                             .next = (uint16_t)(head + 1U)};
     descriptors[head + 1] = (struct descriptor){
-        .address = gpu->physical + offset + VIRTIO_GPU_COMMAND_CAPACITY,
+        .address = gpu->physical + offset + gpu->command_capacity,
         .length = VIRTIO_GPU_RESPONSE_CAPACITY,
         .flags = DESCRIPTOR_WRITE,
         .next = 0};
     aether_handle_t pinned = 0;
     int result;
     if (memory != 0) {
-        if (payload == 0 || length > INDIRECT_OFFSET)
+        if (payload == 0 || length > indirect_offset(gpu))
             return AETHER_INVALID;
         struct aether_dma_info info;
         result = aether_dma_info(memory, &info);
@@ -205,7 +222,7 @@ static int submit(struct virtio_gpu *gpu,
             return result;
         if (gpu->indirect) {
             struct descriptor *chain =
-                (void *)(gpu->mapping + offset + INDIRECT_OFFSET);
+                (void *)(gpu->mapping + offset + indirect_offset(gpu));
             chain[0] = descriptors[head];
             chain[0].next = 1;
             uint32_t entries = 1;
@@ -236,16 +253,16 @@ static int submit(struct virtio_gpu *gpu,
             }
             chain[entries++] = descriptors[head + 1U];
             descriptors[head] = (struct descriptor){
-                .address = gpu->physical + offset + INDIRECT_OFFSET,
+                .address = gpu->physical + offset + indirect_offset(gpu),
                 .length = entries * DESCRIPTOR_SIZE,
                 .flags = DESCRIPTOR_INDIRECT};
-            result = aether_dma_sync(gpu->dma, offset + INDIRECT_OFFSET,
+            result = aether_dma_sync(gpu->dma, offset + indirect_offset(gpu),
                                      entries * DESCRIPTOR_SIZE,
                                      AETHER_DMA_TO_DEVICE);
             if (result != AETHER_OK)
                 return result;
         } else {
-            if (payload > VIRTIO_GPU_COMMAND_CAPACITY - length)
+            if (payload > gpu->command_capacity - length)
                 return AETHER_LIMIT;
             int64_t mapping =
                 aether_map_any(0, memory, 0, info.size, AETHER_PROT_READ);
@@ -368,7 +385,7 @@ int virtio_gpu_poll(struct virtio_gpu *gpu) {
         struct virtio_gpu_request request = gpu->requests[slot];
         if (!request.active)
             return fail_requests(gpu), AETHER_FAULT;
-        size_t offset = slot_offset(slot) + VIRTIO_GPU_COMMAND_CAPACITY;
+        size_t offset = slot_offset(gpu, slot) + gpu->command_capacity;
         result = aether_dma_sync(gpu->dma, offset, VIRTIO_GPU_RESPONSE_CAPACITY,
                                  AETHER_DMA_FROM_DEVICE);
         if (result != AETHER_OK)
@@ -399,7 +416,7 @@ int virtio_gpu_poll(struct virtio_gpu *gpu) {
 void virtio_gpu_stop(struct virtio_gpu *gpu) {
     fail_requests(gpu);
     if (gpu->mapping != 0)
-        (void)aether_unmap(0, gpu->mapping, POOL_SIZE);
+        (void)aether_unmap(0, gpu->mapping, pool_size(gpu));
     if (gpu->dma != 0)
         (void)aether_destroy_handle(gpu->dma);
     virtio_transport_close(&gpu->transport);

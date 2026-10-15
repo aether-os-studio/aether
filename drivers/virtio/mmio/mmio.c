@@ -104,7 +104,17 @@ int virtio_mmio_open(struct virtio_transport *transport,
         return AETHER_INVALID;
     size_t size = (offset + info->size + kernel.page_size - 1U) &
                   ~((size_t)kernel.page_size - 1U);
-    int64_t device = aether_device_open(authority, info->index);
+    /* Releasing a probe can briefly reset the shared DMA domain while other
+     * drivers enumerate it. That is a transient busy result, not no device. */
+    int64_t deadline =
+        aether_clock(AETHER_CLOCK_MONOTONIC) + INT64_C(1000000000);
+    int64_t device;
+    do {
+        device = aether_device_open(authority, info->index);
+        if (device == AETHER_BUSY)
+            (void)aether_yield();
+    } while (device == AETHER_BUSY &&
+             aether_clock(AETHER_CLOCK_MONOTONIC) < deadline);
     if (device < 0)
         return (int)device;
     int64_t address = aether_map_any(0, (uint64_t)device, 0, size,

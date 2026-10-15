@@ -29,6 +29,8 @@ struct scan_node {
     bool use_hvc;
     bool chosen;
     bool cpu_bus;
+    uint8_t register_shift;
+    uint8_t register_width;
 };
 
 uint32_t fdt_read_u32(const void *pointer) {
@@ -184,7 +186,8 @@ static int finish_node(const struct scan_node *nodes, size_t depth,
     }
     struct boot_device device = {0};
     bool is_device = true;
-    if (compatible(node, "arm,pl011") || compatible(node, "ns16550a"))
+    if (compatible(node, "arm,pl011") || compatible(node, "ns16550a") ||
+        compatible(node, "snps,dw-apb-uart"))
         device.kind = BOOT_DEVICE_SERIAL;
     else if (compatible(node, "arm,gic-v3"))
         device.kind = BOOT_DEVICE_INTERRUPT_CONTROLLER;
@@ -234,6 +237,9 @@ static int finish_node(const struct scan_node *nodes, size_t depth,
             return result;
     }
     if (is_device) {
+        device.register_shift = node->register_shift;
+        device.register_width =
+            node->register_width != 0 ? node->register_width : 1;
         if (node->interrupts_size % 4 != 0)
             return FDT_CAPACITY;
         size_t interrupt_cells = node->interrupts_size / 4;
@@ -298,6 +304,14 @@ static int set_property(struct scan_node *node, const char *name,
         node->ranges_size = size;
     } else if (strcmp(name, "method") == 0) {
         node->use_hvc = property_is(value, size, "hvc");
+    } else if (strcmp(name, "reg-shift") == 0) {
+        if (size != 4 || fdt_read_u32(value) > 4)
+            return FDT_UNSUPPORTED;
+        node->register_shift = (uint8_t)fdt_read_u32(value);
+    } else if (strcmp(name, "reg-io-width") == 0) {
+        if (size != 4 || (fdt_read_u32(value) != 1 && fdt_read_u32(value) != 4))
+            return FDT_UNSUPPORTED;
+        node->register_width = (uint8_t)fdt_read_u32(value);
     }
     return FDT_OK;
 }

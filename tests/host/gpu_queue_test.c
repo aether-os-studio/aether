@@ -9,10 +9,12 @@ static unsigned int pins, completed, notifications;
 static int expected = AETHER_OK;
 static bool sync_failure;
 static unsigned int sync_calls, fail_sync;
+static size_t requested_pool;
+static uint64_t device_features = VIRTIO_F_VERSION_1;
 
 int64_t aether_dma_create(aether_handle_t device, size_t size) {
     (void)device;
-    (void)size;
+    requested_pool = size;
     return AETHER_NOT_SUPPORTED;
 }
 int aether_dma_info(aether_handle_t memory, struct aether_dma_info *info) {
@@ -78,7 +80,7 @@ void virtio_transport_close(struct virtio_transport *transport) {
 }
 static uint32_t status(struct virtio_transport *transport) {
     (void)transport;
-    return VIRTIO_STATUS_DRIVER_OK;
+    return VIRTIO_STATUS_DRIVER_OK | VIRTIO_STATUS_FEATURES_OK;
 }
 static void acknowledge(struct virtio_transport *transport) { (void)transport; }
 static void notify(struct virtio_transport *transport, uint16_t queue) {
@@ -86,8 +88,31 @@ static void notify(struct virtio_transport *transport, uint16_t queue) {
     assert(queue == 0);
     ++notifications;
 }
+static uint64_t features(struct virtio_transport *transport) {
+    (void)transport;
+    return device_features;
+}
+static void set_features(struct virtio_transport *transport, uint64_t value) {
+    (void)transport;
+    (void)value;
+}
+static void set_status(struct virtio_transport *transport, uint32_t value) {
+    (void)transport;
+    (void)value;
+}
+static uint32_t config(struct virtio_transport *transport, uint32_t offset) {
+    (void)transport;
+    (void)offset;
+    return 1;
+}
 static const struct virtio_transport_ops transport_ops = {
-    .status = status, .acknowledge = acknowledge, .notify = notify};
+    .status = status,
+    .acknowledge = acknowledge,
+    .notify = notify,
+    .features = features,
+    .set_features = set_features,
+    .set_status = set_status,
+    .config = config};
 static void complete(void *context, int result, const void *response,
                      uint32_t length) {
     (void)context;
@@ -98,8 +123,7 @@ static void complete(void *context, int result, const void *response,
 }
 static void finish(struct virtio_gpu *gpu, unsigned int slot) {
     struct virtio_gpu_ctrl_hdr *response =
-        (void *)(gpu->mapping + slot_offset(slot) +
-                 VIRTIO_GPU_COMMAND_CAPACITY);
+        (void *)(gpu->mapping + slot_offset(gpu, slot) + gpu->command_capacity);
     *response = (struct virtio_gpu_ctrl_hdr){.type = VIRTIO_GPU_RESP_OK_NODATA};
     struct used_ring *used = (void *)(gpu->mapping + USED_OFFSET);
     used->entries[used->index % VIRTIO_GPU_QUEUE_SIZE] =
@@ -107,8 +131,23 @@ static void finish(struct virtio_gpu *gpu, unsigned int slot) {
     ++used->index;
 }
 int main(void) {
-    struct virtio_gpu gpu = {.indirect = true};
-    gpu.mapping = (uintptr_t)calloc(1, POOL_SIZE);
+    struct virtio_gpu startup = {
+        .transport = {.ops = &transport_ops,
+                      .device_id = VIRTIO_GPU_DEVICE_ID}};
+    assert(virtio_gpu_start(&startup) == AETHER_NOT_SUPPORTED);
+    assert(!startup.virgl &&
+           startup.command_capacity == VIRTIO_GPU_2D_COMMAND_CAPACITY);
+    assert(requested_pool < 128 * 1024);
+    size_t compact = requested_pool;
+    device_features |= UINT64_C(1) << VIRTIO_GPU_F_VIRGL;
+    assert(virtio_gpu_start(&startup) == AETHER_NOT_SUPPORTED);
+    assert(startup.virgl &&
+           startup.command_capacity == VIRTIO_GPU_COMMAND_CAPACITY);
+    assert(requested_pool - compact > 2 * 1024 * 1024);
+
+    struct virtio_gpu gpu = {.indirect = true,
+                             .command_capacity = VIRTIO_GPU_COMMAND_CAPACITY};
+    gpu.mapping = (uintptr_t)calloc(1, pool_size(&gpu));
     assert(gpu.mapping != 0);
     gpu.physical = gpu.mapping;
     gpu.transport.ops = &transport_ops;
@@ -195,6 +234,25 @@ int main(void) {
                                     VIRTIO_GPU_RESP_OK_NODATA) == AETHER_FAULT);
     assert(gpu.failed && pins == 0 && completed == before + 1U);
     assert(notifications == 3U * VIRTIO_GPU_SLOTS + 2U);
+    free((void *)gpu.mapping);
+    gpu =
+        (struct virtio_gpu){.command_capacity = VIRTIO_GPU_2D_COMMAND_CAPACITY};
+    gpu.mapping = (uintptr_t)calloc(1, pool_size(&gpu));
+    assert(gpu.mapping != 0);
+    gpu.physical = gpu.mapping;
+    gpu.transport.ops = &transport_ops;
+    uint8_t backing[sizeof(struct virtio_gpu_resource_attach_backing) +
+                    VIRTIO_GPU_BACKING_ENTRIES *
+                        sizeof(struct virtio_gpu_memory_entry)] = {0};
+    expected = AETHER_OK;
+    for (unsigned int slot = 0; slot < VIRTIO_GPU_SLOTS; ++slot)
+        assert(virtio_gpu_submit(&gpu, complete, NULL, backing, sizeof(backing),
+                                 VIRTIO_GPU_RESP_OK_NODATA) == AETHER_OK);
+    assert(virtio_gpu_submit(&gpu, complete, NULL, backing, sizeof(backing),
+                             VIRTIO_GPU_RESP_OK_NODATA) == AETHER_BUSY);
+    for (unsigned int slot = 0; slot < VIRTIO_GPU_SLOTS; ++slot)
+        finish(&gpu, slot);
+    assert(virtio_gpu_poll(&gpu) == AETHER_OK);
     free((void *)gpu.mapping);
     puts("gpu queue: fragmented DMA, backpressure, wrap, fallback and reset "
          "passed");

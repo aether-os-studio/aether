@@ -484,6 +484,11 @@ bool posix_fsclient_poll(void) {
                 }
                 break;
             case AETHER_FS_READ:
+                if (control.length > answer->length ||
+                    control.length > scratch_size) {
+                    answer->status = AETHER_INVALID;
+                    break;
+                }
                 if (control.length != 0 && answer->destination != NULL)
                     memcpy(answer->destination, scratch,
                            (size_t)control.length);

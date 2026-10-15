@@ -5,10 +5,32 @@
 #include <kernel/log.h>
 #include <kernel/thread.h>
 #include <kernel/syscall.h>
+#include <arch/thread.h>
 #include <aether/syscall.h>
 
 _Static_assert(sizeof(struct arch_frame) == 288, "trap frame size");
 _Static_assert(offsetof(struct arch_frame, pc) == 256, "trap PC offset");
+
+static bool linux_gateway_enter(struct arch_frame *frame, uint64_t gateway) {
+    struct aether_registers saved = {0};
+    uint64_t stack = frame->registers[2];
+    if (stack < PAGE_SIZE + sizeof(saved) + AETHER_VECTOR_STATE_ALIGNMENT ||
+        stack > USER_LIMIT)
+        return false;
+    uint64_t address =
+        ALIGN_DOWN(stack - sizeof(saved), AETHER_VECTOR_STATE_ALIGNMENT);
+    arch_thread_save(&saved, frame);
+    if (address_space_write(thread_address_space(thread_current()), address,
+                            &saved, sizeof(saved)) != AETHER_OK)
+        return false;
+    /* Keep FP state live until the gateway uses it; only its C arguments
+     * change. */
+    frame->registers[1] = 0;
+    frame->registers[2] = address;
+    frame->registers[10] = address;
+    frame->pc = gateway;
+    return true;
+}
 
 void arch_exception(struct arch_frame *frame, uint64_t unused) {
     (void)unused;
@@ -42,18 +64,22 @@ void arch_exception(struct arch_frame *frame, uint64_t unused) {
             if ((number & ~UINT64_C(0xffff)) != AETHER_NATIVE_SYSCALL_TAG) {
                 uint64_t gateway = program_linux_gateway(thread_current());
                 if (gateway != 0) {
-                    /* The gateway receives the Linux return PC in t0. */
-                    frame->registers[5] = frame->pc;
-                    frame->pc = gateway;
+                    if (!linux_gateway_enter(frame, gateway))
+                        thread_fault_current(frame->cause, frame->registers[2],
+                                             frame->pc);
                 } else {
                     frame->registers[10] = (uint64_t)-38;
                 }
             } else {
                 number &= ~(uint64_t)AETHER_NATIVE_SYSCALL_TAG;
                 uint64_t tls = frame->registers[10];
+                bool set_pointer = number == AETHER_SYS_THREAD_POINTER &&
+                                   tls == AETHER_THREAD_WRITE_TLS;
+                if (set_pointer)
+                    tls = frame->registers[11];
                 frame->registers[10] =
                     (uint64_t)syscall_dispatch(number, &frame->registers[10]);
-                if (number == AETHER_SYS_THREAD_SET_TLS &&
+                if ((number == AETHER_SYS_THREAD_SET_TLS || set_pointer) &&
                     frame->registers[10] == AETHER_OK)
                     frame->registers[4] = tls;
             }

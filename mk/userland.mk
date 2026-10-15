@@ -135,7 +135,8 @@ $(LIBC_STAMP): FORCE
 # variant this directory holds; one build tree per (arch, mode).
 $(USER_SITE): FORCE
 	@mkdir -p $(USER_BUILD)
-	@printf 'define_options:\n  arch: %s\n' '$(ARCH)' > $@.tmp
+	@printf 'define_options:\n  arch: %s\nlabels:\n  ban: [%s]\n' \
+		'$(ARCH)' '$(if $(filter riscv64,$(ARCH)),x86_64-only)' > $@.tmp
 	@cmp -s $@.tmp $@ || cp $@.tmp $@
 	@$(RM) $@.tmp
 
@@ -158,7 +159,7 @@ user-packages: $(USER_SITE) $(IN_TREE_STAMP) $(PATCH_STAMP) $(OVERLAY_STAMP) \
 
 # Distribution packages populate the SDK and a fresh runtime tree. Only the
 # latter enters rootfs, so removing software cannot leave SDK leftovers in
-DISTRO_SYSROOT_LIST := user/distro.list
+DISTRO_SYSROOT_LIST := user/arch/$(ARCH)/distro.list
 DISTRO_SYSROOT_STAMP := $(USER_BUILD)/distro-packages.stamp
 
 $(DISTRO_SYSROOT_STAMP): FORCE user-packages
@@ -167,7 +168,7 @@ $(DISTRO_SYSROOT_STAMP): FORCE user-packages
 		user/tools/package_tree.py $(USER_NATIVE_LIST) | sha256sum | cut -c1-32 > $@.tmp
 	@if ! cmp -s $@.tmp $@ || test ! -d $(USER_RUNTIME_ROOT); then \
 		echo 'user: the distribution package list changed, unpacking it'; \
-		$(PYTHON) user/tools/fetch-distro.py --root $(USER_SYSROOT) \
+		$(PYTHON) user/tools/fetch-distro.py --arch $(ARCH) --root $(USER_SYSROOT) \
 			--sysroot $(USER_SYSROOT) --cache $(USER_DISTRO_CACHE) \
 			--runtime-root $(USER_RUNTIME_ROOT) \
 			--packages-root $(USER_BUILD)/packages --package-list $(USER_NATIVE_LIST) \

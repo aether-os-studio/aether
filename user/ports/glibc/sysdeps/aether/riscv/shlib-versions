@@ -1,0 +1,2 @@
+DEFAULT GLIBC_2.27
+ld=ld-linux-riscv64-lp64d.so.1

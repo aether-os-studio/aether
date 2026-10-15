@@ -19,6 +19,7 @@ struct posix_filesystem;
 #define POSIX_COMM_LENGTH 16U
 
 struct posix_process;
+struct signal_session;
 struct posix_description;
 struct posix_pipe_end;
 struct posix_pty;
@@ -188,6 +189,7 @@ struct posix_request {
     bool queued;
     /* The answer, once there is one, and whether there is one to send. */
     struct aether_message response;
+    aether_handle_t response_owned;
     /* Atomic, and exchanged rather than read and written, because more than one
      * thread can be answering the same request at the same instant -- the
      * serving loop's turn of the clock and the turn that runs a cancellation
@@ -305,6 +307,12 @@ struct posix_process {
      * different requests: a `posix_terminal` is a route to a driver, and a
      * `posix_pty` is a pair this server holds. */
     struct posix_pty *pty;
+    struct signal_session *signal_sessions;
+    struct ulock signal_lock;
+    _Atomic uint32_t signal_work;
+    _Atomic bool signal_child_pending;
+    _Atomic uint64_t signal_child_handler;
+    _Atomic uint64_t signal_child_flags;
     struct aether_signal_action actions[AETHER_SIGNAL_LIMIT];
     uint64_t signal_pending;
     /* Who asked for each signal that is waiting, one entry per number, beside

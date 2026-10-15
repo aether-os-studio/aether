@@ -643,16 +643,21 @@ static void *fork_writer(void *argument) {
 static int check_fork(void) {
     if (pthread_atfork(fork_prepare, fork_parent, fork_child) != 0)
         return 50;
-    if (gettid() != getpid() || syscall(SYS_gettid) != getpid() ||
-        tgkill(getpid(), gettid(), 0) != 0 ||
-        syscall(SYS_tgkill, (long)getpid(), (long)gettid(), 0L) != 0)
-        return 51;
-    if (check_linux_instructions() != 0)
-        return 51;
+    if (gettid() != getpid())
+        return 5111;
+    if (syscall(SYS_gettid) != getpid())
+        return 5112;
+    if (tgkill(getpid(), gettid(), 0) != 0)
+        return 5113;
+    if (syscall(SYS_tgkill, (long)getpid(), (long)gettid(), 0L) != 0)
+        return 5114;
+    int linux_error = check_linux_instructions();
+    if (linux_error != 0)
+        return 5200 + linux_error;
     pthread_t sleeper, writer;
     if (pthread_create(&sleeper, NULL, fork_sleeper, NULL) != 0 ||
         pthread_create(&writer, NULL, fork_writer, NULL) != 0)
-        return 51;
+        return 5102;
     while (atomic_load_explicit(&fork_iterations, memory_order_relaxed) == 0)
         sched_yield();
     pid_t threaded = fork();
@@ -668,21 +673,29 @@ static int check_fork(void) {
             _exit(51);
         _exit(0);
     }
-    int threaded_status;
+    int threaded_status = 0;
     if (threaded < 0 || waitpid(threaded, &threaded_status, 0) != threaded ||
         !WIFEXITED(threaded_status) || WEXITSTATUS(threaded_status) != 0 ||
         fork_prepared != 1 || fork_parents != 1 || fork_children != 0 ||
-        fork_handler_error != 0)
-        return 51;
+        fork_handler_error != 0) {
+        char failure[128];
+        int length =
+            snprintf(failure, sizeof(failure),
+                     "fork child: pid=%d status=%d handlers=%u/%u/%u error=%d",
+                     threaded, threaded_status, fork_prepared, fork_parents,
+                     fork_children, fork_handler_error);
+        (void)aether_log_print(AETHER_LOG_ERROR, failure, (size_t)length);
+        return 5103;
+    }
     char *busy_arguments[] = {"startup", NULL};
     char *busy_environment[] = {NULL};
     if (execve("/tests/startup.elf", busy_arguments, busy_environment) != -1 ||
         errno != EAGAIN)
-        return 51;
+        return 5104;
     atomic_store_explicit(&fork_release, 1, memory_order_release);
     (void)aether_futex_wake((const uint32_t *)&fork_release, UINT32_MAX);
     if (pthread_join(sleeper, NULL) != 0 || pthread_join(writer, NULL) != 0)
-        return 51;
+        return 5105;
     struct sigaction signal_action = {.sa_handler = io_interrupted};
     struct sigaction previous_action, observed_action;
     sigset_t signal_mask, previous_mask, pending;
@@ -878,8 +891,7 @@ static int check_clone(void) {
         return 83;
 
     pid_t parent_tid = -1, child_tid = -1;
-    child = syscall(SYS_clone, (unsigned long)flags, NULL, &parent_tid,
-                    &child_tid, NULL);
+    child = test_raw_clone((unsigned long)flags, &parent_tid, &child_tid);
     if (child == 0)
         _exit(child_tid == getpid() && parent_tid == -1 ? 38 : 84);
     if (child <= 0 || parent_tid != child || child_tid != -1 ||
@@ -1486,12 +1498,17 @@ static int job_leader(void) {
         tcsetpgrp(alias, getpgrp()) != 0 ||
         sigprocmask(SIG_UNBLOCK, &mask, NULL) != 0 ||
         write(input[1], "e", 1) != 1 || read(ready[0], &byte, 1) != 1 ||
-        byte != 'e' || setpgid(worker, worker) != -1 || errno != EACCES ||
-        tcsetpgrp(terminal, getpgid(getppid())) != -1 || errno != EPERM ||
-        write(input[1], "d", 1) != 1 || waitpid(worker, &status, 0) != worker ||
-        !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
-        getpgid(worker) != -1 || errno != ESRCH)
-        return 94;
+        byte != 'e')
+        return 9401;
+    if (setpgid(worker, worker) != -1 || errno != EACCES)
+        return 9402;
+    if (tcsetpgrp(terminal, getpgid(getppid())) != -1 || errno != EPERM)
+        return 9403;
+    if (write(input[1], "d", 1) != 1 || waitpid(worker, &status, 0) != worker ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        return 9404;
+    if (getpgid(worker) != -1 || errno != ESRCH)
+        return 9405;
     close(input[1]);
     close(ready[0]);
     pid_t middle = fork();
@@ -1546,6 +1563,71 @@ static int check_job_control(void) {
     if (waitpid(child, &status, 0) != child || !WIFEXITED(status))
         return 96;
     return WEXITSTATUS(status);
+}
+
+static _Thread_local volatile sig_atomic_t worker_signals;
+static void worker_signal_handler(int number) {
+    (void)number;
+    ++worker_signals;
+}
+
+static void *signal_worker_stress(void *unused) {
+    (void)unused;
+    sigset_t mask, pending;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    if (pthread_sigmask(SIG_BLOCK, &mask, NULL) != 0)
+        return (void *)1;
+    for (sig_atomic_t round = 0; round < 64; ++round) {
+        if (pthread_kill(pthread_self(), SIGUSR1) != 0 ||
+            sigpending(&pending) != 0 || sigismember(&pending, SIGUSR1) != 1 ||
+            pthread_sigmask(SIG_UNBLOCK, &mask, NULL) != 0)
+            return (void *)2;
+        uint64_t deadline = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
+                            UINT64_C(2000000000);
+        while (worker_signals <= round &&
+               (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) < deadline)
+            sched_yield();
+        if (worker_signals != round + 1 ||
+            pthread_sigmask(SIG_BLOCK, &mask, NULL) != 0)
+            return (void *)3;
+    }
+    return NULL;
+}
+
+static int check_signal_workers(void) {
+    /* Independent processes and threads share the control service, while
+     * each process's masks, dispositions and delivery stay on its worker. */
+    pid_t children[3];
+    for (size_t index = 0; index < 3; ++index) {
+        children[index] = fork();
+        if (children[index] < 0)
+            return 1;
+        if (children[index] == 0) {
+            struct sigaction action = {.sa_handler = worker_signal_handler};
+            if (sigaction(SIGUSR1, &action, NULL) != 0)
+                _exit(5);
+            pthread_t thread;
+            if (pthread_create(&thread, NULL, signal_worker_stress, NULL) != 0)
+                _exit(2);
+            void *result = signal_worker_stress(NULL), *other = (void *)1;
+            if (pthread_join(thread, &other) != 0 || result != NULL ||
+                other != NULL) {
+                printf("signal worker child: main=%ld thread=%ld errno=%d\n",
+                       (long)result, (long)other, errno);
+                fflush(stdout);
+                _exit(3);
+            }
+            _exit(0);
+        }
+    }
+    for (size_t index = 0; index < 3; ++index) {
+        int status;
+        if (waitpid(children[index], &status, 0) != children[index] ||
+            !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            return 4;
+    }
+    return 0;
 }
 
 static int check_signals(void) {
@@ -1609,10 +1691,17 @@ static int check_signals(void) {
     }
     unsigned char byte;
     int status = 0;
-    if (close(ready[1]) != 0 || read(ready[0], &byte, 1) != 1 ||
-        close(ready[0]) != 0 || kill(child, SIGTERM) != 0 ||
-        waitpid(child, &status, 0) != child || !WIFSIGNALED(status) ||
-        WTERMSIG(status) != SIGTERM ||
+    int reaped = close(ready[1]) == 0 && read(ready[0], &byte, 1) == 1 &&
+                 close(ready[0]) == 0 && kill(child, SIGTERM) == 0 &&
+                 waitpid(child, &status, 0) == child && WIFSIGNALED(status) &&
+                 WTERMSIG(status) == SIGTERM;
+    uint64_t signal_deadline =
+        (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + UINT64_C(5000000000);
+    while (reaped &&
+           atomic_load_explicit(&io_interrupts, memory_order_relaxed) == 0 &&
+           (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) < signal_deadline)
+        sched_yield();
+    if (!reaped ||
         atomic_load_explicit(&io_interrupts, memory_order_relaxed) != 1) {
         fprintf(stderr, "SIGCHLD: status=%d calls=%d errno=%d\n", status,
                 atomic_load_explicit(&io_interrupts, memory_order_relaxed),
@@ -4664,6 +4753,17 @@ int main(int count, char **arguments) {
              "passed");
         return 0;
     }
+    if (count == 2 && strcmp(arguments[1], "signal-workers-check") == 0) {
+        int error = check_signal_workers();
+        if (error == 0)
+            error = check_signals();
+        if (error != 0) {
+            printf("libc: signal workers stage=%d errno=%d\n", error, errno);
+            return error;
+        }
+        puts("libc: concurrent signal workers and job control passed");
+        return 0;
+    }
     if (count == 2 && strcmp(arguments[1], "signal-stack-check") == 0) {
         int error = check_signal_stack();
         if (error != 0) {
@@ -4853,9 +4953,7 @@ int main(int count, char **arguments) {
         long physical = sysconf(_SC_PHYS_PAGES);
         long available = sysconf(_SC_AVPHYS_PAGES);
         if (page_size <= 0 || physical <= 0 || available <= 0 ||
-            available > physical ||
-            (long long)physical * page_size < 512LL * 1024 * 1024 ||
-            (long long)physical * page_size > 16LL * 1024 * 1024 * 1024)
+            available > physical || page_size != AETHER_PAGE_SIZE)
             return 40;
     }
     if (strcmp(gettext("plain"), "plain") != 0 ||
@@ -4941,8 +5039,14 @@ int main(int count, char **arguments) {
         return pipe_error;
     }
     int fork_error = check_fork();
-    if (fork_error != 0)
+    if (fork_error != 0) {
+        char failure[80];
+        int length =
+            snprintf(failure, sizeof(failure), "libc fork: stage=%d errno=%d",
+                     fork_error, errno);
+        (void)aether_log_print(AETHER_LOG_ERROR, failure, (size_t)length);
         return fork_error;
+    }
     int futex_error = check_raw_futex();
     if (futex_error != 0)
         return futex_error;

@@ -39,11 +39,13 @@ usage: fetch-distro.py --root DIR package [package ...]
 import argparse
 import hashlib
 import http.client
+import io
 import os
 import re
 import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -58,6 +60,33 @@ from package_tree import OWNERSHIP_FILE, image_path, write_ownership
 
 DEFAULT_MIRROR = "https://geo.mirror.pkgbuild.com"
 DEFAULT_REPOS = ("core", "extra")
+DISTRO_TARGETS = {
+    "x86_64": (DEFAULT_MIRROR, "{repo}/os/{arch}"),
+    "riscv64": ("https://mirror.iscas.ac.cn/archriscv/repo", "{repo}"),
+}
+
+# Arch's BusyBox is a static Linux binary and cannot use Aether's libc.
+# Debian's glibc-linked package uses the same runtime as the other tools.
+BUSYBOX_REPOSITORY = "https://deb.debian.org/debian/pool/main/b/busybox"
+BUSYBOX_VERSION = "1.37.0-6+b9"
+BUSYBOX_PACKAGES = {
+    "riscv64": ("riscv64", "abf119e3d97531fa9aafd9186613ea7fe9bc3f6e64e2b6f05eb8fe7ebdd23492"),
+    "x86_64": ("amd64", "b88c3b899e16bf64347d63235128df9efbcf1f964e4841bc9b37d7856bed35bf"),
+}
+
+
+def busybox_package(arch):
+    architecture, checksum = BUSYBOX_PACKAGES[arch]
+    filename = f"busybox_{BUSYBOX_VERSION}_{architecture}.deb"
+    return dict(name="busybox", version=BUSYBOX_VERSION, filename=filename,
+                sha256=checksum, depends=["glibc"], provides=[],
+                repo="debian", url=f"{BUSYBOX_REPOSITORY}/{filename}")
+
+
+def repository_url(options, repo, filename):
+    mirror, layout = DISTRO_TARGETS[options.arch]
+    directory = layout.format(repo=repo, arch=options.arch)
+    return f"{(options.mirror or mirror).rstrip('/')}/{directory}/{filename}"
 
 # The distribution's C library, and the loader inside it. See the docstring.
 UNPACKED_ELSEWHERE = {"glibc"}
@@ -152,11 +181,12 @@ def fetch(url, cache, name, timeout):
             with open_url(url, timeout) as response:
                 data = response.read()
         except urllib.error.HTTPError as error:
-            if error.code != 404 or '.pkg.tar.' not in name:
+            if (error.code != 404 or '.pkg.tar.' not in name or
+                    not name.endswith(('-x86_64.pkg.tar.zst', '-any.pkg.tar.zst'))):
                 failure = error
                 continue
             # A cached repository index can outlive a package on a rolling
-            # mirror. The archive preserves that exact file; callers still
+            # mirror. Arch's archive preserves x86_64 and shared packages.
             package = name.rsplit('-', 3)[0]
             archive_url = (f'https://archive.archlinux.org/packages/'
                            f'{package[0]}/{package}/{name}')
@@ -496,7 +526,12 @@ def unpack(path, root, written, ownership=None, directory_modes=None):
     """
     skipped = []
     links = []
-    with tarfile.open(path, "r:zst") as archive:
+    if path.suffix == ".deb":
+        payload = subprocess.check_output(["llvm-ar", "p", str(path), "data.tar.xz"])
+        archive = tarfile.open(fileobj=io.BytesIO(payload), mode="r:xz")
+    else:
+        archive = tarfile.open(path, "r:zst")
+    with archive:
         members = []
         for member in safe_members(archive):
             if Path(member.name).as_posix() == OWNERSHIP_FILE:
@@ -543,7 +578,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("packages", nargs="+", help="the packages to unpack")
     parser.add_argument("--root", type=Path, required=True, help="where to unpack them")
-    parser.add_argument("--mirror", default=DEFAULT_MIRROR)
+    parser.add_argument("--arch", choices=DISTRO_TARGETS, default="x86_64")
+    parser.add_argument("--mirror")
     parser.add_argument("--repo", action="append", default=None, help="default: core, extra")
     parser.add_argument("--cache", type=Path, help="default: beside the root")
     parser.add_argument(
@@ -600,9 +636,11 @@ def install(options, runtime=None):
 
     entries = []
     for repo in repos:
-        url = f"{options.mirror}/{repo}/os/x86_64/{repo}.db"
+        url = repository_url(options, repo, f"{repo}.db")
         entries += read_repo(fetch(url, cache, f"{repo}.db", options.timeout), repo)
     by_name, by_provide = index(entries)
+    if "busybox" in options.packages:
+        by_name["busybox"] = busybox_package(options.arch)
 
     excluded = UNPACKED_ELSEWHERE | set(options.leave)
     # An excluded package is still followed: what it depends on is wanted, and
@@ -648,7 +686,7 @@ def install(options, runtime=None):
     for entry in ordered:
         if entry["name"] in excluded:
             continue
-        url = f"{options.mirror}/{entry['repo']}/os/x86_64/{entry['filename']}"
+        url = entry.get("url") or repository_url(options, entry['repo'], entry['filename'])
         path = fetch(url, cache, entry["filename"], options.timeout)
         if entry["sha256"]:
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -675,7 +713,7 @@ def install(options, runtime=None):
             by_file = {}
             for repo in repos:
                 filename = f'{repo}.files'
-                url = f'{options.mirror}/{repo}/os/x86_64/{filename}'
+                url = repository_url(options, repo, filename)
                 providers = file_providers(
                     fetch(url, cache, filename, options.timeout), by_name)
                 for soname, provider in providers.items():
@@ -691,7 +729,7 @@ def install(options, runtime=None):
         for entry in following:
             if entry["name"] in unpacked or entry["name"] in excluded:
                 continue
-            url = f"{options.mirror}/{entry['repo']}/os/x86_64/{entry['filename']}"
+            url = entry.get("url") or repository_url(options, entry['repo'], entry['filename'])
             path = fetch(url, cache, entry["filename"], options.timeout)
             if entry["sha256"]:
                 digest = hashlib.sha256(path.read_bytes()).hexdigest()

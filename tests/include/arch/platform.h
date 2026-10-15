@@ -13,6 +13,7 @@
 #define TEST_PHYSICAL_BASE UINT64_C(0x40000000)
 
 extern unsigned char *test_memory;
+extern unsigned int riscv_pt_levels;
 uint64_t arch_time_ns(void);
 
 static inline void *phys_to_virt(uint64_t physical) {

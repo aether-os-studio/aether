@@ -1257,6 +1257,9 @@ static void paged_clone(void) {
     assert(memory_page(parent, 0) == NULL);
     memset(memory_page(file, 0), 41, PAGE_SIZE);
     memory_supply(file, 0, 1);
+    size_t before_read = page_available();
+    assert(memory_page_read(parent, 0) == file->pages[0]);
+    assert(parent->pages[0] == NULL && page_available() == before_read);
     assert(((unsigned char *)memory_page(parent, 0))[0] == 41);
     ((unsigned char *)memory_page(parent, 0))[0] = 42;
 
@@ -1265,6 +1268,8 @@ static void paged_clone(void) {
     assert(resource_clone_resolve(&clone, &parent->resource, &replacement) ==
            AETHER_OK);
     struct memory *child = (struct memory *)replacement;
+    assert(child->pages[0] == parent->pages[0]);
+    assert(page_references(child->pages[0]) == 2);
     assert(resource_get(replacement));
     resource_clone_dispose(&clone);
     assert(((unsigned char *)memory_page(child, 0))[0] == 42);
@@ -1298,6 +1303,178 @@ static void paged_clone(void) {
     drain();
 }
 
+static void resident_views(void) {
+    struct memory *archive = memory_create(5 * PAGE_SIZE, AETHER_PROT_READ);
+    assert(archive != NULL);
+    for (size_t index = 0; index < 5; ++index)
+        memset(memory_page(archive, index), (int)(index + 17), PAGE_SIZE);
+    size_t available = page_available();
+    struct memory *view =
+        memory_view(archive, PAGE_SIZE + 13, 3 * PAGE_SIZE - 29, 5 * PAGE_SIZE,
+                    13, READ_WRITE);
+    assert(view != NULL);
+    assert(view->pages[0] != archive->pages[1]);
+    assert(view->pages[1] == archive->pages[2]);
+    assert(view->pages[2] != archive->pages[3]);
+    assert(view->pages[3] == NULL && view->pages[4] == NULL);
+    /* Two copied boundaries; the full interior page is shared. */
+    assert(available - page_available() < 4);
+    const unsigned char *first = memory_page_read(view, 0);
+    const unsigned char *last = memory_page_read(view, 2);
+    for (size_t index = 0; index < 13; ++index)
+        assert(first[index] == 0);
+    assert(first[13] == 18 && last[PAGE_SIZE - 17] == 20);
+    for (size_t index = PAGE_SIZE - 16; index < PAGE_SIZE; ++index)
+        assert(last[index] == 0);
+    assert(memory_page_read(view, 1) == archive->pages[2]);
+    ((unsigned char *)memory_page(view, 1))[0] = 99;
+    assert(((unsigned char *)memory_page_read(archive, 2))[0] == 19);
+    struct memory *code =
+        memory_view(archive, 0, 2 * PAGE_SIZE, 2 * PAGE_SIZE, 0,
+                    AETHER_PROT_READ | AETHER_PROT_EXECUTE);
+    assert(code != NULL && code->pages[0] == archive->pages[0]);
+    assert(memory_view(view, 0, 1, PAGE_SIZE, 0, AETHER_PROT_READ) == NULL);
+    assert(memory_view(archive, archive->size, 1, PAGE_SIZE, 0,
+                       AETHER_PROT_READ) == NULL);
+    resource_put(&archive->resource);
+    drain();
+    assert(((unsigned char *)memory_page_read(code, 0))[0] == 17);
+    assert(((unsigned char *)memory_page_read(view, 0))[13] == 18);
+    resource_put(&view->resource);
+    resource_put(&code->resource);
+    drain();
+}
+
+static void cow_aliases(void) {
+    struct memory *parent = memory_create(64 * PAGE_SIZE, READ_WRITE);
+    struct address_space *space = address_space_create();
+    struct address_space *observer = address_space_create();
+    assert(parent != NULL && space != NULL && observer != NULL);
+    for (size_t index = 0; index < 64; ++index)
+        memset(memory_page(parent, index), 41, PAGE_SIZE);
+    assert(address_space_map(space, TEST_VA, parent, 0, PAGE_SIZE,
+                             READ_WRITE) == AETHER_OK);
+    assert(address_space_map(space, TEST_VA + 16 * PAGE_SIZE, parent, 0,
+                             PAGE_SIZE, AETHER_PROT_READ) == AETHER_OK);
+    assert(address_space_map(observer, TEST_VA, parent, 0, PAGE_SIZE,
+                             READ_WRITE) == AETHER_OK);
+    size_t before = page_available();
+    struct resource_clone clone = {0};
+    int error;
+    struct address_space *child_space =
+        address_space_clone(space, &clone, &error);
+    assert(child_space != NULL && error == AETHER_OK);
+    struct resource *replacement;
+    assert(resource_clone_resolve(&clone, &parent->resource, &replacement) ==
+           AETHER_OK);
+    struct memory *child = (struct memory *)replacement;
+    assert(before - page_available() < 32); /* Metadata, not 64 data pages. */
+    for (size_t index = 0; index < 64; ++index) {
+        assert(parent->pages[index] == child->pages[index]);
+        assert(page_references(parent->pages[index]) == 2);
+    }
+    unsigned char byte = 0;
+    size_t shared = page_available();
+    assert(address_space_read(child_space, &byte, TEST_VA, 1) == AETHER_OK);
+    assert(byte == 41 && page_available() == shared);
+    bool parked = true;
+    /* A hardware write-protection fault is handled entirely in the kernel. */
+    assert(address_space_demand(child_space, TEST_VA, false, AETHER_PROT_WRITE,
+                                &parked) &&
+           !parked);
+    assert(page_available() == shared - 1);
+    byte = 42;
+    assert(address_space_write(child_space, TEST_VA, &byte, 1) == AETHER_OK);
+    assert(address_space_read(child_space, &byte, TEST_VA + 16 * PAGE_SIZE,
+                              1) == AETHER_OK &&
+           byte == 42);
+    assert(address_space_read(space, &byte, TEST_VA, 1) == AETHER_OK &&
+           byte == 41);
+    byte = 43;
+    assert(address_space_write(observer, TEST_VA, &byte, 1) == AETHER_OK);
+    assert(address_space_read(space, &byte, TEST_VA + 16 * PAGE_SIZE, 1) ==
+               AETHER_OK &&
+           byte == 43);
+    assert(address_space_read(child_space, &byte, TEST_VA, 1) == AETHER_OK &&
+           byte == 42);
+    assert(!address_space_demand(child_space, TEST_VA + 16 * PAGE_SIZE, false,
+                                 AETHER_PROT_WRITE, &parked));
+    struct memory *futex_snapshot = memory_snapshot(parent);
+    assert(futex_snapshot != NULL);
+    shared = page_available();
+    wait_space = space;
+    assert(futex_wait(TEST_VA, UINT32_MAX, UINT64_MAX) == AETHER_BUSY);
+    wait_space = NULL;
+    assert(page_available() == shared &&
+           parent->pages[0] == futex_snapshot->pages[0]);
+    resource_put(&futex_snapshot->resource);
+    resource_clone_dispose(&clone);
+    resource_put(address_space_resource(child_space));
+    resource_put(address_space_resource(observer));
+    resource_put(address_space_resource(space));
+    resource_put(&parent->resource);
+    drain();
+}
+
+struct cow_writer {
+    struct memory *memory;
+    atomic_bool stop;
+};
+
+static void *write_snapshots(void *argument) {
+    struct cow_writer *writer = argument;
+    unsigned char bytes[PAGE_SIZE];
+    unsigned char generation = 1;
+    while (!atomic_load_explicit(&writer->stop, memory_order_acquire)) {
+        memset(bytes, generation++, sizeof(bytes));
+        assert(memory_write_fragment(writer->memory, 0, 0, bytes,
+                                     sizeof(bytes)) == AETHER_OK);
+    }
+    return NULL;
+}
+
+static void cow_snapshot_writes(void) {
+    struct memory *memory = memory_create(PAGE_SIZE, READ_WRITE);
+    assert(memory != NULL && memory_page(memory, 0) != NULL);
+    struct cow_writer writer = {.memory = memory};
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, write_snapshots, &writer) == 0);
+    for (size_t attempt = 0; attempt < 200; ++attempt) {
+        struct memory *snapshot = memory_snapshot(memory);
+        assert(snapshot != NULL);
+        unsigned char bytes[PAGE_SIZE];
+        assert(memory_read_fragment(snapshot, 0, 0, bytes, sizeof(bytes)) ==
+               AETHER_OK);
+        for (size_t at = 1; at < sizeof(bytes); ++at)
+            assert(bytes[at] == bytes[0]);
+        resource_put(&snapshot->resource);
+        drain();
+    }
+    atomic_store_explicit(&writer.stop, true, memory_order_release);
+    assert(pthread_join(thread, NULL) == 0);
+    struct memory *snapshot = memory_snapshot(memory);
+    assert(snapshot != NULL);
+    size_t count = page_available();
+    void **held = calloc(count, sizeof(*held));
+    assert(held != NULL);
+    for (size_t at = 0; at < count; ++at) {
+        held[at] = page_alloc(0);
+        assert(held[at] != NULL);
+    }
+    assert(page_available() == 0);
+    unsigned char byte = 99;
+    void *shared = memory->pages[0];
+    assert(memory_write_fragment(memory, 0, 0, &byte, 1) == AETHER_NO_MEMORY);
+    assert(memory->pages[0] == shared && snapshot->pages[0] == shared &&
+           page_references(shared) == 2);
+    for (size_t at = 0; at < count; ++at)
+        assert(page_free(held[at]));
+    free(held);
+    resource_put(&snapshot->resource);
+    resource_put(&memory->resource);
+    drain();
+}
+
 static void exhausted_clone(void) {
     struct address_space *source = address_space_create();
     struct memory *readonly = memory_create(PAGE_SIZE, AETHER_PROT_READ);
@@ -1310,7 +1487,7 @@ static void exhausted_clone(void) {
     for (size_t index = 0; index < 64; ++index)
         assert(memory_page(private, index) != NULL);
     size_t available = page_available();
-    size_t held = available - 16;
+    size_t held = available - 4;
     void **pages = calloc(held, sizeof(*pages));
     assert(pages != NULL);
     for (size_t index = 0; index < held; ++index) {
@@ -1323,7 +1500,7 @@ static void exhausted_clone(void) {
            error == AETHER_NO_MEMORY);
     resource_clone_dispose(&clone);
     drain();
-    assert(page_available() == 16);
+    assert(page_available() == 4);
     for (size_t index = 0; index < held; ++index)
         assert(page_free(pages[index]));
     free(pages);
@@ -1332,6 +1509,46 @@ static void exhausted_clone(void) {
     resource_put(&readonly->resource);
     resource_put(&private->resource);
     drain();
+}
+
+static void sparse_records(void) {
+    const size_t count = 128 * 1024 * 1024 / PAGE_SIZE;
+    size_t baseline = page_available();
+    struct memory *parent = memory_create(count * PAGE_SIZE, READ_WRITE);
+    assert(parent != NULL && parent->sparse);
+    assert(baseline - page_available() < 4);
+    const size_t indices[] = {0, MEMORY_RECORD_PAGES - 1, MEMORY_RECORD_PAGES,
+                              count - 1};
+    for (size_t i = 0; i < ARRAY_SIZE(indices); ++i) {
+        unsigned char *bytes = memory_page(parent, indices[i]);
+        assert(bytes != NULL);
+        bytes[0] = (unsigned char)(i + 1);
+    }
+    assert(baseline - page_available() < 12);
+    struct memory *child = memory_snapshot(parent);
+    assert(child != NULL && child->sparse);
+    assert(baseline - page_available() < 20);
+    for (size_t i = 0; i < ARRAY_SIZE(indices); ++i) {
+        assert(memory_page_owned(parent, indices[i]) ==
+               memory_page_owned(child, indices[i]));
+        unsigned char *bytes = memory_page(child, indices[i]);
+        assert(bytes != NULL && bytes[0] == i + 1);
+        bytes[0] = 99;
+        assert(*(unsigned char *)memory_page_read(parent, indices[i]) == i + 1);
+    }
+    assert(memory_page_owned(child, count / 2) == NULL);
+    assert(memory_resize(child, 2 * count * PAGE_SIZE) == AETHER_OK);
+    assert(*(unsigned char *)memory_page_read(child, count - 1) == 99);
+    unsigned char *last = memory_page(child, 2 * count - 1);
+    assert(last != NULL && last[0] == 0);
+    last[0] = 17;
+    assert(memory_copy(child, (2 * count - 1) * PAGE_SIZE, parent,
+                       count / 2 * PAGE_SIZE, 1) == AETHER_OK);
+    assert(*(unsigned char *)memory_page_read(parent, count / 2) == 17);
+    resource_put(&child->resource);
+    resource_put(&parent->resource);
+    drain();
+    assert(page_available() == baseline);
 }
 
 int main(void) {
@@ -1368,6 +1585,10 @@ int main(void) {
     anonymous_code();
     assert(page_available() == baseline);
     cloning();
+    cow_aliases();
+    cow_snapshot_writes();
+    sparse_records();
+    resident_views();
     assert(page_available() == baseline);
     exhausted_clone();
     paged_clone();

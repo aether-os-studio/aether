@@ -3,7 +3,7 @@
 
 ARCH ?= x86_64
 MODE ?= release
-BUILD ?= build/$(ARCH)/$(MODE)
+BUILD ?= build/$(ARCH)/$(if $(filter-out qemu-virt,$(AETHER_BOARD)),$(AETHER_BOARD)/)$(MODE)
 TOOLCHAIN ?= llvm
 HOSTCC ?= cc
 PYTHON ?= python3
@@ -82,6 +82,7 @@ clean:
 $(BUILD)/configuration: FORCE
 	@mkdir -p $(BUILD)
 	@printf '%s\n' '$(CC)' '$(KERNEL_CFLAGS)' '$(ARCH_USER_CFLAGS)' '$(LD)' \
-		'$(OBJCOPY)' '$(AR)' '$(ARCH)' '$(WITH_USER)' > $@.tmp
+		'$(OBJCOPY)' '$(AR)' '$(ARCH)' '$(WITH_USER)' '$(KERNEL_LDFLAGS)' \
+		'$(BOARD_INITRAMFS_OFFSET)' '$(BOARD_IMAGE_LIMIT)' > $@.tmp
 	@cmp -s $@.tmp $@ || cp $@.tmp $@
 	@$(RM) $@.tmp

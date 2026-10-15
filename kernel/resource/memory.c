@@ -2,7 +2,43 @@
 #include <kernel/heap.h>
 #include <kernel/ipc.h>
 #include <kernel/page.h>
+#include <kernel/address_space.h>
 #include <arch/platform.h>
+
+static size_t record_count(size_t pages, bool sparse) {
+    return sparse ? (pages + MEMORY_RECORD_PAGES - 1) / MEMORY_RECORD_PAGES
+                  : pages;
+}
+
+/* Called under the object lock when publishing pages. Unused chunks remain
+ * absent even for very large reservations or snapshots. */
+static void **page_slot(struct memory *memory, size_t index, bool create) {
+    if (!memory->sparse)
+        return &memory->pages[index];
+    void **chunk = (void **)memory->pages[index / MEMORY_RECORD_PAGES];
+    if (chunk == NULL && create) {
+        chunk = heap_alloc(MEMORY_RECORD_PAGES * sizeof(*chunk));
+        if (chunk != NULL)
+            __atomic_store_n(&memory->pages[index / MEMORY_RECORD_PAGES], chunk,
+                             __ATOMIC_RELEASE);
+    }
+    return chunk != NULL ? &chunk[index % MEMORY_RECORD_PAGES] : NULL;
+}
+
+bool memory_take_initramfs(struct memory *memory, uint64_t base, size_t size) {
+    if (memory == NULL || size == 0 || size > memory->size ||
+        memory->size - size >= PAGE_SIZE)
+        return false;
+    for (size_t index = 0; index < memory->size / PAGE_SIZE; ++index)
+        if (page_slot(memory, index, true) == NULL)
+            return false;
+    if (!page_take_initramfs(base, size))
+        return false;
+    for (size_t index = 0; index < memory->size / PAGE_SIZE; ++index)
+        *page_slot(memory, index, false) =
+            phys_to_virt(base + index * PAGE_SIZE);
+    return true;
+}
 
 static void memory_destroy(struct resource *resource) {
     struct memory *memory = (struct memory *)resource;
@@ -21,9 +57,14 @@ static void memory_destroy(struct resource *resource) {
         /* A page that was never touched was never allocated, and giving back
          * what was never taken is not a no-op to be relied on: `page_free`
          * looks the pointer up in the allocator's descriptors. */
-        if (memory->pages[index] != NULL)
-            (void)page_free(memory->pages[index]);
+        void *page = memory_page_owned(memory, index);
+        if (page != NULL)
+            (void)page_free(page);
     }
+    if (memory->sparse)
+        for (size_t index = 0;
+             index < record_count(memory->size / PAGE_SIZE, true); ++index)
+            (void)heap_free(memory->pages[index]);
     (void)heap_free(memory->pages);
     /* The arrays this object grew out of are released here, where the object
      * itself is: until now they may have been what a mapping was reading. */
@@ -47,6 +88,32 @@ int memory_seal(struct memory *memory) {
         memory->protections = AETHER_PROT_READ | AETHER_PROT_EXECUTE;
     spin_unlock_irqrestore(&memory->lock, flags);
     return result;
+}
+
+/* Existing owned pages can be copied without page pins or allocation. Order
+ * both locks by address, including cross-copies between the same two objects.
+ */
+static bool copy_resident(struct memory *source, size_t source_offset,
+                          struct memory *destination, size_t destination_offset,
+                          size_t length) {
+    struct memory *first =
+        (uintptr_t)source < (uintptr_t)destination ? source : destination;
+    struct memory *second = first == source ? destination : source;
+    uint64_t first_flags = spin_lock_irqsave(&first->lock);
+    uint64_t second_flags = 0;
+    if (second != first)
+        second_flags = spin_lock_irqsave(&second->lock);
+    void *from = memory_page_owned(source, source_offset / PAGE_SIZE);
+    void *to = memory_page_owned(destination, destination_offset / PAGE_SIZE);
+    bool copied = from != NULL && to != NULL &&
+                  (!destination->cow || page_references(to) == 1);
+    if (copied)
+        memcpy((char *)to + destination_offset % PAGE_SIZE,
+               (const char *)from + source_offset % PAGE_SIZE, length);
+    if (second != first)
+        spin_unlock_irqrestore(&second->lock, second_flags);
+    spin_unlock_irqrestore(&first->lock, first_flags);
+    return copied;
 }
 
 /* Move bytes between two memory objects through the pages array each of them
@@ -78,16 +145,36 @@ int memory_copy(struct memory *source, uint64_t source_offset,
             chunk = PAGE_SIZE - destination_within;
         if (chunk > length)
             chunk = length;
-        /* A page of either object that has not been touched is made real here,
-         * on both sides: the copy is about to read one and write the other, and
-         * neither can be done through a hole. */
-        void *destination_page =
-            memory_page(destination, destination_offset / PAGE_SIZE);
-        void *source_page = memory_page(source, source_offset / PAGE_SIZE);
-        if (destination_page == NULL || source_page == NULL)
-            return AETHER_NO_MEMORY;
-        memcpy((unsigned char *)destination_page + destination_within,
-               (const unsigned char *)source_page + source_within, chunk);
+        if (!copy_resident(source, source_offset, destination,
+                           destination_offset, chunk)) {
+            /* Hold a page reference across the destination allocation. A COW
+             * replacement may otherwise retire the source page during the copy.
+             */
+            size_t source_index = source_offset / PAGE_SIZE;
+            struct memory *owner = source;
+            void *source_page;
+            for (;;) {
+                if (memory_page_read(owner, source_index) == NULL)
+                    return AETHER_NO_MEMORY;
+                uint64_t flags = spin_lock_irqsave(&owner->lock);
+                source_page = memory_page_owned(owner, source_index);
+                struct memory *backing = owner->backing;
+                bool retained = source_page != NULL && page_retain(source_page);
+                spin_unlock_irqrestore(&owner->lock, flags);
+                if (retained)
+                    break;
+                if (source_page != NULL)
+                    return AETHER_LIMIT;
+                if (backing != NULL)
+                    owner = backing;
+            }
+            int result = memory_write_fragment(
+                destination, destination_offset / PAGE_SIZE, destination_within,
+                (const unsigned char *)source_page + source_within, chunk);
+            (void)page_free(source_page);
+            if (result != AETHER_OK)
+                return result;
+        }
         source_offset += chunk;
         destination_offset += chunk;
         length -= chunk;
@@ -144,7 +231,9 @@ struct memory *memory_create(size_t size, uint32_t protections) {
     struct memory *memory = heap_alloc(sizeof(*memory));
     if (memory == NULL)
         return NULL;
-    memory->pages = heap_alloc(size / PAGE_SIZE * sizeof(*memory->pages));
+    memory->sparse = size / PAGE_SIZE > MEMORY_RECORD_PAGES;
+    size_t records = record_count(size / PAGE_SIZE, memory->sparse);
+    memory->pages = heap_alloc(records * sizeof(*memory->pages));
     if (memory->pages == NULL) {
         (void)heap_free(memory);
         return NULL;
@@ -152,7 +241,7 @@ struct memory *memory_create(size_t size, uint32_t protections) {
     resource_init(&memory->resource, AETHER_MEMORY, &memory_ops);
     memory->protections = protections;
     /* The pages are recorded and not allocated. */
-    for (size_t index = 0; index < size / PAGE_SIZE; ++index)
+    for (size_t index = 0; index < records; ++index)
         memory->pages[index] = NULL;
     memory->size = size;
     /* The words a wait on this object's pages sleeps on. */
@@ -162,8 +251,13 @@ struct memory *memory_create(size_t size, uint32_t protections) {
 }
 
 struct memory *memory_private(struct memory *source) {
-    if (source == NULL || source->kind != MEMORY_PAGED || source->pager == NULL)
+    if (source == NULL || source->kind != MEMORY_PAGED ||
+        (source->pager == NULL && !source->cow &&
+         (source->protections & AETHER_PROT_WRITE) != 0))
         return NULL;
+    if (source->cow && source->pager == NULL &&
+        (source->protections & AETHER_PROT_WRITE) != 0)
+        return memory_snapshot(source);
     struct memory *memory = memory_create(source->size, source->protections);
     if (memory == NULL)
         return NULL;
@@ -172,7 +266,106 @@ struct memory *memory_private(struct memory *source) {
         return NULL;
     }
     memory->backing = source;
+    memory->cow = true;
     return memory;
+}
+
+struct memory *memory_snapshot(struct memory *source) {
+    if (source == NULL || source->kind != MEMORY_PAGED || source->pager != NULL)
+        return NULL;
+    struct memory *copy = memory_create(source->size, source->protections);
+    if (copy == NULL)
+        return NULL;
+    copy->private_anonymous = source->private_anonymous;
+    copy->cow = true;
+    uint64_t flags = spin_lock_irqsave(&source->lock);
+    bool valid = source->size == copy->size;
+    if (valid && source->backing != NULL) {
+        valid = resource_get(&source->backing->resource);
+        if (valid)
+            copy->backing = source->backing;
+    }
+    for (size_t index = 0; valid && index < source->size / PAGE_SIZE; ++index) {
+        if (source->sparse &&
+            source->pages[index / MEMORY_RECORD_PAGES] == NULL) {
+            index += MEMORY_RECORD_PAGES - 1;
+            continue;
+        }
+        void *page = memory_page_owned(source, index);
+        if (page != NULL) {
+            void **slot = page_slot(copy, index, true);
+            valid = slot != NULL && page_retain(page);
+            if (valid)
+                *slot = page;
+        }
+    }
+    source->cow = true;
+    spin_unlock_irqrestore(&source->lock, flags);
+    /* Revoke writable translations before the child can run. Retained pages
+     * remain live even if constructing a later mapping fails. */
+    address_space_memory_refresh(source, 0, 0);
+    if (!valid) {
+        resource_put(&copy->resource);
+        return NULL;
+    }
+    return copy;
+}
+
+struct memory *memory_view(struct memory *source, size_t source_offset,
+                           size_t file_size, size_t total, size_t prefix,
+                           uint32_t protections) {
+    if (source == NULL || source->kind != MEMORY_PAGED ||
+        (source->protections & AETHER_PROT_WRITE) != 0 ||
+        source->pager != NULL || source->backing != NULL ||
+        source_offset > source->size ||
+        file_size > source->size - source_offset || prefix >= PAGE_SIZE ||
+        prefix > total || file_size > total - prefix ||
+        !memory_protections_valid(protections))
+        return NULL;
+    struct memory *view = memory_create(total, protections);
+    if (view == NULL)
+        return NULL;
+    view->cow = (protections & AETHER_PROT_WRITE) != 0;
+    for (size_t at = 0; at < prefix + file_size; at += PAGE_SIZE) {
+        size_t begin = MAX(at, prefix);
+        size_t end = MIN(at + PAGE_SIZE, prefix + file_size);
+        if (end <= begin)
+            continue;
+        void **slot = page_slot(view, at / PAGE_SIZE, true);
+        if (slot == NULL)
+            goto failed;
+        size_t offset = source_offset + begin - prefix;
+        /* Borrow complete pages only. Prefix/tail pages must not disclose
+         * another archive entry or bytes outside the ELF segment. */
+        if (begin == at && end - begin == PAGE_SIZE &&
+            offset % PAGE_SIZE == 0) {
+            void *page = memory_page_read(source, offset / PAGE_SIZE);
+            if (page == NULL || !page_retain(page))
+                goto failed;
+            *slot = page;
+        } else {
+            unsigned char *page = page_alloc(0);
+            if (page == NULL)
+                goto failed;
+            *slot = page;
+            for (size_t copied = 0; copied < end - begin;) {
+                size_t from = offset + copied;
+                size_t take =
+                    MIN(end - begin - copied, PAGE_SIZE - from % PAGE_SIZE);
+                const unsigned char *data =
+                    memory_page_read(source, from / PAGE_SIZE);
+                if (data == NULL)
+                    goto failed;
+                memcpy(page + begin - at + copied, data + from % PAGE_SIZE,
+                       take);
+                copied += take;
+            }
+        }
+    }
+    return view;
+failed:
+    resource_put(&view->resource);
+    return NULL;
 }
 
 int memory_set_pager(struct memory *memory, struct channel *pager,
@@ -216,7 +409,7 @@ bool memory_page_supplied(const struct memory *memory, size_t index) {
     if (memory == NULL || index >= memory->size / PAGE_SIZE)
         return false;
     if (memory->backing != NULL)
-        return memory->pages[index] != NULL ||
+        return memory_page_owned(memory, index) != NULL ||
                memory_page_supplied(memory->backing, index);
     if (memory->pager == NULL)
         return true;
@@ -317,11 +510,44 @@ bool memory_demand(struct memory *memory, size_t index, bool *parked) {
     return false;
 }
 
+void *memory_page_peek(struct memory *memory, size_t index) {
+    if (memory == NULL || index >= memory->size / PAGE_SIZE)
+        return NULL;
+    void *page = memory_page_owned(memory, index);
+    if (page != NULL)
+        return page;
+    return memory->backing != NULL ? memory_page_peek(memory->backing, index)
+                                   : NULL;
+}
+
+uint32_t memory_page_protections(struct memory *memory, size_t index,
+                                 uint32_t protections) {
+    void *page = memory_page_owned(memory, index);
+    if (memory->cow && (page == NULL || page_references(page) > 1))
+        protections &= ~(uint32_t)AETHER_PROT_WRITE;
+    return protections;
+}
+
+void *memory_page_read(struct memory *memory, size_t index) {
+    if (memory == NULL || index >= memory->size / PAGE_SIZE)
+        return NULL;
+    void *page = memory_page_owned(memory, index);
+    if (page != NULL)
+        return page;
+    if (memory->backing != NULL) {
+        if (!memory_page_supplied(memory->backing, index))
+            return NULL;
+        return memory_page_read(memory->backing, index);
+    }
+    return memory_page(memory, index);
+}
+
 void *memory_page(struct memory *memory, size_t index) {
     if (memory == NULL || index >= memory->size / PAGE_SIZE)
         return NULL;
-    if (memory->pages[index] != NULL)
-        return memory->pages[index];
+    void *present = memory_page_owned(memory, index);
+    if (present != NULL && (!memory->cow || page_references(present) == 1))
+        return present;
     /* A device object has no holes to fill: its pages were allocated as runs
      * when the device was told where they are, and there is no page here that
      * could be made for it. */
@@ -335,24 +561,80 @@ void *memory_page(struct memory *memory, size_t index) {
     void *page = page_alloc(0);
     if (page == NULL)
         return NULL;
-    if (memory->backing != NULL && memory->backing->pages[index] != NULL)
-        memcpy(page, memory->backing->pages[index], PAGE_SIZE);
     uint64_t flags = spin_lock_irqsave(&memory->lock);
-    if (memory->pages[index] == NULL) {
-        memory->pages[index] = page;
+    void **slot = page_slot(memory, index, true);
+    if (slot == NULL) {
+        spin_unlock_irqrestore(&memory->lock, flags);
+        (void)page_free(page);
+        return NULL;
+    }
+    void *retired = *slot;
+    if (retired == NULL || (memory->cow && page_references(retired) > 1)) {
+        const void *source = memory_page_peek(memory, index);
+        if (source != NULL)
+            memcpy(page, source, PAGE_SIZE);
+        *slot = page;
         page = NULL;
+    } else {
+        retired = NULL;
     }
     spin_unlock_irqrestore(&memory->lock, flags);
+    if (page == NULL && memory->cow &&
+        (retired != NULL || memory->backing != NULL))
+        address_space_memory_refresh(memory, index, 1);
+    /* Existing aliases and their TLB entries must stop naming the old page
+     * before this object's reference can be released. */
+    if (retired != NULL)
+        (void)page_free(retired);
     /* The other order of two faults on one page: whoever published a page
      * first owns it, and this one gives its own back. */
     if (page != NULL)
         (void)page_free(page);
-    return memory->pages[index];
+    return memory_page_owned(memory, index);
+}
+
+int memory_read_fragment(struct memory *memory, size_t index, size_t offset,
+                         void *destination, size_t length) {
+    if (offset >= PAGE_SIZE || length > PAGE_SIZE - offset)
+        return AETHER_INVALID;
+    for (;;) {
+        if (memory_page_read(memory, index) == NULL)
+            return AETHER_NO_MEMORY;
+        uint64_t flags = spin_lock_irqsave(&memory->lock);
+        const void *page = memory_page_owned(memory, index);
+        struct memory *backing = memory->backing;
+        if (page != NULL)
+            memcpy(destination, (const char *)page + offset, length);
+        spin_unlock_irqrestore(&memory->lock, flags);
+        if (page != NULL)
+            return AETHER_OK;
+        if (backing != NULL)
+            memory = backing;
+    }
+}
+
+int memory_write_fragment(struct memory *memory, size_t index, size_t offset,
+                          const void *source, size_t length) {
+    if (offset >= PAGE_SIZE || length > PAGE_SIZE - offset)
+        return AETHER_INVALID;
+    for (;;) {
+        if (memory_page(memory, index) == NULL)
+            return AETHER_NO_MEMORY;
+        uint64_t flags = spin_lock_irqsave(&memory->lock);
+        void *page = memory_page_owned(memory, index);
+        bool writable =
+            page != NULL && (!memory->cow || page_references(page) == 1);
+        if (writable)
+            memcpy((char *)page + offset, source, length);
+        spin_unlock_irqrestore(&memory->lock, flags);
+        if (writable)
+            return AETHER_OK;
+    }
 }
 
 bool memory_page_present(const struct memory *memory, size_t index) {
     return memory != NULL && index < memory->size / PAGE_SIZE &&
-           memory->pages[index] != NULL;
+           memory_page_owned(memory, index) != NULL;
 }
 
 int memory_materialise(struct memory *memory) {
@@ -379,16 +661,14 @@ int memory_resize(struct memory *memory, size_t size) {
     if (size <= previous)
         return AETHER_OK;
 
-    size_t wanted = size / PAGE_SIZE;
-    size_t had = previous / PAGE_SIZE;
+    size_t wanted = record_count(size / PAGE_SIZE, memory->sparse);
+    size_t had = record_count(previous / PAGE_SIZE, memory->sparse);
     /* The replacement is built complete before anything points at it, so a
      * failure part-way through leaves the object exactly as it was: nothing has
      * been published and no name has been given to any of this. */
     void **grown = heap_alloc(wanted * sizeof(*grown));
     if (grown == NULL)
         return AETHER_LIMIT;
-    for (size_t index = 0; index < had; ++index)
-        grown[index] = memory->pages[index];
     /* The pages that were added are recorded and not allocated, the same as at
      * creation: growing a file to a size it is not written to should cost the
      * record of the size. */
@@ -409,10 +689,12 @@ int memory_resize(struct memory *memory, size_t size) {
         (void)heap_free(parked);
         return AETHER_BUSY;
     }
+    for (size_t index = 0; index < had; ++index)
+        grown[index] = memory->pages[index];
     parked->pages = memory->pages;
     parked->next = memory->retired;
     memory->retired = parked;
-    memory->pages = grown;
+    __atomic_store_n(&memory->pages, grown, __ATOMIC_RELEASE);
     memory->size = size;
     spin_unlock_irqrestore(&memory->lock, flags);
     return AETHER_OK;

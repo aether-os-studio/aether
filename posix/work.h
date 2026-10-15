@@ -15,7 +15,9 @@ enum posix_work_kind {
     POSIX_WORK_MONITOR,
     POSIX_WORK_PROBE,
     POSIX_WORK_SERVICES,
-    POSIX_WORK_CONNECT
+    POSIX_WORK_CONNECT,
+    POSIX_WORK_SIGNAL,
+    POSIX_WORK_CONTROL
 };
 
 struct posix_work {

@@ -4,21 +4,51 @@
 #include <kernel/scheduler.h>
 
 static volatile uint8_t *uart;
+static uint8_t uart_shift;
+static uint8_t uart_width;
 static volatile uint32_t *rtc;
 static uint64_t frequency;
 static uint64_t origin;
 static uint64_t interval;
 
+static uint8_t uart_read(unsigned int index) {
+    volatile uint8_t *address = uart + (index << uart_shift);
+    uint8_t value =
+        uart_width == 4 ? (uint8_t)*(volatile uint32_t *)address : *address;
+    arch_barrier();
+    return value;
+}
+
+static void uart_write(unsigned int index, uint8_t value) {
+    volatile uint8_t *address = uart + (index << uart_shift);
+    arch_barrier();
+    if (uart_width == 4)
+        *(volatile uint32_t *)address = value;
+    else
+        *address = value;
+    arch_barrier();
+}
+
 bool arch_console_init(const struct boot_info *info) {
     const struct boot_device *device =
         boot_device_find(info, BOOT_DEVICE_SERIAL);
     if (device == NULL || device->resource_count != 1 ||
-        device->resources[0].size < 8 ||
+        device->register_shift > 4 ||
+        (device->register_width != 1 && device->register_width != 4) ||
+        (device->register_width == 4 &&
+         (device->register_shift < 2 ||
+          (device->resources[0].base & 3) != 0)) ||
+        device->resources[0].size <
+            (UINT64_C(7) << device->register_shift) + device->register_width ||
         !range_valid(device->resources[0].base, device->resources[0].size,
                      PHYSICAL_LIMIT))
         return false;
     uart = phys_to_virt(device->resources[0].base);
-    uart[1] = 0;
+    uart_shift = device->register_shift;
+    uart_width = device->register_width;
+    /* Preserve the baud rate and pin/clock setup supplied by the bootloader. */
+    uart_write(3, uart_read(3) & (uint8_t)~0x80U);
+    uart_write(1, 0);
     return true;
 }
 
@@ -27,10 +57,10 @@ void arch_console_putc(char character) {
         return;
     if (character == '\n')
         arch_console_putc('\r');
-    while ((uart[5] & 0x20) == 0)
+    while ((uart_read(5) & 0x20) == 0)
         arch_relax();
     arch_barrier();
-    uart[0] = (uint8_t)character;
+    uart_write(0, (uint8_t)character);
     arch_barrier();
 }
 

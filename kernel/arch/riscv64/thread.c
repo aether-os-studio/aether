@@ -25,9 +25,11 @@ bool arch_interrupt_entry_valid(uint64_t entry) {
 bool arch_thread_interrupt(struct aether_registers *registers, uint64_t entry,
                            uint64_t *saved_address) {
     uint64_t size = ALIGN_UP(sizeof(*registers), 16);
-    if (registers->stack < PAGE_SIZE + size || registers->stack > USER_LIMIT)
+    if (registers->stack < PAGE_SIZE + size + AETHER_VECTOR_STATE_ALIGNMENT ||
+        registers->stack > USER_LIMIT)
         return false;
-    *saved_address = ALIGN_DOWN(registers->stack - size, 16);
+    *saved_address =
+        ALIGN_DOWN(registers->stack - size, AETHER_VECTOR_STATE_ALIGNMENT);
     registers->stack = *saved_address;
     registers->pc = entry;
     registers->general[9] = *saved_address;

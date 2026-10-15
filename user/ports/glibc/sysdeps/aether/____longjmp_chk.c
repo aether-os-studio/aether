@@ -11,7 +11,7 @@
    every system has to bring its own. This one is C rather than the machine's
    assembly; alternate stack state is maintained by the signal session. */
 
-#include <jmpbuf-offsets.h>
+#include <jmpbuf-unwind.h>
 #include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,11 +20,9 @@
 /* The stack pointer the jump returns to. The frame it is compared against is
    the one this call was made from, which the machine keeps in a register the
    compiler will hand over. */
-#define JB_FRAME_ADDRESS(env) ((uintptr_t)(env)[JB_RSP])
-
 void ____longjmp_chk(__jmp_buf env, int val) {
     uintptr_t here = (uintptr_t)__builtin_frame_address(0);
-    uintptr_t saved = JB_FRAME_ADDRESS(env);
+    uintptr_t saved = _jmpbuf_sp(env);
 
     /* The stack grows down, so a saved pointer above this frame's is a frame
        that called it, which is a frame that is still there. */

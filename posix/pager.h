@@ -5,8 +5,7 @@
 
 /* A file's pages, read when they are faulted rather than all at once. */
 
-/* Start the pager: its queue, its channel and the buffer a page is read into.
- * The page size is the one the whole server uses. */
+/* Set the page size. I/O resources are allocated on the first file pager. */
 int posix_pager_init(uint32_t page);
 
 /* Take every demand that has arrived, and go on with what could not be answered
@@ -30,7 +29,7 @@ int posix_pager_sync(struct posix_process *process, uint32_t descriptor,
 int posix_pager_inherit(struct posix_process *child,
                         struct posix_process *parent);
 
-/* Let go of this process's interest in its file pagers, when it ends. */
+/* Let go of this process's file pagers on exit or successful exec. */
 void posix_pager_release(struct posix_process *process);
 
 #endif

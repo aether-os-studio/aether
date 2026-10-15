@@ -22,6 +22,8 @@ struct memory_pages {
     struct memory_pages *next;
 };
 
+#define MEMORY_RECORD_PAGES 128U
+
 /* One stretch of device memory that a DMA object is made of. */
 struct dma_run {
     uint64_t address;
@@ -39,6 +41,11 @@ struct memory {
     enum memory_kind kind;
     bool clone_shared;
     bool private_anonymous;
+    bool cow;
+    /* Large objects allocate page records only in touched chunks. The format
+     * stays fixed across resize so readers of retired directories stay valid.
+     */
+    bool sparse;
     /* Immutable file contents supplied by a pager, before private writes. */
     struct memory *backing;
     struct device *device;
@@ -61,8 +68,38 @@ struct memory {
     _Atomic uint32_t page_closed;
 };
 
+/* Look up an owned page without following backing objects. Sparse directories
+ * may be inspected before taking the object lock; publish them with release. */
+static inline void *memory_page_owned(const struct memory *memory,
+                                      size_t index) {
+    if (!memory->sparse)
+        return memory->pages[index];
+    void **records = __atomic_load_n(&memory->pages, __ATOMIC_ACQUIRE);
+    void **chunk = (void **)__atomic_load_n(
+        &records[index / MEMORY_RECORD_PAGES], __ATOMIC_ACQUIRE);
+    return chunk != NULL ? chunk[index % MEMORY_RECORD_PAGES] : NULL;
+}
+
+/* Prepare records before transferring ownership of the firmware archive. */
+bool memory_take_initramfs(struct memory *memory, uint64_t base, size_t size);
+
 struct memory *memory_create(size_t size, uint32_t protections);
 struct memory *memory_private(struct memory *source);
+struct memory *memory_snapshot(struct memory *source);
+struct memory *memory_view(struct memory *source, size_t source_offset,
+                           size_t file_size, size_t total, size_t prefix,
+                           uint32_t protections);
+/* Called with memory->lock held when inspecting or installing a PTE. */
+void *memory_page_peek(struct memory *memory, size_t index);
+uint32_t memory_page_protections(struct memory *memory, size_t index,
+                                 uint32_t protections);
+/* Read without creating a private copy of a file or fork-shared page. */
+void *memory_page_read(struct memory *memory, size_t index);
+/* Copy within a single page while serializing with COW snapshots. */
+int memory_read_fragment(struct memory *memory, size_t index, size_t offset,
+                         void *destination, size_t length);
+int memory_write_fragment(struct memory *memory, size_t index, size_t offset,
+                          const void *source, size_t length);
 bool memory_protections_valid(uint32_t protections);
 int memory_seal(struct memory *memory);
 /* Make a memory object larger, in place, keeping its identity and its pages.

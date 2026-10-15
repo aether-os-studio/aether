@@ -3,10 +3,9 @@
 #include <aether/syscall.h>
 #include <stdatomic.h>
 
-#define DMA_SIZE (2U * 1024U * 1024U)
+#define DMA_SIZE 12288U
 #define AVAILABLE_OFFSET 4096U
 #define USED_OFFSET 8192U
-#define SLOT_OFFSET 12288U
 #define SLOT_SIZE (8192U + VIRTIO_BLK_TRANSFER)
 #define FEATURE_RO (UINT64_C(1) << 5)
 #define FEATURE_FLUSH (UINT64_C(1) << 9)
@@ -38,8 +37,28 @@ struct block_header {
     uint64_t sector;
 };
 
-static size_t slot_offset(unsigned int slot) {
-    return SLOT_OFFSET + slot * SLOT_SIZE;
+static int prepare_slot(struct virtio_blk *block, unsigned int slot) {
+    if (block->buffers[slot].dma != 0)
+        return AETHER_OK;
+    int64_t memory = aether_dma_create(block->transport.device, SLOT_SIZE);
+    if (memory < 0)
+        return (int)memory;
+    struct aether_dma_info info;
+    int result = aether_dma_info((aether_handle_t)memory, &info);
+    if (result != AETHER_OK) {
+        (void)aether_destroy_handle((aether_handle_t)memory);
+        return result;
+    }
+    int64_t mapping = aether_map_any(0, (aether_handle_t)memory, 0, SLOT_SIZE,
+                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (mapping < 0) {
+        (void)aether_destroy_handle((aether_handle_t)memory);
+        return (int)mapping;
+    }
+    block->buffers[slot].dma = (aether_handle_t)memory;
+    block->buffers[slot].mapping = (uintptr_t)mapping;
+    block->buffers[slot].physical = info.address;
+    return AETHER_OK;
 }
 
 int virtio_blk_start(struct virtio_blk *block) {
@@ -133,28 +152,33 @@ int virtio_blk_submit(struct virtio_blk *block, uint32_t operation,
         ++slot;
     if (slot == VIRTIO_BLK_SLOTS)
         return AETHER_BUSY;
-    size_t offset = slot_offset(slot);
-    struct block_header *header = (void *)(block->mapping + offset);
+    int result = prepare_slot(block, slot);
+    if (result != AETHER_OK)
+        return result;
+    uintptr_t buffer_mapping = block->buffers[slot].mapping;
+    uint64_t buffer_physical = block->buffers[slot].physical;
+    aether_handle_t buffer_dma = block->buffers[slot].dma;
+    struct block_header *header = (void *)buffer_mapping;
     *header = (struct block_header){.type = operation, .sector = sector};
-    uint8_t *status = (void *)(block->mapping + offset + 4096);
+    uint8_t *status = (void *)(buffer_mapping + 4096);
     *status = UINT8_MAX;
-    void *buffer = (void *)(block->mapping + offset + 8192);
+    void *buffer = (void *)(buffer_mapping + 8192);
     if (operation == VIRTIO_BLK_WRITE)
         memcpy(buffer, data, length);
     struct descriptor *descriptors = (void *)block->mapping;
     uint16_t head = (uint16_t)(slot * 3);
-    descriptors[head] = (struct descriptor){
-        block->physical + offset, sizeof(*header), 1, (uint16_t)(head + 1)};
+    descriptors[head] = (struct descriptor){buffer_physical, sizeof(*header), 1,
+                                            (uint16_t)(head + 1)};
     if (length != 0) {
         descriptors[head + 1] = (struct descriptor){
-            block->physical + offset + 8192, length,
+            buffer_physical + 8192, length,
             (uint16_t)(1U | (operation == VIRTIO_BLK_READ ? 2U : 0U)),
             (uint16_t)(head + 2)};
     }
     descriptors[head + (length == 0 ? 1 : 2)] =
-        (struct descriptor){block->physical + offset + 4096, 1, 2, 0};
-    int result = aether_dma_sync(block->dma, offset, 8192 + length,
-                                 AETHER_DMA_BIDIRECTIONAL);
+        (struct descriptor){buffer_physical + 4096, 1, 2, 0};
+    result =
+        aether_dma_sync(buffer_dma, 0, 8192 + length, AETHER_DMA_BIDIRECTIONAL);
     if (result == AETHER_OK)
         result = aether_dma_sync(block->dma, 0, AVAILABLE_OFFSET,
                                  AETHER_DMA_TO_DEVICE);
@@ -231,12 +255,12 @@ int virtio_blk_poll(struct virtio_blk *block) {
         struct virtio_blk_request request = block->requests[slot];
         if (!request.active)
             return fail_requests(block);
-        size_t offset = slot_offset(slot);
-        result = aether_dma_sync(block->dma, offset + 4096,
+        uintptr_t buffer_mapping = block->buffers[slot].mapping;
+        result = aether_dma_sync(block->buffers[slot].dma, 4096,
                                  4096 + request.length, AETHER_DMA_FROM_DEVICE);
         if (result != AETHER_OK)
             return fail_requests(block);
-        uint8_t status = *(volatile uint8_t *)(block->mapping + offset + 4096);
+        uint8_t status = *(volatile uint8_t *)(buffer_mapping + 4096);
         uint32_t expected =
             request.operation == VIRTIO_BLK_READ ? request.length + 1 : 1;
         if (element.length == 0 || element.length > expected || status > 2 ||
@@ -248,7 +272,7 @@ int virtio_blk_poll(struct virtio_blk *block) {
                  : status == 2 ? AETHER_NOT_SUPPORTED
                                : AETHER_FAULT;
         request.complete(request.context, result,
-                         (void *)(block->mapping + offset + 8192),
+                         (void *)(buffer_mapping + 8192),
                          result == AETHER_OK ? request.length : 0);
     }
     block->transport.ops->acknowledge(&block->transport);
@@ -263,6 +287,14 @@ int virtio_blk_poll(struct virtio_blk *block) {
 
 void virtio_blk_stop(struct virtio_blk *block) {
     (void)fail_requests(block);
+    for (unsigned int slot = 0; slot < VIRTIO_BLK_SLOTS; ++slot) {
+        if (block->buffers[slot].mapping != 0)
+            (void)aether_unmap(0, block->buffers[slot].mapping, SLOT_SIZE);
+        if (block->buffers[slot].dma != 0)
+            (void)aether_destroy_handle(block->buffers[slot].dma);
+        block->buffers[slot].mapping = 0;
+        block->buffers[slot].dma = 0;
+    }
     if (block->mapping != 0)
         (void)aether_unmap(0, block->mapping, DMA_SIZE);
     if (block->dma != 0)

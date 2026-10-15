@@ -33,6 +33,7 @@
 #include <aether/string.h>
 #include <aether/syscall.h>
 
+#define SIGNAL_INTERVAL UINT64_C(1000000)
 #define MONITOR_INTERVAL UINT64_C(20000000)
 #define RESPONSE_TIMEOUT UINT64_C(1000000000)
 
@@ -464,10 +465,12 @@ static bool wait_child(struct posix_process *parent, int64_t pid,
     bool found = false;
     for (size_t index = 0; index < posix_process_capacity; ++index) {
         struct posix_process *child = posix_processes[index];
-        if (child == NULL || !child_matches(parent, child, pid, flags))
+        if (child == NULL || child->reap_pending ||
+            child->state == AETHER_POSIX_REAPED ||
+            !child_matches(parent, child, pid, flags))
             continue;
         found = true;
-        if (child->tearing_down || child->reap_pending)
+        if (child->tearing_down)
             continue;
         /* Everything this reports is a thing that happened once and is then
          * either collected or left; `AETHER_POSIX_WNOWAIT` is the difference.
@@ -878,14 +881,18 @@ static int mount_request(struct posix_process *process,
                          ? posix_vfs_unmount(where, (uint32_t)flags)
                          : AETHER_INVALID;
         } else if (source_named && target_named && !type_named) {
-            result = operation == AETHER_POSIX_MOUNT_MOVE
-                         ? posix_vfs_move_mount(source, where)
-                         : posix_vfs_bind_mount(source, where);
+            char resolved_source[AETHER_POSIX_PATH_MAX];
+            result =
+                posix_resolve(process, source, true, &place, resolved_source);
+            if (result == AETHER_OK)
+                result = operation == AETHER_POSIX_MOUNT_MOVE
+                             ? posix_vfs_move_mount(resolved_source, where)
+                             : posix_vfs_bind_mount(resolved_source, where);
             /* A move is the one of the two that leaves names behind: what was
              * below the old name is below the new one now, and every process
              * that had written one of those names down has to be told. */
             if (result == AETHER_OK && operation == AETHER_POSIX_MOUNT_MOVE)
-                posix_repath_processes(source, where);
+                posix_repath_processes(resolved_source, where);
         } else
             result = AETHER_INVALID;
     }
@@ -1980,8 +1987,13 @@ static void run_work(const struct posix_work *work) {
         accept_root(&connection->completion, connection->reply);
         return;
     }
-    bool process_work =
-        work->kind == POSIX_WORK_MONITOR || work->kind == POSIX_WORK_PROBE;
+    if (work->kind == POSIX_WORK_CONTROL) {
+        posix_control_run(work->argument);
+        return;
+    }
+    bool process_work = work->kind == POSIX_WORK_MONITOR ||
+                        work->kind == POSIX_WORK_PROBE ||
+                        work->kind == POSIX_WORK_SIGNAL;
     struct posix_request *request =
         process_work ? NULL : (void *)work->argument;
     struct posix_process *process =
@@ -2025,12 +2037,21 @@ static void run_work(const struct posix_work *work) {
         probe_process(process);
         dispatching = false;
         break;
+    case POSIX_WORK_SIGNAL:
+        dispatching = false;
+        break;
+    case POSIX_WORK_CONTROL:
     case POSIX_WORK_CONNECT:
     case POSIX_WORK_SERVICES:
         break;
     }
     if (dispatching)
         dispatch(request, &completion, capability);
+    if (process->state == AETHER_POSIX_RUNNING &&
+        (work->kind == POSIX_WORK_MONITOR || work->kind == POSIX_WORK_SIGNAL ||
+         (process->signal_work & 1U) != 0 || process->signal_child_pending))
+        (void)posix_signal_poll(process,
+                                (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC));
     posix_finish(process);
 }
 
@@ -2127,6 +2148,20 @@ static bool post_process(struct posix_process *process, uint32_t kind) {
     return false;
 }
 
+static bool post_control(struct posix_process *process, uintptr_t argument) {
+    ulock_lock(&posix_process_pool.lock);
+    if (!process_available(process)) {
+        ulock_unlock(&posix_process_pool.lock);
+        return false;
+    }
+    atomic_fetch_add_explicit(&process->working, 1, memory_order_relaxed);
+    ulock_unlock(&posix_process_pool.lock);
+    if (posix_work_try_post(process->slot, argument, POSIX_WORK_CONTROL))
+        return true;
+    posix_finish(process);
+    return false;
+}
+
 static void service_main(void) {
     for (;;) {
         uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
@@ -2135,12 +2170,11 @@ static void service_main(void) {
         (void)posix_drmclient_start(boot->endpoint);
         (void)posix_inputclient_start(boot->endpoint, page_size);
         struct aether_queue_wait observed[POSIX_SERVICE_QUEUES];
-        size_t count = 4;
+        size_t count = 3;
         posix_pipe_observe(&observed[0]);
-        posix_control_observe(&observed[1]);
-        posix_terminal_observe(&observed[2]);
+        posix_terminal_observe(&observed[1]);
         const struct aether_queue_header *header = (void *)service_mapping;
-        observed[3] = (struct aether_queue_wait){
+        observed[2] = (struct aether_queue_wait){
             service_queue,
             atomic_load_explicit(&header->tail, memory_order_acquire)};
         struct aether_completion notice;
@@ -2168,7 +2202,6 @@ static void service_main(void) {
         bool work = posix_pager_serve();
         work = posix_pipe_poll(now) || work;
         work = posix_terminal_poll() || work;
-        work = posix_control_poll(now) || work;
         work = posix_inet_poll() || work;
         work = posix_fsclient_poll() || work;
         work = posix_blockclient_poll() || work;
@@ -2349,6 +2382,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         uint32_t pid;
         uint64_t monitor;
         uint64_t probe;
+        uint64_t signal;
     } deadlines[POSIX_PROCESS_LIMIT] = {0};
     /* Turns that found nothing are spent asking again before the wait is
      * committed to. See the bottom of the loop. */
@@ -2363,7 +2397,8 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     struct posix_connection connection;
     for (;;) {
         uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
-        monitor_deadline = now + MONITOR_INTERVAL;
+        monitor_deadline = now + SIGNAL_INTERVAL;
+        bool controls = posix_control_poll(post_control);
         for (size_t index = 0; index < posix_process_capacity; ++index) {
             struct posix_process *process = posix_processes[index];
             if (process == NULL || !process->dispatchable ||
@@ -2373,20 +2408,30 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             }
             if (!process_available(process))
                 continue;
+            if (process->state != AETHER_POSIX_RUNNING) {
+                posix_work_retire(index);
+                continue;
+            }
             if (deadlines[index].pid != process->pid) {
                 deadlines[index].pid = process->pid;
                 deadlines[index].monitor = 0;
                 deadlines[index].probe = 0;
+                deadlines[index].signal = 0;
             }
             if (now >= deadlines[index].monitor) {
                 if (post_process(process, POSIX_WORK_MONITOR))
                     deadlines[index].monitor = now + MONITOR_INTERVAL;
+            } else if ((process->signal_work != 0 ||
+                        process->signal_child_pending) &&
+                       now >= deadlines[index].signal) {
+                if (post_process(process, POSIX_WORK_SIGNAL))
+                    deadlines[index].signal = now + SIGNAL_INTERVAL;
             } else if (now >= deadlines[index].probe) {
                 if (post_process(process, POSIX_WORK_PROBE))
                     deadlines[index].probe = now + RESPONSE_TIMEOUT;
             }
         }
-        struct aether_queue_wait observed[3];
+        struct aether_queue_wait observed[4];
         size_t count = 1;
         const struct aether_queue_header *mapping = (void *)endpoint_mapping;
         observed[0] = (struct aether_queue_wait){
@@ -2405,6 +2450,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         observed[count++] = (struct aether_queue_wait){
             poke_queue,
             atomic_load_explicit(&poke_header->tail, memory_order_acquire)};
+        posix_control_observe(&observed[count++]);
         /* The notices are taken off the queues without being read for anything:
          * what one says is that some program has something to be served, or
          * that a turn has finished with something, and the passes below ask
@@ -2423,7 +2469,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                 (void)aether_destroy_handle(notice_handle);
             notice_handle = 0;
         }
-        bool work = false;
+        bool work = controls;
         /* What is parked is a record in the pool now and not a state of a
          * process, so each of these three walks is over the requests rather
          * than over the processes: a process can have several of them waiting

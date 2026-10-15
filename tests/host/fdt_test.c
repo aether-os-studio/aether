@@ -7,7 +7,8 @@ static uint8_t blob[8192];
 static size_t position;
 static const char strings[] =
     "#address-cells\0#size-cells\0device_"
-    "type\0reg\0compatible\0status\0ranges\0timebase-frequency\0";
+    "type\0reg\0compatible\0status\0ranges\0timebase-frequency\0"
+    "linux,initrd-start\0linux,initrd-end\0bootargs\0reg-shift\0reg-io-width\0";
 
 static void write32(size_t offset, uint32_t value) {
     blob[offset] = (uint8_t)(value >> 24);
@@ -232,11 +233,60 @@ static void riscv_platform(void) {
     assert(fdt_scan(&tree, &info) == FDT_INVALID);
 }
 
+static void board_boot_properties(void) {
+    for (unsigned int wide = 0; wide < 2; ++wide) {
+        start_tree();
+        begin("chosen");
+        const uint32_t start[] = {1, 0x40100000};
+        const uint32_t end[] = {1, 0x40400000};
+        property_cells("linux,initrd-start", start + (wide ? 0 : 1),
+                       wide ? 2 : 1);
+        property_cells("linux,initrd-end", end + (wide ? 0 : 1), wide ? 2 : 1);
+        property("bootargs", "rdinit=/bin/sh", sizeof("rdinit=/bin/sh"));
+        word(2);
+        begin("serial@2500400");
+        property("compatible", "snps,dw-apb-uart", sizeof("snps,dw-apb-uart"));
+        property_cells("reg", (uint32_t[]){0, 0x2500400, 0, 0x400}, 4);
+        property_cells("reg-shift", (uint32_t[]){2}, 1);
+        property_cells("reg-io-width", (uint32_t[]){4}, 1);
+        word(2);
+        size_t size = end_tree();
+        struct fdt tree;
+        struct boot_info info;
+        assert(fdt_open(&tree, blob, size) == FDT_OK);
+        assert(fdt_scan(&tree, &info) == FDT_OK);
+        assert(info.initramfs.base ==
+               (wide ? UINT64_C(0x140100000) : 0x40100000));
+        assert(info.initramfs.size == 0x300000);
+        assert(strcmp(info.command_line, "rdinit=/bin/sh") == 0);
+        assert(info.device_count == 1);
+        assert(info.devices[0].kind == BOOT_DEVICE_SERIAL);
+        assert(info.devices[0].register_shift == 2);
+        assert(info.devices[0].register_width == 4);
+    }
+    for (unsigned int invalid = 0; invalid < 3; ++invalid) {
+        start_tree();
+        begin("chosen");
+        property_cells("linux,initrd-start", (uint32_t[]){0x40100000}, 1);
+        if (invalid != 0)
+            property_cells("linux,initrd-end", (uint32_t[]){0x40000000}, 1);
+        if (invalid == 2)
+            property_cells("linux,initrd-start", (uint32_t[]){0x40100000}, 1);
+        word(2);
+        struct fdt tree;
+        struct boot_info info;
+        size_t size = end_tree();
+        assert(fdt_open(&tree, blob, size) == FDT_OK);
+        assert(fdt_scan(&tree, &info) == FDT_INVALID);
+    }
+}
+
 int main(int argc, char **argv) {
     valid_tree();
     cpu_topology();
     malformed_tree();
     riscv_platform();
+    board_boot_properties();
     if (argc > 1) {
         FILE *file = fopen(argv[1], "rb");
         assert(file != NULL);

@@ -1,4 +1,4 @@
-# The distribution's packages, which are what this machine runs.
+# The distribution's packages for riscv64.
 #
 
 # The base: the directory layout, the time zone data, the protocol and service
@@ -11,6 +11,7 @@ ca-certificates-mozilla
 
 # The shell, and the tools a shell script reaches for. This is the group a
 # person notices the absence of: `grep` and `sed` are in every script, and a
+busybox
 bash
 coreutils
 util-linux
@@ -49,11 +50,12 @@ networkmanager
 # whiptcl).  Keep the complete distribution closure self-contained even
 db
 tcl
+# Python's optional _tkinter module needs Tk as well as Tcl.
+tk
 
 # The compositor and the graphics stack under it. `mesa-utils` is the package
 # the Mesa demos moved to upstream: `eglinfo` and `es2gears_wayland`, the two
 weston
-noctalia
 alacritty
 xorg-xwayland
 xorg-xmessage

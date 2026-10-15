@@ -1,5 +1,30 @@
 {
   "host": {
+    "serial": {
+      "sources": [
+        "tests/host/serial_test.c",
+        "drivers/console/ns16550.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libdriver/include",
+        "drivers/console"
+      ]
+    },
+    "riscv_board": {
+      "sources": [
+        "tests/host/riscv_board_test.c",
+        "kernel/arch/riscv64/board.c",
+        "sys/libsys/archive.c",
+        "kernel/lib/string.c"
+      ],
+      "includes": [
+        "kernel/include",
+        "kernel/arch/riscv64/include",
+        "kernel/arch/riscv64/boards/sun252i-f101-yuzukineko",
+        "sys/include"
+      ]
+    },
     "fdt": {
       "sources": [
         "tests/host/fdt_test.c",
@@ -150,6 +175,38 @@
     "framework": {
       "python": "tests/host/checks.py",
       "class": "FrameworkTests"
+    },
+    "umalloc": {
+      "sources": [
+        "tests/host/umalloc_test.c",
+        "sys/libnative/umalloc.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include"
+      ]
+    },
+    "loader": {
+      "sources": [
+        "tests/host/loader_test.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include",
+        "posix"
+      ]
+    },
+    "pager": {
+      "sources": [
+        "tests/host/pager_test.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include",
+        "posix"
+      ]
     }
   },
   "kernel": [
@@ -186,6 +243,77 @@
       "mode": "smoke",
       "expect": "init: initramfs mounted; native services started",
       "image": "$(USER_INITRAMFS)"
+    },
+    "initramfs": {
+      "mode": "poweroff",
+      "expect": "initramfs: native services and recovery tools passed",
+      "timeout": "90",
+      "image_spec": {
+        "manifest": "user/images/initramfs.list",
+        "files": [
+          "file /init @repo/tests/fixtures/initramfs-entry.sh",
+          "file /tests/boot-init @repo/user/images/initramfs-root/init",
+          "file /tests/initramfs.sh @repo/tests/fixtures/initramfs.sh"
+        ]
+      }
+    },
+    "initramfs-switchroot": {
+      "mode": "poweroff",
+      "timeout": "90",
+      "disk_required": true,
+      "expect": "initramfs: switch_root reached the disk root",
+      "image_spec": {
+        "manifest": "user/images/initramfs.list",
+        "files": [
+          "file /init @repo/tests/fixtures/initramfs-root-entry.sh",
+          "file /tests/boot-init @repo/user/images/initramfs-root/init"
+        ]
+      },
+      "disk_spec": {
+        "size": "16M",
+        "filesystem": "ext2",
+        "directories": [
+          "/usr",
+          "/lib",
+          "/lib64",
+          "/etc",
+          "/dev",
+          "/proc",
+          "/sys",
+          "/tmp"
+        ],
+        "inject": [
+          {
+            "destination": "/initramfs-switched.sh",
+            "source": "tests/fixtures/initramfs-switched.sh"
+          },
+          {
+            "destination": "/busybox",
+            "source": "{sysroot}/usr/bin/busybox"
+          },
+          {
+            "destination": "/lib/{loader}",
+            "source": "{sysroot}/lib/{loader}"
+          },
+          {
+            "destination": "/lib64/{loader}",
+            "source": "{sysroot}/lib/{loader}"
+          },
+          {
+            "destination": "/lib/libc.so.6",
+            "source": "{sysroot}/lib/libc.so.6"
+          },
+          {
+            "destination": "/lib/libresolv.so.2",
+            "source": "{sysroot}/lib/libresolv.so.2"
+          },
+          {
+            "destination": "/etc/os-release",
+            "source": "user/images/rootfs-root/etc/os-release",
+            "mode": "0100644"
+          }
+        ]
+      }
     },
     "posix": {
       "mode": "smoke",
@@ -418,6 +546,7 @@
     },
     "libc": {
       "mode": "poweroff",
+      "timeout": "120",
       "console": true,
       "expect": "posix: spawn/exec/wait/fork, argv/env and SysV startup passed",
       "image_spec": {
@@ -439,6 +568,7 @@
     },
     "libc-shared": {
       "mode": "poweroff",
+      "timeout": "120",
       "console": true,
       "expect": "posix: spawn/exec/wait/fork, argv/env and SysV startup passed",
       "image_spec": {
@@ -502,8 +632,8 @@
           "@console",
           "file /etc/aether/boot.conf @generated/boot.conf",
           "file /tests/libc.elf @build/tests/libc-shared.elf",
-          "file /lib/ld.so @sysroot/lib/ld-linux-x86-64.so.2",
-          "file /lib64/ld-linux-x86-64.so.2 @sysroot/lib/ld-linux-x86-64.so.2",
+          "file /lib/ld.so @sysroot/lib/{loader}",
+          "file /lib64/{loader} @sysroot/lib/{loader}",
           "libs /usr/lib @sysroot/lib",
           "closure /usr/lib"
         ],
@@ -598,6 +728,20 @@
           "closure /usr/lib"
         ],
         "boot": "jit-memory"
+      }
+    },
+    "signal-workers": {
+      "mode": "poweroff",
+      "timeout": "120",
+      "expect": "libc: concurrent signal workers and job control passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/libc.elf @build/tests/libc.elf"
+        ],
+        "boot": "signal-workers"
       }
     },
     "signal-stack": {
@@ -1631,8 +1775,8 @@
           "@native",
           "@console",
           "file /etc/aether/boot.conf @generated/boot.conf",
-          "file /lib/ld-linux-x86-64.so.2 @sysroot/lib/ld-linux-x86-64.so.2",
-          "link /lib64/ld-linux-x86-64.so.2 ../lib/ld-linux-x86-64.so.2",
+          "file /lib/{loader} @sysroot/lib/{loader}",
+          "link /lib64/{loader} ../lib/{loader}",
           "libs /usr/lib @sysroot/lib",
           "closure /usr/lib",
           "file /usr/bin/sed @dist/usr/bin/sed",
@@ -1712,6 +1856,7 @@
     },
     "bash": {
       "mode": "poweroff",
+      "distro": true,
       "expect": "bash: the script reached its end",
       "artifact": "$(BUILD)/$(CHECK).log",
       "image_spec": {
@@ -1720,10 +1865,16 @@
           "@console",
           "file /etc/aether/boot.conf @generated/boot.conf",
           "file /bash.sh @repo/tests/fixtures/bash.sh",
-          "@shell",
-          "file /bin/cat @sysroot/usr/bin/cat",
-          "file /bin/mkdir @sysroot/usr/bin/mkdir",
-          "file /bin/mount @sysroot/usr/bin/mount",
+          "file /bin/bash @dist/usr/bin/bash",
+          "link /bin/sh bash",
+          "file /bin/cat @dist/usr/bin/cat",
+          "file /bin/mkdir @dist/usr/bin/mkdir",
+          "file /bin/sort @dist/usr/bin/sort",
+          "file /bin/wc @dist/usr/bin/wc",
+          "file /bin/stat @dist/usr/bin/stat",
+          "file /bin/getopt @dist/usr/bin/getopt",
+          "file /bin/flock @dist/usr/bin/flock",
+          "file /bin/mount @dist/usr/bin/mount",
           "dir /run 0755",
           "@loader",
           "libs /usr/lib @sysroot/lib",
@@ -1741,8 +1892,8 @@
           "@console",
           "file /etc/aether/boot.conf @generated/boot.conf",
           "file /tests/statx.elf @build/tests/statx.elf",
-          "file /lib/ld.so @sysroot/lib/ld-linux-x86-64.so.2",
-          "file /lib/ld-linux-x86-64.so.2 @sysroot/lib/ld-linux-x86-64.so.2",
+          "file /lib/ld.so @sysroot/lib/{loader}",
+          "file /lib/{loader} @sysroot/lib/{loader}",
           "closure /usr/lib",
           "libs /usr/lib @sysroot/lib"
         ],
@@ -1920,9 +2071,9 @@
         "file /drivers/dtb.elf @sysroot/drivers/dtb.elf"
       ],
       "loader": [
-        "file /lib/ld.so @sysroot/lib/ld-linux-x86-64.so.2",
-        "file /lib/ld-linux-x86-64.so.2 @sysroot/lib/ld-linux-x86-64.so.2",
-        "file /lib64/ld-linux-x86-64.so.2 @sysroot/lib/ld-linux-x86-64.so.2"
+        "file /lib/ld.so @sysroot/lib/{loader}",
+        "file /lib/{loader} @sysroot/lib/{loader}",
+        "file /lib64/{loader} @sysroot/lib/{loader}"
       ],
       "console": [
         "file /drivers/console.elf @sysroot/drivers/console.elf",
@@ -2396,6 +2547,11 @@
       "@console",
       "session /tests/libc.elf jit-memory-check"
     ],
+    "signal-workers": [
+      "@native",
+      "@console",
+      "session /tests/libc.elf signal-workers-check"
+    ],
     "signal-stack": [
       "bus /sbin/ambus.elf",
       "@console",
@@ -2789,8 +2945,11 @@
     }
   },
   "platforms": {
-    "x86_64": {},
+    "x86_64": {
+      "loader": "ld-linux-x86-64.so.2"
+    },
     "riscv64": {
+      "loader": "ld-linux-riscv64-lp64d.so.1",
       "mmu_arguments": [
         "RISCV_MMU={mode}",
         "SELFTEST_BUILD=build/{arch}/test-{mode}"

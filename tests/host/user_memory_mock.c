@@ -1,6 +1,8 @@
 #include <arch/pagetable.h>
 #include <kernel/spinlock.h>
 
+unsigned int riscv_pt_levels = 3;
+
 static struct spinlock lock;
 static bool identifiers[65536];
 atomic_uint_fast64_t test_invalidations;

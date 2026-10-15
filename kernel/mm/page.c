@@ -6,7 +6,10 @@
 enum page_state { PAGE_RESERVED, PAGE_FREE, PAGE_ALLOCATED };
 
 struct page_descriptor {
-    uint32_t next;
+    union {
+        uint32_t next;
+        uint32_t references;
+    };
     uint32_t previous;
     uint16_t order;
     uint16_t state;
@@ -25,6 +28,9 @@ static size_t total_pages;
 static size_t free_pages;
 static struct spinlock page_lock;
 static bool initialized;
+static struct boot_region boot_archive;
+static struct page_bank *archive_bank;
+static uint32_t archive_index;
 
 static bool overlaps(uint64_t base, uint64_t size, struct boot_region region) {
     return size != 0 && region.size != 0 && base < region.base + region.size &&
@@ -61,8 +67,10 @@ static void list_insert(struct page_bank *bank, uint32_t index,
                         unsigned int order) {
     struct page_descriptor *page = &bank->pages[index];
     uint32_t first = bank->free[order];
-    *page = (struct page_descriptor){first, PAGE_INDEX_NONE, (uint16_t)order,
-                                     PAGE_FREE};
+    *page = (struct page_descriptor){.next = first,
+                                     .previous = PAGE_INDEX_NONE,
+                                     .order = (uint16_t)order,
+                                     .state = PAGE_FREE};
     if (first != PAGE_INDEX_NONE)
         bank->pages[first].previous = index;
     bank->free[order] = index;
@@ -195,11 +203,72 @@ bool page_init(const struct boot_info *info, struct boot_region kernel_image) {
             }
         }
     }
-    /* Every page that was just released is a page the allocator starts with, so
-     * the total is the free count read once, here, before anything has had a
-     * chance to allocate. */
+    /* Only whole archive pages with no other owner can become ordinary pages.
+     * In particular, the trailing padding must not contain firmware data. */
+    struct boot_region archive = {info->initramfs.base,
+                                  ALIGN_UP(info->initramfs.size, PAGE_SIZE)};
+    bool exclusive = archive.size != 0 &&
+                     (archive.base & (PAGE_SIZE - 1)) == 0 &&
+                     region_valid(archive) &&
+                     !overlaps(archive.base, archive.size, kernel_image) &&
+                     !overlaps(archive.base, archive.size, metadata) &&
+                     !overlaps(archive.base, archive.size,
+                               (struct boot_region){info->firmware.base,
+                                                    info->firmware.size});
+    for (size_t index = 0; index < info->reserved_count; ++index)
+        if (overlaps(archive.base, archive.size, info->reserved[index]))
+            exclusive = false;
+    archive_bank = NULL;
+    if (exclusive) {
+        for (size_t index = 0; index < bank_count; ++index) {
+            struct page_bank *bank = &banks[index];
+            if (archive.base >= bank->base &&
+                range_valid(archive.base - bank->base, archive.size,
+                            (uint64_t)bank->count * PAGE_SIZE)) {
+                boot_archive = info->initramfs;
+                archive_bank = bank;
+                archive_index =
+                    (uint32_t)((archive.base - bank->base) / PAGE_SIZE);
+                break;
+            }
+        }
+    }
+    /* The archive is still reserved, but its exclusive pages are reclaimable
+     * and belong in the managed total before kernel information is published.
+     */
     total_pages = free_pages;
+    if (archive_bank != NULL)
+        total_pages += (size_t)(archive.size / PAGE_SIZE);
     initialized = true;
+    return true;
+}
+
+bool page_take_initramfs(uint64_t base, size_t size) {
+    if (!initialized)
+        return false;
+    uint64_t flags = spin_lock_irqsave(&page_lock);
+    if (archive_bank == NULL || base != boot_archive.base ||
+        size != boot_archive.size) {
+        spin_unlock_irqrestore(&page_lock, flags);
+        return false;
+    }
+    size_t count = ALIGN_UP(size, PAGE_SIZE) / PAGE_SIZE;
+    for (size_t index = 0; index < count; ++index) {
+        struct page_descriptor *page =
+            &archive_bank->pages[archive_index + index];
+        if (page->state != PAGE_RESERVED) {
+            spin_unlock_irqrestore(&page_lock, flags);
+            return false;
+        }
+    }
+    for (size_t index = 0; index < count; ++index)
+        archive_bank->pages[archive_index + index] =
+            (struct page_descriptor){.references = 1,
+                                     .previous = PAGE_INDEX_NONE,
+                                     .order = 0,
+                                     .state = PAGE_ALLOCATED};
+    archive_bank = NULL;
+    spin_unlock_irqrestore(&page_lock, flags);
     return true;
 }
 
@@ -223,6 +292,7 @@ void *page_alloc(unsigned int order) {
         }
         bank->pages[index].state = PAGE_ALLOCATED;
         bank->pages[index].order = (uint16_t)order;
+        bank->pages[index].references = 1;
         free_pages -= (size_t)1 << order;
         void *allocation =
             phys_to_virt(bank->base + (uint64_t)index * PAGE_SIZE);
@@ -260,12 +330,41 @@ bool page_free(void *allocation) {
         spin_unlock_irqrestore(&page_lock, flags);
         return false;
     }
+    if (--bank->pages[index].references != 0) {
+        spin_unlock_irqrestore(&page_lock, flags);
+        return true;
+    }
     unsigned int order = bank->pages[index].order;
     bank->pages[index].state = PAGE_RESERVED;
     free_pages += (size_t)1 << order;
     release_block(bank, index, order);
     spin_unlock_irqrestore(&page_lock, flags);
     return true;
+}
+
+bool page_retain(void *allocation) {
+    if (!initialized || allocation == NULL)
+        return false;
+    uint64_t flags = spin_lock_irqsave(&page_lock);
+    uint32_t index;
+    struct page_bank *bank = allocation_bank(allocation, &index);
+    bool valid = bank != NULL && bank->pages[index].order == 0 &&
+                 bank->pages[index].references != UINT32_MAX;
+    if (valid)
+        ++bank->pages[index].references;
+    spin_unlock_irqrestore(&page_lock, flags);
+    return valid;
+}
+
+uint32_t page_references(const void *allocation) {
+    if (!initialized || allocation == NULL)
+        return 0;
+    uint64_t flags = spin_lock_irqsave(&page_lock);
+    uint32_t index;
+    struct page_bank *bank = allocation_bank(allocation, &index);
+    uint32_t references = bank != NULL ? bank->pages[index].references : 0;
+    spin_unlock_irqrestore(&page_lock, flags);
+    return references;
 }
 
 size_t page_available(void) {

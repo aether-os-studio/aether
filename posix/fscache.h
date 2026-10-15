@@ -7,6 +7,7 @@
 struct fs_metadata_cache {
     struct uhashmap names, stats;
     size_t bytes;
+    size_t limit;
 };
 
 bool fs_metadata_get(struct fs_metadata_cache *cache, uint32_t operation,

@@ -495,6 +495,8 @@ void posix_exec_progress(struct posix_process *process) {
      * is going to hear the answer to. */
     posix_request_abandon(process);
     discard(&previous);
+    /* No mappings from the previous address space survive a successful exec. */
+    posix_pager_release(process);
     if (reply != 0)
         (void)aether_destroy_handle(reply);
 }

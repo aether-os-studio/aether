@@ -3,7 +3,7 @@
 tree / @repo/user/images/rootfs-root 0755
 
 # Native loader aliases required by Aether and existing Linux binaries.
-link /usr/lib/ld.so ld-linux-x86-64.so.2
+link /usr/lib/ld.so {loader}
 link /usr/bin/sh bash
 
 # Identities and writable/mount locations used by the boot and session.

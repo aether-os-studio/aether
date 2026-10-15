@@ -75,6 +75,8 @@ int aether_archive_next(const struct aether_archive *archive, size_t *cursor,
     *cursor = next + padding;
     if (same_name(name, "TRAILER!!!"))
         return data_size == 0 ? AETHER_NOT_FOUND : AETHER_INVALID;
+    while (name[0] == '.' && name[1] == '/')
+        name += 2;
     *entry = (struct aether_archive_entry){
         .name = name,
         .data = data,

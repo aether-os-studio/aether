@@ -252,9 +252,12 @@ def main(argv=None):
         "image", help="generate a scenario's boot configuration and manifest"
     )
     image.add_argument("name")
+    image.add_argument("--arch", choices=("x86_64", "riscv64"), default="x86_64")
     image.add_argument("--output", type=Path, required=True)
     disk = modes.add_parser("disk", help="prepare a scenario's disk fixture")
     disk.add_argument("name")
+    disk.add_argument("--arch", choices=tuple(catalog.inventory()["platforms"]),
+                      default="x86_64")
     disk.add_argument("--image", type=Path, required=True)
     disk.add_argument("--rootfs", default="")
     disk.add_argument("--sysroot", default="")
@@ -290,7 +293,7 @@ def main(argv=None):
             catalog.build_programs(args)
             return 0
         if args.mode == "image":
-            catalog.generate_image(args.name, args.output)
+            catalog.generate_image(args.name, args.output, args.arch)
             return 0
         if args.mode == "disk":
             case = catalog.inventory()["checks"].get(args.name)
@@ -298,7 +301,9 @@ def main(argv=None):
                 raise ValueError(f"unknown disk scenario: {args.name}")
             if case.get("disk_spec"):
                 catalog.prepare(
-                    case["disk_spec"], args.image, vars(args), args.block_size
+                    case["disk_spec"], args.image,
+                    dict(vars(args), loader=catalog.inventory()["platforms"][args.arch]["loader"]),
+                    args.block_size
                 )
             return 0
         if args.mode == "http":

@@ -93,6 +93,12 @@ int arch_device_discover(const struct boot_info *boot) {
                      .size = registers->size,
                      .kind = serial ? AETHER_DEVICE_NS16550
                                     : AETHER_DEVICE_VIRTIO_MMIO,
+                     .flags = serial ? ((uint32_t)device->register_shift
+                                        << AETHER_DEVICE_SERIAL_SHIFT_BITS) |
+                                           (device->register_width == 4
+                                                ? AETHER_DEVICE_SERIAL_WIDTH32
+                                                : 0)
+                                     : 0,
                      .resource = AETHER_DEVICE_RESOURCE_MMIO},
             .ops = serial ? NULL : &virtio_ops,
             .dma_domain = serial ? NULL : domain,

@@ -2,6 +2,7 @@
  * anonymous pipe and the Unix socket. */
 
 #include <aether/ipc.h>
+#include <aether/info.h>
 #include <aether/syscall.h>
 #include <aether/types.h>
 #include <errno.h>
@@ -1488,6 +1489,14 @@ static int bench_server_crowd(void) {
 }
 
 int main(void) {
+    struct aether_kernel_info memory;
+    if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &memory, sizeof(memory)) !=
+        (int64_t)sizeof(memory))
+        return 1;
+    printf("bench: memory total=%llu KiB free=%llu KiB\n",
+           (unsigned long long)memory.total_pages * memory.page_size / 1024,
+           (unsigned long long)memory.available_pages * memory.page_size /
+               1024);
     printf("bench: block size %u bytes\n", (unsigned int)BLOCK_SIZE);
     fflush(stdout);
     if (bench_baseline() != 0)

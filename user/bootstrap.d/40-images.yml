@@ -17,6 +17,8 @@ tasks:
     args:
       - "@SOURCE_ROOT@/tools/mkimage.py"
       - initramfs
+      - --arch
+      - "@OPTION:arch@"
       - --output
       - "@BUILD_ROOT@/initramfs.cpio"
       - --manifest
@@ -39,6 +41,8 @@ tasks:
     args:
       - "@SOURCE_ROOT@/tools/mkimage.py"
       - rootfs
+      - --arch
+      - "@OPTION:arch@"
       - --output
       - "@BUILD_ROOT@/rootfs.ext2"
       - --manifest

@@ -60,7 +60,20 @@ static int establish_thread_block(aether_handle_t space,
  * address space, which is unmapped again before this returns. */
 static int install_memory(aether_handle_t space, uint64_t address,
                           size_t length, uint32_t protections, const void *data,
-                          size_t data_size, size_t prefix) {
+                          size_t data_size, size_t prefix,
+                          const struct aether_image_source *source) {
+    if (source != NULL && source->view != NULL && data_size != 0) {
+        int64_t view = source->view(source->context, data, data_size, length,
+                                    prefix, protections);
+        if (view >= 0) {
+            int result = aether_map_fixed(space, address, (uint64_t)view, 0,
+                                          length, protections);
+            (void)aether_destroy_handle((uint64_t)view);
+            return result;
+        }
+        if (view != AETHER_NOT_SUPPORTED)
+            return (int)view;
+    }
     int64_t memory =
         aether_memory_create(length, AETHER_PROT_READ | AETHER_PROT_WRITE);
     if (memory < 0)
@@ -87,9 +100,15 @@ static int install_memory(aether_handle_t space, uint64_t address,
 
 /* An archive as a source: its entries are already in memory, so opening one is
  * finding it and handing back where it lies. */
+struct archive_source {
+    const struct aether_archive *archive;
+    aether_handle_t memory;
+};
+
 static int archive_open(void *context, const char *path, const void **data,
                         size_t *size) {
-    const struct aether_archive *archive = context;
+    const struct aether_archive *archive =
+        ((struct archive_source *)context)->archive;
     struct aether_archive_entry entry;
     int result = aether_archive_find(archive, path, &entry);
     if (result != AETHER_OK)
@@ -104,6 +123,20 @@ static int archive_open(void *context, const char *path, const void **data,
 static void archive_close(void *context, const void *data) {
     (void)context;
     (void)data;
+}
+
+static int64_t archive_view(void *context, const void *data, size_t file_size,
+                            size_t total, size_t prefix, uint32_t protections) {
+    const struct archive_source *source = context;
+    if (source->memory == 0)
+        return AETHER_NOT_SUPPORTED;
+    uintptr_t start = (uintptr_t)source->archive->data;
+    uintptr_t address = (uintptr_t)data;
+    if (address < start || address - start > source->archive->size ||
+        file_size > source->archive->size - (address - start))
+        return AETHER_INVALID;
+    return aether_memory_view(source->memory, address - start, file_size, total,
+                              prefix, protections);
 }
 
 static int open_image(const struct aether_image_source *source,
@@ -123,7 +156,8 @@ static int open_image(const struct aether_image_source *source,
 }
 
 static int install_image(aether_handle_t space,
-                         const struct aether_image *image, uint64_t page) {
+                         const struct aether_image *image, uint64_t page,
+                         const struct aether_image_source *source) {
     for (size_t index = 0; index < image->header_count; ++index) {
         struct aether_image_segment segment;
         if (aether_image_segment(image, index, &segment) != AETHER_OK)
@@ -132,7 +166,7 @@ static int install_image(aether_handle_t space,
         size_t length = (prefix + segment.memory_size + page - 1) & ~(page - 1);
         int result = install_memory(
             space, segment.address - prefix, length, segment.protections,
-            image->data + segment.offset, segment.file_size, prefix);
+            image->data + segment.offset, segment.file_size, prefix, source);
         if (result != AETHER_OK)
             return result;
     }
@@ -142,11 +176,15 @@ static int install_image(aether_handle_t space,
 int64_t aether_process_prepare(const struct aether_archive *archive,
                                const char *path,
                                const struct aether_spawn_options *settings) {
-    if (archive == NULL)
+    if (archive == NULL || settings == NULL)
         return AETHER_INVALID;
+    struct archive_source context = {archive, settings->image_memory != 0
+                                                  ? settings->image_memory
+                                                  : settings->archive};
     const struct aether_image_source source = {.open = archive_open,
                                                .close = archive_close,
-                                               .context = (void *)archive};
+                                               .context = &context,
+                                               .view = archive_view};
     /* The archive a program is loaded from is the one it is handed as well, so
      * the size it is told comes from the archive itself rather than from the
      * caller. */
@@ -217,9 +255,9 @@ aether_process_prepare_source(const struct aether_image_source *source,
         result = handles;
         goto release;
     }
-    result = install_image((uint64_t)space, &image, page);
+    result = install_image((uint64_t)space, &image, page, source);
     if (result == AETHER_OK && image.interpreter != NULL)
-        result = install_image((uint64_t)space, &interpreter, page);
+        result = install_image((uint64_t)space, &interpreter, page, source);
     if (result != AETHER_OK)
         goto release;
     /* The interpreter's thread-local storage is the one that matters: it is
@@ -343,7 +381,7 @@ aether_process_prepare_source(const struct aether_image_source *source,
         goto release;
     bootstrap.self = (uint64_t)result;
     result = install_memory((uint64_t)space, argument, page, AETHER_PROT_READ,
-                            &bootstrap, sizeof(bootstrap), 0);
+                            &bootstrap, sizeof(bootstrap), 0, NULL);
 release:
     if (result != AETHER_OK && thread > 0)
         (void)aether_stop_thread((uint64_t)thread, 0);

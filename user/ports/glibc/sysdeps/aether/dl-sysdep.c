@@ -44,7 +44,7 @@
  * is compiled into the static library too, and what a machine's `glibc.cpu.*`
  * tunables say about its instruction set is not a question about dynamic
  * linking. */
-#include <sysdeps/x86/cpu-tunables.c>
+#include <aether-machine-dl.h>
 
 #ifdef SHARED
 

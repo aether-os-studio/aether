@@ -1,4 +1,7 @@
 extern long test_linux_gate_state(void);
+static pid_t test_raw_clone(unsigned long flags, pid_t *parent, pid_t *child) {
+    return syscall(SYS_clone, flags, NULL, parent, child, NULL);
+}
 /* mov eax, immediate; ret -- exercise executable anonymous pages in the
  * guest, including instruction visibility after replacing their backing. */
 static void write_test_code(unsigned char *code, uint32_t value) {

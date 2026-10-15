@@ -25,6 +25,74 @@ void posix_loader_release(struct posix_loader *loader) {
     loader->count = 0;
 }
 
+static uint64_t little(const uint8_t *bytes, size_t count) {
+    uint64_t value = 0;
+    for (size_t index = 0; index < count; ++index)
+        value |= (uint64_t)bytes[index] << (index * 8);
+    return value;
+}
+
+static int read_exact(const struct posix_filesystem *driver, void *context,
+                      uint64_t inode, uint64_t offset, uint8_t *bytes,
+                      size_t length) {
+    for (size_t done = 0; done < length;) {
+        size_t actual = 0;
+        size_t wanted = length - done;
+        if (wanted > AETHER_POSIX_TRANSFER_MAX)
+            wanted = AETHER_POSIX_TRANSFER_MAX;
+        int result = driver->read(context, inode, offset + done, bytes + done,
+                                  wanted, &actual);
+        if (result != AETHER_OK)
+            return result;
+        if (actual == 0 || actual > wanted)
+            return AETHER_INVALID;
+        done += actual;
+    }
+    return AETHER_OK;
+}
+
+/* Debug information and section tables are not part of the executable image.
+ * Keep file offsets intact, but stop staging after the last runtime byte. */
+static int runtime_size(const struct posix_filesystem *driver, void *context,
+                        const struct aether_archive_entry *entry,
+                        size_t *length) {
+    uint8_t header[64], headers[128 * 56];
+    if (entry->size < sizeof(header))
+        return AETHER_INVALID;
+    int result = read_exact(driver, context, entry->identifier, 0, header,
+                            sizeof(header));
+    if (result != AETHER_OK)
+        return result;
+    if (memcmp(header, "\177ELF\002\001\001", 7) != 0)
+        return AETHER_NOT_SUPPORTED;
+    uint64_t offset = little(header + 32, 8);
+    size_t count = (size_t)little(header + 56, 2);
+    if (little(header + 52, 2) != 64 || little(header + 54, 2) != 56 ||
+        count == 0 || count > 128 || offset > entry->size ||
+        count * 56 > entry->size - offset)
+        return AETHER_INVALID;
+    result = read_exact(driver, context, entry->identifier, offset, headers,
+                        count * 56);
+    if (result != AETHER_OK)
+        return result;
+    uint64_t end = offset + count * 56;
+    if (end < sizeof(header))
+        end = sizeof(header);
+    for (size_t index = 0; index < count; ++index) {
+        const uint8_t *item = headers + index * 56;
+        uint64_t type = little(item, 4);
+        if (type != 1 && type != 2 && type != 3 && type != 7)
+            continue;
+        uint64_t first = little(item + 8, 8), size = little(item + 32, 8);
+        if (first > entry->size || size > entry->size - first)
+            return AETHER_INVALID;
+        if (size != 0 && first + size > end)
+            end = first + size;
+    }
+    *length = (size_t)end;
+    return AETHER_OK;
+}
+
 /* A file whose bytes are in an image the server holds -- an initramfs entry or
  * a tmpfs file -- needs nothing fetched: its bytes are handed over where they
  * lie. */
@@ -45,9 +113,15 @@ static int fetch(void *context, const struct aether_archive_entry *entry,
         posix_vfs_owner(entry->identifier, &driver_context);
     if (driver == NULL || driver->read == NULL)
         return AETHER_NOT_SUPPORTED;
+    size_t runtime;
+    int result = runtime_size(driver, driver_context, entry, &runtime);
+    if (result != AETHER_OK)
+        return result;
     /* Rounded up to a page and never zero: a memory object is what the bytes
      * are read into, and one that is empty is not a mapping. */
-    size_t need = ((size_t)entry->size + page - 1) & ~((size_t)page - 1);
+    if (runtime > SIZE_MAX - (page - 1U))
+        return AETHER_INVALID;
+    size_t need = (runtime + page - 1) & ~((size_t)page - 1);
     if (need == 0)
         need = page;
     int64_t memory =
@@ -66,21 +140,30 @@ static int fetch(void *context, const struct aether_archive_entry *entry,
     loader->files[index].size = need;
     uint8_t *destination = (uint8_t *)(uintptr_t)mapping;
     size_t offset = 0;
-    while (offset < entry->size) {
-        size_t want = (size_t)entry->size - offset;
+    while (offset < runtime) {
+        size_t want = runtime - offset;
         if (want > AETHER_POSIX_TRANSFER_MAX)
             want = AETHER_POSIX_TRANSFER_MAX;
-        size_t actual = 0;
-        int result = driver->read(driver_context, entry->identifier, offset,
-                                  destination + offset, want, &actual);
+        /* Commit through the kernel so OOM is returned to exec instead of
+         * killing the filesystem completion worker on a lazy write fault. */
+        result = aether_memory_copy((uint64_t)memory, offset, (uint64_t)memory,
+                                    offset, want);
+        if (result == AETHER_OK)
+            result = read_exact(driver, driver_context, entry->identifier,
+                                offset, destination + offset, want);
         if (result != AETHER_OK)
             return result;
-        if (actual == 0 || actual > want)
-            return AETHER_INVALID;
-        offset += actual;
+        offset += want;
     }
+    /* Share the resident staging pages with the child instead of holding both
+     * a full file copy and a second copy of every ELF segment during exec. */
+    result = aether_protect(0, (uint64_t)mapping, need, AETHER_PROT_READ);
+    if (result == AETHER_OK)
+        result = aether_memory_seal((aether_handle_t)memory);
+    if (result != AETHER_OK)
+        return result;
     *data = destination;
-    *size = (size_t)entry->size;
+    *size = runtime;
     return AETHER_OK;
 }
 
@@ -186,13 +269,31 @@ static void loader_close(void *context, const void *data) {
     (void)data;
 }
 
+static int64_t loader_view(void *context, const void *data, size_t file_size,
+                           size_t total, size_t prefix, uint32_t protections) {
+    const struct posix_loader *loader = context;
+    uintptr_t address = (uintptr_t)data;
+    for (size_t index = 0; index < loader->count; ++index) {
+        uintptr_t start = loader->files[index].mapping;
+        size_t size = loader->files[index].size;
+        if (start != 0 && address >= start && address - start <= size &&
+            file_size <= size - (address - start))
+            return aether_memory_view(loader->files[index].memory,
+                                      address - start, file_size, total, prefix,
+                                      protections);
+    }
+    return posix_vfs_image_view(data, file_size, total, prefix, protections);
+}
+
 int posix_loader_source(const struct posix_process *process,
                         struct posix_loader *loader,
                         struct aether_image_source *source) {
     if (page == 0)
         return AETHER_NOT_SUPPORTED;
     *loader = (struct posix_loader){.process = process};
-    *source = (struct aether_image_source){
-        .open = loader_open, .close = loader_close, .context = loader};
+    *source = (struct aether_image_source){.open = loader_open,
+                                           .close = loader_close,
+                                           .context = loader,
+                                           .view = loader_view};
     return AETHER_OK;
 }

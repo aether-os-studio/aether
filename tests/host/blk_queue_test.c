@@ -8,17 +8,21 @@ static unsigned int callbacks, resets, unmaps, destroyed, closed;
 static int expected_result;
 static uint32_t expected_length;
 static uint8_t expected_byte;
-static bool synchronization_fails;
+static bool synchronization_fails, allocation_fails;
+static unsigned int allocations;
 
 int64_t aether_dma_create(aether_handle_t device, size_t size) {
     (void)device;
-    (void)size;
-    return AETHER_NOT_SUPPORTED;
+    assert(size == SLOT_SIZE);
+    if (allocation_fails)
+        return AETHER_NO_MEMORY;
+    ++allocations;
+    void *memory = calloc(1, size);
+    return memory != NULL ? (int64_t)(uintptr_t)memory : AETHER_NO_MEMORY;
 }
 int aether_dma_info(aether_handle_t memory, struct aether_dma_info *info) {
-    (void)memory;
-    (void)info;
-    return AETHER_NOT_SUPPORTED;
+    info->address = memory;
+    return AETHER_OK;
 }
 int64_t aether_map_any(aether_handle_t space, aether_handle_t memory,
                        uint64_t offset, size_t size, uint32_t protection) {
@@ -27,7 +31,7 @@ int64_t aether_map_any(aether_handle_t space, aether_handle_t memory,
     (void)offset;
     (void)size;
     (void)protection;
-    return AETHER_NOT_SUPPORTED;
+    return (int64_t)memory;
 }
 int aether_dma_sync(aether_handle_t memory, size_t offset, size_t size,
                     uint32_t direction) {
@@ -39,13 +43,13 @@ int aether_dma_sync(aether_handle_t memory, size_t offset, size_t size,
 }
 int aether_unmap(aether_handle_t space, uint64_t address, size_t size) {
     (void)space;
-    assert(size == DMA_SIZE);
+    assert(size == DMA_SIZE || size == SLOT_SIZE);
     ++unmaps;
     free((void *)(uintptr_t)address);
     return AETHER_OK;
 }
 int aether_destroy_handle(aether_handle_t handle) {
-    assert(handle == 1);
+    assert(handle != 0);
     ++destroyed;
     return AETHER_OK;
 }
@@ -101,8 +105,7 @@ int main(void) {
     assert(virtio_blk_submit(&block, VIRTIO_BLK_WRITE, 1, bytes, sizeof(bytes),
                              &callbacks, completed) == AETHER_OK);
     memset(bytes, 0, sizeof(bytes));
-    const uint8_t *written =
-        (const void *)(block.mapping + slot_offset(0) + 8192);
+    const uint8_t *written = (const void *)(block.buffers[0].mapping + 8192);
     for (size_t index = 0; index < sizeof(bytes); ++index)
         assert(written[index] == 0x5a);
     assert(virtio_blk_busy(&block));
@@ -110,7 +113,7 @@ int main(void) {
     expected_length = 0;
     virtio_blk_stop(&block);
     assert(callbacks == 1 && !virtio_blk_busy(&block));
-    assert(unmaps == 1 && destroyed == 1 && closed == 1);
+    assert(unmaps == 2 && destroyed == 2 && closed == 1);
     assert(virtio_blk_submit(&block, VIRTIO_BLK_READ, 0, NULL, 512, &callbacks,
                              completed) == AETHER_CLOSED);
     assert(callbacks == 1);
@@ -121,8 +124,8 @@ int main(void) {
     expected_byte = 0xa5;
     assert(virtio_blk_submit(&block, VIRTIO_BLK_READ, 0, NULL, 512, &callbacks,
                              completed) == AETHER_OK);
-    memset((void *)(block.mapping + slot_offset(0) + 8192), expected_byte, 512);
-    *(uint8_t *)(block.mapping + slot_offset(0) + 4096) = 0;
+    memset((void *)(block.buffers[0].mapping + 8192), expected_byte, 512);
+    *(uint8_t *)(block.buffers[0].mapping + 4096) = 0;
     struct used_ring *used = (void *)(block.mapping + USED_OFFSET);
     used->entries[0] = (struct used_element){.id = 0, .length = 513};
     used->index = 1;
@@ -141,8 +144,36 @@ int main(void) {
     assert(callbacks == 3 && !virtio_blk_busy(&block));
     synchronization_fails = false;
     virtio_blk_stop(&block);
-    assert(callbacks == 3 && unmaps == 2 && destroyed == 2 && closed == 2);
+    assert(callbacks == 3 && unmaps == 4 && destroyed == 4 && closed == 2);
     assert(resets >= 2);
-    puts("virtio-blk: completion data, rejection, failure and stop passed");
+    block = make_block();
+    unsigned int before = allocations;
+    allocation_fails = true;
+    assert(virtio_blk_submit(&block, VIRTIO_BLK_READ, 0, NULL, 512, &callbacks,
+                             completed) == AETHER_NO_MEMORY);
+    assert(!virtio_blk_busy(&block) && block.available == 0);
+    allocation_fails = false;
+    for (unsigned int slot = 0; slot < VIRTIO_BLK_SLOTS; ++slot) {
+        assert(virtio_blk_submit(&block, VIRTIO_BLK_READ, slot, NULL, 512,
+                                 &callbacks, completed) == AETHER_OK);
+        assert(allocations == before + slot + 1);
+        memset((void *)(block.buffers[slot].mapping + 8192), expected_byte,
+               512);
+        *(uint8_t *)(block.buffers[slot].mapping + 4096) = 0;
+    }
+    assert(virtio_blk_submit(&block, VIRTIO_BLK_READ, 0, NULL, 512, &callbacks,
+                             completed) == AETHER_BUSY);
+    used = (void *)(block.mapping + USED_OFFSET);
+    for (unsigned int at = 0; at < VIRTIO_BLK_SLOTS; ++at)
+        used->entries[at] = (struct used_element){
+            .id = (VIRTIO_BLK_SLOTS - at - 1) * 3, .length = 513};
+    used->index = VIRTIO_BLK_SLOTS;
+    expected_result = AETHER_OK;
+    expected_length = 512;
+    assert(virtio_blk_poll(&block) == AETHER_OK && !virtio_blk_busy(&block));
+    assert(callbacks == 3 + VIRTIO_BLK_SLOTS);
+    virtio_blk_stop(&block);
+    puts("virtio-blk: lazy buffers, full queue, OOM, completion and stop "
+         "passed");
     return 0;
 }

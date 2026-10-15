@@ -1,5 +1,16 @@
 #include <aether/syscall.h>
 
+int64_t aether_memory_view(aether_handle_t source, size_t source_offset,
+                           size_t file_size, size_t total, size_t prefix,
+                           uint32_t protections) {
+    return aether_call6(AETHER_SYS_MEMORY_VIEW, source, source_offset,
+                        file_size, total, prefix, protections);
+}
+
+int aether_sync_code(void) {
+    return (int)aether_call6(AETHER_SYS_SYNC_CODE, 0, 0, 0, 0, 0, 0);
+}
+
 int64_t aether_get_kernel_info(uint64_t selector, uint64_t offset, void *buffer,
                                size_t capacity) {
     return aether_call6(AETHER_SYS_GET_KERNEL_INFO, selector, offset,

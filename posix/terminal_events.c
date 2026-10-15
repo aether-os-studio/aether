@@ -301,8 +301,6 @@ static void receive_access(struct posix_terminal *terminal,
         event.reserved[2] != 0 || event.status != 0)
         return;
     event.status = background_access(terminal, &event);
-    if (event.status == AETHER_TERMINAL_JOB_RETRY)
-        (void)posix_signal_poll((uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC));
     event.kind = AETHER_TERMINAL_ACCESS_RESULT;
     response = (struct aether_message){.control_length = sizeof(event)};
     memcpy(response.control, &event, sizeof(event));

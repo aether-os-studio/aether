@@ -76,31 +76,9 @@ int resource_clone_resolve(struct resource_clone *clone,
              * client that needs a private snapshot maps AETHER_MAP_PRIVATE. */
             if (memory->pager != NULL)
                 return AETHER_NOT_SUPPORTED;
-            struct memory *created = memory_create(memory->size, protections);
+            struct memory *created = memory_snapshot(memory);
             if (created == NULL)
                 return AETHER_NO_MEMORY;
-            created->private_anonymous = memory->private_anonymous;
-            if (memory->backing != NULL) {
-                if (!resource_get(&memory->backing->resource)) {
-                    resource_put(&created->resource);
-                    return AETHER_LIMIT;
-                }
-                created->backing = memory->backing;
-            }
-            /* A page the parent has not touched has nothing to copy and no page
-             * to copy it into: the copy is hole for hole, and the child makes
-             * its own page the first time it writes one. */
-            for (size_t index = 0; index < memory->size / PAGE_SIZE; ++index) {
-                void *source_page = memory->pages[index];
-                if (source_page == NULL)
-                    continue;
-                void *page = memory_page(created, index);
-                if (page == NULL) {
-                    resource_put(&created->resource);
-                    return AETHER_NO_MEMORY;
-                }
-                memcpy(page, source_page, PAGE_SIZE);
-            }
             copy = &created->resource;
         }
     }

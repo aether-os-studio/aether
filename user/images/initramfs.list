@@ -1,149 +1,36 @@
-# The initramfs: everything the kernel needs before it can read a disk.
-#
+# Native services and the tools needed to reach or repair the real root.
+tree /                     @repo/user/images/initramfs-root 0755
+link /etc/mtab             /proc/self/mounts
+dir /mnt                   0755
 
-# The static tree: boot configuration, mount points, the password file and
-# the directories.
-tree /                      @repo/user/images/initramfs-root  0755
-
-# The mount table, under the name a program looks for it by. There is no file
-# behind this name: it points at the one the state server synthesises from the
-link /etc/mtab              /proc/self/mounts
-
-# The place /init mounts the disk before handing the root over. The tree above
-# carries it too, but only as a directory git would otherwise drop, and a mount
-dir /mnt                    0755
-
-# Native system servers.
+# Keep every native server and driver available before rootfs is mounted.
 file /sbin/init.elf         @sysroot/sbin/init.elf
 file /sbin/ambus.elf        @sysroot/sbin/ambus.elf
 file /sbin/posix.elf        @sysroot/sbin/posix.elf
-
-# Native drivers.
 file /drivers/dtb.elf       @sysroot/drivers/dtb.elf
 file /drivers/console.elf   @sysroot/drivers/console.elf
-file /drivers/blockserver.elf       @sysroot/drivers/blockserver.elf
+file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf
 file /drivers/netserver.elf @sysroot/drivers/netserver.elf
-# The screen is what the machine has before any disk is readable: the log of a
-# boot that never gets as far as the root filesystem is the one most worth
-file /drivers/display.elf       @sysroot/drivers/display.elf
+file /drivers/display.elf   @sysroot/drivers/display.elf
 file /drivers/fbcon.elf     @sysroot/drivers/fbcon.elf
 file /drivers/ps2.elf       @sysroot/drivers/ps2.elf
 
-# Shared runtime. Every program in this image links against it, so it has to be
-# reachable before any filesystem is mounted. The whole of what the packages
-file /lib/ld.so                  @sysroot/lib/ld-linux-x86-64.so.2
-file /lib/ld-linux-x86-64.so.2   @sysroot/lib/ld-linux-x86-64.so.2
-file /lib64/ld-linux-x86-64.so.2 @sysroot/lib/ld-linux-x86-64.so.2
-# The library's own shared objects are in `/lib` and everything else the
-# packages installed is in `/usr/lib`, so the runtime here is both; the two hold
-libs /usr/lib               @sysroot/lib
+# Boot/recovery tools share one executable.
+file /bin/busybox          @sysroot/usr/bin/busybox
+link /bin/sh               busybox
+link /bin/ash              busybox
+link /bin/cat              busybox
+link /bin/sleep            busybox
+link /bin/mount            busybox
+link /bin/umount           busybox
+link /bin/switch_root      busybox
+link /bin/ls               busybox
+link /bin/mkdir            busybox
+link /bin/rm               busybox
+link /bin/cp               busybox
+link /bin/mv               busybox
+
+file /lib/{loader}         @sysroot/lib/{loader}
+link /lib/ld.so            {loader}
+link /lib64/{loader}       ../lib/{loader}
 closure /usr/lib
-
-# The shell the boot configuration starts, and the two programs the /init
-# script runs to get off this archive: `mount` attaches the filesystem the
-file /bin/bash              @sysroot/usr/bin/bash
-file /bin/mount             @sysroot/usr/bin/mount
-file /bin/switch_root       @sysroot/usr/bin/switch_root
-
-# The name the /init script asks for on its first line. The kernel does not
-# read that line -- the init execs the script by handing it to bash, which is
-link /bin/sh                bash
-
-# Conditions and arithmetic. These touch no file.
-file /bin/[                 @sysroot/usr/bin/[
-file /bin/test              @sysroot/usr/bin/test
-file /bin/true              @sysroot/usr/bin/true
-file /bin/false             @sysroot/usr/bin/false
-file /bin/expr              @sysroot/usr/bin/expr
-file /bin/factor            @sysroot/usr/bin/factor
-file /bin/numfmt            @sysroot/usr/bin/numfmt
-file /bin/seq               @sysroot/usr/bin/seq
-file /bin/bits              @sysroot/usr/bin/bits
-file /bin/cal               @sysroot/usr/bin/cal
-
-# The other end of a pipeline: a stream made out of nothing but arguments.
-# `yes` is here for this and for nothing else -- what it is for is filling a
-file /bin/echo              @sysroot/usr/bin/echo
-file /bin/printf            @sysroot/usr/bin/printf
-file /bin/yes               @sysroot/usr/bin/yes
-
-# Text: one stage of a pipeline each. A pipeline needs no filesystem, which is
-# what puts these here; any of them also reads the files it is given, and the
-file /bin/cat               @sysroot/usr/bin/cat
-file /bin/tee               @sysroot/usr/bin/tee
-file /bin/wc                @sysroot/usr/bin/wc
-file /bin/tsort             @sysroot/usr/bin/tsort
-file /bin/head              @sysroot/usr/bin/head
-file /bin/tail              @sysroot/usr/bin/tail
-file /bin/tac               @sysroot/usr/bin/tac
-file /bin/nl                @sysroot/usr/bin/nl
-file /bin/od                @sysroot/usr/bin/od
-file /bin/hexdump           @sysroot/usr/bin/hexdump
-file /bin/sort              @sysroot/usr/bin/sort
-file /bin/uniq              @sysroot/usr/bin/uniq
-file /bin/comm              @sysroot/usr/bin/comm
-file /bin/join              @sysroot/usr/bin/join
-file /bin/tr                @sysroot/usr/bin/tr
-file /bin/cut               @sysroot/usr/bin/cut
-file /bin/paste             @sysroot/usr/bin/paste
-file /bin/expand            @sysroot/usr/bin/expand
-file /bin/unexpand          @sysroot/usr/bin/unexpand
-file /bin/fold              @sysroot/usr/bin/fold
-file /bin/fmt               @sysroot/usr/bin/fmt
-file /bin/pr                @sysroot/usr/bin/pr
-file /bin/column            @sysroot/usr/bin/column
-file /bin/colrm             @sysroot/usr/bin/colrm
-file /bin/colcrt            @sysroot/usr/bin/colcrt
-file /bin/rev               @sysroot/usr/bin/rev
-file /bin/ptx               @sysroot/usr/bin/ptx
-file /bin/shuf              @sysroot/usr/bin/shuf
-file /bin/dd                @sysroot/usr/bin/dd
-
-# Checksums, encodings and the random pool: their input is a stream and their
-# output is a stream of different bytes.
-file /bin/b2sum             @sysroot/usr/bin/b2sum
-file /bin/cksum             @sysroot/usr/bin/cksum
-file /bin/sum               @sysroot/usr/bin/sum
-file /bin/md5sum            @sysroot/usr/bin/md5sum
-file /bin/sha1sum           @sysroot/usr/bin/sha1sum
-file /bin/sha224sum         @sysroot/usr/bin/sha224sum
-file /bin/sha256sum         @sysroot/usr/bin/sha256sum
-file /bin/sha384sum         @sysroot/usr/bin/sha384sum
-file /bin/sha512sum         @sysroot/usr/bin/sha512sum
-file /bin/base32            @sysroot/usr/bin/base32
-file /bin/base64            @sysroot/usr/bin/base64
-file /bin/basenc            @sysroot/usr/bin/basenc
-file /bin/mcookie           @sysroot/usr/bin/mcookie
-file /bin/uuidgen           @sysroot/usr/bin/uuidgen
-file /bin/uuidparse         @sysroot/usr/bin/uuidparse
-
-# Names as text: a path is a string here, and none of these looks one up.
-file /bin/basename          @sysroot/usr/bin/basename
-file /bin/dirname           @sysroot/usr/bin/dirname
-file /bin/pwd               @sysroot/usr/bin/pwd
-file /bin/pathchk           @sysroot/usr/bin/pathchk
-
-# Processes, identity and the terminal. These work on the process table and the
-# console node, neither of which is a filesystem.
-file /bin/env               @sysroot/usr/bin/env
-file /bin/printenv          @sysroot/usr/bin/printenv
-file /bin/id                @sysroot/usr/bin/id
-file /bin/groups            @sysroot/usr/bin/groups
-file /bin/whoami            @sysroot/usr/bin/whoami
-file /bin/hostid            @sysroot/usr/bin/hostid
-file /bin/nproc             @sysroot/usr/bin/nproc
-file /bin/uname             @sysroot/usr/bin/uname
-file /bin/nice              @sysroot/usr/bin/nice
-file /bin/renice            @sysroot/usr/bin/renice
-file /bin/chrt              @sysroot/usr/bin/chrt
-file /bin/timeout           @sysroot/usr/bin/timeout
-file /bin/setsid            @sysroot/usr/bin/setsid
-file /bin/setpgid           @sysroot/usr/bin/setpgid
-file /bin/sleep             @sysroot/usr/bin/sleep
-file /bin/tty               @sysroot/usr/bin/tty
-file /bin/mesg              @sysroot/usr/bin/mesg
-file /bin/getopt            @sysroot/usr/bin/getopt
-file /bin/date              @sysroot/usr/bin/date
-
-# The programs that report rather than act are one group too. `blkid` reads
-# what is on a disk and `findmnt` reports what is mounted; both belong to the

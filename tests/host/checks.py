@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -84,9 +85,15 @@ class FrameworkTests(unittest.TestCase):
                 directory = Path(temporary) / name
                 manifest = catalog.generate_image(name, directory)
                 text = manifest.read_text()
-                self.assertIn("file /etc/aether/boot.conf @repo/", text, name)
                 self.assertNotIn("@generated", text, name)
-                self.assertTrue((directory / "boot.conf").read_text().strip(), name)
+                spec = data["checks"].get(name, {}).get("image_spec", data["images"].get(name))
+                if isinstance(spec, str):
+                    spec = data["images"][spec]
+                if "boot" in spec:
+                    self.assertIn("file /etc/aether/boot.conf @repo/", text, name)
+                    self.assertTrue((directory / "boot.conf").read_text().strip(), name)
+                else:
+                    self.assertIn("@repo/user/images/initramfs-root", text, name)
         self.assertTrue(
             all(
                 name in data["programs"]
@@ -136,7 +143,8 @@ class FrameworkTests(unittest.TestCase):
             overlay = directory / "overlay.img"
             payload = directory / "payload"
             payload.write_bytes(b"fixture bytes\n")
-            catalog.prepare({"size": "8M", "filesystem": "ext2"}, original, {})
+            catalog.prepare({"size": "8M", "filesystem": "ext2",
+                             "directories": ["/etc"]}, original, {})
             before = original.read_bytes()
             catalog.prepare(
                 {
@@ -144,17 +152,17 @@ class FrameworkTests(unittest.TestCase):
                     "inject": [
                         {
                             "source": str(payload),
-                            "destination": "/fixture",
+                            "destination": "/etc/{name}",
                             "mode": "0100644",
                         }
                     ],
                 },
                 overlay,
-                {},
+                {"name": "fixture"},
             )
             self.assertEqual(original.read_bytes(), before)
             found = subprocess.run(
-                ["debugfs", "-R", "cat /fixture", str(overlay)],
+                ["debugfs", "-R", "cat /etc/fixture", str(overlay)],
                 capture_output=True,
                 check=True,
             )
@@ -302,6 +310,154 @@ spec.loader.exec_module(fetch_distro)
 
 
 class PackageImages(unittest.TestCase):
+    def test_aligned_archive_path_limits(self):
+        import stat
+        for position in range(0, 4096, 4):
+            output = io.BytesIO(bytes(position))
+            output.seek(position)
+            mkimage.write_cpio_entry(output, "usr/lib/program", b"\x7fELFdata",
+                                     stat.S_IFREG | 0o755, 7)
+            data = output.getvalue()
+            cursor = position
+            while cursor < len(data):
+                size = int(data[cursor + 54:cursor + 62], 16)
+                name_size = int(data[cursor + 94:cursor + 102], 16)
+                self.assertLessEqual(name_size, 4096)
+                start = (cursor + 110 + name_size + 3) & ~3
+                if size:
+                    self.assertEqual(start % 4096, 0)
+                    self.assertEqual(data[start:start + size], b"\x7fELFdata")
+                cursor = (start + size + 3) & ~3
+
+    def test_board_image_slot_bounds(self):
+        spec = importlib.util.spec_from_file_location(
+            "riscv_image", catalog.ROOT / "tools/riscv-image.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        kernel = bytearray(64)
+        kernel[48:56] = b"RISCV\0\0\0"
+        kernel[16:24] = (8192).to_bytes(8, "little")
+        archive = b"070701" + bytes(4090)
+        image = module.bundle(kernel, archive, 8192, 12288)
+        self.assertEqual(image[8192:], archive)
+        self.assertEqual(int.from_bytes(image[16:24], "little"), 12288)
+        for offset, limit in ((4096, 12288), (8193, 16384), (8192, 12287)):
+            with self.assertRaises(ValueError):
+                module.bundle(kernel, archive, offset, limit)
+        with self.assertRaises(ValueError):
+            module.bundle(kernel, b"compressed", 8192, 16384)
+
+    @unittest.skipUnless(
+        shutil.which("cc") and shutil.which("llvm-strip") and shutil.which("readelf"),
+        "host ELF tools are unavailable",
+    )
+    def test_initramfs_strips_only_staged_non_runtime_symbols(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            source, binary = base / "program.c", base / "program"
+            source.write_text("int main(void) { return 0; }\n")
+            subprocess.run(["cc", "-g", str(source), "-o", str(binary)], check=True)
+            original = binary.read_bytes()
+            original_needed = mkimage.elf.needed(binary)
+            archive = base / "image.cpio"
+            entries = [("file", "/bin/program", binary, 0o755),
+                       ("link", "/bin/alias", "program", 0o777)]
+            mkimage.build_initramfs(entries, archive)
+            records, cursor = {}, 0
+            data = archive.read_bytes()
+            while cursor < len(data):
+                self.assertEqual(data[cursor:cursor + 6], b"070701")
+                header = [int(data[cursor + 6 + i * 8:cursor + 14 + i * 8], 16)
+                          for i in range(13)]
+                start = cursor + 110
+                name = data[start:start + header[11] - 1].decode()
+                while name.startswith("./"):
+                    name = name[2:]
+                start = (start + header[11] + 3) & ~3
+                if name == "bin/program":
+                    self.assertEqual(start % 4096, 0)
+                records[name] = data[start:start + header[6]]
+                cursor = (start + header[6] + 3) & ~3
+                if name == "TRAILER!!!":
+                    break
+            self.assertEqual(binary.read_bytes(), original)
+            self.assertLess(len(records["bin/program"]), len(original))
+            self.assertEqual(records["bin/alias"], b"program")
+            staged = base / "stripped"
+            staged.write_bytes(records["bin/program"])
+            sections = subprocess.check_output(["readelf", "-SW", str(staged)], text=True)
+            self.assertNotIn(".debug_info", sections)
+            self.assertNotIn(".symtab", sections)
+            self.assertIn(".dynsym", sections)
+            self.assertEqual(mkimage.elf.needed(staged), original_needed)
+            staged.chmod(0o755)
+            subprocess.run([str(staged)], check=True)
+            before = archive.read_bytes()
+            mkimage.build_initramfs(entries, archive)
+            self.assertEqual(archive.read_bytes(), before)
+
+    def test_architecture_loader_paths(self):
+        repository = Path(__file__).resolve().parents[2]
+        for arch, loader in mkimage.elf.INTERPRETERS.items():
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as temporary:
+                base = Path(temporary)
+                manifest = catalog.generate_image("libc-shared", base, arch)
+                self.assertIn(loader, manifest.read_text())
+                self.assertNotIn("{loader}", manifest.read_text())
+                entries = mkimage.parse_manifest(
+                    repository / "user/images/rootfs.list",
+                    {"@repo": repository, "@sysroot": base}, arch,
+                )
+                self.assertIn(("link", "/usr/lib/ld.so", loader, 0o777), entries)
+
+    def test_initramfs_check_uses_production_manifest(self):
+        repository = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as temporary:
+            manifest = catalog.generate_image("initramfs", temporary, "riscv64")
+            production = (repository / "user/images/initramfs.list").read_text()
+            production = production.replace("{loader}", mkimage.elf.INTERPRETERS["riscv64"])
+            self.assertTrue(manifest.read_text().startswith(production))
+            self.assertIn("file /tests/boot-init", manifest.read_text())
+            self.assertFalse((Path(temporary) / "boot.conf").exists())
+
+    def test_distribution_repository_layouts(self):
+        for arch, expected in (
+            ("x86_64", "core/os/x86_64/core.db"),
+            ("riscv64", "core/core.db"),
+        ):
+            options = SimpleNamespace(arch=arch, mirror="https://fixture.invalid/")
+            self.assertEqual(
+                fetch_distro.repository_url(options, "core", "core.db"),
+                "https://fixture.invalid/" + expected,
+            )
+
+    @unittest.skipUnless(shutil.which("llvm-ar"), "host archive tool is unavailable")
+    def test_busybox_repository_package(self):
+        for arch, deb_arch in (("riscv64", "riscv64"), ("x86_64", "amd64")):
+            package = fetch_distro.busybox_package(arch)
+            self.assertTrue(package["filename"].endswith(f"_{deb_arch}.deb"))
+            self.assertEqual(package["depends"], ["glibc"])
+            self.assertEqual(len(package["sha256"]), 64)
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            payload = b"prebuilt busybox"
+            with tarfile.open(base / "data.tar.xz", "w:xz") as archive:
+                info = tarfile.TarInfo("./usr/bin/busybox")
+                info.size, info.mode = len(payload), 0o755
+                archive.addfile(info, io.BytesIO(payload))
+            (base / "debian-binary").write_bytes(b"2.0\n")
+            subprocess.run(["llvm-ar", "rc", str(base / "busybox.deb"),
+                            str(base / "debian-binary"), str(base / "data.tar.xz")],
+                           check=True)
+            root = base / "root"
+            root.mkdir()
+            written = set()
+            self.assertEqual(fetch_distro.unpack(base / "busybox.deb", root, written), [])
+            binary = root / "usr/bin/busybox"
+            self.assertEqual(binary.read_bytes(), payload)
+            self.assertEqual(binary.stat().st_mode & 0o777, 0o755)
+            self.assertIn("./usr/bin/busybox", written)
+
     @unittest.skipUnless(
         all(shutil.which(tool) for tool in ("trust", "openssl")),
         "host certificate tools are unavailable",

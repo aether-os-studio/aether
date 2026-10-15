@@ -1,0 +1,196 @@
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../../posix/pager.c"
+
+static unsigned char file[64 * 4096], supplied[64 * 4096], buffer[PAGER_CHUNK];
+static uint64_t available = 4096;
+static size_t reads, read_bytes, file_end = sizeof(file);
+static int io_result = AETHER_OK;
+static unsigned int starts, closes;
+static int fail_start;
+static struct aether_queue_header test_queue = {.mapping_size = 4096};
+
+void *umalloc(size_t size) { return malloc(size); }
+void *ucalloc(size_t count, size_t size) { return calloc(count, size); }
+void *urealloc(void *ptr, size_t size) { return realloc(ptr, size); }
+void ufree(void *ptr) { free(ptr); }
+void ulock_lock(struct ulock *lock) { (void)lock; }
+void ulock_unlock(struct ulock *lock) { (void)lock; }
+int64_t aether_get_kernel_info(uint64_t selector, uint64_t offset, void *data,
+                               size_t size) {
+    (void)offset;
+    assert(selector == AETHER_INFO_BASIC &&
+           size == sizeof(struct aether_kernel_info));
+    *(struct aether_kernel_info *)data = (struct aether_kernel_info){
+        .total_pages = 4096, .available_pages = available};
+    return (int64_t)size;
+}
+int posix_file_bytes(struct posix_description *description, uint64_t position,
+                     uint8_t *data, size_t length, size_t *actual) {
+    (void)description;
+    ++reads;
+    if (io_result != AETHER_OK)
+        return io_result;
+    *actual = position >= file_end           ? 0
+              : length < file_end - position ? length
+                                             : file_end - (size_t)position;
+    memcpy(data, file + position, *actual);
+    read_bytes += *actual;
+    return AETHER_OK;
+}
+int aether_memory_copy(aether_handle_t from, uint64_t source_offset,
+                       aether_handle_t to, uint64_t destination_offset,
+                       size_t length) {
+    assert(from == 1 && to == 2 && source_offset == 0);
+    assert(destination_offset + length <= sizeof(supplied));
+    memcpy(supplied + destination_offset, buffer, length);
+    return AETHER_OK;
+}
+int aether_memory_ready(aether_handle_t memory, uint64_t first, size_t count) {
+    assert(memory == 2 && first + count <= sizeof(supplied) / 4096);
+    return AETHER_OK;
+}
+int64_t aether_queue_create(uint32_t capacity) {
+    assert(capacity == PAGER_QUEUE);
+    ++starts;
+    return fail_start == 1 ? AETHER_NO_MEMORY : 3;
+}
+int64_t aether_queue_map(aether_handle_t object, aether_handle_t space,
+                         uint64_t address) {
+    (void)space;
+    (void)address;
+    assert(object == 3);
+    return fail_start == 2 ? AETHER_NO_MEMORY : (int64_t)(uintptr_t)&test_queue;
+}
+int64_t aether_channel_create(aether_handle_t object) {
+    assert(object == 3);
+    return fail_start == 3 ? AETHER_NO_MEMORY : 4;
+}
+int64_t aether_memory_create(size_t size, uint32_t protections) {
+    (void)protections;
+    assert(size == PAGER_CHUNK);
+    return fail_start == 4 ? AETHER_NO_MEMORY : 1;
+}
+int64_t aether_map_any(aether_handle_t space, aether_handle_t memory,
+                       uint64_t offset, size_t size, uint32_t protections) {
+    (void)space;
+    (void)memory;
+    (void)offset;
+    (void)size;
+    (void)protections;
+    return fail_start == 5 ? AETHER_NO_MEMORY : (int64_t)(uintptr_t)buffer;
+}
+int aether_destroy_handle(aether_handle_t handle) {
+    assert(handle);
+    ++closes;
+    return AETHER_OK;
+}
+int aether_unmap(aether_handle_t space, uint64_t address, size_t size) {
+    (void)space;
+    assert(address && size);
+    return AETHER_OK;
+}
+int aether_memory_pager(aether_handle_t memory, aether_handle_t endpoint,
+                        uint64_t cookie) {
+    (void)memory;
+    (void)endpoint;
+    (void)cookie;
+    return AETHER_OK;
+}
+int aether_log_print(enum aether_log_level level, const char *message,
+                     size_t size) {
+    (void)level;
+    (void)message;
+    (void)size;
+    return AETHER_OK;
+}
+int aether_queue_receive(aether_handle_t object,
+                         const struct aether_queue_header *mapping,
+                         struct aether_completion *completion,
+                         aether_handle_t *capability) {
+    (void)object;
+    (void)mapping;
+    (void)completion;
+    (void)capability;
+    return AETHER_BUSY;
+}
+int posix_fsclient_begin(uint64_t cookie) {
+    (void)cookie;
+    return AETHER_OK;
+}
+void posix_fsclient_release(uint64_t cookie) { (void)cookie; }
+void posix_description_hold(struct posix_description *description) {
+    (void)description;
+}
+void posix_description_put(struct posix_description *description) {
+    (void)description;
+}
+int64_t posix_vfs_image_view(const void *data, size_t file_size, size_t total,
+                             size_t prefix, uint32_t protections) {
+    (void)data;
+    (void)file_size;
+    (void)total;
+    (void)prefix;
+    (void)protections;
+    return AETHER_NOT_SUPPORTED;
+}
+
+int main(void) {
+    assert(posix_pager_init(4096) == AETHER_OK && starts == 0);
+    assert(!posix_pager_serve());
+    for (fail_start = 1; fail_start <= 5; ++fail_start) {
+        assert(pager_start() == AETHER_NO_MEMORY);
+        assert(queue == 0 && scratch_address == 0 && queue_mapping == 0);
+    }
+    assert(closes == 7);
+    fail_start = 0;
+    assert(pager_start() == AETHER_OK);
+    assert(pager_start() == AETHER_OK && starts == 6);
+    uint8_t filled[8] = {0};
+    struct pager_entry entry = {.filled = filled,
+                                .size = sizeof(supplied),
+                                .length = sizeof(file),
+                                .memory = 2};
+    for (size_t at = 0; at < sizeof(file); ++at)
+        file[at] = (unsigned char)(at / 4096 + 1);
+    assert(fill_chunk(&entry, 0) == AETHER_OK && read_bytes == 4096);
+    assert(fill_chunk(&entry, 1) == AETHER_OK && read_bytes == 3 * 4096);
+    assert(fill_chunk(&entry, 3) == AETHER_OK && read_bytes == 7 * 4096);
+    assert(fill_chunk(&entry, 7) == AETHER_OK && read_bytes == 15 * 4096);
+    assert(fill_chunk(&entry, 15) == AETHER_OK && read_bytes == 31 * 4096);
+    memset(supplied + 40 * 4096, 0xa5, 4096);
+    filled[40 / 8] |= 1U << (40 % 8);
+    assert(fill_chunk(&entry, 31) == AETHER_OK && page_filled(&entry, 39));
+    assert(!page_filled(&entry, 41));
+    for (size_t at = 40 * 4096; at < 41 * 4096; ++at)
+        assert(supplied[at] == 0xa5);
+    size_t before = reads;
+    assert(fill_chunk(&entry, 40) == AETHER_OK && reads == before);
+    available = 128;
+    assert(fill_chunk(&entry, 41) == AETHER_OK && !page_filled(&entry, 42));
+    available = 4096;
+    file_end = 50 * 4096 + 13;
+    entry.read_ahead = 0;
+    memset(buffer, 0xff, sizeof(buffer));
+    assert(fill_chunk(&entry, 50) == AETHER_OK);
+    assert(supplied[50 * 4096 + 12] == 51 && supplied[50 * 4096 + 13] == 0);
+    entry.next_page = 48;
+    entry.read_ahead = 4;
+    io_result = AETHER_BUSY;
+    size_t ahead = entry.read_ahead;
+    uint64_t next = entry.next_page;
+    assert(fill_chunk(&entry, 48) == AETHER_BUSY && !page_filled(&entry, 48));
+    assert(entry.read_ahead == ahead && entry.next_page == next);
+    assert(entry.pending_pages == 2);
+    available = 1;
+    io_result = AETHER_OK;
+    assert(fill_chunk(&entry, 48) == AETHER_OK);
+    assert(entry.pending_pages == 0 && page_filled(&entry, 48));
+    assert(fill_chunk(&entry, 55) == AETHER_OK);
+    for (size_t at = 55 * 4096; at < 56 * 4096; ++at)
+        assert(supplied[at] == 0);
+    puts("pager: sequential read ahead, pressure, dirty pages, short reads, "
+         "retry and lazy startup passed");
+}

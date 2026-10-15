@@ -13,7 +13,8 @@ void posix_signal_request(const struct aether_posix_control *control,
  * again: the named timers are counted on that same clock, and asking for it
  * here was a system call per armed timer per turn -- for a number the caller
  * already has. */
-bool posix_signal_poll(uint64_t now);
+bool posix_signal_poll(struct posix_process *process, uint64_t now);
+struct posix_process *posix_signal_owner(uint64_t tag);
 void posix_signal_close(struct posix_process *process);
 void posix_signal_inherit(struct posix_process *child,
                           struct posix_process *parent, bool forked);

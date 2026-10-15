@@ -35,6 +35,7 @@ pkgs.mkShell {
     pkgs.cpio
     buildPython
     pkgs.gcc
+    pkgs.pkgsCross.riscv64.stdenv.cc
     pkgs.expat
     pkgs.meson
     pkgs.ninja

@@ -260,7 +260,9 @@ static int64_t mapping(uint64_t number, const uint64_t arguments[6]) {
         if (result == AETHER_OK) {
             struct memory *mapped = (struct memory *)memory;
             if ((options.flags & AETHER_MAP_PRIVATE) != 0) {
-                if (mapped->pager == NULL)
+                if (mapped->kind != MEMORY_PAGED ||
+                    (mapped->pager == NULL && !mapped->cow &&
+                     (mapped->protections & AETHER_PROT_WRITE) != 0))
                     result = AETHER_NOT_SUPPORTED;
                 else {
                     mapped = memory_private(mapped);
@@ -845,6 +847,34 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
         resource_put(source);
         return result;
     }
+    case AETHER_SYS_MEMORY_VIEW: {
+        if (arguments[3] == 0 || arguments[3] > USER_LIMIT ||
+            arguments[4] >= PAGE_SIZE || arguments[2] == 0 ||
+            arguments[5] > UINT32_MAX ||
+            !memory_protections_valid((uint32_t)arguments[5]))
+            return AETHER_INVALID;
+        struct resource *source;
+        int result =
+            lookup(arguments[0], AETHER_MEMORY, AETHER_RIGHT_READ, &source);
+        if (result != AETHER_OK)
+            return result;
+        struct memory *original = (struct memory *)source;
+        if (original->kind != MEMORY_PAGED || original->pager != NULL ||
+            original->backing != NULL ||
+            (original->protections & AETHER_PROT_WRITE) != 0 ||
+            arguments[1] > original->size ||
+            arguments[2] > original->size - arguments[1] ||
+            arguments[4] > arguments[3] ||
+            arguments[2] > arguments[3] - arguments[4]) {
+            resource_put(source);
+            return AETHER_INVALID;
+        }
+        struct memory *view =
+            memory_view(original, arguments[1], arguments[2], arguments[3],
+                        arguments[4], (uint32_t)arguments[5]);
+        resource_put(source);
+        return install(view != NULL ? &view->resource : NULL);
+    }
     case AETHER_SYS_MEMORY_PAGER: {
         struct resource *memory;
         int result = lookup(arguments[0], AETHER_MEMORY,
@@ -924,6 +954,12 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
             arguments[5] != 0)
             return AETHER_INVALID;
         return thread_interrupt_configure(arguments[0], arguments[1]);
+    case AETHER_SYS_SYNC_CODE:
+        for (size_t index = 0; index < 6; ++index)
+            if (arguments[index] != 0)
+                return AETHER_INVALID;
+        arch_user_sync_code(NULL);
+        return AETHER_OK;
     case AETHER_SYS_CONTEXT_RESTORE: {
         if (arguments[1] != 0 || arguments[2] != 0 || arguments[3] != 0 ||
             arguments[4] != 0 || arguments[5] != 0)

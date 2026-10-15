@@ -33,6 +33,8 @@
 #define AETHER_SYS_PROTECT 0x29
 #define AETHER_SYS_REMAP 0x2a
 #define AETHER_SYS_MINCORE 0x2b
+#define AETHER_SYS_SYNC_CODE 0x2c
+#define AETHER_SYS_MEMORY_VIEW 0x2d
 
 /* Threads and scheduling: 0x30-0x3f. */
 #define AETHER_SYS_THREAD_CREATE 0x30
@@ -147,6 +149,11 @@ struct aether_map_options {
 int64_t aether_call6(uint64_t number, uint64_t arg0, uint64_t arg1,
                      uint64_t arg2, uint64_t arg3, uint64_t arg4,
                      uint64_t arg5);
+/* Private zero-filled view of immutable bytes, sharing complete source pages.
+ * Bytes outside [prefix, prefix + file_size) are zero, including page tails. */
+int64_t aether_memory_view(aether_handle_t source, size_t source_offset,
+                           size_t file_size, size_t total, size_t prefix,
+                           uint32_t protections);
 int64_t aether_clock(enum aether_clock clock);
 int64_t aether_handle_space_create(void);
 int64_t aether_address_space_create(void);
@@ -212,6 +219,7 @@ int aether_yield(void);
 int aether_thread_info(aether_handle_t thread, struct aether_thread_info *info);
 int aether_thread_set_tls(uint64_t pointer);
 int64_t aether_thread_pointer(uint32_t operation, uint64_t pointer);
+int aether_sync_code(void);
 int aether_log_print(enum aether_log_level level, const char *message,
                      size_t length);
 AETHER_NORETURN void aether_log_panic(const char *message, size_t length);

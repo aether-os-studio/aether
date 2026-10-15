@@ -5,6 +5,8 @@
 
 struct aether_spawn_options {
     aether_handle_t archive;
+    /* Archive backing used for loading, without granting it to the child. */
+    aether_handle_t image_memory;
     aether_handle_t endpoint;
     aether_handle_t devices;
     aether_handle_t posix;
@@ -27,6 +29,10 @@ struct aether_image_source {
                 size_t *size);
     void (*close)(void *context, const void *data);
     void *context;
+    /* Optional resident immutable source: borrow full pages, copy boundaries.
+     */
+    int64_t (*view)(void *context, const void *data, size_t file_size,
+                    size_t total, size_t prefix, uint32_t protections);
 };
 
 int64_t aether_process_spawn(const struct aether_archive *archive,

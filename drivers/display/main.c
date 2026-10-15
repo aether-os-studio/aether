@@ -142,6 +142,8 @@ struct display {
 };
 
 static struct display display;
+static struct buffer *boot_buffer;
+static uint64_t frame_budget;
 
 /* --- Saying what happened ------------------------------------------------ */
 
@@ -356,6 +358,14 @@ static int query_display(void) {
         display.output = output;
         display.width = mode.width;
         display.height = mode.height;
+        /* Keep the console usable on machines whose entire RAM is only a few
+         * full-sized frames. Larger machines retain the device's full mode. */
+        while (frame_budget != 0 &&
+               (uint64_t)display.width * display.height * 4 > frame_budget &&
+               display.width > 1 && display.height > 1) {
+            display.width = (display.width + 1) / 2;
+            display.height = (display.height + 1) / 2;
+        }
         return mode.width != 0 && mode.height != 0 ? AETHER_OK : AETHER_FAULT;
     }
     return AETHER_NOT_FOUND;
@@ -837,6 +847,8 @@ static int self_check(void) {
     log_value("width ", display.width);
     log_value("height ", display.height);
     log_value("pattern ", checksum);
+    display.scanout = buffer->resource;
+    boot_buffer = buffer;
     return AETHER_OK;
 }
 
@@ -985,6 +997,12 @@ static void serve(struct connection *connection,
         answer(connection, AETHER_OK, out);
         return;
     case AETHER_DISPLAY_CREATE: {
+        /* The bring-up frame has no client to release it. Give it back before
+         * allocating fbcon's frame, including its peak allocation at boot. */
+        if (boot_buffer != NULL) {
+            destroy_buffer(boot_buffer);
+            boot_buffer = NULL;
+        }
         struct buffer *buffer = allocate_buffer();
         if (buffer == NULL) {
             answer(connection, AETHER_NO_MEMORY, NULL);
@@ -1487,6 +1505,13 @@ static int publish(const struct aether_bootstrap *bootstrap) {
 }
 
 int aether_main(const struct aether_bootstrap *bootstrap) {
+    struct aether_kernel_info memory_info;
+    if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &memory_info,
+                               sizeof(memory_info)) == sizeof(memory_info)) {
+        uint64_t bytes = memory_info.total_pages * memory_info.page_size;
+        if (bytes < UINT64_C(64) * 1024 * 1024)
+            frame_budget = bytes / 16;
+    }
     if (bootstrap == NULL || bootstrap->version != AETHER_BOOT_VERSION ||
         bootstrap->size < sizeof(*bootstrap) || bootstrap->devices == 0 ||
         bootstrap->endpoint == 0) {

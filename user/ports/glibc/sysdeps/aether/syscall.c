@@ -73,6 +73,7 @@
 #include "aether-libc.h"
 #include "signal-session.h"
 #include "aether-linux-syscall.h"
+#include <aether-machine.h>
 
 extern int pidfd_open(pid_t pid, unsigned int flags);
 extern int pidfd_send_signal(int pidfd, int signal, siginfo_t *info,
@@ -159,45 +160,6 @@ long int syscall(long int number, ...) {
 
     long int result;
     switch (number) {
-#ifdef SYS_arch_prctl
-    case SYS_arch_prctl: {
-        int code = (int)va_arg(arguments, long int);
-        uint64_t pointer = va_arg(arguments, unsigned long int);
-        uint32_t operation;
-        switch (code) {
-        case 0x1001:
-            operation = AETHER_THREAD_WRITE_AUX;
-            break; /* SET_GS */
-        case 0x1002:
-            operation = AETHER_THREAD_WRITE_TLS;
-            break; /* SET_FS */
-        case 0x1003:
-            operation = AETHER_THREAD_READ_TLS;
-            break; /* GET_FS */
-        case 0x1004:
-            operation = AETHER_THREAD_READ_AUX;
-            break; /* GET_GS */
-        default:
-            result = __aether_finish(EINVAL);
-            goto arch_prctl_done;
-        }
-        bool writing = (operation & 1) != 0;
-        if (!writing && pointer == 0) {
-            result = __aether_finish(EFAULT);
-            break;
-        }
-        int64_t value = aether_thread_pointer(operation, writing ? pointer : 0);
-        if (value < 0)
-            result = __aether_finish(__aether_errno((int)value));
-        else {
-            if (!writing)
-                *(uint64_t *)(uintptr_t)pointer = (uint64_t)value;
-            result = 0;
-        }
-    arch_prctl_done:
-        break;
-    }
-#endif
     case SYS_futex: {
         uint32_t *word = va_arg(arguments, uint32_t *);
         int operation = (int)va_arg(arguments, long int);
@@ -287,10 +249,12 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#ifdef SYS_getpgrp
     case SYS_getpgrp:
         result = (long int)getpgrp();
         break;
 
+#endif
     case SYS_getpgid: {
         int process = (int)va_arg(arguments, long int);
         result = (long int)getpgid(process);
@@ -420,6 +384,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#ifdef SYS_open
     case SYS_open: {
         const char *path = va_arg(arguments, const char *);
         int flags = (int)va_arg(arguments, long int);
@@ -429,6 +394,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#endif
     case SYS_openat: {
         int directory = (int)va_arg(arguments, long int);
         const char *path = va_arg(arguments, const char *);
@@ -492,6 +458,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#ifdef SYS_dup2
     case SYS_dup2: {
         int from = (int)va_arg(arguments, long int);
         int to = (int)va_arg(arguments, long int);
@@ -499,6 +466,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#endif
     case SYS_dup3: {
         int from = (int)va_arg(arguments, long int);
         int to = (int)va_arg(arguments, long int);
@@ -651,6 +619,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#ifdef SYS_stat
     case SYS_stat: {
         const char *path = va_arg(arguments, const char *);
         void *status = va_arg(arguments, void *);
@@ -658,6 +627,8 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#endif
+#ifdef SYS_lstat
     case SYS_lstat: {
         const char *path = va_arg(arguments, const char *);
         void *status = va_arg(arguments, void *);
@@ -665,6 +636,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#endif
     case SYS_fstat: {
         int descriptor = (int)va_arg(arguments, long int);
         void *status = va_arg(arguments, void *);
@@ -695,6 +667,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#ifdef SYS_access
     case SYS_access: {
         const char *path = va_arg(arguments, const char *);
         int mode = (int)va_arg(arguments, long int);
@@ -702,15 +675,16 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#endif
     case SYS_faccessat: {
         int directory = (int)va_arg(arguments, long int);
         const char *path = va_arg(arguments, const char *);
         int mode = (int)va_arg(arguments, long int);
-        int flags = (int)va_arg(arguments, long int);
-        result = (long int)faccessat(directory, path, mode, flags);
+        result = (long int)faccessat(directory, path, mode, 0);
         break;
     }
 
+#ifdef SYS_chmod
     case SYS_chmod: {
         const char *path = va_arg(arguments, const char *);
         mode_t mode = (mode_t)va_arg(arguments, long int);
@@ -718,6 +692,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#endif
     case SYS_fchmod: {
         int descriptor = (int)va_arg(arguments, long int);
         mode_t mode = (mode_t)va_arg(arguments, long int);
@@ -733,6 +708,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#ifdef SYS_chown
     case SYS_chown: {
         const char *path = va_arg(arguments, const char *);
         long owner = va_arg(arguments, long int);
@@ -741,6 +717,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#endif
     case SYS_fchown: {
         int descriptor = (int)va_arg(arguments, long int);
         long owner = va_arg(arguments, long int);
@@ -749,6 +726,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#ifdef SYS_lchown
     case SYS_lchown: {
         const char *path = va_arg(arguments, const char *);
         long owner = va_arg(arguments, long int);
@@ -757,6 +735,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#endif
     case SYS_fchownat: {
         int directory = (int)va_arg(arguments, long int);
         const char *path = va_arg(arguments, const char *);
@@ -767,6 +746,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#ifdef SYS_mkdir
     case SYS_mkdir: {
         const char *path = va_arg(arguments, const char *);
         mode_t mode = (mode_t)va_arg(arguments, long int);
@@ -774,6 +754,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#endif
     case SYS_mkdirat: {
         int directory = (int)va_arg(arguments, long int);
         const char *path = va_arg(arguments, const char *);
@@ -782,18 +763,22 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#ifdef SYS_rmdir
     case SYS_rmdir: {
         const char *path = va_arg(arguments, const char *);
         result = (long int)rmdir(path);
         break;
     }
 
+#endif
+#ifdef SYS_unlink
     case SYS_unlink: {
         const char *path = va_arg(arguments, const char *);
         result = (long int)unlink(path);
         break;
     }
 
+#endif
     case SYS_unlinkat: {
         int directory = (int)va_arg(arguments, long int);
         const char *path = va_arg(arguments, const char *);
@@ -802,6 +787,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#ifdef SYS_rename
     case SYS_rename: {
         const char *from = va_arg(arguments, const char *);
         const char *to = va_arg(arguments, const char *);
@@ -809,6 +795,8 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#endif
+#ifdef SYS_renameat
     case SYS_renameat: {
         int from_directory = (int)va_arg(arguments, long int);
         const char *from = va_arg(arguments, const char *);
@@ -818,6 +806,8 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#endif
+#ifdef SYS_link
     case SYS_link: {
         const char *from = va_arg(arguments, const char *);
         const char *to = va_arg(arguments, const char *);
@@ -825,6 +815,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#endif
     case SYS_linkat: {
         int from_directory = (int)va_arg(arguments, long int);
         const char *from = va_arg(arguments, const char *);
@@ -836,6 +827,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#ifdef SYS_symlink
     case SYS_symlink: {
         const char *target = va_arg(arguments, const char *);
         const char *path = va_arg(arguments, const char *);
@@ -843,6 +835,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#endif
     case SYS_symlinkat: {
         const char *target = va_arg(arguments, const char *);
         int directory = (int)va_arg(arguments, long int);
@@ -851,6 +844,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#ifdef SYS_readlink
     case SYS_readlink: {
         const char *path = va_arg(arguments, const char *);
         void *buffer = va_arg(arguments, void *);
@@ -859,6 +853,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#endif
     case SYS_readlinkat: {
         int directory = (int)va_arg(arguments, long int);
         const char *path = va_arg(arguments, const char *);
@@ -921,6 +916,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#ifdef SYS_poll
     case SYS_poll: {
         void *descriptors = va_arg(arguments, void *);
         long count = va_arg(arguments, long int);
@@ -929,6 +925,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#endif
     case SYS_ppoll: {
         struct pollfd *descriptors = va_arg(arguments, void *);
         nfds_t count = va_arg(arguments, unsigned long);
@@ -1097,7 +1094,9 @@ long int syscall(long int number, ...) {
         struct kernel_action {
             uintptr_t handler;
             unsigned long flags;
+#if AETHER_LINUX_SA_RESTORER
             uintptr_t restorer;
+#endif
             uint64_t mask;
         };
         const struct kernel_action *action = va_arg(arguments, void *);
@@ -1112,7 +1111,9 @@ long int syscall(long int number, ...) {
         if (action != NULL) {
             wide.sa_handler = (void (*)(int))action->handler;
             wide.sa_flags = (int)action->flags;
+#if AETHER_LINUX_SA_RESTORER
             wide.sa_restorer = (void (*)(void))action->restorer;
+#endif
             memcpy(&wide.sa_mask, &action->mask, sizeof(action->mask));
         }
         result = sigaction(signal, action != NULL ? &wide : NULL,
@@ -1120,7 +1121,9 @@ long int syscall(long int number, ...) {
         if (result == 0 && previous != NULL) {
             previous->handler = (uintptr_t)old.sa_handler;
             previous->flags = (unsigned long)(unsigned int)old.sa_flags;
+#if AETHER_LINUX_SA_RESTORER
             previous->restorer = (uintptr_t)old.sa_restorer;
+#endif
             memcpy(&previous->mask, &old.sa_mask, sizeof(previous->mask));
         }
         break;
@@ -1177,12 +1180,14 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#ifdef SYS_pipe
     case SYS_pipe: {
         void *descriptors = va_arg(arguments, void *);
         result = (long int)pipe(descriptors);
         break;
     }
 
+#endif
     case SYS_pipe2: {
         void *descriptors = va_arg(arguments, void *);
         int flags = (int)va_arg(arguments, long int);
@@ -1340,6 +1345,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#ifdef SYS_epoll_wait
     case SYS_epoll_wait: {
         int set = (int)va_arg(arguments, long int);
         void *events = va_arg(arguments, void *);
@@ -1349,6 +1355,7 @@ long int syscall(long int number, ...) {
         break;
     }
 
+#endif
     case SYS_epoll_pwait:
     case SYS_epoll_pwait2: {
         int set = (int)va_arg(arguments, long);
@@ -1430,8 +1437,7 @@ long int syscall(long int number, ...) {
     default:
         /* A number this system does not have, or one the port does not answer.
            The kernel's set is larger than this one by design. */
-        __set_errno(ENOSYS);
-        result = -1;
+        result = __aether_linux_machine_syscall(number, &arguments);
         break;
     }
 

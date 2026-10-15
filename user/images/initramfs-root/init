@@ -8,21 +8,36 @@ newroot=${AETHER_ROOT:-/mnt}
 # boot, not a failure, so an unreadable or empty file leaves every default
 cmdline=
 if [ -r /proc/cmdline ]; then
-	cmdline="$(cat /proc/cmdline)"
+	IFS= read -r cmdline </proc/cmdline || :
 fi
 
-# The value of a `word=value` on the command line, or nothing.
+# Read this before moving /proc below the new root.
+memtotal=0
+while read -r key value unit; do
+	if [ "$key" = MemTotal: ]; then
+		memtotal=$value
+		break
+	fi
+done </proc/meminfo
+
+# Return through a variable to avoid forking a shell for each boot argument.
 cmdline_value() {
+	cmdline_result=
 	for word in $cmdline; do
 		case "$word" in
 		"$1"=*)
-			printf '%s\n' "${word#*=}"
+			cmdline_result=${word#*=}
 			return 0
 			;;
 		esac
 	done
-	printf '\n'
 }
+
+# Stay in early userspace until a board's root device driver is available.
+cmdline_value rdinit
+if [ -n "$cmdline_result" ]; then
+	exec "$cmdline_result"
+fi
 
 # Whether a bare word -- `ro`, `rw` -- is on the command line.
 cmdline_has() {
@@ -34,12 +49,14 @@ cmdline_has() {
 	return 1
 }
 
-device=$(cmdline_value root)
+cmdline_value root
+device=$cmdline_result
 if [ -z "$device" ]; then
 	device=/dev/vda
 fi
 
-roottype=$(cmdline_value rootfstype)
+cmdline_value rootfstype
+roottype=$cmdline_result
 if [ -z "$roottype" ]; then
 	roottype=ext2
 fi
@@ -51,14 +68,14 @@ fi
 # want to be handed to.
 default_handover=no
 if [ "$#" -eq 0 ]; then
-	handover=$(cmdline_value init)
+	cmdline_value init
+	handover=$cmdline_result
 	if [ -n "$handover" ]; then
-		# Split on whitespace, because `init=/bin/bash -i` names a program and
-		# the arguments it is to be given.
+		# Split on whitespace for a program and its arguments.
 		set -- $handover
 	else
 		default_handover=yes
-		set -- /bin/bash --noprofile --norc -i
+		set -- /bin/sh -i
 	fi
 fi
 
@@ -105,7 +122,14 @@ done
 # The disk answered and it is the system this boot was looking for, so that is
 # what the machine is handed to -- unless something named another program, in
 if [ "$default_handover" = yes ]; then
-	set -- /usr/sbin/aether-session
+	# A desktop's working set cannot fit on the small boards. Keep the disk
+	# root and all native services, and use its BusyBox shell by default there.
+	if [ "$memtotal" -gt 0 ] && [ "$memtotal" -lt 65536 ]; then
+		echo "init: low memory; starting a shell on the disk root"
+		set -- /usr/bin/busybox sh -i
+	else
+		set -- /usr/sbin/aether-session
+	fi
 fi
 
 echo "init: handing the root to the filesystem on the disk"

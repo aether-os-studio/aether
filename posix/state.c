@@ -313,7 +313,9 @@ struct posix_process *posix_find(uint32_t pid) {
         return NULL;
     for (size_t index = 0; index < posix_process_capacity; ++index) {
         struct posix_process *process = posix_processes[index];
-        if (process != NULL && process->pid == pid)
+        /* A collected child can retain its storage until its worker ends. */
+        if (process != NULL && process->pid == pid && !process->reap_pending &&
+            process->state != AETHER_POSIX_REAPED)
             return process;
     }
     return NULL;
@@ -568,6 +570,8 @@ void posix_request_end(struct posix_request *request) {
     posix_files_release_window(request);
     if (request->capability != 0)
         (void)aether_destroy_handle(request->capability);
+    if (request->response_owned != 0)
+        (void)aether_destroy_handle(request->response_owned);
     if (process != NULL && process->request == request)
         process->request = NULL;
     /* A request that ends while it is still parked, or still waiting to be

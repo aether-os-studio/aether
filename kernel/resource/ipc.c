@@ -281,9 +281,10 @@ struct queue *queue_create(uint32_t capacity) {
     if (queue->input != NULL)
         (void)memory_materialise(queue->input);
     if (queue->output == NULL || queue->input == NULL ||
-        queue->pending == NULL || queue->output->pages[0] == NULL ||
-        queue->output->pages[1] == NULL || queue->input->pages[0] == NULL ||
-        queue->input->pages[1] == NULL) {
+        queue->pending == NULL || memory_page_owned(queue->output, 0) == NULL ||
+        memory_page_owned(queue->output, 1) == NULL ||
+        memory_page_owned(queue->input, 0) == NULL ||
+        memory_page_owned(queue->input, 1) == NULL) {
         if (queue->output != NULL)
             resource_put(&queue->output->resource);
         if (queue->input != NULL)
@@ -292,10 +293,10 @@ struct queue *queue_create(uint32_t capacity) {
         (void)heap_free(queue);
         return NULL;
     }
-    queue->header = queue->output->pages[0];
+    queue->header = memory_page_owned(queue->output, 0);
     queue->output_pages = queue->output->pages;
-    queue->consumer = queue->input->pages[0];
-    queue->watch_flags = queue->input->pages[1];
+    queue->consumer = memory_page_owned(queue->input, 0);
+    queue->watch_flags = memory_page_owned(queue->input, 1);
     queue->capacity = capacity;
     queue->pending_resources = 0;
     atomic_flag_clear(&queue->producer);

@@ -2,5 +2,6 @@
 #define AETHER_LIBC_MACHINE_H
 
 #define AETHER_UNAME_MACHINE "x86_64"
+#define AETHER_LINUX_SA_RESTORER 1
 
 #endif

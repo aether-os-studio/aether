@@ -13,6 +13,7 @@
 
 /* The room for one command and its response. */
 #define VIRTIO_GPU_COMMAND_CAPACITY 393216U
+#define VIRTIO_GPU_2D_COMMAND_CAPACITY 8192U
 #define VIRTIO_GPU_RESPONSE_CAPACITY 4096U
 
 /* How many stretches of memory one resource's backing may be told about. */
@@ -271,6 +272,7 @@ struct virtio_gpu {
     uint64_t physical;
     uint32_t scanouts;
     uint32_t capsets;
+    uint32_t command_capacity;
     uint16_t available;
     uint16_t used;
     bool virgl;

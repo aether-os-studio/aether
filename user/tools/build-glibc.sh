@@ -76,10 +76,21 @@ done
 
 # Native entry conventions and syscall instructions are selected by sysdeps.
 # Keep the copied routine names independent of the selected architecture.
-mkdir -p "$AETHER_SOURCE/sysdeps/aether/$AETHER_ARCH"
+case "$AETHER_ARCH" in
+    riscv64)
+        machine_sysdeps=riscv
+        mkdir -p "$AETHER_SOURCE/sysdeps/aether/riscv/sys"
+        for header in ucontext.h hwprobe.h cachectl.h; do
+            cp "$AETHER_SOURCE/sysdeps/unix/sysv/linux/riscv/sys/$header" \
+                "$AETHER_SOURCE/sysdeps/aether/riscv/sys/$header"
+        done
+        ;;
+    *) machine_sysdeps="$AETHER_ARCH" ;;
+esac
+mkdir -p "$AETHER_SOURCE/sysdeps/aether/$machine_sysdeps"
 for file in syscall.S thread.c image.c; do
     cp "$repo_root/sys/libsys/arch/$AETHER_ARCH/$file" \
-        "$AETHER_SOURCE/sysdeps/aether/$AETHER_ARCH/libsys-machine-$file"
+        "$AETHER_SOURCE/sysdeps/aether/$machine_sysdeps/libsys-machine-$file"
 done
 
 # The kernel's headers, and only those.
@@ -102,9 +113,9 @@ host_undefs="$("$AETHER_CC" --target="$AETHER_TRIPLE" -dM -E -x c /dev/null |
 	sed -n 's/^#define \(__[a-z_]*linux[a-z_]*\|linux\) .*/-U\1/p' |
 	tr '\n' ' ')"
 
-cc="$AETHER_CC --target=$AETHER_TRIPLE --sysroot=$AETHER_SYSROOT -nostdinc \
+cc="$AETHER_CC --target=$AETHER_TRIPLE -fuse-ld=lld -Wno-unused-command-line-argument --sysroot=$AETHER_SYSROOT -nostdinc \
 -isystem $kernel_include -isystem $builtin_include $host_undefs"
-cxx="$AETHER_CXX --target=$AETHER_TRIPLE --sysroot=$AETHER_SYSROOT --stdlib=libc++ \
+cxx="$AETHER_CXX --target=$AETHER_TRIPLE -fuse-ld=lld -Wno-unused-command-line-argument --sysroot=$AETHER_SYSROOT --stdlib=libc++ \
 -nostdinc -isystem $kernel_include -isystem $builtin_include $host_undefs"
 
 # Two more flags, both naming the compiler's own crt directory, and there are
@@ -131,6 +142,7 @@ cd "$build_dir"
 	CC="$cc" CXX="$cxx" \
 	AR="$AETHER_AR" RANLIB="$AETHER_AR s" NM=llvm-nm \
 	OBJDUMP="$AETHER_OBJDUMP" READELF=llvm-readelf STRIP="$AETHER_STRIP" \
+	OBJCOPY="$AETHER_OBJCOPY" \
 	CFLAGS="-O2 $AETHER_SYSTEM_CFLAGS -fno-stack-protector -g"
 
 # The build gets the crt directory; the configure above did not. See the note

@@ -3,7 +3,9 @@
 #include "files.h"
 #include "fsclient.h"
 #include "sessions.h"
+#include "vfs.h"
 
+#include <aether/info.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
 
@@ -12,7 +14,7 @@
 
 /* The demands that may be in flight. */
 #define PAGER_QUEUE 128U
-/* How much of the file one demand reads. */
+/* Maximum read ahead; random access starts with one page. */
 #define PAGER_CHUNK AETHER_POSIX_TRANSFER_MAX
 /* How many demands one turn answers, so that a machine loading a library does
  * not keep the server from answering the program that is loading it. */
@@ -28,6 +30,10 @@ struct pager_entry {
     bool used;
     uint64_t cookie;
     uint8_t *filled;
+    uint64_t next_page;
+    size_t read_ahead;
+    uint64_t pending_page;
+    size_t pending_pages;
     struct pager_owner *owners;
     struct posix_description *description;
     uint64_t base;
@@ -35,6 +41,7 @@ struct pager_entry {
     /* The size of the object these pages are copied into, which is the mapped
      * length and not the file's: a chunk reaches past both. */
     uint64_t size;
+    uint32_t protections;
     aether_handle_t memory;
 };
 
@@ -72,84 +79,161 @@ static uint64_t align_up(uint64_t value) {
 }
 
 int posix_pager_init(uint32_t page_size) {
+    if (page_size == 0 || (page_size & (page_size - 1)) != 0 ||
+        page_size > PAGER_CHUNK)
+        return AETHER_INVALID;
     page = page_size;
-    int64_t created = aether_queue_create(PAGER_QUEUE);
-    if (created < 0)
-        return (int)created;
-    queue = (aether_handle_t)created;
-    int64_t mapped = aether_queue_map(queue, 0, 0);
-    if (mapped < 0)
-        return (int)mapped;
-    queue_mapping = (uint64_t)mapped;
-    int64_t handlers = aether_channel_create(queue);
-    if (handlers < 0)
-        return (int)handlers;
-    channel = (aether_handle_t)handlers;
-    int64_t buffer =
-        aether_memory_create(PAGER_CHUNK, AETHER_PROT_READ | AETHER_PROT_WRITE);
-    if (buffer < 0)
-        return (int)buffer;
-    scratch = (aether_handle_t)buffer;
-    int64_t window = aether_map_any(0, scratch, 0, PAGER_CHUNK,
-                                    AETHER_PROT_READ | AETHER_PROT_WRITE);
-    if (window < 0)
-        return (int)window;
-    scratch_address = (uint64_t)window;
     return AETHER_OK;
 }
 
-/* Read the chunk the page falls in and copy it into the object. */
+/* Resident archive views need none of these resources. Publish the queue only
+ * after the complete pager is ready, so a failed allocation can be retried. */
+static int pager_start(void) {
+    if (queue != 0)
+        return AETHER_OK;
+    int result;
+    aether_handle_t pending_queue = 0, pending_channel = 0, pending_scratch = 0;
+    uint64_t pending_mapping = 0, pending_address = 0;
+    int64_t created = aether_queue_create(PAGER_QUEUE);
+    if (created < 0)
+        return (int)created;
+    pending_queue = (aether_handle_t)created;
+    int64_t mapped = aether_queue_map(pending_queue, 0, 0);
+    if (mapped < 0) {
+        result = (int)mapped;
+        goto failed;
+    }
+    pending_mapping = (uint64_t)mapped;
+    int64_t handlers = aether_channel_create(pending_queue);
+    if (handlers < 0) {
+        result = (int)handlers;
+        goto failed;
+    }
+    pending_channel = (aether_handle_t)handlers;
+    int64_t buffer =
+        aether_memory_create(PAGER_CHUNK, AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (buffer < 0) {
+        result = (int)buffer;
+        goto failed;
+    }
+    pending_scratch = (aether_handle_t)buffer;
+    int64_t window = aether_map_any(0, pending_scratch, 0, PAGER_CHUNK,
+                                    AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (window < 0) {
+        result = (int)window;
+        goto failed;
+    }
+    pending_address = (uint64_t)window;
+    queue = pending_queue;
+    queue_mapping = pending_mapping;
+    channel = pending_channel;
+    scratch = pending_scratch;
+    scratch_address = pending_address;
+    return AETHER_OK;
+failed:
+    if (pending_scratch != 0)
+        (void)aether_destroy_handle(pending_scratch);
+    if (pending_channel != 0)
+        (void)aether_destroy_handle(pending_channel);
+    if (pending_mapping != 0) {
+        const struct aether_queue_header *header =
+            (const void *)pending_mapping;
+        (void)aether_unmap(0, pending_mapping, header->mapping_size);
+    }
+    (void)aether_destroy_handle(pending_queue);
+    return result;
+}
+
+static bool page_filled(const struct pager_entry *entry, uint64_t index) {
+    return (entry->filled[index / 8] & (1U << (index % 8))) != 0;
+}
+
+/* Grow only across sequential misses. Under pressure leave room for the page
+ * tables, COW writes and servers that will complete the outstanding I/O. */
+static size_t read_ahead(struct pager_entry *entry, uint64_t index) {
+    size_t pages = 1;
+    if (entry->read_ahead != 0 && index == entry->next_page)
+        pages = entry->read_ahead < PAGER_CHUNK / page ? entry->read_ahead * 2
+                                                       : PAGER_CHUNK / page;
+    struct aether_kernel_info info;
+    if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &info, sizeof(info)) ==
+        sizeof(info)) {
+        if (info.available_pages < 256 ||
+            info.available_pages < info.total_pages / 16)
+            pages = 1;
+        else if (info.available_pages < 512 && pages > 4)
+            pages = 4;
+    }
+    return pages;
+}
+
+/* Fill a consecutive run of missing pages. Never reread an already supplied
+ * page: it may contain writes made through a shared mapping. */
 static int fill_chunk(struct pager_entry *entry, uint64_t index) {
     if (index >= entry->size / page)
         return AETHER_INVALID;
-    uint64_t position = entry->base + index * page;
-    uint64_t position_in_chunk = (position - entry->base) % PAGER_CHUNK;
-    uint64_t chunk = position - position_in_chunk;
-    if (chunk >= entry->length) {
-        /* Past the end of the file: the page is a hole, which reads as zero,
-         * and saying so is the whole of the answer. */
+    if (page_filled(entry, index))
         return aether_memory_ready(entry->memory, index, 1);
+    if (entry->pending_pages != 0 && entry->pending_page != index)
+        return AETHER_BUSY;
+    size_t pages = entry->pending_pages;
+    if (pages == 0) {
+        pages = read_ahead(entry, index);
+        uint64_t remaining = entry->size / page - index;
+        if (pages > remaining)
+            pages = (size_t)remaining;
+        for (size_t at = 1; at < pages; ++at) {
+            if (page_filled(entry, index + at)) {
+                pages = at;
+                break;
+            }
+        }
+        /* The filesystem replays asynchronous requests by their arguments.
+         * Freeze this run until completion, including across pressure changes.
+         */
+        entry->pending_page = index;
+        entry->pending_pages = pages;
     }
-    size_t wanted = (size_t)PAGER_CHUNK;
-    if ((uint64_t)wanted > entry->length - chunk)
-        wanted = (size_t)(entry->length - chunk);
-    /* A chunk that would reach past the object is cut at its end: the copy
-     * into the object is refused whole when a byte of it lands outside. */
-    uint64_t within = chunk - entry->base;
-    size_t chunk_index = (size_t)(within / PAGER_CHUNK);
-    if ((entry->filled[chunk_index / 8] & (1U << (chunk_index % 8))) != 0)
-        return aether_memory_ready(entry->memory, index, 1);
-    if (within >= entry->size)
-        return aether_memory_ready(entry->memory, index, 1);
-    if ((uint64_t)wanted > entry->size - within)
-        wanted = (size_t)(entry->size - within);
+    uint64_t within = index * page;
+    uint64_t position = entry->base + within;
+    size_t wanted = pages * page;
+    if (position >= entry->length)
+        wanted = 0;
+    else if (wanted > entry->length - position)
+        wanted = (size_t)(entry->length - position);
     size_t actual = 0;
     while (actual < wanted) {
         size_t received = 0;
         int result =
-            posix_file_bytes(entry->description, chunk + actual,
+            posix_file_bytes(entry->description, position + actual,
                              (uint8_t *)(uintptr_t)scratch_address + actual,
                              wanted - actual, &received);
-        if (result != AETHER_OK)
+        if (result != AETHER_OK) {
+            if (result != AETHER_BUSY)
+                entry->pending_pages = 0;
             return result;
+        }
         if (received == 0)
             break;
-        if (received > wanted - actual)
+        if (received > wanted - actual) {
+            entry->pending_pages = 0;
             return AETHER_INVALID;
+        }
         actual += received;
     }
-    /* The copy marks every page it covers as supplied, so a chunk that reaches
-     * past the page demanded supplies the pages after it too; the page demanded
-     * is one of them, because the chunk begins at or before it. */
-    int result = AETHER_OK;
-    if (actual != 0)
-        result = aether_memory_copy(scratch, 0, entry->memory, within, actual);
-    if (result == AETHER_OK) {
-        entry->filled[chunk_index / 8] |= (uint8_t)(1U << (chunk_index % 8));
-        size_t supplied = (wanted + page - 1) / page;
-        result = aether_memory_ready(entry->memory, within / page, supplied);
-    }
-    return result;
+    /* A short read must not expose scratch bytes left by a previous file. */
+    memset((uint8_t *)(uintptr_t)scratch_address + actual, 0,
+           pages * page - actual);
+    int result =
+        aether_memory_copy(scratch, 0, entry->memory, within, pages * page);
+    if (result != AETHER_OK)
+        return result;
+    for (size_t at = 0; at < pages; ++at)
+        entry->filled[(index + at) / 8] |= (uint8_t)(1U << ((index + at) % 8));
+    entry->pending_pages = 0;
+    entry->read_ahead = pages;
+    entry->next_page = index + pages;
+    return aether_memory_ready(entry->memory, index, pages);
 }
 
 /* Flush a range of a shared file mapping.  The memory object is the pager's
@@ -182,12 +266,20 @@ int posix_pager_sync(struct posix_process *process, uint32_t descriptor,
             continue;
         found = true;
         for (uint64_t position = begin; position < limit;) {
-            result = fill_chunk(entry, (position - entry->base) / page);
-            if (result != AETHER_OK)
-                break;
             uint64_t count = limit - position;
             if (count > PAGER_CHUNK)
                 count = PAGER_CHUNK;
+            uint64_t first = (position - entry->base) / page;
+            uint64_t last = (position - entry->base + count - 1) / page;
+            for (uint64_t at = first; at <= last; ++at) {
+                if (!page_filled(entry, at)) {
+                    result = fill_chunk(entry, at);
+                    if (result != AETHER_OK)
+                        break;
+                }
+            }
+            if (result != AETHER_OK)
+                break;
             result = aether_memory_copy(entry->memory, position - entry->base,
                                         scratch, 0, (size_t)count);
             if (result != AETHER_OK)
@@ -258,6 +350,8 @@ static void forget_first(void) {
 }
 
 bool posix_pager_serve(void) {
+    if (queue_mapping == 0)
+        return false;
     bool work = false;
     for (size_t served = 0; served < PAGER_TURN; ++served) {
         struct aether_completion completion;
@@ -305,6 +399,19 @@ bool posix_pager_serve(void) {
     return work;
 }
 
+static void map_response(struct posix_process *process,
+                         const struct pager_entry *entry) {
+    process->request->response.memory = entry->memory;
+    process->request->response.offset = 0;
+    process->request->response.length = entry->size;
+    process->request->response.rights =
+        AETHER_RIGHT_MAP | AETHER_RIGHT_READ |
+        ((entry->protections & AETHER_PROT_WRITE) != 0 ? AETHER_RIGHT_WRITE
+                                                       : 0) |
+        ((entry->protections & AETHER_PROT_EXECUTE) != 0 ? AETHER_RIGHT_EXECUTE
+                                                         : 0);
+}
+
 int posix_map_file(struct posix_process *process,
                    struct aether_posix_control *control) {
     uint64_t *arguments = control->arguments;
@@ -336,13 +443,61 @@ int posix_map_file(struct posix_process *process,
         return AETHER_NOT_SUPPORTED;
     }
     size_t size = (size_t)align_up(length);
+    if (description->initramfs && offset < description->entry.size) {
+        size_t remaining = (size_t)(description->entry.size - offset);
+        size_t bytes = length < remaining ? (size_t)length : remaining;
+        int64_t view = posix_vfs_image_view(description->entry.data + offset,
+                                            bytes, size, 0, protections);
+        if (view >= 0) {
+            struct pager_entry resident = {.memory = (aether_handle_t)view,
+                                           .size = size,
+                                           .protections = protections};
+            map_response(process, &resident);
+            process->request->response_owned = (aether_handle_t)view;
+            return AETHER_OK;
+        }
+        if (view != AETHER_NOT_SUPPORTED)
+            return (int)view;
+    }
+    /* Archive bytes are immutable. Concurrent readers can use one pager. */
+    if (description->initramfs && (protections & AETHER_PROT_WRITE) == 0) {
+        ulock_lock(&entries.lock);
+        for (struct session_link *link = entries.live; link != NULL;
+             link = link->next) {
+            struct pager_entry *entry = (void *)link;
+            if (!entry->used || !entry->description->initramfs ||
+                entry->description->entry.data != description->entry.data ||
+                entry->base != offset || entry->size != size ||
+                entry->protections != protections)
+                continue;
+            struct pager_owner *owner = entry->owners;
+            while (owner != NULL && owner->process != process)
+                owner = owner->next;
+            if (owner == NULL) {
+                owner = umalloc(sizeof(*owner));
+                if (owner == NULL) {
+                    ulock_unlock(&entries.lock);
+                    return AETHER_NO_MEMORY;
+                }
+                *owner = (struct pager_owner){entry->owners, process};
+                entry->owners = owner;
+            }
+            map_response(process, entry);
+            ulock_unlock(&entries.lock);
+            return AETHER_OK;
+        }
+        ulock_unlock(&entries.lock);
+    }
+    int started = pager_start();
+    if (started != AETHER_OK)
+        return started;
     int64_t object = aether_memory_create(size, protections);
     if (object < 0) {
         map_note("posix map_file: memory create failed\n");
         return (int)object;
     }
-    size_t chunks = (size - 1) / PAGER_CHUNK + 1;
-    uint8_t *filled = ucalloc((chunks + 7) / 8, 1);
+    size_t pages = size / page;
+    uint8_t *filled = ucalloc((pages + 7) / 8, 1);
     struct pager_owner *owner = umalloc(sizeof(*owner));
     if (filled == NULL || owner == NULL) {
         map_note("posix map_file: pager allocation failed\n");
@@ -375,6 +530,7 @@ int posix_map_file(struct posix_process *process,
                                   .base = offset,
                                   .length = description->entry.size,
                                   .size = size,
+                                  .protections = protections,
                                   .memory = (aether_handle_t)object};
     posix_description_hold(description);
     int result = aether_memory_pager((aether_handle_t)object, channel, cookie);
@@ -389,13 +545,7 @@ int posix_map_file(struct posix_process *process,
         return result;
     }
     ulock_unlock(&entries.lock);
-    process->request->response.memory = (aether_handle_t)object;
-    process->request->response.offset = 0;
-    process->request->response.length = size;
-    process->request->response.rights =
-        AETHER_RIGHT_MAP | AETHER_RIGHT_READ |
-        ((protections & AETHER_PROT_WRITE) != 0 ? AETHER_RIGHT_WRITE : 0) |
-        ((protections & AETHER_PROT_EXECUTE) != 0 ? AETHER_RIGHT_EXECUTE : 0);
+    map_response(process, entry);
     return AETHER_OK;
 }
 

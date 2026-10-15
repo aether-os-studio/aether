@@ -207,6 +207,8 @@ int posix_vfs_remount(const char *path, uint32_t flags);
  * initramfs image: a file of the image is read out of the memory the image is
  * mapped in, and a file of a mounted filesystem is not. */
 bool posix_vfs_image_of(const uint8_t *data);
+int64_t posix_vfs_image_view(const void *data, size_t file_size, size_t total,
+                             size_t prefix, uint32_t protections);
 /* Whether the initramfs is still the root. */
 bool posix_vfs_image_is_root(void);
 /* Forget the volume served out of `memory`, which is what the old root's bytes

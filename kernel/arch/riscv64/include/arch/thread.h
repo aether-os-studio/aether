@@ -4,6 +4,7 @@
 #include <aether/thread.h>
 struct memory;
 struct thread;
+struct arch_frame;
 struct arch_thread {
     uint8_t reserved;
 };

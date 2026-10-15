@@ -1,3 +1,10 @@
+AETHER_BOARD ?= qemu-virt
+RISCV_BOARD_DIR := kernel/arch/riscv64/boards/$(AETHER_BOARD)
+ifeq ($(filter $(AETHER_BOARD),qemu-virt sun252i-f101-yuzukineko),)
+$(error Unsupported AETHER_BOARD '$(AETHER_BOARD)')
+endif
+include $(RISCV_BOARD_DIR)/board.mk
+
 ifeq ($(TOOLCHAIN),llvm)
 CC := clang
 LD := ld.lld
@@ -15,7 +22,8 @@ $(error Unsupported TOOLCHAIN '$(TOOLCHAIN)', use llvm or gcc)
 endif
 # Kernel C never touches FP/vector registers; user state belongs to threads.
 ARCH_CFLAGS += -march=rv64imac_zicsr_zifencei -mabi=lp64 -mcmodel=medany \
-	-msmall-data-limit=0 -mno-relax
+	-msmall-data-limit=0 -mno-relax -I$(RISCV_BOARD_DIR) \
+	-DAETHER_TEXT_OFFSET=$(AETHER_TEXT_OFFSET)
 ARCH_USER_CFLAGS := $(filter-out -march=% -mabi=%,$(ARCH_CFLAGS)) -march=rv64gc -mabi=lp64d
 RISCV_MMU ?= auto
 ifeq ($(filter $(RISCV_MMU),auto sv39 sv48 sv57),)
@@ -31,6 +39,7 @@ QEMU_MACHINE_FLAGS = -machine virt -cpu $(QEMU_CPU) \
 	-global virtio-mmio.force-legacy=false $(QEMU_RNG)
 QEMU_BOOT_FLAGS = -bios default -kernel $(KERNEL_IMAGE) -append '$(AETHER_BOOTARGS)'
 QEMU_INITRD_FLAGS = -initrd $(INITRAMFS)
+QEMU_BOOT_COMMAND_INITRD :=
 QEMU_DISK_FLAGS = -global virtio-mmio.force-legacy=false \
 	-drive if=none,id=aether-disk,file="$(DISK)",format=raw \
 	-device virtio-blk-device,drive=aether-disk

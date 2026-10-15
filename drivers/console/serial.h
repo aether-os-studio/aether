@@ -9,6 +9,8 @@ struct serial_device {
     uintptr_t mapping;
     size_t size;
     uintptr_t registers;
+    unsigned int register_shift;
+    bool registers32;
 };
 
 int serial_open(struct serial_device *device, aether_handle_t authority,
