@@ -855,19 +855,19 @@ static void mappings(void) {
            AETHER_OK);
     bool parked = true;
     assert(address_space_demand(first, TEST_VA + PAGE_SIZE, true, READ_WRITE,
-                                &parked));
+                                &parked) == AETHER_OK);
     assert(!parked);
     /* A second CPU can report the same missing page after it was installed. */
     assert(address_space_demand(first, TEST_VA + PAGE_SIZE, true, READ_WRITE,
-                                &parked));
-    assert(!address_space_demand(first, TEST_VA + PAGE_SIZE, false, READ_WRITE,
-                                 &parked));
-    assert(!address_space_demand(first, TEST_VA + PAGE_SIZE, true,
-                                 AETHER_PROT_EXECUTE, &parked));
+                                &parked) == AETHER_OK);
+    assert(address_space_demand(first, TEST_VA + PAGE_SIZE, false, READ_WRITE,
+                                &parked) != AETHER_OK);
+    assert(address_space_demand(first, TEST_VA + PAGE_SIZE, true,
+                                AETHER_PROT_EXECUTE, &parked) != AETHER_OK);
     assert(address_space_unmap(first, TEST_VA + PAGE_SIZE, PAGE_SIZE) ==
            AETHER_OK);
-    assert(!address_space_demand(first, TEST_VA + PAGE_SIZE, true, READ_WRITE,
-                                 &parked));
+    assert(address_space_demand(first, TEST_VA + PAGE_SIZE, true, READ_WRITE,
+                                &parked) != AETHER_OK);
     /* Reading materializes one page retained by the memory object. */
     assert(page_available() + 1U == before);
     assert(address_space_map(first, TEST_VA, memory, 0, 3 * PAGE_SIZE,
@@ -962,6 +962,12 @@ static void exhausted_mapping(void) {
     assert(space != NULL && memory != NULL);
     assert(address_space_map(space, TEST_VA - PAGE_SIZE, memory, 0, PAGE_SIZE,
                              READ_WRITE) == AETHER_OK);
+    /* Where the map below goes: two pages that reach into a leaf that is not
+     * there yet on every architecture. An Sv32 leaf is 4 MiB and the 64-bit
+     * ones' are 2 MiB, so one page below 4 MiB crosses a leaf of both --
+     * `TEST_VA` sits inside the one leaf on Sv32 and a map that needs no page
+     * is a map that cannot run out of them. */
+    const uint64_t boundary = UINT64_C(0x400000) - PAGE_SIZE;
     uint8_t value;
     assert(address_space_read(space, &value, TEST_VA - PAGE_SIZE, 1) ==
            AETHER_OK);
@@ -973,10 +979,10 @@ static void exhausted_mapping(void) {
         assert(pages[index] != NULL);
     }
     assert(page_alloc(0) == NULL);
-    assert(address_space_map(space, TEST_VA, memory, 0, 2 * PAGE_SIZE,
+    assert(address_space_map(space, boundary, memory, 0, 2 * PAGE_SIZE,
                              READ_WRITE) == AETHER_NO_MEMORY);
     assert(atomic_load(&memory->resource.references) == 2);
-    assert(address_space_read(space, &value, TEST_VA, 1) == AETHER_NOT_FOUND);
+    assert(address_space_read(space, &value, boundary, 1) == AETHER_NOT_FOUND);
     assert(address_space_read(space, &value, TEST_VA - PAGE_SIZE, 1) ==
            AETHER_OK);
     for (size_t index = 0; index < remaining; ++index)
@@ -985,7 +991,7 @@ static void exhausted_mapping(void) {
     assert(page_available() == remaining);
     assert(address_space_unmap(space, TEST_VA - PAGE_SIZE, PAGE_SIZE) ==
            AETHER_OK);
-    assert(address_space_map(space, TEST_VA, memory, 0, 2 * PAGE_SIZE,
+    assert(address_space_map(space, boundary, memory, 0, 2 * PAGE_SIZE,
                              READ_WRITE) == AETHER_OK);
     resource_put(&memory->resource);
     resource_put(address_space_resource(space));
@@ -1380,7 +1386,7 @@ static void cow_aliases(void) {
     bool parked = true;
     /* A hardware write-protection fault is handled entirely in the kernel. */
     assert(address_space_demand(child_space, TEST_VA, false, AETHER_PROT_WRITE,
-                                &parked) &&
+                                &parked) == AETHER_OK &&
            !parked);
     assert(page_available() == shared - 1);
     byte = 42;
@@ -1397,8 +1403,8 @@ static void cow_aliases(void) {
            byte == 43);
     assert(address_space_read(child_space, &byte, TEST_VA, 1) == AETHER_OK &&
            byte == 42);
-    assert(!address_space_demand(child_space, TEST_VA + 16 * PAGE_SIZE, false,
-                                 AETHER_PROT_WRITE, &parked));
+    assert(address_space_demand(child_space, TEST_VA + 16 * PAGE_SIZE, false,
+                                AETHER_PROT_WRITE, &parked) != AETHER_OK);
     struct memory *futex_snapshot = memory_snapshot(parent);
     assert(futex_snapshot != NULL);
     shared = page_available();
@@ -1511,6 +1517,36 @@ static void exhausted_clone(void) {
     drain();
 }
 
+/* A fault that cannot be given a page is the memory running out rather than a
+ * bad address: the two are told apart, which is how a fork reports a child that
+ * died before it was ready. */
+static void exhausted_fault(void) {
+    struct memory *memory = memory_create(PAGE_SIZE, READ_WRITE);
+    struct address_space *space = address_space_create();
+    assert(memory != NULL && space != NULL);
+    assert(address_space_map(space, TEST_VA, memory, 0, PAGE_SIZE,
+                             READ_WRITE) == AETHER_OK);
+    size_t available = page_available();
+    void **pages = calloc(available + 8, sizeof(*pages));
+    assert(pages != NULL);
+    size_t held = 0;
+    for (; held < available + 8; ++held) {
+        pages[held] = page_alloc(0);
+        if (pages[held] == NULL)
+            break;
+    }
+    assert(held >= available);
+    bool parked = false;
+    assert(address_space_demand(space, TEST_VA, true, AETHER_PROT_WRITE,
+                                &parked) == AETHER_NO_MEMORY);
+    for (size_t index = 0; index < held; ++index)
+        assert(page_free(pages[index]));
+    free(pages);
+    resource_put(address_space_resource(space));
+    resource_put(&memory->resource);
+    drain();
+}
+
 static void sparse_records(void) {
     const size_t count = 128 * 1024 * 1024 / PAGE_SIZE;
     size_t baseline = page_available();
@@ -1591,6 +1627,8 @@ int main(void) {
     resident_views();
     assert(page_available() == baseline);
     exhausted_clone();
+    exhausted_fault();
+    assert(page_available() == baseline);
     paged_clone();
     assert(page_available() == baseline);
     device_domains(&info);

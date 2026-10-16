@@ -136,7 +136,7 @@ void selftest_user_start(void) {
     require(address_space_map(space, TEST_TEXT, text, 0, text->size,
                               AETHER_PROT_READ | AETHER_PROT_EXECUTE) ==
             AETHER_OK);
-    map_memory(TEST_DATA, 65536, AETHER_PROT_READ | AETHER_PROT_WRITE);
+    map_memory(TEST_DATA, TEST_DATA_SIZE, AETHER_PROT_READ | AETHER_PROT_WRITE);
     shared = memory_create(PAGE_SIZE, AETHER_PROT_READ | AETHER_PROT_WRITE);
     require(shared != NULL);
     require(address_space_map(space, TEST_SHARED, shared, 0, PAGE_SIZE,
@@ -202,13 +202,14 @@ enum ktest_status selftest_user_poll(void) {
         atomic_load_explicit(&results->done, memory_order_acquire) == 1 &&
         atomic_load_explicit(&results->errors, memory_order_relaxed) == 0;
     if (!passed) {
-        log_printf(
-            LOG_ERROR,
-            "KTEST FAIL: userspace line=%u stage=%u errors=%u state=%u far=%lx "
-            "esr=%lx",
-            atomic_load(&results->first_failure), atomic_load(&results->stage),
-            atomic_load(&results->errors), info.state, info.fault_address,
-            info.syndrome);
+        log_printf(LOG_ERROR,
+                   "KTEST FAIL: userspace line=%u stage=%u errors=%u state=%u "
+                   "far=%llx "
+                   "esr=%llx",
+                   atomic_load(&results->first_failure),
+                   atomic_load(&results->stage), atomic_load(&results->errors),
+                   info.state, (unsigned long long)info.fault_address,
+                   (unsigned long long)info.syndrome);
         return KTEST_FAIL;
     }
     resource_put(&controller->resource);

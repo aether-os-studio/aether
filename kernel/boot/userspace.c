@@ -40,10 +40,11 @@ static int load_segments(struct address_space *space,
         if (aether_image_segment(image, index, &segment) != AETHER_OK)
             continue;
         size_t prefix = segment.address % PAGE_SIZE;
-        size_t length = ALIGN_UP(prefix + segment.memory_size, PAGE_SIZE);
+        size_t length =
+            (size_t)ALIGN_UP(prefix + segment.memory_size, PAGE_SIZE);
         struct memory *memory =
-            copy_memory(image->data + segment.offset, segment.file_size, prefix,
-                        length, segment.protections);
+            copy_memory(image->data + segment.offset, (size_t)segment.file_size,
+                        prefix, length, segment.protections);
         if (memory == NULL)
             return AETHER_NO_MEMORY;
         int result = address_space_map(space, segment.address - prefix, memory,
@@ -75,7 +76,8 @@ int boot_userspace(const struct boot_info *info) {
         return AETHER_NOT_FOUND;
     const void *data = phys_to_virt(info->initramfs.base);
     struct aether_archive archive;
-    int result = aether_archive_open(&archive, data, info->initramfs.size);
+    int result =
+        aether_archive_open(&archive, data, (size_t)info->initramfs.size);
     if (result != AETHER_OK)
         return result;
     struct aether_archive_entry entry;
@@ -86,7 +88,7 @@ int boot_userspace(const struct boot_info *info) {
         return AETHER_DENIED;
     struct aether_image image;
     result = aether_image_open(&image, entry.data, entry.size, ARCH_ELF_MACHINE,
-                               PAGE_SIZE, USER_LIMIT);
+                               ARCH_ELF_CLASS, PAGE_SIZE, USER_LIMIT);
     if (result != AETHER_OK)
         return result;
     struct address_space *space = address_space_create();

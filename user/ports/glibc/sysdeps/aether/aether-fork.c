@@ -98,6 +98,34 @@ pid_t __aether_fork_request(void *entry, void *stack) {
     return __aether_clone_request(entry, stack, &args);
 }
 
+/* The code a child that could not prepare itself reports. The parent's `fork`
+   is answered with this and nothing else, so every failure that has a code of
+   its own has to keep it: a fault standing in for all of them is a fault the
+   caller cannot tell from a bad address. */
+
+static int fork_status(int error) {
+    switch (error) {
+    case ENOMEM:
+        return AETHER_NO_MEMORY;
+    case ETIMEDOUT:
+        return AETHER_TIMED_OUT;
+    case EAGAIN:
+        return AETHER_BUSY;
+    case EPIPE:
+        return AETHER_CLOSED;
+    case EINVAL:
+        return AETHER_INVALID;
+    case EACCES:
+        return AETHER_DENIED;
+    case ENOENT:
+        return AETHER_NOT_FOUND;
+    case ENOSYS:
+        return AETHER_NOT_SUPPORTED;
+    default:
+        return AETHER_FAULT;
+    }
+}
+
 /* What a child that could not finish preparing itself says before it goes
    away. The connection is what it would have said it on, so this goes down the
    raw channel instead -- the same message, without the client that would have
@@ -107,9 +135,7 @@ pid_t __aether_fork_request(void *entry, void *stack) {
    while the server does notice a child that dies, a child that says why is one
    the parent can act on. */
 static _Noreturn void fork_failed(aether_handle_t endpoint, int error) {
-    int status = error == ENOMEM      ? AETHER_NO_MEMORY
-                 : error == ETIMEDOUT ? AETHER_TIMED_OUT
-                                      : AETHER_FAULT;
+    int status = fork_status(error);
     struct aether_posix_control control = {
         .version = AETHER_POSIX_VERSION,
         .operation = AETHER_POSIX_CLONE_READY,

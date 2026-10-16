@@ -29,6 +29,8 @@ link /bin/mkdir            busybox
 link /bin/rm               busybox
 link /bin/cp               busybox
 link /bin/mv               busybox
+link /bin/printf           busybox
+link /bin/true             busybox
 
 file /lib/{loader}         @sysroot/lib/{loader}
 link /lib/ld.so            {loader}

@@ -12,6 +12,7 @@ endif
 KERNEL_ASFLAGS := -g $(filter-out -mgeneral-regs-only,$(ARCH_CFLAGS)) -MMD -MP
 KERNEL_LDFLAGS := -nostdlib -static --build-id=none \
 	$(if $(AETHER_PHYSICAL_BASE),--defsym=AETHER_PHYSICAL_BASE=$(AETHER_PHYSICAL_BASE)) \
+	$(ARCH_KERNEL_LDFLAGS) \
 	-T kernel/arch/$(ARCH)/kernel.ld
 
 KERNEL_SOURCES := $(shell find kernel -name '*.c' -not -path 'kernel/arch/*' | sort)

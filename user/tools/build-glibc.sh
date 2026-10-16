@@ -77,7 +77,7 @@ done
 # Native entry conventions and syscall instructions are selected by sysdeps.
 # Keep the copied routine names independent of the selected architecture.
 case "$AETHER_ARCH" in
-    riscv64)
+    riscv32 | riscv64)
         machine_sysdeps=riscv
         mkdir -p "$AETHER_SOURCE/sysdeps/aether/riscv/sys"
         for header in ucontext.h hwprobe.h cachectl.h; do
@@ -92,6 +92,13 @@ for file in syscall.S thread.c image.c; do
     cp "$repo_root/sys/libsys/arch/$AETHER_ARCH/$file" \
         "$AETHER_SOURCE/sysdeps/aether/$machine_sysdeps/libsys-machine-$file"
 done
+
+# RV32's core has no lock-free 64-bit atomics and glibc calls none in, so the
+# runtime's own lock-based stand-ins are machine routines of that port alone.
+if [ -f "$repo_root/sys/libsys/arch/$AETHER_ARCH/atomics.c" ]; then
+    cp "$repo_root/sys/libsys/arch/$AETHER_ARCH/atomics.c" \
+        "$AETHER_SOURCE/sysdeps/aether/$machine_sysdeps/libsys-machine-atomics.c"
+fi
 
 # The kernel's headers, and only those.
 #

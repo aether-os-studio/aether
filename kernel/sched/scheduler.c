@@ -662,17 +662,20 @@ void scheduler_wait_wake(struct thread *thread, int result) {
         kick_cpu(cpu);
 }
 
-void thread_fault_current(uint64_t syndrome, uint64_t address, uint64_t pc) {
+void thread_fault_current(uint64_t syndrome, uint64_t address, uint64_t pc,
+                          int64_t status) {
     struct thread *thread = thread_current();
     struct cpu *cpu = arch_cpu_current();
     uint64_t flags = spin_lock_irqsave(&cpu->run_queue.lock);
     thread->syndrome = syndrome;
     thread->fault_address = address;
     spin_unlock_irqrestore(&cpu->run_queue.lock, flags);
-    log_printf(LOG_INFO, "fault: thread %lu at %lx, pc %lx, syndrome %lx\n",
+    log_printf(LOG_INFO,
+               "fault: thread %lu at %lx, pc %lx, syndrome %lx"
+               " status %d\n",
                (unsigned long)thread->identifier, (unsigned long)address,
-               (unsigned long)pc, (unsigned long)syndrome);
-    thread_stop(thread, AETHER_EXIT_FAULT, AETHER_FAULT);
+               (unsigned long)pc, (unsigned long)syndrome, (int)status);
+    thread_stop(thread, AETHER_EXIT_FAULT, status);
 }
 
 /* Move one thread from where it is to another processor, if it is still there

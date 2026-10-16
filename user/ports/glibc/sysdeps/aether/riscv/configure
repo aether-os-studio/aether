@@ -1,6 +1,9 @@
-# The runtime currently targets the RV64GC, LP64D psABI.
-if test "$xlen" != 64 || test "$abi_flen" != 64; then
-    as_fn_error 1 "Aether requires the riscv64 LP64D ABI" "$LINENO" 5
-fi
+# The runtime targets the two psABIs whose floating-point registers carry a
+# double: RV64GC's LP64D, and RV32GC's ILP32D.
+case "$xlen:$abi_flen" in
+64:64) default_abi=lp64d ;;
+32:64) default_abi=ilp32d ;;
+*) as_fn_error 1 "Aether requires the LP64D or ILP32D ABI" "$LINENO" 5 ;;
+esac
 config_vars="$config_vars
-default-abi = lp64d"
+default-abi = $default_abi"

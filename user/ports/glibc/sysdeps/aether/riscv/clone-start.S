@@ -7,7 +7,12 @@
     .type __aether_thread_clone_start, @function
 __aether_thread_clone_start:
     mv s0, a0
-    ld a0, 16(s0)
+    /* The TLS field is the third pointer-sized slot of the call record; see
+     * the assertion on `struct aether_clone_call`. */
+    REG_L a0, (2 * SZREG)(s0)
+#if __riscv_xlen == 32
+    REG_L a1, (3 * SZREG)(s0)
+#endif
     li a7, AETHER_NATIVE_SYSCALL_TAG | AETHER_SYS_THREAD_SET_TLS
     ecall
     bltz a0, .Ltls_failed
@@ -40,7 +45,7 @@ __aether_arch_clone:
     call __aether_clone_request
     j .Lclone_restore
 .Lclone_child:
-    ld a1, 104(sp)
+    REG_L a1, CALL_FRAME_ARGUMENT(sp)
     call __aether_clone_child
     li a0, 0
 .Lclone_restore:

@@ -5,7 +5,18 @@
 
 #define HANDLE_CHUNK_SLOTS 64
 #define HANDLE_DIRECTORY_ENTRIES 256
+
+/* A handle places the slot index below the slot generation. A 32-bit register
+ * splits the word there: 15 bits of index, the generation above it. */
+#if UINTPTR_MAX > UINT32_MAX
+#define HANDLE_INDEX_BITS 32
+#define HANDLE_INDEX_MASK UINT32_MAX
 #define HANDLE_MAX_GENERATION INT32_MAX
+#else
+#define HANDLE_INDEX_BITS 15
+#define HANDLE_INDEX_MASK ((UINT32_C(1) << HANDLE_INDEX_BITS) - 1)
+#define HANDLE_MAX_GENERATION UINT32_C(0x1ffff)
+#endif
 
 struct handle_slot {
     struct resource *resource;
@@ -73,8 +84,8 @@ static bool graph_reaches(struct handle_space *start,
 
 static struct handle_slot *lookup_slot(struct handle_space *space,
                                        aether_handle_t handle) {
-    uint32_t encoded = (uint32_t)handle;
-    uint32_t generation = (uint32_t)(handle >> 32);
+    uint32_t encoded = (uint32_t)handle & HANDLE_INDEX_MASK;
+    uint32_t generation = (uint32_t)(handle >> HANDLE_INDEX_BITS);
     if (UNLIKELY(encoded == 0 || generation == 0 ||
                  generation > HANDLE_MAX_GENERATION))
         return NULL;
@@ -256,7 +267,9 @@ int handle_install(struct handle_space *space, struct resource *resource,
         slot->edge_next = space->edges;
         space->edges = slot;
     }
-    *handle = ((uint64_t)slot->generation << 32) | ((uint64_t)slot->index + 1);
+    *handle = ((uint64_t)(slot->generation & HANDLE_MAX_GENERATION)
+               << HANDLE_INDEX_BITS) |
+              ((uint64_t)slot->index + 1);
 unlock:
     spin_unlock_irqrestore(&space->lock, flags);
     if (edge)

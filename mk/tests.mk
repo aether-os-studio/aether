@@ -146,7 +146,7 @@ $(addprefix check-,$(CHECKS)): check-%:
 $(DISTRO_STAMP): user/tools/fetch-distro.py tests/suite.json user-packages
 	$(PYTHON) user/tools/fetch-distro.py --arch $(ARCH) --root $(USER_DISTROOT) --sysroot $(USER_SYSROOT) --cache $(USER_DISTRO_CACHE) $(DISTRO_PACKAGES)
 
-$(CHECK_IMAGE): tests/suite.json tests/suite.py $(wildcard tests/fixtures/*) $(wildcard user/images/*.list) check-programs $(USER_SITE) $(DISTRO_SYSROOT_STAMP) $(if $(filter $(CHECK),$(DISTRO_CHECKS)),$(DISTRO_STAMP))
+$(CHECK_IMAGE): tests/suite.json tests/suite.py $(wildcard tests/fixtures/*) $(wildcard user/images/*.list) check-programs $(USER_SITE) $(DISTRO_DEPENDENCIES) $(if $(filter $(CHECK),$(DISTRO_CHECKS)),$(DISTRO_STAMP))
 	$(PYTHON) tests/run.py image $(CHECK) --arch $(ARCH) --output $(CHECKS_DIR)/$(CHECK)
 	$(PYTHON) user/tools/mkimage.py initramfs --arch $(ARCH) --output $@ --manifest $(CHECK_MANIFEST) --sysroot $(USER_SYSROOT) --build-root $(abspath $(BUILD)) --dist-root $(USER_DISTROOT)
 

@@ -87,7 +87,11 @@ bool thread_interrupt_prepare(struct thread *thread,
                               struct aether_registers *registers);
 void thread_stop(struct thread *thread, enum aether_exit_reason reason,
                  int64_t code);
-void thread_fault_current(uint64_t syndrome, uint64_t address, uint64_t pc);
+/* Stop this thread for an access it may not make. `status` is what it died of,
+ * which is `AETHER_NO_MEMORY` when the fault was a page there was no memory to
+ * make and `AETHER_FAULT` for every access that was simply not one to make. */
+void thread_fault_current(uint64_t syndrome, uint64_t address, uint64_t pc,
+                          int64_t status);
 void thread_panic_current(int64_t code);
 void program_exit_current(enum aether_exit_reason reason, int64_t code);
 int program_stop(struct thread *anchor, enum aether_exit_reason reason,

@@ -110,6 +110,30 @@ static void build_string(struct builder *builder, const char *string) {
         build_char(builder, *string++);
 }
 
+/* How wide the argument a conversion reads is. A single `l` and `z` name the
+ * target's own `long`, which is 32 bits on a 32-bit kernel. */
+enum log_length {
+    LOG_LENGTH_INT,
+    LOG_LENGTH_LONG,
+    LOG_LENGTH_LLONG,
+};
+
+static uint64_t read_unsigned(va_list *arguments, enum log_length length) {
+    if (length == LOG_LENGTH_LLONG)
+        return va_arg(*arguments, unsigned long long);
+    if (length == LOG_LENGTH_LONG && sizeof(long) == sizeof(uint64_t))
+        return va_arg(*arguments, unsigned long);
+    return va_arg(*arguments, unsigned int);
+}
+
+static int64_t read_signed(va_list *arguments, enum log_length length) {
+    if (length == LOG_LENGTH_LLONG)
+        return va_arg(*arguments, long long);
+    if (length == LOG_LENGTH_LONG && sizeof(long) == sizeof(uint64_t))
+        return va_arg(*arguments, long);
+    return va_arg(*arguments, int);
+}
+
 static void build_number(struct builder *builder, uint64_t value,
                          unsigned int base) {
     static const char digits[] = "0123456789abcdef";
@@ -134,14 +158,16 @@ void log_printf(enum log_level level, const char *format, ...) {
             continue;
         }
         ++format;
-        bool wide = false;
+        enum log_length length = LOG_LENGTH_INT;
         if (*format == 'l') {
-            wide = true;
+            length = LOG_LENGTH_LONG;
             ++format;
-            if (*format == 'l')
+            if (*format == 'l') {
+                length = LOG_LENGTH_LLONG;
                 ++format;
+            }
         } else if (*format == 'z') {
-            wide = true;
+            length = LOG_LENGTH_LONG;
             ++format;
         }
         char kind = *format;
@@ -157,12 +183,10 @@ void log_printf(enum log_level level, const char *format, ...) {
             build_string(&builder, "0x");
             build_number(&builder, (uintptr_t)va_arg(arguments, void *), 16);
         } else if (kind == 'u' || kind == 'x') {
-            uint64_t value = wide ? va_arg(arguments, uint64_t)
-                                  : va_arg(arguments, unsigned int);
-            build_number(&builder, value, kind == 'x' ? 16 : 10);
+            build_number(&builder, read_unsigned(&arguments, length),
+                         kind == 'x' ? 16 : 10);
         } else if (kind == 'd') {
-            int64_t value =
-                wide ? va_arg(arguments, int64_t) : va_arg(arguments, int);
+            int64_t value = read_signed(&arguments, length);
             if (value < 0)
                 build_char(&builder, '-');
             build_number(&builder,

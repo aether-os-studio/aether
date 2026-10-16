@@ -1,5 +1,6 @@
 .section .text, "ax"
 .option arch, +d
+
 .global arch_fp_save
 arch_fp_save:
     addi a1, a0, 320
@@ -11,6 +12,7 @@ arch_fp_save:
     add a2, a2, a0
     sw a1, 0(a2)
     ret
+
 .global arch_fp_restore
 arch_fp_restore:
     addi a1, a0, 320

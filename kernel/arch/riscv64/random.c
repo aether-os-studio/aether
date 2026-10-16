@@ -70,10 +70,12 @@ static void write_address(unsigned int offset, const void *address) {
 bool riscv_random_init(uint64_t physical) {
     if (mmio != NULL)
         return false;
+
     mmio = phys_to_virt(physical);
     if (read_register(0) != UINT32_C(0x74726976) || read_register(4) != 2 ||
         read_register(8) != 4)
         goto unavailable;
+
     write_register(0x70, 0);
     uint64_t start = arch_time_ns();
     while (read_register(0x70) != 0) {
@@ -81,10 +83,12 @@ bool riscv_random_init(uint64_t physical) {
             goto unavailable;
         arch_relax();
     }
+
     write_register(0x70, VIRTIO_ACKNOWLEDGE | VIRTIO_DRIVER);
     write_register(0x14, 1);
     if ((read_register(0x10) & 1) == 0)
         goto unavailable;
+
     /* Only VERSION_1 is negotiated: split rings, no event-index or IOMMU.
      * This backend has the same coherent QEMU virt restriction as device.c. */
     write_register(0x24, 0);
@@ -95,9 +99,11 @@ bool riscv_random_init(uint64_t physical) {
                    VIRTIO_ACKNOWLEDGE | VIRTIO_DRIVER | VIRTIO_FEATURES_OK);
     if ((read_register(0x70) & VIRTIO_FEATURES_OK) == 0)
         goto unavailable;
+
     write_register(0x30, 0);
     if (read_register(0x44) != 0 || read_register(0x34) == 0)
         goto unavailable;
+
     memset(&queue, 0, sizeof(queue));
     queue.descriptor.address = virt_to_phys((const void *)queue.bytes);
     queue.descriptor.length = sizeof(queue.bytes);
@@ -112,6 +118,7 @@ bool riscv_random_init(uint64_t physical) {
                              VIRTIO_FEATURES_OK | VIRTIO_DRIVER_OK);
     log_printf(LOG_INFO, "entropy: virtio-rng available");
     return true;
+
 unavailable:
     failed = true;
     if (read_register(0) == UINT32_C(0x74726976) && read_register(4) == 2 &&
@@ -126,6 +133,7 @@ static int refill(uint64_t start) {
     if ((status & (VIRTIO_NEEDS_RESET | VIRTIO_FAILED)) != 0 ||
         (status & VIRTIO_DRIVER_OK) == 0)
         goto invalid;
+
     if (!pending) {
         queue.descriptor.length = (uint32_t)(sizeof(entropy) - filled);
         arch_barrier();
@@ -134,17 +142,20 @@ static int refill(uint64_t start) {
         pending = true;
         write_register(0x50, 0);
     }
+
     while (queue.used.index == completed) {
         if (arch_time_ns() - start >= RNG_TIMEOUT_NS)
             return AETHER_BUSY;
         arch_relax();
     }
+
     arch_barrier();
     /* A timeout never reuses an in-flight descriptor. On the next call its
      * eventual completion is consumed, checked and only then recycled. */
     if (queue.used.index != (uint16_t)(completed + 1U) || queue.used.id != 0 ||
         queue.used.length == 0 || queue.used.length > queue.descriptor.length)
         goto invalid;
+
     completed = queue.used.index;
     size_t received = queue.used.length;
     for (size_t index = 0; index < received; ++index) {
@@ -153,10 +164,12 @@ static int refill(uint64_t start) {
     }
     filled += received;
     pending = false;
+
     uint32_t interrupt = read_register(0x60);
     if (interrupt != 0)
         write_register(0x64, interrupt);
     return AETHER_OK;
+
 invalid:
     failed = true;
     write_register(0x70, status | VIRTIO_FAILED);
@@ -169,17 +182,20 @@ invalid:
 
 int arch_random_read(void *buffer, size_t length) {
     if (mmio == NULL)
-        return AETHER_NOT_SUPPORTED;
+        return arch_timing_random_read(buffer, length);
+
     uint64_t flags = arch_irq_save();
     if (atomic_exchange_explicit(&lock.held, true, memory_order_acquire)) {
         arch_irq_restore(flags);
         return AETHER_BUSY;
     }
+
     int result = AETHER_OK;
     if (failed) {
         result = AETHER_NOT_SUPPORTED;
         goto out;
     }
+
     uint64_t start = arch_time_ns();
     uint8_t *bytes = buffer;
     while (length != 0) {
@@ -189,6 +205,7 @@ int arch_random_read(void *buffer, size_t length) {
             if (result != AETHER_OK)
                 goto out;
         }
+
         memcpy(bytes, entropy, count);
         filled -= count;
         memmove(entropy, entropy + count, filled);
@@ -198,6 +215,7 @@ int arch_random_read(void *buffer, size_t length) {
         bytes += count;
         length -= count;
     }
+
 out:
     spin_unlock_irqrestore(&lock, flags);
     return result;

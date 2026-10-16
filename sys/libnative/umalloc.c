@@ -20,19 +20,20 @@ struct ublock {
     struct ublock *next;
 };
 
-/* The head of a chunk. */
+/* The head of a chunk. It is aligned like a payload so that the block after
+ * it is too, on an ABI whose handles are wider than its pointers. */
 struct uchunk {
     aether_handle_t memory;
     uintptr_t mapping;
     size_t size;
     size_t reserved;
     struct ublock block;
-};
+} __attribute__((aligned(UMALLOC_ALIGN)));
 
 _Static_assert(sizeof(struct ublock) % UMALLOC_ALIGN == 0,
                "a block's payload must be aligned like the block is");
 _Static_assert(
-    sizeof(struct uchunk) % UMALLOC_ALIGN == 0,
+    _Alignof(struct uchunk) >= UMALLOC_ALIGN,
     "the first object in a chunk must be aligned like the mapping is");
 
 /* The first block there is: the sentinel at the head of the newest chunk.

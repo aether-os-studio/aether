@@ -61,7 +61,9 @@ struct aether_clone_call {
     uint64_t signal_mask;
 };
 
-_Static_assert(offsetof(struct aether_clone_call, tls) == 16,
+/* The trampoline reads the field by offset, which is two pointer-sized slots
+ * wide on every ABI this port is built for. */
+_Static_assert(offsetof(struct aether_clone_call, tls) == 2 * sizeof(void *),
                "thread trampoline TLS offset");
 extern void __aether_thread_clone_start(void) attribute_hidden;
 void __aether_thread_clone_child(void *pointer) attribute_hidden;

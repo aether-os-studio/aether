@@ -8,7 +8,8 @@ The userland is split by *when it is needed*, not by which package provides it:
   rootfs     an ext2 filesystem on the virtio disk. It carries the whole
              installed tree, because it is what "/" becomes.
 
-Both images are described by a manifest in ``user/images``. A manifest is a
+Both images are described by a manifest in ``user/images``, or by one of its
+own in ``user/arch`` where an architecture's image differs. A manifest is a
 plain text list of directives, one entry per line::
 
     # <kind> <destination> <source> [<mode>]

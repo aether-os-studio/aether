@@ -1,3 +1,5 @@
+#include <sys/asm.h>
+
     .text
     .globl __aether_signal_call_stack
     .hidden __aether_signal_call_stack
@@ -6,9 +8,9 @@ __aether_signal_call_stack:
     .cfi_startproc
     addi sp, sp, -16
     .cfi_def_cfa_offset 16
-    sd ra, 8(sp)
-    sd s0, 0(sp)
-    .cfi_offset ra, -8
+    REG_S ra, 16 - SZREG(sp)
+    REG_S s0, 0(sp)
+    .cfi_offset ra, -(SZREG)
     .cfi_offset s0, -16
     mv s0, sp
     .cfi_def_cfa s0, 16
@@ -17,8 +19,8 @@ __aether_signal_call_stack:
     jalr a1
     mv sp, s0
     .cfi_def_cfa sp, 16
-    ld s0, 0(sp)
-    ld ra, 8(sp)
+    REG_L s0, 0(sp)
+    REG_L ra, 16 - SZREG(sp)
     .cfi_restore s0
     .cfi_restore ra
     addi sp, sp, 16

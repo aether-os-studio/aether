@@ -252,7 +252,9 @@ def main(argv=None):
         "image", help="generate a scenario's boot configuration and manifest"
     )
     image.add_argument("name")
-    image.add_argument("--arch", choices=("x86_64", "riscv64"), default="x86_64")
+    image.add_argument(
+        "--arch", choices=tuple(catalog.inventory()["platforms"]), default="x86_64"
+    )
     image.add_argument("--output", type=Path, required=True)
     disk = modes.add_parser("disk", help="prepare a scenario's disk fixture")
     disk.add_argument("name")

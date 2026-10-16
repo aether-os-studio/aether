@@ -18,8 +18,17 @@ import struct
 
 INTERPRETERS = {
     "x86_64": "ld-linux-x86-64.so.2",
+    "riscv32": "ld-linux-riscv32-ilp32d.so.1",
     "riscv64": "ld-linux-riscv64-lp64d.so.1",
 }
+
+
+def elf_class(data):
+    """The class of a little-endian ELF object, or None if it is not one."""
+    if len(data) < 6 or data[:4] != b"\x7fELF" or data[5] != 1:
+        return None
+    return {1: 32, 2: 64}.get(data[4])
+
 
 def needed(path):
     """The `DT_NEEDED` names of one ELF object, or an empty list."""
@@ -28,15 +37,23 @@ def needed(path):
             data = handle.read()
     except OSError:
         return []
-    # Both supported targets use 64-bit little-endian ELF objects.
-    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+    # A 32-bit target writes a 32-bit object, so what a header and a section
+    # entry are read as is the object's own class, not the reader's.
+    width = elf_class(data)
+    if width is None or len(data) < (64 if width == 64 else 52):
         return []
-    shoff, = struct.unpack_from("<Q", data, 0x28)
-    shentsize, shnum, _ = struct.unpack_from("<HHH", data, 0x3A)
-    if shoff == 0 or shnum == 0 or shentsize != 64:
+    if width == 64:
+        section, dynamic_entry = "<IIQQQQIIQQ", "<QQ"
+        shoff, = struct.unpack_from("<Q", data, 0x28)
+        shentsize, shnum, _ = struct.unpack_from("<HHH", data, 0x3A)
+    else:
+        section, dynamic_entry = "<IIIIIIIIII", "<II"
+        shoff, = struct.unpack_from("<I", data, 0x20)
+        shentsize, shnum, _ = struct.unpack_from("<HHH", data, 0x2E)
+    if shoff == 0 or shnum == 0 or shentsize != struct.calcsize(section):
         return []
     sections = [
-        struct.unpack_from("<IIQQQQIIQQ", data, shoff + index * shentsize)
+        struct.unpack_from(section, data, shoff + index * shentsize)
         for index in range(shnum)
     ]
     # A header unpacks as (name, type, flags, addr, offset, size, link, ...),
@@ -50,8 +67,9 @@ def needed(path):
         return data[offset : data.index(b"\0", offset)].decode()
 
     found = []
-    for offset in range(dynamic[4], dynamic[4] + dynamic[5], 16):
-        tag, value = struct.unpack_from("<qQ", data, offset)
+    for offset in range(dynamic[4], dynamic[4] + dynamic[5],
+                        struct.calcsize(dynamic_entry)):
+        tag, value = struct.unpack_from(dynamic_entry, data, offset)
         if tag == 0:  # DT_NULL ends the list
             break
         if tag == 1:  # DT_NEEDED
@@ -60,10 +78,10 @@ def needed(path):
 
 
 def is_elf(path):
-    """Whether `path` is a 64-bit little-endian ELF object."""
+    """Whether `path` is a little-endian ELF object of either class."""
     try:
         with open(path, "rb") as handle:
             head = handle.read(6)
     except OSError:
         return False
-    return len(head) == 6 and head[:4] == b"\x7fELF" and head[4] == 2 and head[5] == 1
+    return elf_class(head) is not None

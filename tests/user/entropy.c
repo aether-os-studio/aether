@@ -66,14 +66,15 @@ static int initial_stack(const struct aether_kernel_info *info) {
     } while (aether_clock(AETHER_CLOCK_MONOTONIC) < deadline);
     if (result != AETHER_OK)
         return result;
-    if ((layout.pointer & 15) != 0 || *(uint64_t *)layout.pointer != 2 ||
+    /* The table is a target's own, so its words are the size of a pointer. */
+    if ((layout.pointer & 15) != 0 || *(uintptr_t *)layout.pointer != 2 ||
         layout.argument_count != 2 || layout.environment_count != 1)
         return AETHER_FAULT;
-    const uint64_t *auxv = (void *)layout.auxv;
+    const uintptr_t *auxv = (void *)layout.auxv;
     for (size_t entry = 0; entry < 16 && auxv[entry * 2] != 0; ++entry) {
         if (auxv[entry * 2] != 25)
             continue;
-        uint64_t address = auxv[entry * 2 + 1];
+        uintptr_t address = auxv[entry * 2 + 1];
         if (address < (uintptr_t)initial || address > top - 16)
             return AETHER_FAULT;
         uint8_t zeros[16] = {0};

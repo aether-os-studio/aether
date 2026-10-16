@@ -1,0 +1,30 @@
+# The applets an image with no distribution names, and the shell builtins its
+# scripts ask for; everything not named here stays off.
+CONFIG_STATIC=y
+# off_t is 64 bits wide on this target, which is the size the file offset
+# support has to be built for.
+CONFIG_LFS=y
+CONFIG_ASH=y
+CONFIG_SH_IS_ASH=y
+CONFIG_ASH_OPTIMIZE_FOR_SIZE=y
+CONFIG_ASH_INTERNAL_GLOB=y
+CONFIG_ASH_BASH_COMPAT=y
+CONFIG_ASH_ECHO=y
+CONFIG_ASH_TEST=y
+CONFIG_FEATURE_SH_MATH=y
+CONFIG_CAT=y
+CONFIG_PRINTF=y
+CONFIG_TRUE=y
+CONFIG_LS=y
+CONFIG_MKDIR=y
+CONFIG_RM=y
+CONFIG_CP=y
+CONFIG_MV=y
+CONFIG_SLEEP=y
+CONFIG_FEATURE_FANCY_SLEEP=y
+# A recovery script waits in fractions of a second, which the applet only
+# reads when fractional durations are compiled in.
+CONFIG_FLOAT_DURATION=y
+CONFIG_MOUNT=y
+CONFIG_UMOUNT=y
+CONFIG_SWITCH_ROOT=y

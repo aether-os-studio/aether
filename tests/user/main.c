@@ -496,6 +496,15 @@ static void ipc_tests(void) {
     check(aether_map_fixed((uint64_t)peer_space, TEST_SHARED,
                            results->shared_handle, 0, 4096,
                            AETHER_PROT_READ | AETHER_PROT_WRITE) == AETHER_OK);
+    /* The peer runs the same image in its own space, so it needs a data page
+     * of its own: its bss holds the word the 64-bit atomics lock. */
+    int64_t peer_data = aether_memory_create(
+        TEST_DATA_SIZE, AETHER_PROT_READ | AETHER_PROT_WRITE);
+    check(peer_data > 0);
+    check(aether_map_fixed((uint64_t)peer_space, TEST_DATA, (uint64_t)peer_data,
+                           0, TEST_DATA_SIZE,
+                           AETHER_PROT_READ | AETHER_PROT_WRITE) == AETHER_OK);
+    check(aether_destroy_handle((uint64_t)peer_data) == AETHER_OK);
     int64_t stack = aether_memory_create(TEST_STACK_SIZE,
                                          AETHER_PROT_READ | AETHER_PROT_WRITE);
     check(stack > 0);

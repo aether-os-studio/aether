@@ -53,33 +53,6 @@ tcl
 # Python's optional _tkinter module needs Tk as well as Tcl.
 tk
 
-# The compositor and the graphics stack under it. `mesa-utils` is the package
-# the Mesa demos moved to upstream: `eglinfo` and `es2gears_wayland`, the two
-weston
-alacritty
-xorg-xwayland
-xorg-xmessage
-wlroots0.20
-nlohmann-json
-tomlplusplus
-stb
-greetd
-mesa
-mesa-utils
-mesa-demos
-libdrm
-libinput
-libxkbcommon
-wayland
-wayland-protocols
-libdecor
-libglvnd
-xkeyboard-config
-hwdata
-gsettings-desktop-schemas
-# Some useful apps
-dillo
-
 # Drawing: Cairo and Pango through GLib, the font backend they draw text with,
 # and the font files themselves. The compositor's own frames are drawn with
 cairo

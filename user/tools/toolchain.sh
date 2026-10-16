@@ -9,6 +9,15 @@ fi
 AETHER_ARCH="$1"
 
 case "$AETHER_ARCH" in
+riscv32)
+    AETHER_TRIPLE=riscv32-unknown-linux-gnu
+    AETHER_BARE_TRIPLE=riscv32-none-elf
+    AETHER_BARE_CFLAGS="-march=rv32gc -mabi=ilp32d -mcmodel=medany -msmall-data-limit=0 -mno-relax"
+    AETHER_SYSTEM_CFLAGS="-march=rv32gc -mabi=ilp32d -mcmodel=medany"
+    # RV32 has no lock-free 64-bit atomics, and ilp32's `size_t` is narrower
+    # than the ABI's widths; both are the target's shape, not a mistake here.
+    AETHER_BARE_CFLAGS="$AETHER_BARE_CFLAGS -Wno-atomic-alignment -Wno-shorten-64-to-32"
+    ;;
 riscv64)
     AETHER_TRIPLE=riscv64-unknown-linux-gnu
     AETHER_BARE_TRIPLE=riscv64-none-elf

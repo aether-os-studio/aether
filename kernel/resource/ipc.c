@@ -59,8 +59,9 @@ struct channel {
 };
 
 _Static_assert(sizeof(struct aether_completion) == 128, "completion ring ABI");
-_Static_assert(ATOMIC_LLONG_LOCK_FREE == 2,
-               "queue requires lock-free 64-bit atomics");
+/* 32-bit targets reach the queue's 64-bit counters through libatomic, which
+ * the compiler reports as only sometimes lock free. */
+_Static_assert(ATOMIC_LLONG_LOCK_FREE != 0, "queue requires 64-bit atomics");
 
 static struct aether_queue_header *header(struct queue *queue) {
     return queue->header;

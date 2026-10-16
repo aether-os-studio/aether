@@ -5,6 +5,7 @@
 #include <aether/exec.h>
 
 extern uint16_t aether_native_machine(void);
+extern uint8_t aether_native_class(void);
 extern void *memcpy(void *destination, const void *source, size_t size);
 
 /* The block a program's first thread is given, and the thread pointer that
@@ -147,9 +148,9 @@ static int open_image(const struct aether_image_source *source,
     int result = source->open(source->context, path, &data, &size);
     if (result != AETHER_OK)
         return result;
-    result =
-        aether_image_open_abi(image, data, size, aether_native_machine(),
-                              info->page_size, info->user_address_limit, abi);
+    result = aether_image_open_abi(image, data, size, aether_native_machine(),
+                                   aether_native_class(), info->page_size,
+                                   info->user_address_limit, abi);
     if (result != AETHER_OK)
         source->close(source->context, data);
     return result;

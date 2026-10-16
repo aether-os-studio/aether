@@ -22,7 +22,7 @@ tasks:
       - --output
       - "@BUILD_ROOT@/initramfs.cpio"
       - --manifest
-      - "@SOURCE_ROOT@/images/initramfs.list"
+      - "@SOURCE_ROOT@/@OPTION:initramfs_manifest@"
       - --sysroot
       - "@SYSROOT_DIR@"
   - name: rootfs

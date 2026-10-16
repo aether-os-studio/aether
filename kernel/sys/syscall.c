@@ -223,20 +223,20 @@ static int64_t mapping(uint64_t number, const uint64_t arguments[6]) {
         (options.flags & AETHER_MAP_ANONYMOUS) != 0) {
         uint64_t address;
         result = address_space_map_anonymous(
-            (struct address_space *)space, options.hint, options.length,
+            (struct address_space *)space, options.hint, (size_t)options.length,
             options.protections, (options.flags & AETHER_MAP_FIXED) != 0,
             (options.flags & AETHER_MAP_REPLACE) != 0, &address);
         if (result == AETHER_OK)
             output = (int64_t)address;
     } else if (number == AETHER_SYS_UNMAP) {
         result = address_space_unmap((struct address_space *)space,
-                                     arguments[1], arguments[2]);
+                                     arguments[1], (size_t)arguments[2]);
     } else if (number == AETHER_SYS_PROTECT) {
         result =
             arguments[3] > UINT32_MAX || arguments[4] != 0 || arguments[5] != 0
                 ? AETHER_INVALID
                 : address_space_protect((struct address_space *)space,
-                                        arguments[1], arguments[2],
+                                        arguments[1], (size_t)arguments[2],
                                         (uint32_t)arguments[3]);
     } else if (number != AETHER_SYS_MAP && arguments[5] > UINT32_MAX) {
         result = AETHER_INVALID;
@@ -420,9 +420,9 @@ static int user_log(uint64_t level, uint64_t pointer, uint64_t length) {
     if (level > AETHER_LOG_ERROR || length > LOG_LIMIT)
         return AETHER_INVALID;
     char buffer[LOG_LIMIT];
-    int result = copy_in(buffer, pointer, length);
+    int result = copy_in(buffer, pointer, (size_t)length);
     if (result == AETHER_OK)
-        log_write((enum log_level)level, buffer, length);
+        log_write((enum log_level)level, buffer, (size_t)length);
     return result;
 }
 
@@ -590,9 +590,11 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
                     created =
                         device_open(memory, (uint32_t)arguments[1], &error);
             } else if (arguments[2] == AETHER_DMA_ANY_RUNS) {
-                created = device_dma_create_runs(memory, arguments[1], &error);
+                created = device_dma_create_runs(memory, (size_t)arguments[1],
+                                                 &error);
             } else {
-                created = device_dma_create(memory, arguments[1], &error);
+                created =
+                    device_dma_create(memory, (size_t)arguments[1], &error);
             }
             result = created != NULL ? install(&created->resource) : error;
         } else if (number == AETHER_SYS_DMA_INFO) {
@@ -620,7 +622,8 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
         } else {
             result = arguments[3] > UINT32_MAX
                          ? AETHER_INVALID
-                         : device_dma_sync(memory, arguments[1], arguments[2],
+                         : device_dma_sync(memory, (size_t)arguments[1],
+                                           (size_t)arguments[2],
                                            (uint32_t)arguments[3]);
         }
         resource_put(resource);
@@ -645,7 +648,7 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
             return AETHER_INVALID;
         return kernel_info_read(thread_address_space(thread_current()),
                                 arguments[0], arguments[1], arguments[2],
-                                arguments[3]);
+                                (size_t)arguments[3]);
     case AETHER_SYS_QUEUE_CREATE: {
         uint64_t capacity = arguments[0];
         if (capacity < 2 || capacity > AETHER_QUEUE_MAX_CAPACITY ||
@@ -797,7 +800,7 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
             !memory_protections_valid((uint32_t)arguments[1]))
             return AETHER_INVALID;
         struct memory *memory =
-            memory_create(arguments[0], (uint32_t)arguments[1]);
+            memory_create((size_t)arguments[0], (uint32_t)arguments[1]);
         return install(memory != NULL ? &memory->resource : NULL);
     }
     case AETHER_SYS_MEMORY_SEAL: {
@@ -822,7 +825,8 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
             lookup(arguments[0], AETHER_MEMORY,
                    AETHER_RIGHT_MANAGE | AETHER_RIGHT_EXECUTE, &resource);
         if (result == AETHER_OK) {
-            result = memory_resize((struct memory *)resource, arguments[1]);
+            result =
+                memory_resize((struct memory *)resource, (size_t)arguments[1]);
             resource_put(resource);
         }
         return result;
@@ -869,9 +873,9 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
             resource_put(source);
             return AETHER_INVALID;
         }
-        struct memory *view =
-            memory_view(original, arguments[1], arguments[2], arguments[3],
-                        arguments[4], (uint32_t)arguments[5]);
+        struct memory *view = memory_view(
+            original, (size_t)arguments[1], (size_t)arguments[2],
+            (size_t)arguments[3], (size_t)arguments[4], (uint32_t)arguments[5]);
         resource_put(source);
         return install(view != NULL ? &view->resource : NULL);
     }

@@ -69,3 +69,19 @@ packages:
           AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "liblwip"]
+  # The shell and the applets an image carries where a distribution's own are
+  # not unpacked into it. Static, because a board's image carries no loader.
+  - name: busybox
+    labels: [no-distro-only]
+    architecture: "@OPTION:arch@"
+    from_source: busybox
+    pkgs_required: ["glibc"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-busybox.sh"]

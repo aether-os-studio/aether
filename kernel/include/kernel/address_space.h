@@ -38,9 +38,14 @@ struct resource *address_space_resource(struct address_space *space);
 const void *address_space_root(struct address_space *space);
 uint16_t address_space_asid(struct address_space *space);
 bool address_space_activate(struct address_space *space);
-/* Give an address that is mapped but has no page yet the page it reads as. */
-bool address_space_demand(struct address_space *space, uint64_t address,
-                          bool missing, uint32_t needed, bool *parked);
+/* Give an address that is mapped but has no page yet the page it reads as.
+ *
+ * `AETHER_OK` is the answer when the access can go ahead, `AETHER_NO_MEMORY`
+ * when the page could not be made because there was none to make it from, and
+ * any other code is the refusal the access is. A fault handler tells the two
+ * apart so that running out of memory is not reported as a bad address. */
+int address_space_demand(struct address_space *space, uint64_t address,
+                         bool missing, uint32_t needed, bool *parked);
 /* Refresh every alias after sharing or replacing an object's physical pages.
  * count == 0 covers the whole object. No memory lock may be held. */
 void address_space_memory_refresh(struct memory *memory, size_t index,

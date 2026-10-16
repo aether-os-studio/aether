@@ -3,6 +3,7 @@
 #include <string.h>
 #include <kernel/base.h>
 #include <kernel/boot_info.h>
+#include <aether/types.h>
 
 /* Exercise the real backend with a coherent, deterministic fake MMIO device.
  * These bytes are a test fixture, never an OS entropy source. */
@@ -23,6 +24,14 @@ static uint64_t arch_irq_save(void) {
     return flags;
 }
 static void arch_irq_restore(uint64_t flags) { interrupts = (flags & 2) != 0; }
+/* The board this model stands for carries a generator, so the timing
+ * source that covers the boards without one is not part of this build:
+ * its own case builds that source. */
+static int arch_timing_random_read(void *buffer, size_t length) {
+    (void)buffer;
+    (void)length;
+    return AETHER_NOT_SUPPORTED;
+}
 #include "../../kernel/arch/riscv64/random.c"
 
 static uint32_t registers[128];

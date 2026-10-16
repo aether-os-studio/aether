@@ -9,7 +9,8 @@ HOSTCC ?= cc
 PYTHON ?= python3
 SMP ?= 4
 KVM ?= 1
-MEMORY ?= 2G
+# Sv32's direct map covers a gigabyte, so an RV32 guest takes less.
+MEMORY ?= $(if $(filter riscv32,$(ARCH)),512M,2G)
 QEMU_NETWORK ?= user
 QEMU_NET ?= -netdev user,id=net0 -device virtio-net-pci,netdev=net0
 QEMU_EXTRA ?=
@@ -17,8 +18,8 @@ DISK ?= $(if $(filter 1,$(WITH_USER)),$(USER_ROOTFS))
 # The self-test build has no userland of its own; its payload is linked in.
 WITH_USER ?= $(if $(filter release,$(MODE)),1,0)
 
-ifeq ($(filter $(ARCH),x86_64 riscv64),)
-$(error Unsupported ARCH '$(ARCH)', use x86_64 or riscv64)
+ifeq ($(filter $(ARCH),x86_64 riscv64 riscv32),)
+$(error Unsupported ARCH '$(ARCH)', use x86_64, riscv64 or riscv32)
 endif
 
 ifeq ($(filter $(MODE),release selftest),)

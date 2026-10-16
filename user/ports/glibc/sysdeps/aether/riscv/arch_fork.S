@@ -12,7 +12,7 @@ __aether_arch_fork:
     j .Lfork_restore
 .Lfork_child:
     call __aether_fork_child
-    ld t0, 104(sp)
+    REG_L t0, CALL_FRAME_ARGUMENT(sp)
     sw a0, 0(t0)
     li a0, 0
 .Lfork_restore:

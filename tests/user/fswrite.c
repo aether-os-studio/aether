@@ -5,7 +5,9 @@
 #include <aether/syscall.h>
 #include <stdbool.h>
 
-#define BUFFER_ADDRESS UINT64_C(0x40000000)
+/* The kernel hands out addresses from half the user limit upwards, so a fixed
+ * one has to stay below that: a 32-bit port's limit is a gigabyte. */
+#define BUFFER_ADDRESS UINT64_C(0x10000000)
 #define ROOT_INODE UINT64_C(2)
 /* Large enough to need an indirect block at every supported block size: even
    with 4 KiB blocks the direct twelve run out before this much data. */

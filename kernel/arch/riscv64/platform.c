@@ -10,6 +10,11 @@ static volatile uint32_t *rtc;
 static uint64_t frequency;
 static uint64_t origin;
 static uint64_t interval;
+#if AETHER_ENTROPY_TIMING
+static uint64_t deadline;
+static uint32_t jitter[8];
+static uint64_t jitter_ticks;
+#endif
 
 static uint8_t uart_read(unsigned int index) {
     volatile uint8_t *address = uart + (index << uart_shift);
@@ -91,8 +96,31 @@ bool arch_timer_init(const struct boot_info *info) {
     arch_timer_rearm();
     return true;
 }
+#if AETHER_ENTROPY_TIMING
+/* The residuals `arch_timer_jitter` hands over. A tick lands where the
+ * caches, the bus and whatever else is moving at the time put it rather
+ * than where it was asked to land. */
+void arch_timer_jitter(uint32_t pool[8], uint64_t *ticks) {
+    for (size_t index = 0; index < 8; ++index)
+        pool[index] = jitter[index];
+    *ticks = jitter_ticks;
+}
+#endif
+
 void arch_timer_rearm(void) {
-    (void)sbi_call(SBI_TIME, 0, time_read() + interval, 0, 0, 0);
+    uint64_t next = time_read() + interval;
+#if AETHER_ENTROPY_TIMING
+    /* How late the tick that just ran was against the deadline it was
+     * handed, mixed into the pool slot this tick owns. */
+    size_t slot = (size_t)(jitter_ticks & 7U);
+    uint32_t residual = (uint32_t)next - (uint32_t)deadline;
+    uint32_t folded = jitter[slot] ^ residual;
+    folded *= UINT32_C(0x9e3779b1);
+    jitter[slot] = folded ^ (folded >> 16);
+    ++jitter_ticks;
+    deadline = next;
+#endif
+    (void)sbi_call(SBI_TIME, 0, next, 0, 0, 0);
 }
 uint64_t arch_time_ns(void) {
     if (frequency == 0)

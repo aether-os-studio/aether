@@ -168,6 +168,16 @@
         "sys/include"
       ]
     },
+    "riscv_entropy": {
+      "sources": [
+        "tests/host/riscv_entropy_test.c"
+      ],
+      "includes": [
+        "kernel/include",
+        "kernel/arch/riscv64/include",
+        "sys/include"
+      ]
+    },
     "package_tree": {
       "python": "tests/host/checks.py",
       "class": "PackageImages"
@@ -1964,6 +1974,7 @@
     "block": {
       "check": "block",
       "architectures": [
+        "riscv32",
         "riscv64"
       ],
       "image_name": "block",
@@ -1977,6 +1988,7 @@
     "fs": {
       "check": "fs",
       "architectures": [
+        "riscv32",
         "riscv64"
       ],
       "image_name": "fs",
@@ -1990,6 +2002,7 @@
     "fs-write": {
       "check": "fs-write",
       "architectures": [
+        "riscv32",
         "riscv64"
       ],
       "image_name": "fs-write",
@@ -2003,6 +2016,7 @@
     "entropy": {
       "expect": "entropy: bounded reads, SMP and SysV AT_RANDOM passed",
       "architectures": [
+        "riscv32",
         "riscv64"
       ],
       "image_name": "entropy",
@@ -2016,6 +2030,7 @@
     "entropy-absent": {
       "expect": "entropy: absent source rejected; no AT_RANDOM fabricated",
       "architectures": [
+        "riscv32",
         "riscv64"
       ],
       "image_name": "entropy",
@@ -2024,6 +2039,7 @@
     "entropy-throttled": {
       "expect": "entropy: throttled short completions and retry passed",
       "architectures": [
+        "riscv32",
         "riscv64"
       ],
       "image_name": "entropy",
@@ -2947,6 +2963,62 @@
   "platforms": {
     "x86_64": {
       "loader": "ld-linux-x86-64.so.2"
+    },
+    "riscv32": {
+      "loader": "ld-linux-riscv32-ilp32d.so.1",
+      "native": {
+        "components": [
+          "libsys",
+          "libnative",
+          "libdriver",
+          "libposix",
+          "libvirtio",
+          "virtio-blk",
+          "ambus",
+          "init",
+          "dtb",
+          "blockserver"
+        ],
+        "programs": [
+          "block",
+          "fs",
+          "fswrite",
+          "entropy"
+        ],
+        "output": "build/{arch}/native-check",
+        "kernel_build": "build/{arch}/native-kernel",
+        "qemu": [
+          "-machine",
+          "virt",
+          "-cpu",
+          "{cpu}",
+          "-bios",
+          "default",
+          "-kernel",
+          "{kernel}",
+          "-initrd",
+          "{image}",
+          "-smp",
+          "{cpus}",
+          "-m",
+          "512M",
+          "-serial",
+          "mon:stdio",
+          "-display",
+          "none",
+          "-no-reboot",
+          "-global",
+          "virtio-mmio.force-legacy=false"
+        ],
+        "disk_device": [
+          "-drive",
+          "if=none,id=blk,file={disk},format=raw",
+          "-device",
+          "virtio-blk-device,drive=blk"
+        ],
+        "emulator": "qemu-system-riscv32",
+        "cpu": "rv32"
+      }
     },
     "riscv64": {
       "loader": "ld-linux-riscv64-lp64d.so.1",

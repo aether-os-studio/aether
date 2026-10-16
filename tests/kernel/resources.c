@@ -8,9 +8,11 @@
 #include <kernel/handle.h>
 #include <kernel/heap.h>
 
-#define SHARED_ADDRESS UINT64_C(0x40000000)
-#define ALIAS_ADDRESS UINT64_C(0x80000000)
-#define REPLACE_ADDRESS UINT64_C(0xc0000000)
+/* Three pages at the top of user space, well clear of the addresses the user
+ * payload itself is loaded at. */
+#define SHARED_ADDRESS (USER_LIMIT - UINT64_C(0x400000))
+#define ALIAS_ADDRESS (USER_LIMIT - UINT64_C(0x600000))
+#define REPLACE_ADDRESS (USER_LIMIT - UINT64_C(0x800000))
 #define TEST_TIMEOUT UINT64_C(10000000000)
 #define READ_WRITE (AETHER_PROT_READ | AETHER_PROT_WRITE)
 #define PHASE_ABORT UINT32_MAX

@@ -503,6 +503,16 @@ sysdep_routines += libsys-syscall libsys-ipc libsys-interrupt libsys-exec \
 	libdriver-resolve libdriver-display
 endif
 
+# RV32's core has no lock-free 64-bit atomics, and glibc reaches for none of
+# its own, so the runtime's lock-based stand-ins are compiled in beside the
+# code that asks for them. Only that architecture's backend carries the file,
+# which build-glibc.sh copies in.
+ifeq ($(subdir),misc)
+ifeq ($(config-machine),riscv32)
+sysdep_routines += libsys-machine-atomics
+endif
+endif
+
 # The card library, in `misc` with the rest of the runtime and for the same
 # reason: a DRM request carries pointers into the caller's own heap, so the
 # device that answers one has to be in this address space, and the only thing

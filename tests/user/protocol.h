@@ -6,6 +6,7 @@
 
 #define TEST_TEXT 0x10000
 #define TEST_DATA 0x100000
+#define TEST_DATA_SIZE 65536
 #define TEST_SHARED 0x200000
 #define TEST_STACK 0x400000
 #define TEST_STACK_SIZE 0x4000
@@ -20,7 +21,9 @@ struct user_test_results {
     atomic_uint redirected;
     atomic_uint ipc_done;
     atomic_uint forbidden;
-    atomic_uint_fast64_t counters[TEST_WORKERS];
+    /* Word sized: a 32-bit core widens 64-bit atomics with a lock a suspended
+     * thread never releases, so what a thread spins on stays word sized. */
+    atomic_uint counters[TEST_WORKERS];
     uint32_t cpus;
     uint64_t text_handle;
     uint64_t text_size;

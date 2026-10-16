@@ -237,7 +237,7 @@ static void dma_destroy(struct resource *resource) {
     uint64_t flags = spin_lock_irqsave(&domain->lock);
     for (size_t index = 0; index < memory->dma_run_count; ++index)
         domain->ops->unmap(domain->context, memory->dma_runs[index].address,
-                           memory->dma_runs[index].length);
+                           (size_t)memory->dma_runs[index].length);
     domain->bytes =
         domain->bytes >= memory->size ? domain->bytes - memory->size : 0;
     struct memory **link = &domain->allocations;
@@ -302,9 +302,9 @@ struct memory *device_open(struct memory *authority, uint32_t index,
         descriptor->info.resource == AETHER_DEVICE_RESOURCE_PCI_CONFIG) {
         uint64_t start = ALIGN_DOWN(descriptor->info.address, PAGE_SIZE);
         memory->size =
-            ALIGN_UP(descriptor->info.address + descriptor->info.size,
-                     PAGE_SIZE) -
-            start;
+            (size_t)(ALIGN_UP(descriptor->info.address + descriptor->info.size,
+                              PAGE_SIZE) -
+                     start);
         memory->pages =
             heap_alloc(memory->size / PAGE_SIZE * sizeof(*memory->pages));
         if (memory->pages == NULL) {
@@ -316,7 +316,7 @@ struct memory *device_open(struct memory *authority, uint32_t index,
         memory->physical = start;
         memory->kind = MEMORY_DEVICE;
     } else {
-        memory->size = descriptor->info.size;
+        memory->size = (size_t)descriptor->info.size;
         memory->physical = descriptor->info.address;
         memory->kind = MEMORY_DEVICE_PORT;
     }
@@ -461,9 +461,9 @@ static struct memory *dma_create(struct memory *device, size_t size,
     size_t start = 0;
     for (size_t index = 0; index < memory->dma_run_count; ++index) {
         uint64_t length = memory->dma_runs[index].length;
-        *error = domain->ops->map(domain->context,
-                                  virt_to_phys(memory->pages[start]), length,
-                                  &memory->dma_runs[index].address);
+        *error = domain->ops->map(
+            domain->context, virt_to_phys(memory->pages[start]), (size_t)length,
+            &memory->dma_runs[index].address);
         if (*error != AETHER_OK)
             break;
         start += length / PAGE_SIZE;
@@ -475,7 +475,7 @@ static struct memory *dma_create(struct memory *device, size_t size,
             if (memory->dma_runs[index].address != 0)
                 domain->ops->unmap(domain->context,
                                    memory->dma_runs[index].address,
-                                   memory->dma_runs[index].length);
+                                   (size_t)memory->dma_runs[index].length);
         }
         dma_release_pages(memory->pages, memory->dma_runs,
                           memory->dma_run_count);

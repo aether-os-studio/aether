@@ -66,7 +66,7 @@ void arch_exception(struct arch_frame *frame, uint64_t unused) {
                 if (gateway != 0) {
                     if (!linux_gateway_enter(frame, gateway))
                         thread_fault_current(frame->cause, frame->registers[2],
-                                             frame->pc);
+                                             frame->pc, AETHER_FAULT);
                 } else {
                     frame->registers[10] = (uint64_t)-38;
                 }
@@ -83,18 +83,22 @@ void arch_exception(struct arch_frame *frame, uint64_t unused) {
                     frame->registers[10] == AETHER_OK)
                     frame->registers[4] = tls;
             }
-        } else if ((cause == 12 || cause == 13 || cause == 15) &&
-                   address_space_demand(thread_address_space(thread_current()),
-                                        frame->fault_address, true,
-                                        cause == 12   ? AETHER_PROT_EXECUTE
-                                        : cause == 15 ? AETHER_PROT_WRITE
-                                                      : AETHER_PROT_READ,
-                                        &parked)) {
-            /* RISC-V implementations may cache invalid translations. */
-            arch_user_invalidate_cpu();
-            return;
-        } else if (!parked) {
-            thread_fault_current(frame->cause, frame->fault_address, frame->pc);
+        } else if (cause == 12 || cause == 13 || cause == 15) {
+            int demanded =
+                address_space_demand(thread_address_space(thread_current()),
+                                     frame->fault_address, true,
+                                     cause == 12   ? AETHER_PROT_EXECUTE
+                                     : cause == 15 ? AETHER_PROT_WRITE
+                                                   : AETHER_PROT_READ,
+                                     &parked);
+            if (demanded == AETHER_OK) {
+                /* RISC-V implementations may cache invalid translations. */
+                arch_user_invalidate_cpu();
+                return;
+            }
+            if (!parked)
+                thread_fault_current(frame->cause, frame->fault_address,
+                                     frame->pc, demanded);
         }
         scheduler_exception(frame);
         return;

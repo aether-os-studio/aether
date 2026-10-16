@@ -34,7 +34,7 @@ int aether_initial_stack(void *buffer, size_t capacity, uint64_t top,
                          struct aether_stack_layout *layout) {
     if (buffer == NULL || path == NULL || options == NULL || image == NULL ||
         info == NULL || layout == NULL || options->abi > AETHER_EXEC_SYSV ||
-        ((uintptr_t)buffer & (sizeof(uint64_t) - 1)) != 0 ||
+        ((uintptr_t)buffer & (sizeof(uintptr_t) - 1)) != 0 ||
         (options->argument_count != 0 && options->argv == NULL) ||
         (options->environment_count != 0 && options->envp == NULL) ||
         (top & (aether_native_stack_alignment() - 1)) != 0 ||
@@ -96,24 +96,26 @@ int aether_initial_stack(void *buffer, size_t capacity, uint64_t top,
         {AETHER_AT_STACK_BASE, top - options->stack_size},
         {AETHER_AT_STACK_SIZE, options->stack_size},
         {0, 0}};
+    /* The table the program is handed is one of target-sized words, because
+     * the startup code of an ilp32 program loads it a word at a time. */
     size_t words =
-        1 + argc + 1 + envc + 1 + sizeof(auxiliary) / sizeof(uint64_t);
-    if (words * sizeof(uint64_t) > cursor)
+        1 + argc + 1 + envc + 1 + sizeof(auxiliary) / sizeof(auxiliary[0]) * 2;
+    if (words * sizeof(uintptr_t) > cursor)
         return AETHER_LIMIT;
-    cursor = (cursor - words * sizeof(uint64_t)) &
+    cursor = (cursor - words * sizeof(uintptr_t)) &
              ~(aether_native_stack_alignment() - 1);
-    uint64_t *table = (void *)((uint8_t *)buffer + cursor);
+    uintptr_t *table = (void *)((uint8_t *)buffer + cursor);
     size_t index = 0;
     table[index++] = argc;
-    layout->argv = base + cursor + index * sizeof(uint64_t);
+    layout->argv = base + cursor + index * sizeof(uintptr_t);
     for (uint32_t argument = 0; argument < argc; ++argument)
-        table[index++] = addresses[argument];
+        table[index++] = (uintptr_t)addresses[argument];
     table[index++] = 0;
-    layout->envp = base + cursor + index * sizeof(uint64_t);
+    layout->envp = base + cursor + index * sizeof(uintptr_t);
     for (uint32_t environment = 0; environment < envc; ++environment)
-        table[index++] = addresses[argc + environment];
+        table[index++] = (uintptr_t)addresses[argc + environment];
     table[index++] = 0;
-    layout->auxv = base + cursor + index * sizeof(uint64_t);
+    layout->auxv = base + cursor + index * sizeof(uintptr_t);
     for (size_t entry = 0; entry < sizeof(auxiliary) / sizeof(auxiliary[0]);
          ++entry) {
         if (auxiliary[entry][0] == 25 && random == 0)
@@ -124,8 +126,8 @@ int aether_initial_stack(void *buffer, size_t capacity, uint64_t top,
              auxiliary[entry][0] == AETHER_AT_STACK_SIZE) &&
             options->stack_size == 0)
             continue;
-        table[index++] = auxiliary[entry][0];
-        table[index++] = auxiliary[entry][1];
+        table[index++] = (uintptr_t)auxiliary[entry][0];
+        table[index++] = (uintptr_t)auxiliary[entry][1];
     }
     layout->pointer = base + cursor;
     layout->argument_count = argc;

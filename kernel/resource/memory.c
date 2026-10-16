@@ -145,12 +145,12 @@ int memory_copy(struct memory *source, uint64_t source_offset,
             chunk = PAGE_SIZE - destination_within;
         if (chunk > length)
             chunk = length;
-        if (!copy_resident(source, source_offset, destination,
-                           destination_offset, chunk)) {
+        if (!copy_resident(source, (size_t)source_offset, destination,
+                           (size_t)destination_offset, chunk)) {
             /* Hold a page reference across the destination allocation. A COW
              * replacement may otherwise retire the source page during the copy.
              */
-            size_t source_index = source_offset / PAGE_SIZE;
+            size_t source_index = (size_t)(source_offset / PAGE_SIZE);
             struct memory *owner = source;
             void *source_page;
             for (;;) {
@@ -169,7 +169,8 @@ int memory_copy(struct memory *source, uint64_t source_offset,
                     owner = backing;
             }
             int result = memory_write_fragment(
-                destination, destination_offset / PAGE_SIZE, destination_within,
+                destination, (size_t)(destination_offset / PAGE_SIZE),
+                destination_within,
                 (const unsigned char *)source_page + source_within, chunk);
             (void)page_free(source_page);
             if (result != AETHER_OK)

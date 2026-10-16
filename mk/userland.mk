@@ -14,6 +14,10 @@ USER_DISTROOT := $(USER_BUILD)/distroot
 USER_DISTRO_CACHE := $(USER_BUILD)/distro-cache
 USER_INITRAMFS ?= $(USER_BUILD)/initramfs.cpio
 USER_ROOTFS := $(USER_BUILD)/rootfs.ext2
+# The manifest an initramfs is cut from, named as user/ has it: an
+# architecture with no distribution to unpack carries the native tree alone.
+USER_INITRAMFS_MANIFEST := $(if $(wildcard user/arch/$(ARCH)/initramfs.list),\
+	arch/$(ARCH)/initramfs.list,images/initramfs.list)
 USER_RUNTIME_ROOT := $(USER_BUILD)/distro-runtime
 USER_NATIVE_LIST := $(USER_BUILD)/native-packages.list
 USER_SITE := $(USER_BUILD)/bootstrap-site.yml
@@ -133,10 +137,17 @@ $(LIBC_STAMP): FORCE
 
 # The site file is how xbstrap learns which architecture and which build
 # variant this directory holds; one build tree per (arch, mode).
+# A package of another machine's is useless here, and one a distribution
+# provides is only for the architectures that unpack no distribution.
+comma := ,
+USER_BANNED_LABELS := \
+	$(if $(filter-out x86_64,$(ARCH)),x86_64-only$(if $(wildcard user/arch/$(ARCH)/distro.list),$(comma))) \
+	$(if $(wildcard user/arch/$(ARCH)/distro.list),no-distro-only)
 $(USER_SITE): FORCE
 	@mkdir -p $(USER_BUILD)
-	@printf 'define_options:\n  arch: %s\nlabels:\n  ban: [%s]\n' \
-		'$(ARCH)' '$(if $(filter riscv64,$(ARCH)),x86_64-only)' > $@.tmp
+	@printf 'define_options:\n  arch: %s\n  initramfs_manifest: %s\nlabels:\n  ban: [%s]\n' \
+		'$(ARCH)' '$(USER_INITRAMFS_MANIFEST)' \
+		'$(USER_BANNED_LABELS)' > $@.tmp
 	@cmp -s $@.tmp $@ || cp $@.tmp $@
 	@$(RM) $@.tmp
 
@@ -162,6 +173,18 @@ user-packages: $(USER_SITE) $(IN_TREE_STAMP) $(PATCH_STAMP) $(OVERLAY_STAMP) \
 DISTRO_SYSROOT_LIST := user/arch/$(ARCH)/distro.list
 DISTRO_SYSROOT_STAMP := $(USER_BUILD)/distro-packages.stamp
 
+# A distribution is optional: an architecture with no package list for it has
+# no rootfs to cut, and so no disk either. Its initramfs stands alone.
+ifeq ($(wildcard $(DISTRO_SYSROOT_LIST)),)
+DISTRO_DEPENDENCIES :=
+USER_ROOTFS :=
+else
+DISTRO_DEPENDENCIES := $(DISTRO_SYSROOT_STAMP)
+
+$(USER_ROOTFS): user-packages $(DISTRO_DEPENDENCIES)
+	$(XBSTRAP) -S $(USER_SOURCE) -C $(USER_BUILD_ABS) run rootfs
+endif
+
 $(DISTRO_SYSROOT_STAMP): FORCE user-packages
 	@mkdir -p $(USER_BUILD)
 	@sha256sum $(DISTRO_SYSROOT_LIST) user/tools/fetch-distro.py \
@@ -177,10 +200,7 @@ $(DISTRO_SYSROOT_STAMP): FORCE user-packages
 	fi
 	@$(RM) $@.tmp
 
-$(USER_INITRAMFS): user-packages $(DISTRO_SYSROOT_STAMP)
+$(USER_INITRAMFS): user-packages $(DISTRO_DEPENDENCIES)
 	$(XBSTRAP) -S $(USER_SOURCE) -C $(USER_BUILD_ABS) run initramfs
-
-$(USER_ROOTFS): user-packages $(DISTRO_SYSROOT_STAMP)
-	$(XBSTRAP) -S $(USER_SOURCE) -C $(USER_BUILD_ABS) run rootfs
 
 images: $(USER_INITRAMFS) $(USER_ROOTFS)

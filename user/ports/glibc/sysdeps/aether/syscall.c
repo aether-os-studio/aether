@@ -159,6 +159,7 @@ long int syscall(long int number, ...) {
     va_start(arguments, number);
 
     long int result;
+#if __WORDSIZE == 64
     switch (number) {
     case SYS_futex: {
         uint32_t *word = va_arg(arguments, uint32_t *);
@@ -1440,6 +1441,12 @@ long int syscall(long int number, ...) {
         result = __aether_linux_machine_syscall(number, &arguments);
         break;
     }
+#else
+    /* The table is the RV64 Linux ABI's numbering, and a 32-bit ABI numbers the
+     * wide calls differently, so a caller here is told the call is not one. */
+    (void)number;
+    result = __aether_finish(ENOSYS);
+#endif
 
     va_end(arguments);
     return result;

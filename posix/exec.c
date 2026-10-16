@@ -588,6 +588,17 @@ static void clone_response(struct posix_process *process, int result,
     posix_response(process, &control, result, process->clone_cookie);
 }
 
+/* What to answer a fork whose child died before it said anything: the code
+ * its thread was stopped with when that is one, and a fault when it is not --
+ * a child stopped for want of a page to break a shared one into says
+ * `AETHER_NO_MEMORY`, which is what the parent's `fork` then answers. */
+static int clone_death(const struct aether_thread_info *info) {
+    if (info != NULL && info->exit_reason == AETHER_EXIT_FAULT &&
+        info->exit_code < 0)
+        return (int)info->exit_code;
+    return AETHER_FAULT;
+}
+
 void posix_clone_discard(struct posix_process *process) {
     struct posix_process *child = posix_find(process->clone_child);
     process->clone_child = 0;
@@ -600,8 +611,10 @@ void posix_clone_discard(struct posix_process *process) {
 }
 
 int posix_clone_ready(struct posix_process *process, int64_t status) {
-    if (status != AETHER_OK && status != AETHER_NO_MEMORY &&
-        status != AETHER_FAULT && status != AETHER_TIMED_OUT)
+    /* A child that could not prepare itself says what it could not be
+     * prepared by, and the parent's fork is answered with that code rather
+     * than with a fault standing in for every one of them. */
+    if (status > 0)
         return AETHER_INVALID;
     struct posix_process *parent = posix_find(process->clone_origin);
     if (process->clone_origin == 0 || parent == NULL || !parent->cloning ||
@@ -627,11 +640,14 @@ void posix_clone_progress(struct posix_process *process) {
     if (process->clone_child != 0) {
         struct posix_process *child = posix_find(process->clone_child);
         int result = child == NULL ? AETHER_CLOSED : child->clone_error;
-        if (result == AETHER_OK &&
-            (aether_thread_info(child->thread, &info) != AETHER_OK ||
-             info.state == AETHER_THREAD_DEAD ||
-             info.state == AETHER_THREAD_STOPPING))
-            result = AETHER_FAULT;
+        if (result == AETHER_OK) {
+            int reported = aether_thread_info(child->thread, &info);
+            if (reported != AETHER_OK)
+                result = AETHER_FAULT;
+            else if (info.state == AETHER_THREAD_DEAD ||
+                     info.state == AETHER_THREAD_STOPPING)
+                result = clone_death(&info);
+        }
         if (result == AETHER_OK &&
             (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) >=
                 process->clone_deadline)

@@ -13,6 +13,8 @@ directories:
 declare_options:
   - name: arch
     default: x86_64
+  - name: initramfs_manifest
+    default: images/initramfs.list
 imports:
   - file: bootstrap.d/10-sources.yml
   - file: bootstrap.d/20-native.yml

@@ -74,6 +74,9 @@ void arch_exception(struct arch_frame *frame) {
     /* A page that has never been touched is a page that is not there: the
      * mapping is recorded and the object it names has no page yet, so the first
      * access to it is a fault. */
+    /* What a thread that dies here died of: the fault it took, unless the page
+     * it wanted could not be made for want of memory to make it with. */
+    int demanded = AETHER_FAULT;
     if (vector == 14 && user_frame(frame) && thread_current() != NULL) {
         /* Mapping locks can be held by a CPU waiting for our TLB IPI. */
         arch_irq_enable();
@@ -86,9 +89,10 @@ void arch_exception(struct arch_frame *frame) {
         if ((frame->error & 16) != 0)
             needed |= AETHER_PROT_EXECUTE;
         bool parked = false;
-        if (address_space_demand(thread_address_space(thread_current()),
-                                 fault_address, (frame->error & 1) == 0, needed,
-                                 &parked))
+        demanded = address_space_demand(thread_address_space(thread_current()),
+                                        fault_address, (frame->error & 1) == 0,
+                                        needed, &parked);
+        if (demanded == AETHER_OK)
             return;
         if (parked) {
             /* The page belongs to a pager and is on its way: giving the
@@ -100,7 +104,7 @@ void arch_exception(struct arch_frame *frame) {
     }
     if (user_frame(frame) && thread_current() != NULL) {
         thread_fault_current(((uint64_t)vector << 32) | frame->error,
-                             fault_address, frame->pc);
+                             fault_address, frame->pc, demanded);
         scheduler_exception(frame);
         return;
     }

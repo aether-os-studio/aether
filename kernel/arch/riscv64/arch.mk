@@ -24,6 +24,11 @@ endif
 ARCH_CFLAGS += -march=rv64imac_zicsr_zifencei -mabi=lp64 -mcmodel=medany \
 	-msmall-data-limit=0 -mno-relax -I$(RISCV_BOARD_DIR) \
 	-DAETHER_TEXT_OFFSET=$(AETHER_TEXT_OFFSET)
+# A board with no generator of its own has the kernel derive entropy
+# from its timer instead; every other board is answered by a device.
+AETHER_ENTROPY_TIMING ?= 0
+ARCH_CFLAGS += -DAETHER_ENTROPY_TIMING=$(AETHER_ENTROPY_TIMING)
+
 ARCH_USER_CFLAGS := $(filter-out -march=% -mabi=%,$(ARCH_CFLAGS)) -march=rv64gc -mabi=lp64d
 RISCV_MMU ?= auto
 ifeq ($(filter $(RISCV_MMU),auto sv39 sv48 sv57),)

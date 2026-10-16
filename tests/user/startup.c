@@ -19,7 +19,9 @@ static int same(const char *left, const char *right) {
     return *left == *right;
 }
 
-int aether_test_startup(const uint64_t *stack, uintptr_t finalizer) {
+/* The stack a program is started on is a table of the target's own words, so
+ * a 32-bit build reads it a pointer at a time. */
+int aether_test_startup(const uintptr_t *stack, uintptr_t finalizer) {
     if (((uintptr_t)stack & 15) != 0 || stack[0] != 3)
         return AETHER_INVALID;
     const char *const *arguments = (const void *)(stack + 1);
@@ -28,7 +30,7 @@ int aether_test_startup(const uint64_t *stack, uintptr_t finalizer) {
         !same(arguments[2], "last") || arguments[3] != NULL ||
         !same(environment[0], "CHECK=keep") || environment[1] != NULL)
         return AETHER_INVALID;
-    const uint64_t *auxiliary = (const void *)(environment + 2);
+    const uintptr_t *auxiliary = (const void *)(environment + 2);
     const struct aether_bootstrap *bootstrap = NULL;
     const struct program_header *headers = NULL;
     uint64_t count = 0;
@@ -37,8 +39,8 @@ int aether_test_startup(const uint64_t *stack, uintptr_t finalizer) {
     uint64_t interpreter = 0;
     uint64_t entry = 0;
     for (unsigned int index = 0; index < 32; ++index) {
-        uint64_t type = auxiliary[index * 2];
-        uint64_t value = auxiliary[index * 2 + 1];
+        uintptr_t type = auxiliary[index * 2];
+        uintptr_t value = auxiliary[index * 2 + 1];
         if (type == 0)
             break;
         if (type == AETHER_AT_BOOTSTRAP)

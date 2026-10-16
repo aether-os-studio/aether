@@ -76,8 +76,8 @@ size_t cpu_start_all(void) {
         atomic_store_explicit(&cpu->state, CPU_STARTING, memory_order_release);
         int64_t result = arch_cpu_start(cpu->hardware_id, cpu);
         if (result != 0) {
-            log_printf(LOG_WARN, "CPU %zu: start operation returned %ld", index,
-                       result);
+            log_printf(LOG_WARN, "CPU %zu: start operation returned %lld",
+                       index, (long long)result);
             atomic_store_explicit(&cpu->state, CPU_FAILED,
                                   memory_order_release);
             continue;
