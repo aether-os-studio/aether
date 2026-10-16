@@ -2937,11 +2937,11 @@ static int check_socketpair(void) {
     size = sizeof(number);
     errno = 0;
     if (getsockopt(pair[0], SOL_SOCKET, 0x7ff, &number, &size) != -1 ||
-        errno != ENOSYS)
+        errno != ENOPROTOOPT)
         return 145;
     errno = 0;
     if (getsockopt(pair[0], 0x7ff, SO_TYPE, &number, &size) != -1 ||
-        errno != ENOSYS)
+        errno != ENOPROTOOPT)
         return 146;
     if (close(pair[0]) != 0 || close(pair[1]) != 0)
         return 147;

@@ -1241,7 +1241,7 @@ int posix_inet_setsockopt(struct posix_socket *socket, uint32_t level,
     else if (level == 6 && option == 1)
         flag = 0;
     else
-        return AETHER_NOT_SUPPORTED;
+        return AETHER_POSIX_NO_OPTION;
     struct aether_net_control control = {.operation = AETHER_NET_OPTION,
                                          .value = flag != 0 ? option : 0x10001U,
                                          .flags = number != 0};
@@ -1343,7 +1343,7 @@ int posix_inet_getsockopt(struct posix_socket *socket, uint32_t level,
         number = (int32_t)socket->inet->nodelay;
     else if (level != 1) {
         ulock_unlock(&lock);
-        return AETHER_NOT_SUPPORTED;
+        return AETHER_POSIX_NO_OPTION;
     } else
         switch (option) {
         case 2:
@@ -1391,7 +1391,7 @@ int posix_inet_getsockopt(struct posix_socket *socket, uint32_t level,
             break;
         default:
             ulock_unlock(&lock);
-            return AETHER_NOT_SUPPORTED;
+            return AETHER_POSIX_NO_OPTION;
         }
     ulock_unlock(&lock);
     memcpy(value, &number, sizeof(number));

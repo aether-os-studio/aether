@@ -17,6 +17,7 @@ enum posix_proc_kind {
     POSIX_PROC_CMDLINE,
     POSIX_PROC_BOOT_ID,
     POSIX_PROC_CAP_LAST_CAP,
+    POSIX_PROC_OVERFLOW_ID,
     POSIX_PROC_CGROUP,
     POSIX_PROC_OOM_SCORE_ADJ,
     POSIX_PROC_NR_OPEN,
@@ -50,6 +51,14 @@ static const struct posix_proc_entry proc_entries[] = {
     {.path = "sys/kernel/cap_last_cap",
      .mode = 0100444U,
      .kind = POSIX_PROC_CAP_LAST_CAP},
+    /* The identity a namespace shows for one it has no mapping for, which is
+       the pair bwrap reads before it will make a namespace at all. */
+    {.path = "sys/kernel/overflowuid",
+     .mode = 0100444U,
+     .kind = POSIX_PROC_OVERFLOW_ID},
+    {.path = "sys/kernel/overflowgid",
+     .mode = 0100444U,
+     .kind = POSIX_PROC_OVERFLOW_ID},
     /* The same kind of answer as the one above, about descriptors rather than
        capabilities: the most a process may have open. */
     {.path = "sys/fs", .mode = 0040755U, .kind = POSIX_PROC_DIRECTORY},
@@ -288,6 +297,16 @@ static size_t proc_number(char *text, uint64_t magnitude, bool negative) {
 static size_t proc_cap_last_cap(char *bytes, size_t capacity, size_t offset) {
     static const char text[] = PROC_CAP_LAST_CAP;
     return proc_window(text, sizeof(text) - 1, bytes, capacity, offset);
+}
+
+/* What a namespace calls an identity it cannot name, as the two files above
+ * say it: Linux's own answer, which is the one nobody owns. */
+#define PROC_OVERFLOW_ID 65534
+
+static size_t proc_overflow_id(char *bytes, size_t capacity, size_t offset) {
+    char text[16];
+    size_t total = proc_number(text, PROC_OVERFLOW_ID, false);
+    return proc_window(text, total, bytes, capacity, offset);
 }
 
 /* What this machine is called, which is the one name the whole system answers
@@ -604,6 +623,8 @@ static size_t proc_size(uint64_t identifier, enum posix_proc_kind kind) {
         return sizeof(proc_boot_id_text);
     if (kind == POSIX_PROC_CAP_LAST_CAP)
         return proc_cap_last_cap(NULL, 0, 0);
+    if (kind == POSIX_PROC_OVERFLOW_ID)
+        return proc_overflow_id(NULL, 0, 0);
     if (kind == POSIX_PROC_NR_OPEN)
         return proc_nr_open(NULL, 0, 0);
     if (kind == POSIX_PROC_FILE_MAX)
@@ -1178,6 +1199,8 @@ static int proc_read(void *context, uint64_t identifier, uint64_t offset,
         size = proc_cmdline((char *)bytes, length, (size_t)offset);
     else if (kind == POSIX_PROC_CAP_LAST_CAP)
         size = proc_cap_last_cap((char *)bytes, length, (size_t)offset);
+    else if (kind == POSIX_PROC_OVERFLOW_ID)
+        size = proc_overflow_id((char *)bytes, length, (size_t)offset);
     else if (kind == POSIX_PROC_NR_OPEN)
         size = proc_nr_open((char *)bytes, length, (size_t)offset);
     else if (kind == POSIX_PROC_FILE_MAX)

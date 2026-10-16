@@ -831,7 +831,7 @@ static int socket_setsockopt(struct posix_socket *socket, uint32_t level,
                              uint32_t option, const void *value,
                              size_t length) {
     if (level != SOL_SOCKET)
-        return AETHER_NOT_SUPPORTED;
+        return AETHER_POSIX_NO_OPTION;
     switch (option) {
     case SO_REUSEADDR:
         return set_flag(socket, value, length, POSIX_SOCKET_REUSEADDR);
@@ -867,7 +867,7 @@ static int socket_setsockopt(struct posix_socket *socket, uint32_t level,
     case SO_RCVBUFFORCE:
         return check_size(value, length);
     default:
-        return AETHER_NOT_SUPPORTED;
+        return AETHER_POSIX_NO_OPTION;
     }
 }
 
@@ -875,7 +875,7 @@ static int socket_getsockopt(struct posix_socket *socket, uint32_t level,
                              uint32_t option, void *value, size_t capacity,
                              size_t *length) {
     if (level != SOL_SOCKET)
-        return AETHER_NOT_SUPPORTED;
+        return AETHER_POSIX_NO_OPTION;
     switch (option) {
     case SO_TYPE:
         return get_number(socket->type, value, capacity, length);
@@ -921,7 +921,7 @@ static int socket_getsockopt(struct posix_socket *socket, uint32_t level,
         /* Three numbers, pid first, which is the shape the Linux structure has.
          */
         if (!socket->peer_known)
-            return AETHER_NOT_SUPPORTED;
+            return AETHER_POSIX_NOT_CONNECTED;
         struct {
             int32_t pid;
             uint32_t uid;
@@ -935,7 +935,7 @@ static int socket_getsockopt(struct posix_socket *socket, uint32_t level,
         return AETHER_OK;
     }
     default:
-        return AETHER_NOT_SUPPORTED;
+        return AETHER_POSIX_NO_OPTION;
     }
 }
 

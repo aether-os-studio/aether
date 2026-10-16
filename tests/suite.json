@@ -1407,6 +1407,39 @@
         ]
       }
     },
+    "netsurf": {
+      "mode": "poweroff",
+      "disk_required": true,
+      "timeout": "240",
+      "expect": "netsurf: the SVG loader and the browser ran",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'netsurf: the SVG loader ran' --marker 'netsurf: the browser is up' --marker 'netsurf: the SVG loader and the browser ran'",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "@shell",
+          "file /bin/mount @sysroot/usr/bin/mount",
+          "file /bin/switch_root @sysroot/usr/bin/switch_root",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "netsurf"
+      },
+      "disk_spec": {
+        "copy": "{rootfs}",
+        "inject": [
+          {
+            "destination": "/netsurf.sh",
+            "source": "tests/fixtures/netsurf.sh"
+          }
+        ]
+      }
+    },
     "greeter-clients": {
       "mode": "smoke",
       "disk_required": true,
@@ -2132,6 +2165,14 @@
       "env AETHER_CLIENT=/bin/bash /session-clients.sh",
       "env AETHER_COMPOSITOR=umbriel",
       "session /bin/bash /init"
+    ],
+    "netsurf": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await fs/0",
+      "@console",
+      "env PATH=/bin:/usr/bin",
+      "session /bin/bash /init /bin/bash /netsurf.sh"
     ],
     "greeter-clients": [
       "@native",

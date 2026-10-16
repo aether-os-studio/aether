@@ -79,7 +79,9 @@ xkeyboard-config
 hwdata
 gsettings-desktop-schemas
 # Some useful apps
-dillo
+binutils
+gcc
+vim
 
 # Drawing: Cairo and Pango through GLib, the font backend they draw text with,
 # and the font files themselves. The compositor's own frames are drawn with

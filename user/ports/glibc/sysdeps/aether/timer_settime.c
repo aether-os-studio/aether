@@ -12,6 +12,9 @@
    gone by is not an instruction to stop being notified. An absolute value of
    zero is left alone, because that is the disarm itself.
 
+   A timer of this library's own is armed here and nowhere else: it holds the
+   instant as it came and counts on the clock it was made on.
+
    The setting and the answer to it are the same two numbers in the same order
    on both sides of the wire, so the divisions below are the whole of the
    translation in one direction and the multiplications the whole of it in the
@@ -43,29 +46,42 @@ int ___timer_settime64(timer_t timerid, int flags,
         .value_nanoseconds =
             (int64_t)value->it_value.tv_sec * INT64_C(1000000000) +
             (int64_t)value->it_value.tv_nsec};
-    if ((flags & TIMER_ABSTIME) != 0 && wanted.value_nanoseconds != 0) {
-        /* How far away the instant is depends on the clock it is an instant
-           on, and that is the clock the timer was made on -- see
-           `kernel-posix-timers.h`, where it travels in the timer's own
-           identity. Reading it is `clock_gettime`, which is the one place
-           that knows how each name is assembled: the wall clock is the
-           real-time clock's seconds and the monotonic clock's fraction, so
-           neither clock alone would do. */
-        struct timespec now;
-        if (clock_gettime(AETHER_TIMER_CLOCK(timerid), &now) != 0)
-            return __aether_finish(errno);
-        int64_t instant =
-            (int64_t)now.tv_sec * INT64_C(1000000000) + (int64_t)now.tv_nsec;
-        wanted.value_nanoseconds = wanted.value_nanoseconds <= instant
-                                       ? INT64_C(1)
-                                       : wanted.value_nanoseconds - instant;
-    }
-
     struct aether_posix_itimerspec previous;
-    int error = __aether_timer_arm((uint64_t)timerid_to_kernel_timer(timerid),
-                                   &wanted, &previous);
-    if (error != 0)
-        return __aether_finish(error);
+    if (timer_is_sigev_thread(timerid)) {
+        /* One of this library's own, armed where its countdown lives: nothing
+           is turned into a distance and the server is not told. */
+        uint64_t interval_ns;
+        uint64_t value_ns;
+        __timer_thread_arm(
+            timerid_to_timer(timerid), (uint64_t)wanted.interval_nanoseconds,
+            (uint64_t)wanted.value_nanoseconds, (flags & TIMER_ABSTIME) != 0,
+            &interval_ns, &value_ns);
+        previous.interval_nanoseconds = (int64_t)interval_ns;
+        previous.value_nanoseconds = (int64_t)value_ns;
+    } else {
+        if ((flags & TIMER_ABSTIME) != 0 && wanted.value_nanoseconds != 0) {
+            /* How far away the instant is depends on the clock it is an
+               instant on, and that is the clock the timer was made on -- see
+               `kernel-posix-timers.h`, where it travels in the timer's own
+               identity. Reading it is `clock_gettime`, which is the one place
+               that knows how each name is assembled: the wall clock is the
+               real-time clock's seconds and the monotonic clock's fraction, so
+               neither clock alone would do. */
+            struct timespec now;
+            if (clock_gettime(AETHER_TIMER_CLOCK(timerid), &now) != 0)
+                return __aether_finish(errno);
+            int64_t instant = (int64_t)now.tv_sec * INT64_C(1000000000) +
+                              (int64_t)now.tv_nsec;
+            wanted.value_nanoseconds = wanted.value_nanoseconds <= instant
+                                           ? INT64_C(1)
+                                           : wanted.value_nanoseconds - instant;
+        }
+
+        int error =
+            __aether_timer_arm(AETHER_TIMER_SLOT(timerid), &wanted, &previous);
+        if (error != 0)
+            return __aether_finish(error);
+    }
 
     if (ovalue != NULL) {
         ovalue->it_interval.tv_sec =

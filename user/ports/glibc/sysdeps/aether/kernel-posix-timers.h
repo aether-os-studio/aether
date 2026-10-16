@@ -30,6 +30,7 @@
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <sys/types.h>
 
 /* Nonzero if the system calls are not available.  */
@@ -45,14 +46,30 @@ extern pthread_once_t __timer_helper_once attribute_hidden;
    notification thread if necessary.  */
 void __timer_fork_subprocess(void) attribute_hidden;
 
-/* TID of the helper thread.  */
-extern pid_t __timer_helper_tid attribute_hidden;
+/* Whether the helper thread is running, which is what a timer needs to know.
+   It is set once the thread has been created and never cleared but by fork. */
+extern bool __timer_helper_started attribute_hidden;
 
 /* List of active SIGEV_THREAD timers.  */
 extern struct timer *__timer_active_sigev_thread attribute_hidden;
 
 /* Lock for __timer_active_sigev_thread.  */
 extern pthread_mutex_t __timer_active_sigev_thread_lock attribute_hidden;
+
+/* Wake the helper thread, which waits on the clock for the earliest of the
+   timers above. Called with the lock held by every call that changes one. */
+extern void __timer_wake_helper(void) attribute_hidden;
+
+/* The four calls a program makes on one of the timers above, which only this
+   library can answer because the record is the timer. */
+extern void __timer_thread_arm(struct timer *, uint64_t interval_ns,
+                               uint64_t value_ns, bool absolute,
+                               uint64_t *previous_interval_ns,
+                               uint64_t *previous_value_ns) attribute_hidden;
+extern void __timer_thread_read(struct timer *, uint64_t *interval_ns,
+                                uint64_t *value_ns) attribute_hidden;
+extern uint64_t __timer_thread_overrun(struct timer *) attribute_hidden;
+extern void __timer_thread_remove(struct timer *) attribute_hidden;
 
 extern __typeof(timer_create) __timer_create;
 libc_hidden_proto(__timer_create) extern __typeof(timer_delete) __timer_delete;
@@ -63,16 +80,22 @@ libc_hidden_proto(__timer_getoverrun)
     /* Type of timers in the kernel.  */
     typedef int kernel_timer_t;
 
-/* Internal representation of SIGEV_THREAD timer.  */
+/* Internal representation of SIGEV_THREAD timer. Its countdown is this
+   library's rather than the server's, on the clock the timer was made on. */
 struct timer {
-    kernel_timer_t ktimerid;
-
     void (*thrfunc)(sigval_t);
     sigval_t sival;
     pthread_attr_t attr;
 
     /* Next element in list of active SIGEV_THREAD timers.  */
     struct timer *next;
+
+    clockid_t clock;
+    /* When it is next due, in nanoseconds: zero is a timer that is not armed,
+       as a distance of zero is for the server's timers. */
+    uint64_t deadline_ns;
+    uint64_t interval_ns;
+    uint64_t overrun;
 };
 
 /* For !SIGEV_THREAD, the resulting 'timer_t' is the returned kernel timer
@@ -115,13 +138,6 @@ static inline bool timer_is_sigev_thread(timer_t timerid) {
 
 static inline struct timer *timerid_to_timer(timer_t timerid) {
     return (struct timer *)((uintptr_t)timerid << 1);
-}
-
-static inline kernel_timer_t timerid_to_kernel_timer(timer_t timerid) {
-    if (timer_is_sigev_thread(timerid))
-        return timerid_to_timer(timerid)->ktimerid;
-    else
-        return AETHER_TIMER_SLOT(timerid);
 }
 
 /* New targets use int instead of timer_t.  The difference only

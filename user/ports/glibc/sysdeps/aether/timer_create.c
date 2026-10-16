@@ -9,25 +9,61 @@
    absolute deadline into the distance the server is told. The two CPU-time
    clocks are refused for having nothing behind them to count.
 
-   `SIGEV_THREAD` is refused rather than approximated. Linux starts a thread
-   per process to wait for the timer's signal and another to call the program's
-   function; the first of those works because the kernel can be asked to
-   deliver the signal to *that* thread. Here the request names a signal and
-   nothing else, so it would arrive wherever in the process it happened to be
-   unblocked, and a notification that lands in a thread the program did not
-   choose is not the notification that was asked for.
+   `SIGEV_THREAD` is counted here rather than by the server: a signal here is
+   taken by whichever thread has it unblocked, so the record is the timer.
 
    The default event is `SIGALRM`, which is what the generic implementation
    uses for the same case: no event at all. */
 
 #include <errno.h>
+#include <pthread.h>
+#include <pthreadP.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <time.h>
 
 #include <shlib-compat.h>
 
 #include "aether-posix.h"
 #include "kernel-posix-timers.h"
+
+/* The timer a program is told about by a function of its own, which is the one
+   kind this library counts itself. */
+static int thread_timer_make(clockid_t clock, struct sigevent *event,
+                             timer_t *timerid) {
+    if (event->sigev_notify_function == NULL)
+        return __aether_finish(EINVAL);
+    struct timer *timer = malloc(sizeof(*timer));
+    if (timer == NULL)
+        return __aether_finish(EAGAIN);
+    timer->thrfunc = event->sigev_notify_function;
+    timer->sival = event->sigev_value;
+    timer->clock = clock;
+    timer->next = NULL;
+    timer->deadline_ns = 0;
+    timer->interval_ns = 0;
+    timer->overrun = 0;
+    /* The attributes the program gave are the ones the thread is made with,
+       and a thread of this library's own is detached: nothing joins it. */
+    if (event->sigev_notify_attributes != NULL)
+        timer->attr = *event->sigev_notify_attributes;
+    else {
+        __pthread_attr_init(&timer->attr);
+        __pthread_attr_setdetachstate(&timer->attr, PTHREAD_CREATE_DETACHED);
+    }
+    __pthread_once(&__timer_helper_once, __timer_start_helper_thread);
+    if (!__timer_helper_started) {
+        free(timer);
+        return __aether_finish(EAGAIN);
+    }
+    __pthread_mutex_lock(&__timer_active_sigev_thread_lock);
+    timer->next = __timer_active_sigev_thread;
+    __timer_active_sigev_thread = timer;
+    __timer_wake_helper();
+    __pthread_mutex_unlock(&__timer_active_sigev_thread_lock);
+    *timerid = timer_to_timerid(timer);
+    return 0;
+}
 
 int ___timer_create(clockid_t clock, struct sigevent *event, timer_t *timerid) {
     if (timerid == NULL)
@@ -51,6 +87,9 @@ int ___timer_create(clockid_t clock, struct sigevent *event, timer_t *timerid) {
         return __aether_finish(EINVAL);
     }
 
+    if (event != NULL && event->sigev_notify == SIGEV_THREAD)
+        return thread_timer_make(clock, event, timerid);
+
     uint64_t signal = SIGALRM;
     if (event != NULL) {
         switch (event->sigev_notify) {
@@ -60,8 +99,6 @@ int ___timer_create(clockid_t clock, struct sigevent *event, timer_t *timerid) {
         case SIGEV_SIGNAL:
             signal = (uint64_t)(unsigned int)event->sigev_signo;
             break;
-        case SIGEV_THREAD:
-            return __aether_finish(ENOSYS);
         default:
             /* The thread-targeted notification, which this system has no way
                to express, and anything else a caller invents. */

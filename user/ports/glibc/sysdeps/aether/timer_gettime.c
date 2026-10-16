@@ -5,6 +5,9 @@
    knows how far off the end is, not when the end is. Nothing here reads a
    clock for the same reason nothing in `timer_settime` can avoid reading one.
 
+   A timer of this library's own is asked about here: it is the one that holds
+   an instant, and the distance is taken from it by this library.
+
    The two halves of the answer are named by the wire structure and by
    `struct itimerspec`, and they are the same pair of names on both sides, so
    the conversion is the pair of divisions below and there is no second shape
@@ -27,10 +30,17 @@ int ___timer_gettime64(timer_t timerid, struct __itimerspec64 *value) {
         return __aether_finish(EFAULT);
 
     struct aether_posix_itimerspec standing;
-    int error = __aether_timer_read((uint64_t)timerid_to_kernel_timer(timerid),
-                                    &standing);
-    if (error != 0)
-        return __aether_finish(error);
+    if (timer_is_sigev_thread(timerid)) {
+        uint64_t interval_ns;
+        uint64_t value_ns;
+        __timer_thread_read(timerid_to_timer(timerid), &interval_ns, &value_ns);
+        standing.interval_nanoseconds = (int64_t)interval_ns;
+        standing.value_nanoseconds = (int64_t)value_ns;
+    } else {
+        int error = __aether_timer_read(AETHER_TIMER_SLOT(timerid), &standing);
+        if (error != 0)
+            return __aether_finish(error);
+    }
 
     value->it_interval.tv_sec =
         (time_t)(standing.interval_nanoseconds / INT64_C(1000000000));

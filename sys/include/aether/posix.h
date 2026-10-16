@@ -166,7 +166,10 @@ enum aether_posix_error {
     AETHER_POSIX_CONNECTION_RESET,
     AETHER_POSIX_NETWORK_UNREACHABLE,
     AETHER_POSIX_MESSAGE_SIZE,
-    AETHER_POSIX_ADDRESS_NOT_AVAILABLE
+    AETHER_POSIX_ADDRESS_NOT_AVAILABLE,
+    /* An option a socket does not have, which is not AETHER_NOT_SUPPORTED: the
+       call is one this system has, and the caller asked the wrong question. */
+    AETHER_POSIX_NO_OPTION
 };
 
 /* Which direction a connected socket is to stop using. */

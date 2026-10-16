@@ -25,6 +25,16 @@ static void on_alarm(int number) {
     ++raised;
 }
 
+/* What a timer whose notification is a function of the program's own counts,
+   and the argument the last call carried. */
+static volatile sig_atomic_t called;
+static volatile sig_atomic_t carried;
+
+static void on_expiry(union sigval value) {
+    carried = value.sival_int;
+    ++called;
+}
+
 static void say(const char *text) {
     printf("timer: %s\n", text);
     fflush(stdout);
@@ -36,10 +46,11 @@ static int failure(const char *what) {
     return 1;
 }
 
-/* Waits until the count has reached `wanted`, or gives up. */
-static bool wait_until(sig_atomic_t wanted, unsigned int milliseconds) {
+/* Waits until a count has reached `wanted`, or gives up. */
+static bool wait_until(volatile sig_atomic_t *count, sig_atomic_t wanted,
+                       unsigned int milliseconds) {
     for (unsigned int spent = 0; spent <= milliseconds; ++spent) {
-        if (raised >= wanted)
+        if (*count >= wanted)
             return true;
         usleep(1000);
     }
@@ -86,7 +97,7 @@ int main(void) {
                (long)left.it_value.tv_sec, left.it_value.tv_nsec);
         return 1;
     }
-    if (!wait_until(1, WAIT_MS)) {
+    if (!wait_until(&raised, 1, WAIT_MS)) {
         say("the timer never went off");
         return 1;
     }
@@ -149,7 +160,7 @@ int main(void) {
                                {TICK_MS / 1000, TICK_NS % 1000000000}};
     if (timer_settime(repeating, 0, &every, NULL) != 0)
         return failure("timer_settime (interval)");
-    if (!wait_until(before + 3, WAIT_MS)) {
+    if (!wait_until(&raised, before + 3, WAIT_MS)) {
         printf("timer: an interval timer went off %d times\n", raised - before);
         return 1;
     }
@@ -195,7 +206,7 @@ int main(void) {
         return failure("sigprocmask");
     /* And a signal that was waiting is delivered once it is unblocked: the
      * count is what says the pending signal was there at all. */
-    if (!wait_until(held + 1, WAIT_MS)) {
+    if (!wait_until(&raised, held + 1, WAIT_MS)) {
         printf("timer: the signal a timer raised was still pending after %d "
                "ms\n",
                WAIT_MS);
@@ -223,7 +234,7 @@ int main(void) {
         return failure("timer_create (absolute)");
     if (timer_settime(absolute, TIMER_ABSTIME, &deadline, NULL) != 0)
         return failure("timer_settime (absolute)");
-    if (!wait_until(before + 1, WAIT_MS)) {
+    if (!wait_until(&raised, before + 1, WAIT_MS)) {
         say("an absolute deadline on the monotonic clock never arrived");
         return 1;
     }
@@ -239,12 +250,64 @@ int main(void) {
         return failure("timer_create (realtime)");
     if (timer_settime(wall, 0, &soon, NULL) != 0)
         return failure("timer_settime (realtime)");
-    if (!wait_until(before + 1, WAIT_MS)) {
+    if (!wait_until(&raised, before + 1, WAIT_MS)) {
         say("a timer on the wall clock never went off");
         return 1;
     }
     if (timer_delete(wall) != 0)
         return failure("timer_delete (realtime)");
+
+    /* A timer whose notification is a function of the program's own: a timer
+     * here names a signal and no thread, so this library counts it. */
+    struct sigevent notify;
+    memset(&notify, 0, sizeof(notify));
+    notify.sigev_notify = SIGEV_THREAD;
+    notify.sigev_notify_function = on_expiry;
+    notify.sigev_value.sival_int = 0x5eed;
+    sig_atomic_t calls = called;
+    timer_t callback = NULL;
+    if (timer_create(CLOCK_MONOTONIC, &notify, &callback) != 0)
+        return failure("timer_create (function)");
+    if (timer_settime(callback, 0, &soon, NULL) != 0)
+        return failure("timer_settime (function)");
+    if (timer_gettime(callback, &left) != 0)
+        return failure("timer_gettime (function)");
+    if (left.it_value.tv_sec == 0 && left.it_value.tv_nsec == 0) {
+        say("a function timer was armed and had nothing left");
+        return 1;
+    }
+    if (!wait_until(&called, calls + 1, WAIT_MS)) {
+        say("the function a timer names was never called");
+        return 1;
+    }
+    if (carried != 0x5eed) {
+        printf("timer: the function a timer named was called with %d\n",
+               carried);
+        return 1;
+    }
+    if (timer_getoverrun(callback) != 0) {
+        say("a function timer that went off once counted a swallowed one");
+        return 1;
+    }
+    /* Disarmed, and then waiting several ticks: the function has a thread of
+     * its own and a call already made, so the count is what says it stopped. */
+    struct itimerspec stopped = {{0, 0}, {0, 0}};
+    if (timer_settime(callback, 0, &stopped, NULL) != 0)
+        return failure("timer_settime (function, disarmed)");
+    if (timer_gettime(callback, &left) != 0)
+        return failure("timer_gettime (function, disarmed)");
+    if (left.it_value.tv_sec != 0 || left.it_value.tv_nsec != 0) {
+        say("a disarmed function timer was still counting");
+        return 1;
+    }
+    calls = called;
+    usleep((TICK_MS * 6) * 1000);
+    if (called != calls) {
+        say("a disarmed function timer called the function again");
+        return 1;
+    }
+    if (timer_delete(callback) != 0)
+        return failure("timer_delete (function)");
 
     /* The refusals, which are part of the answer: a number nobody handed out is
      * not a timer, and a clock that cannot be read is not a clock a timer can

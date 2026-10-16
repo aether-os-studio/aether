@@ -1707,6 +1707,8 @@ int __aether_errno(int result) {
         return ENOTSOCK;
     case AETHER_POSIX_NOT_SUPPORTED:
         return EOPNOTSUPP;
+    case AETHER_POSIX_NO_OPTION:
+        return ENOPROTOOPT;
     case AETHER_POSIX_WOULD_BLOCK:
         return EWOULDBLOCK;
     case AETHER_POSIX_ACCESS:
