@@ -10,7 +10,15 @@
 #define AMBUS_CHANNEL_RIGHTS                                                   \
     (AETHER_RIGHT_WRITE | AETHER_RIGHT_DUPLICATE | AETHER_RIGHT_TRANSFER)
 
-enum ambus_operation { AMBUS_REGISTER = 1, AMBUS_LOOKUP, AMBUS_PROBE };
+/* `AMBUS_WATCH` names a prefix and carries the channel its notices go to.
+ * `AMBUS_NOTICE` is that notice, naming the registration that changed. */
+enum ambus_operation {
+    AMBUS_REGISTER = 1,
+    AMBUS_LOOKUP,
+    AMBUS_PROBE,
+    AMBUS_WATCH,
+    AMBUS_NOTICE,
+};
 
 struct ambus_control {
     uint32_t version;
@@ -24,6 +32,9 @@ int ambus_register(aether_handle_t bus, aether_handle_t endpoint,
                    const char *name, uint64_t cookie);
 int ambus_lookup(aether_handle_t bus, aether_handle_t reply, const char *name,
                  uint64_t cookie);
+/* Notices about every name under `prefix` arrive on `notices`. */
+int ambus_watch(aether_handle_t bus, aether_handle_t notices,
+                const char *prefix, uint64_t cookie);
 int ambus_decode(const struct aether_completion *completion,
                  struct ambus_control *control);
 /* Asks the bus for a service and returns a channel to it, or a negative error.

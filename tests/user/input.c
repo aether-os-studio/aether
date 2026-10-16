@@ -118,6 +118,21 @@ static bool has_bit(const uint32_t *bits, uint32_t index) {
     return (bits[index / 32U] & (1U << (index % 32U))) != 0;
 }
 
+/* The boot asks for one device's event or for all at once: one boot proving
+ * the keyboard, the pointer and its wheel each reached a client. */
+static bool asked_for_all(const struct aether_bootstrap *bootstrap) {
+    if (bootstrap->argument_count != 2)
+        return false;
+    const char *const *arguments = (const void *)bootstrap->argv;
+    const char *left = arguments[1];
+    const char *right = "all";
+    while (*left != '\0' && *left == *right) {
+        ++left;
+        ++right;
+    }
+    return *left == *right;
+}
+
 /* Asks one device what it is, and maps what comes back. */
 static int describe(aether_handle_t endpoint, aether_handle_t reply,
                     uint64_t queue, uint64_t mapping, uint32_t device,
@@ -268,9 +283,14 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
      * read as three bytes never reports one at all, and the check that moved
      * the wheel then waits for something that is not coming. */
     int64_t wheel = 0;
+    /* One boot that presses a key, moves the pointer and turns the wheel asks
+     * for all three; one that asks for a single event stops at the first. */
+    bool all = asked_for_all(bootstrap);
+    bool complete = saw_key && saw_sync && moved != 0 && wheel != 0;
+    bool enough = all ? complete : (saw_key || moved != 0 || wheel != 0);
     uint64_t deadline =
         (uint64_t)(aether_clock(AETHER_CLOCK_MONOTONIC) + REPLY_TIMEOUT_NS);
-    while (!saw_key && moved == 0 && wheel == 0 &&
+    while (!enough &&
            aether_clock(AETHER_CLOCK_MONOTONIC) < (int64_t)deadline) {
         for (int which = 0; which < 2; ++which) {
             if (which == 0 ? keyboard < 0 : mouse < 0)
@@ -338,11 +358,31 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                                (bytes + PAGE_SIZE - 1) &
                                    ~(uint64_t)(PAGE_SIZE - 1));
             (void)aether_destroy_handle(read.capability);
-            if (saw_key || moved != 0 || wheel != 0)
+            complete = saw_key && saw_sync && moved != 0 && wheel != 0;
+            enough = all ? complete : (saw_key || moved != 0 || wheel != 0);
+            if (enough)
                 break;
         }
     }
     /* Whichever arrived is what this program has to say. */
+    if (all) {
+        if (moved == 0 || wheel == 0) {
+            say("input: the pointer or its wheel stayed silent\n");
+            return AETHER_TIMED_OUT;
+        }
+        if (!saw_key) {
+            say("input: nothing came out of the keyboard\n");
+            return AETHER_TIMED_OUT;
+        }
+        if (!saw_sync) {
+            say("input: the keystroke arrived with no report boundary\n");
+            return AETHER_FAULT;
+        }
+        signed_value("input: the pointer moved, x ", moved);
+        signed_value("input: the wheel turned, ", wheel);
+        say("input: a client read a keystroke through the protocol\n");
+        return AETHER_OK;
+    }
     if (moved != 0) {
         signed_value("input: the pointer moved, x ", moved);
         return AETHER_OK;

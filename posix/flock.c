@@ -216,7 +216,7 @@ int posix_record_lock(struct posix_process *process,
     if (args[3] == 2) {
         struct aether_archive_entry entry = description->entry;
         int result = AETHER_OK;
-        if (description->memfd != NULL)
+        if (description->kind == POSIX_DESCRIPTION_MEMFD)
             entry.size = description->memfd->length;
         else if (posix_nodes_owns(entry.identifier))
             result = posix_nodes_refresh(entry.identifier, &entry);

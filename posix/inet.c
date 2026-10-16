@@ -869,7 +869,8 @@ int posix_inet_message(struct posix_process *process,
         return AETHER_BAD_HANDLE;
     struct posix_description *description =
         process->descriptors[descriptor].description;
-    if (description == NULL || description->socket.inet == NULL)
+    if (description == NULL || description->socket == NULL ||
+        description->socket->inet == NULL)
         return AETHER_BAD_HANDLE;
     uint64_t payload = control->arguments[1], ancillary = control->arguments[2],
              descriptors = control->arguments[3];
@@ -909,9 +910,9 @@ int posix_inet_message(struct posix_process *process,
     uintptr_t window = 0;
     /* The netserver maps the transferred buffer itself. */
     bool local_window =
-        address_length != 0 || description->socket.inet->route ||
-        (!send && (description->socket.type == POSIX_SOCKET_DGRAM ||
-                   description->socket.domain == 17));
+        address_length != 0 || description->socket->inet->route ||
+        (!send && (description->socket->type == POSIX_SOCKET_DGRAM ||
+                   description->socket->domain == 17));
     if (local_window) {
         uint32_t protection =
             send ? AETHER_PROT_READ : AETHER_PROT_READ | AETHER_PROT_WRITE;
@@ -921,13 +922,13 @@ int posix_inet_message(struct posix_process *process,
         window = (uintptr_t)mapped;
     }
     int result = AETHER_OK;
-    if (!description->socket.inet->route && address_length != 0)
-        result = decode(&description->socket, (uint8_t *)window + address_at,
+    if (!description->socket->inet->route && address_length != 0)
+        result = decode(description->socket, (uint8_t *)window + address_at,
                         (size_t)address_length, &net.address);
     if (result == AETHER_OK) {
         ulock_lock(&lock);
-        if (description->socket.inet->route) {
-            if (send && description->socket.protocol == 0 &&
+        if (description->socket->inet->route) {
+            if (send && description->socket->protocol == 0 &&
                 !posix_capable(process, AETHER_POSIX_CAP_NET_ADMIN)) {
                 for (size_t offset = 0; offset + 16U <= payload;) {
                     uint32_t length;
@@ -945,18 +946,18 @@ int posix_inet_message(struct posix_process *process,
                     offset += (length + 3U) & ~(size_t)3U;
                 }
             }
-            if (send && description->socket.inet->port == 0)
-                description->socket.inet->port =
+            if (send && description->socket->inet->port == 0)
+                description->socket->inet->port =
                     process->pid != 0 ? process->pid : 1;
             if (result == AETHER_OK)
                 result =
-                    route_message(description->socket.inet, control, window,
+                    route_message(description->socket->inet, control, window,
                                   (size_t)completion->length, (size_t)payload,
                                   (size_t)address_length, send,
                                   (flags & AETHER_POSIX_MESSAGE_PEEK) != 0);
             if (result == AETHER_OK && !send &&
                 (flags & AETHER_POSIX_MESSAGE_CREDENTIALS) != 0 &&
-                (description->socket.options & POSIX_SOCKET_PASSCRED) != 0) {
+                (description->socket->options & POSIX_SOCKET_PASSCRED) != 0) {
                 const size_t meaningful = sizeof(struct route_credentials);
                 const size_t aligned = route_control_align(meaningful);
                 if (ancillary >= aligned) {
@@ -978,17 +979,17 @@ int posix_inet_message(struct posix_process *process,
                 }
             }
         } else
-            result = request(description->socket.inet, &net, memory,
+            result = request(description->socket->inet, &net, memory,
                              (size_t)completion->length,
                              AETHER_RIGHT_READ | AETHER_RIGHT_MAP |
                                  AETHER_RIGHT_TRANSFER |
                                  (send ? 0U : AETHER_RIGHT_WRITE));
         if (result == AETHER_BUSY)
-            description->socket.inet->ready &=
+            description->socket->inet->ready &=
                 ~(send ? AETHER_NET_WRITABLE : AETHER_NET_READABLE);
         ulock_unlock(&lock);
     }
-    if (result == AETHER_OK && !description->socket.inet->route) {
+    if (result == AETHER_OK && !description->socket->inet->route) {
         struct aether_net_error error_info = {0};
         if (!send && (net.flags & AETHER_NET_ERROR_INFO) != 0)
             memcpy(&error_info, (uint8_t *)window + payload,
@@ -1010,12 +1011,12 @@ int posix_inet_message(struct posix_process *process,
                 control->arguments[0] = net.value;
             }
         }
-        if (!send && description->socket.domain != 17 &&
-            description->socket.type == POSIX_SOCKET_DGRAM) {
+        if (!send && description->socket->domain != 17 &&
+            description->socket->type == POSIX_SOCKET_DGRAM) {
             uint8_t *out =
                 (uint8_t *)window + payload + descriptors * sizeof(int32_t);
             size_t used = 0;
-            struct posix_inet_socket *inet = description->socket.inet;
+            struct posix_inet_socket *inet = description->socket->inet;
             bool complete = true;
             if ((flags & AETHER_POSIX_MESSAGE_ERRQUEUE) != 0) {
                 uint8_t extended[44] = {0};
@@ -1038,18 +1039,18 @@ int posix_inet_message(struct posix_process *process,
                 complete =
                     (net.flags & AETHER_NET_ERROR_INFO) != 0 &&
                     append_control(out, (size_t)ancillary, &used,
-                                   description->socket.domain == 2 ? 0 : 41,
-                                   description->socket.domain == 2 ? 11 : 25,
+                                   description->socket->domain == 2 ? 0 : 41,
+                                   description->socket->domain == 2 ? 11 : 25,
                                    extended, sizeof(details) + length);
             } else {
                 if (inet->receive_hop_limit) {
                     int32_t hop_limit =
                         (int32_t)(net.flags >> AETHER_NET_HOPLIMIT_SHIFT);
-                    complete =
-                        append_control(out, (size_t)ancillary, &used,
-                                       description->socket.domain == 2 ? 0 : 41,
-                                       description->socket.domain == 2 ? 2 : 52,
-                                       &hop_limit, sizeof(hop_limit));
+                    complete = append_control(
+                        out, (size_t)ancillary, &used,
+                        description->socket->domain == 2 ? 0 : 41,
+                        description->socket->domain == 2 ? 2 : 52, &hop_limit,
+                        sizeof(hop_limit));
                 }
                 if (inet->timestamp != 0) {
                     struct {
@@ -1069,8 +1070,8 @@ int posix_inet_message(struct posix_process *process,
                 control->arguments[3] |= AETHER_POSIX_MESSAGE_TRUNCATED;
         }
     }
-    if (result == AETHER_OK && !send && description->socket.domain == 17 &&
-        description->socket.inet->packet_auxiliary && ancillary != 0) {
+    if (result == AETHER_OK && !send && description->socket->domain == 17 &&
+        description->socket->inet->packet_auxiliary && ancillary != 0) {
         struct {
             size_t length;
             int32_t level, type;
@@ -1083,8 +1084,8 @@ int posix_inet_message(struct posix_process *process,
                        .length_on_wire = net.value,
                        .captured = net.length,
                        .network_offset =
-                           description->socket.type == POSIX_SOCKET_RAW ? 14U
-                                                                        : 0U};
+                           description->socket->type == POSIX_SOCKET_RAW ? 14U
+                                                                         : 0U};
         size_t aligned = route_control_align(36);
         if (ancillary >= aligned) {
             memcpy((uint8_t *)window + payload, &auxiliary, aligned);

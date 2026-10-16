@@ -16,6 +16,10 @@
 /* How often the walk asks about a name nothing has answered to. */
 #define DRM_RETRY_INTERVAL UINT64_C(1000000000)
 
+/* The prefix the walk watches, so that a display arriving or leaving wakes it
+ * instead of being waited for on the interval. */
+#define DRM_PREFIX "display/"
+
 /* How many answers can be waiting and how many are taken in one pass. */
 #define DRM_REPLY_QUEUE 8U
 #define DRM_ANSWERS_PER_PASS 8U
@@ -39,6 +43,9 @@ enum drmclient_phase {
 /* One display the walk found, and what it said it is. */
 struct drm_card {
     struct aether_display_identity identity;
+    /* Whether the bus still answers for it: a card that went away keeps its
+     * number and what it said it was, so a card put back is the same card. */
+    bool present;
 };
 
 static struct drm_card cards[DRM_NAME_LIMIT];
@@ -58,6 +65,18 @@ static uint32_t index;
  * identity is asked over. */
 static aether_handle_t endpoint;
 static aether_handle_t session;
+static aether_handle_t bus;
+/* Whether the bus was asked to call this walk back about the prefix, which is
+ * what makes a display that arrives later give up polling for it. */
+static bool watching;
+/* A notice named something under the prefix, so the cards already published
+ * are asked about again: the one that changed may be one of them. */
+static bool recheck_pending;
+static uint32_t recheck_next;
+/* Whether the lookup in flight is one the walk made or a card asked about
+ * again, and which number it is about either way. */
+static bool rechecking;
+static uint32_t target;
 
 /* The name a device index is asked about. */
 static void name_of(uint32_t number, char name[16]) {
@@ -104,33 +123,85 @@ static void release_display(void) {
     }
 }
 
-/* The second name a card is published under, written where it is defined --
- * below `found`, which is the one that calls it, because what it has to say
- * about *why* a card has two names is longer than what it does. */
-static void render_node_publish(void);
+/* A card's own node, `/dev/dri/card<n>`. */
+static void card_node_name(uint32_t number, char name[16]) {
+    static const char prefix[] = "dri/card";
+    size_t at = 0;
+    for (size_t step = 0; step < sizeof(prefix) - 1U; ++step)
+        name[at++] = prefix[step];
+    name[at++] = (char)('0' + (int)number);
+    name[at] = 0;
+}
 
-/* A display has been found: publish its nodes and move the walk on. */
-static void found(const struct aether_display_identity *identity) {
-    if (index >= DRM_NAME_LIMIT)
-        return;
-    cards[index].identity = *identity;
+/* The second name the same card is reached by, `/dev/dri/renderD128`. */
+static void render_node_name(uint32_t number, char name[16]) {
+    static const char prefix[] = "dri/renderD";
+    size_t at = 0;
+    for (size_t step = 0; step < sizeof(prefix) - 1U; ++step)
+        name[at++] = prefix[step];
+    /* The number is three digits and is written a digit at a time, so that a
+     * machine with a second card answers `renderD129` and not `renderD21`. */
+    uint32_t node = AETHER_DRM_RENDER_BASE + number;
+    name[at++] = (char)('0' + (int)((node / 100U) % 10U));
+    name[at++] = (char)('0' + (int)((node / 10U) % 10U));
+    name[at++] = (char)('0' + (int)(node % 10U));
+    name[at] = 0;
+}
+
+/* Both names of one card, published together. */
+static void publish(uint32_t number) {
     struct posix_device node = {.mode = 0020666U,
-                                .device = AETHER_DEVICE_DRM_CARD(index),
+                                .device = AETHER_DEVICE_DRM_CARD(number),
                                 .subsystem = "drm"};
-    node.name[0] = 'd';
-    node.name[1] = 'r';
-    node.name[2] = 'i';
-    node.name[3] = '/';
-    node.name[4] = 'c';
-    node.name[5] = 'a';
-    node.name[6] = 'r';
-    node.name[7] = 'd';
-    node.name[8] = (char)('0' + (int)index);
-    node.name[9] = 0;
+    card_node_name(number, node.name);
     (void)posix_nodes_devtmpfs_publish(&node);
-    render_node_publish();
-    ++index;
+    node.device = AETHER_DEVICE_DRM_RENDER(number);
+    render_node_name(number, node.name);
+    (void)posix_nodes_devtmpfs_publish(&node);
+}
+
+/* A card the bus no longer answers for: both of its nodes leave devtmpfs, so
+ * that a card put back is published again under the names it had. */
+static void lost(uint32_t number) {
+    if (!cards[number].present)
+        return;
+    cards[number].present = false;
+    char name[16];
+    card_node_name(number, name);
+    posix_nodes_devtmpfs_unpublish(name);
+    render_node_name(number, name);
+    posix_nodes_devtmpfs_unpublish(name);
+    /* `display/<n>`, and the limit on the names bounds the digits to one. */
+    char service[DRM_NAME_LIMIT];
+    name_of(number, service);
+    const char head[] = "drm: ";
+    const char tail[] = " is gone";
+    char message[sizeof(head) + sizeof(service) + sizeof(tail)];
+    size_t length = 0;
+    memcpy(message, head, sizeof(head) - 1);
+    length += sizeof(head) - 1;
+    memcpy(message + length, service, sizeof(service) - 1);
+    length += sizeof(service) - 1;
+    memcpy(message + length, tail, sizeof(tail));
+    length += sizeof(tail) - 1;
+    (void)aether_log_print(AETHER_LOG_INFO, message, length);
+}
+
+/* A display has been found: its nodes are published, and when it was the walk
+ * that found it, the walk moves on to the next name. */
+static void found(const struct aether_display_identity *identity) {
+    uint32_t number = target;
+    bool walked = !rechecking;
+    rechecking = false;
+    if (number >= DRM_NAME_LIMIT)
+        return;
+    cards[number].identity = *identity;
+    cards[number].present = true;
+    publish(number);
     phase = DRM_IDLE;
+    if (!walked)
+        return;
+    ++index;
     /* Asked about the next name at once rather than on the next interval: a
      * machine whose first card answered has said nothing about whether it has a
      * second, and waiting a second to find out would be waiting to discover a
@@ -155,33 +226,41 @@ static void take_identity(const struct aether_completion *completion,
     (void)aether_unmap(0, (uint64_t)window, length);
 }
 
-/* The second name the same card is reached by: `/dev/dri/renderD128`. */
-static void render_node_publish(void) {
-    if (index >= DRM_NAME_LIMIT)
+/* Ask the bus again about a published card: one nothing answers to went away,
+ * one that answers again came back. */
+static void recheck(void) {
+    while (recheck_next < index) {
+        uint32_t number = recheck_next++;
+        char name[16];
+        name_of(number, name);
+        if (ambus_lookup(bus, reply, name, DRM_LOOKUP_COOKIE) != AETHER_OK)
+            continue;
+        rechecking = true;
+        target = number;
+        phase = DRM_RESOLVING;
         return;
-    struct posix_device node = {.mode = 0020666U,
-                                .device = AETHER_DEVICE_DRM_RENDER(index),
-                                .subsystem = "drm"};
-    static const char prefix[] = "dri/renderD";
-    size_t at = 0;
-    for (size_t position = 0; position < sizeof(prefix) - 1U; ++position)
-        node.name[at++] = prefix[position];
-    /* The number is three digits and is written a digit at a time, so that a
-     * machine with a second card answers `renderD129` and not `renderD21`. */
-    uint32_t number = AETHER_DRM_RENDER_BASE + index;
-    node.name[at++] = (char)('0' + (int)((number / 100U) % 10U));
-    node.name[at++] = (char)('0' + (int)((number / 10U) % 10U));
-    node.name[at++] = (char)('0' + (int)(number % 10U));
-    node.name[at] = 0;
-    (void)posix_nodes_devtmpfs_publish(&node);
+    }
+    recheck_pending = false;
 }
 
-int posix_drmclient_start(aether_handle_t bus) {
-    if (bus == 0 || index >= DRM_NAME_LIMIT)
+int posix_drmclient_start(aether_handle_t bus_handle) {
+    bus = bus_handle;
+    if (bus == 0)
         return AETHER_OK;
     if (queue_mapping == 0 && !open_ends())
         return AETHER_LIMIT;
+    /* Asking the bus to call back is what makes a display that arrives after
+     * the walk give up polling for it; a bus that refuses leaves the walk. */
+    if (!watching && ambus_watch(bus, reply, DRM_PREFIX, 0) == AETHER_OK)
+        watching = true;
     if (phase != DRM_IDLE)
+        return AETHER_OK;
+    if (recheck_pending) {
+        recheck();
+        if (phase == DRM_RESOLVING)
+            return AETHER_OK;
+    }
+    if (index >= DRM_NAME_LIMIT)
         return AETHER_OK;
     int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
     if (now < 0)
@@ -189,8 +268,10 @@ int posix_drmclient_start(aether_handle_t bus) {
     if ((uint64_t)now < lookup_deadline)
         return AETHER_OK;
     lookup_deadline = (uint64_t)now + DRM_RETRY_INTERVAL;
+    rechecking = false;
+    target = index;
     char name[16];
-    name_of(index, name);
+    name_of(target, name);
     int result = ambus_lookup(bus, reply, name, DRM_LOOKUP_COOKIE);
     if (result != AETHER_OK)
         return result;
@@ -208,7 +289,7 @@ bool posix_drmclient_owns(uint64_t device) {
     uint32_t card = minor >= AETHER_DRM_RENDER_BASE
                         ? minor - AETHER_DRM_RENDER_BASE
                         : minor;
-    return card < index;
+    return card < index && cards[card].present;
 }
 
 bool posix_drmclient_watching(void) {
@@ -230,7 +311,7 @@ int posix_drmclient_card(uint32_t minor) {
     uint32_t card = minor >= AETHER_DRM_RENDER_BASE
                         ? minor - AETHER_DRM_RENDER_BASE
                         : minor;
-    return card < index ? (int)card : -1;
+    return card < index && cards[card].present ? (int)card : -1;
 }
 
 bool posix_drmclient_identity(uint32_t minor,
@@ -294,6 +375,15 @@ static void answered(const struct aether_completion *completion,
         }
         /* The connection did not come back, or the question did not go out. */
         release_display();
+        if (rechecking) {
+            /* A card asked about again that will not answer is one it cannot
+             * be reached at any more, whatever the bus said about its name. */
+            rechecking = false;
+            if (target < DRM_NAME_LIMIT)
+                lost(target);
+            phase = DRM_IDLE;
+            return;
+        }
         found(&(struct aether_display_identity){0});
         return;
     }
@@ -323,20 +413,49 @@ bool posix_drmclient_poll(void) {
         if (result != AETHER_OK)
             break;
         work = true;
+        /* The bus answers the subscription on cookie zero, which a display's
+         * own answers carry too: decoding it is what tells them apart. */
+        if (completion.cookie == 0) {
+            struct ambus_control notice;
+            if (ambus_decode(&completion, &notice) == AETHER_OK &&
+                notice.operation == AMBUS_NOTICE) {
+                /* Something under the prefix appeared or went away: the cards
+                 * already published are asked about again. */
+                recheck_pending = true;
+                recheck_next = 0;
+                if (capability != 0)
+                    (void)aether_destroy_handle(capability);
+                continue;
+            }
+        }
         /* The lookup's answer is the one that carries a channel: what the bus
          * names is the service, and the channel to it is what the connection
          * request goes out on. */
         if (phase == DRM_RESOLVING && completion.cookie == DRM_LOOKUP_COOKIE) {
             struct ambus_control control;
-            if (capability != 0 &&
-                completion.flags == AETHER_COMPLETION_CHANNEL &&
-                ambus_decode(&completion, &control) == AETHER_OK &&
-                control.operation == AMBUS_LOOKUP &&
-                control.status == AETHER_OK) {
+            bool answered = capability != 0 &&
+                            completion.flags == AETHER_COMPLETION_CHANNEL &&
+                            ambus_decode(&completion, &control) == AETHER_OK &&
+                            control.operation == AMBUS_LOOKUP &&
+                            control.status == AETHER_OK;
+            bool rechecked = rechecking;
+            uint32_t number = target;
+            if (answered) {
+                if (rechecked && number < DRM_NAME_LIMIT &&
+                    cards[number].present) {
+                    /* A card still there is reached by what it already
+                     * answered with: this channel is a second way in. */
+                    (void)aether_destroy_handle(capability);
+                    rechecking = false;
+                    phase = DRM_IDLE;
+                    continue;
+                }
                 endpoint = capability;
                 int asked = aether_display_connect(endpoint, reply,
                                                    AETHER_DISPLAY_CONSOLE, 0);
                 if (asked == AETHER_OK) {
+                    /* What is left of the walk's own question is nothing, and
+                     * a card put back is a card found again. */
                     phase = DRM_CONNECTING;
                     continue;
                 }
@@ -347,6 +466,9 @@ bool posix_drmclient_poll(void) {
             /* Nothing answers to that name yet, so the walk stays where it is:
              * a driver that registers later is still found, and a machine with
              * no display pays one message per interval. */
+            rechecking = false;
+            if (rechecked && number < DRM_NAME_LIMIT)
+                lost(number);
             phase = DRM_IDLE;
             continue;
         }

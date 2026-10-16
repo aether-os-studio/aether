@@ -105,7 +105,9 @@ static void publish_rows(struct posix_terminal *terminal,
                  ++descriptor) {
                 struct posix_description *description =
                     process->descriptors[descriptor].description;
-                if (description == NULL || description->terminal != terminal)
+                if (description == NULL ||
+                    description->kind != POSIX_DESCRIPTION_TERMINAL ||
+                    description->terminal != terminal)
                     continue;
                 access |= AETHER_TERMINAL_ACCESS_CONTROL;
                 if ((description->status & AETHER_POSIX_READ) != 0)

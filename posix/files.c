@@ -90,11 +90,11 @@ static int lookup(const char *path, struct aether_archive_entry *entry) {
  * grow is only true until the next write. */
 static int refresh(struct posix_description *description) {
     /* Reopened memfds share their metadata through the anonymous file. */
-    if (description->memfd != NULL) {
+    if (description->kind == POSIX_DESCRIPTION_MEMFD) {
         description->entry.size = description->memfd->length;
         return AETHER_OK;
     }
-    if (description->pidfd != 0)
+    if (description->kind == POSIX_DESCRIPTION_PIDFD)
         return AETHER_OK;
     if (posix_nodes_owns(description->entry.identifier))
         return posix_nodes_refresh(description->entry.identifier,
@@ -799,7 +799,7 @@ bool posix_file_request_is_local(struct posix_process *process,
         return false;
     struct posix_description *description =
         process->descriptors[descriptor].description;
-    return description != NULL && description->memfd;
+    return description != NULL && description->kind == POSIX_DESCRIPTION_MEMFD;
 }
 
 /* The bytes of a file this server holds or knows how to ask for -- everything
@@ -857,7 +857,7 @@ static int read_data_request(struct posix_process *process,
      * ends or after: what a read of one would be is the end of the process, and
      * a readiness probe is what asks about that -- the read itself is a
      * mistake, and Linux answers EINVAL for it. */
-    if (description->pidfd != 0)
+    if (description->kind == POSIX_DESCRIPTION_PIDFD)
         return AETHER_INVALID;
     if ((description->entry.mode & 0170000U) == 0040000U)
         return AETHER_POSIX_IS_DIRECTORY;
@@ -929,7 +929,7 @@ static int read_data_request(struct posix_process *process,
             result = posix_blockclient_transfer(
                 process->request->identifier, false, device, position,
                 (uint8_t *)(uintptr_t)window, (size_t)count, &actual);
-    } else if (description->memfd) {
+    } else if (description->kind == POSIX_DESCRIPTION_MEMFD) {
         /* A memfd is a file whose bytes the server holds itself: there is no
          * filesystem to ask for them and no driver, so they are copied out of
          * the memory object the descriptor stands for, at the position the
@@ -999,7 +999,7 @@ static int ioctl_request(struct posix_process *process,
         return (int)window;
     size_t actual = 0;
     uint64_t device = description->entry.device;
-    if (description->socket.inet != NULL)
+    if (description->socket != NULL && description->socket->inet != NULL)
         result = posix_inet_ioctl(request, (void *)(uintptr_t)window,
                                   (size_t)count, &actual);
     else if (posix_inputclient_owns(device))
@@ -1040,7 +1040,7 @@ bool posix_files_device_ready(struct posix_process *process,
         return false;
     /* A descriptor that names a process is ready in one direction and only when
      * that process is gone. */
-    if (description->pidfd != 0) {
+    if (description->kind == POSIX_DESCRIPTION_PIDFD) {
         if (direction != 0) {
             *ready = 0;
             return true;
@@ -1159,7 +1159,7 @@ static int write_data_request(struct posix_process *process,
             result = posix_blockclient_transfer(
                 process->request->identifier, true, device, offset,
                 (uint8_t *)bytes, (size_t)count, &actual);
-    } else if (description->memfd) {
+    } else if (description->kind == POSIX_DESCRIPTION_MEMFD) {
         /* The same as a read in the other direction, and the one place a write
          * does something a file on a disk cannot: a write past the end of a
          * memfd may have to make it longer, which is a new memory object and is
@@ -1781,7 +1781,7 @@ int posix_file_request(struct posix_process *process,
         /* A memfd looks like a regular file to everything above and is not one
          * to a filesystem: its length is its own, and setting it is a change to
          * the memory object rather than to an inode. */
-        if (description->memfd)
+        if (description->kind == POSIX_DESCRIPTION_MEMFD)
             return posix_memfd_truncate(description, arguments[1]);
         return truncate_inode(description->entry.identifier, arguments[1]);
     }
@@ -1794,7 +1794,7 @@ int posix_file_request(struct posix_process *process,
             return AETHER_BAD_HANDLE;
         /* A memfd is pages, not a place bytes are kept, so there is nothing to
          * write back and the call is done. */
-        if (description->memfd)
+        if (description->kind == POSIX_DESCRIPTION_MEMFD)
             return AETHER_OK;
         /* Something that is not a file at all -- a socket, a pipe, a device --
          * has no bytes of its own to make durable, and Linux refuses those with
@@ -2322,6 +2322,8 @@ int posix_file_request(struct posix_process *process,
                                              (uint32_t)arguments[0],
                                              (uint32_t)arguments[1]);
             if (result >= 0) {
+                process->descriptors[result].description->kind =
+                    POSIX_DESCRIPTION_TERMINAL;
                 process->descriptors[result].description->terminal = terminal;
                 posix_terminal_open(process, terminal,
                                     (arguments[2] & AETHER_POSIX_OPEN_NOCTTY) !=

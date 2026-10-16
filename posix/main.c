@@ -305,6 +305,10 @@ static bool deferred_file_request(const struct posix_request *request,
     /* Every term here says "the thing this waits for has moved on": the
      * services are asked whether they are still waiting, and a terminal is
      * asked whether the pair has changed since the read that found nothing. */
+    /* A request that reaches the filesystem is frozen while no one serves it:
+     * running it again would only find the same absence. */
+    if (request->file_filesystem && posix_fsclient_frozen())
+        return false;
     bool terminal_waiting =
         request->file_terminal &&
         request->file_terminal_generation == posix_pty_generation();
@@ -329,8 +333,9 @@ static bool waiting_message_request(const struct posix_request *request,
         waited.arguments[0] < AETHER_POSIX_FD_LIMIT) {
         struct posix_description *description =
             request->process->descriptors[waited.arguments[0]].description;
-        return description == NULL || description->socket.inet == NULL ||
-               posix_inet_connect_ready(&description->socket);
+        return description == NULL || description->socket == NULL ||
+               description->socket->inet == NULL ||
+               posix_inet_connect_ready(description->socket);
     }
     return posix_pipe_message_ready(request->process, waited.arguments[0]);
 }
@@ -459,6 +464,31 @@ static bool child_matches(const struct posix_process *parent,
             (pid < -1 && child->pgid == UINT64_C(0) - (uint64_t)pid));
 }
 
+static bool post_process(struct posix_process *process, uint32_t kind);
+
+/* The wait status of a program the kernel has already ended, or false while
+ * it runs: read on its own turn, and on the turn of the parent waiting. */
+static bool ended_program(struct posix_process *process, uint32_t *status) {
+    if (process->state != AETHER_POSIX_RUNNING || process->thread == 0)
+        return false;
+    struct aether_program_info info;
+    if (aether_program_info(process->thread, &info) != AETHER_OK ||
+        info.state != AETHER_PROGRAM_DEAD)
+        return false;
+    uint32_t code = process->signal_exit != 0 &&
+                            info.exit_reason == AETHER_EXIT_TERMINATED &&
+                            info.exit_code == process->signal_exit
+                        ? process->signal_exit
+                    : info.exit_reason == AETHER_EXIT_NORMAL
+                        ? ((uint32_t)info.exit_code & 255U) << 8
+                    : info.exit_reason == AETHER_EXIT_FAULT ? 11U
+                    : info.exit_reason == AETHER_EXIT_PANIC ? 6U
+                                                            : 9U;
+    if (status != NULL)
+        *status = code;
+    return true;
+}
+
 static bool wait_child(struct posix_process *parent, int64_t pid,
                        uint32_t flags, struct aether_posix_control *control,
                        int *result) {
@@ -476,6 +506,10 @@ static bool wait_child(struct posix_process *parent, int64_t pid,
          * either collected or left; `AETHER_POSIX_WNOWAIT` is the difference.
          */
         uint32_t keeping = flags & AETHER_POSIX_WNOWAIT;
+        /* A child ends on its own turn, and that turn can be a whole monitor
+         * interval away: a wait for it is a reason for that turn to be now. */
+        if (child->state == AETHER_POSIX_RUNNING && ended_program(child, NULL))
+            (void)post_process(child, POSIX_WORK_MONITOR);
         if (child->state == AETHER_POSIX_ZOMBIE &&
             (flags & AETHER_POSIX_WAIT_NOEXIT) == 0) {
             control->arguments[0] = child->pid;
@@ -609,6 +643,9 @@ static int dispatch_file(struct posix_process *process,
     /* Whether the request can reach the filesystem, read out of it while it is
      * still the request. */
     bool local = posix_file_request_is_local(process, control);
+    /* Kept for the pass that runs parked requests again: a request that
+     * reaches the filesystem waits for the service that serves it. */
+    request->file_filesystem = !local;
     if (!local && posix_fsclient_owned_by(request->identifier)) {
         request->file_deferred = true;
         request->file_completion = *completion;
@@ -2069,23 +2106,9 @@ completion_operation(const struct aether_completion *completion) {
 static void monitor_process(struct posix_process *process) {
     posix_exec_progress(process);
     posix_clone_progress(process);
-    if (process->state == AETHER_POSIX_RUNNING && process->thread != 0) {
-        struct aether_program_info info;
-        if (aether_program_info(process->thread, &info) == AETHER_OK &&
-            info.state == AETHER_PROGRAM_DEAD) {
-            uint32_t status =
-                process->signal_exit != 0 &&
-                        info.exit_reason == AETHER_EXIT_TERMINATED &&
-                        info.exit_code == process->signal_exit
-                    ? process->signal_exit
-                : info.exit_reason == AETHER_EXIT_NORMAL
-                    ? ((uint32_t)info.exit_code & 255U) << 8
-                : info.exit_reason == AETHER_EXIT_FAULT ? 11U
-                : info.exit_reason == AETHER_EXIT_PANIC ? 6U
-                                                        : 9U;
-            posix_exit(process, status);
-        }
-    }
+    uint32_t ended = 0;
+    if (ended_program(process, &ended))
+        posix_exit(process, ended);
     if (process->state == AETHER_POSIX_ZOMBIE && process->ppid == 0 &&
         !process_answering(process)) {
         posix_reap(process);
@@ -2418,6 +2441,12 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                 deadlines[index].probe = 0;
                 deadlines[index].signal = 0;
             }
+            /* A process waiting for a child is asked again soon: a child can
+             * end without the server being told of it. */
+            if (atomic_load_explicit(&process->parked, memory_order_relaxed) !=
+                    0 &&
+                deadlines[index].monitor > now + SIGNAL_INTERVAL)
+                deadlines[index].monitor = now + SIGNAL_INTERVAL;
             if (now >= deadlines[index].monitor) {
                 if (post_process(process, POSIX_WORK_MONITOR))
                     deadlines[index].monitor = now + MONITOR_INTERVAL;

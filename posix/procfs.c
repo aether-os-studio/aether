@@ -179,7 +179,7 @@ int posix_procfs_memfd(const struct posix_process *requester,
         requester->descriptors[descriptor].description;
     if (description == NULL)
         return AETHER_NOT_FOUND;
-    if (description->memfd == NULL)
+    if (description->kind != POSIX_DESCRIPTION_MEMFD)
         return AETHER_OK;
     *file = description;
     return AETHER_OK;
@@ -550,7 +550,7 @@ static size_t proc_fdinfo_text(char *bytes, size_t capacity, size_t offset,
     proc_put(bytes, capacity, offset, &total, "\n");
     /* The fifth line, and the only one that is not about every descriptor:
      * which process a pidfd watches. */
-    if (description->pidfd != 0) {
+    if (description->kind == POSIX_DESCRIPTION_PIDFD) {
         proc_put(bytes, capacity, offset, &total, "Pid:\t");
         used = proc_digits(number, description->pidfd, false);
         number[used] = 0;
@@ -825,7 +825,7 @@ static int proc_link_target(void *context, uint64_t identifier, uint32_t pid,
          * with what it is and which one it is, which is what Linux answers the
          * same question with. */
         const char *kind;
-        if (description->socket.ops != NULL)
+        if (description->socket != NULL)
             kind = "socket";
         else if (description->pipe != NULL)
             kind = "pipe";

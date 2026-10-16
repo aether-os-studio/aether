@@ -45,6 +45,24 @@ struct posix_memfd {
     uint32_t seals;
 };
 
+/* What a description stands for: the one kind of thing it is, which is what
+ * says which of its fields are the ones it uses. */
+enum posix_description_kind {
+    /* Bytes in a filesystem, or in the image the machine booted from. */
+    POSIX_DESCRIPTION_FILE,
+    /* A device the server reaches over a channel of its own. */
+    POSIX_DESCRIPTION_DEVICE,
+    POSIX_DESCRIPTION_PIPE,
+    POSIX_DESCRIPTION_SOCKET,
+    /* An end of a pseudoterminal, which is a device and a terminal at once. */
+    POSIX_DESCRIPTION_PTY,
+    /* The terminal a driver publishes, which is a device with a screen rather
+     * than a pair with an end. */
+    POSIX_DESCRIPTION_TERMINAL,
+    POSIX_DESCRIPTION_MEMFD,
+    POSIX_DESCRIPTION_PIDFD,
+};
+
 struct posix_description {
     /* The pool this description lives in links it through here, which is why it
      * comes first: see `sessions.h`. */
@@ -71,24 +89,33 @@ struct posix_description {
      * image is given up when the root moves, and a file still being read out of
      * it is why that has to wait. */
     bool initramfs;
+    /* Which of the kinds above this is, and so which of the fields below are
+     * the ones it uses. */
+    uint32_t kind;
+    /* An end of a ring of messages. A pair of sockets has one as well, which is
+     * why this is not one of the fields that share their room. */
     struct posix_pipe_end *pipe;
-    struct posix_terminal *terminal;
-    /* The pair an end of a pseudoterminal belongs to, or null for every other
-     * descriptor. */
-    struct posix_pty *pty;
-    /* A descriptor that stands for a memory object rather than for a file: what
-     * `memfd_create` makes, and what a program maps so that another program
-     * mapping it too is mapping the same memory. */
-    struct posix_memfd *memfd;
+    /* Everything a socket is apart from the descriptor that names it: made for
+     * the descriptions that are sockets, and null for every other kind. */
+    struct posix_socket *socket;
+    /* What one kind alone uses. A description is one of these, never two, so
+     * they share their room rather than each taking some of it. */
+    union {
+        struct {
+            /* The pair an end of a pseudoterminal belongs to, and the terminal
+             * the server draws that end as. */
+            struct posix_pty *pty;
+            struct posix_terminal *terminal;
+        };
+        /* What `memfd_create` makes, and what a program maps so that another
+         * program mapping it too is mapping the same memory. */
+        struct posix_memfd *memfd;
+        /* The process a pidfd open made the descriptor watch. */
+        uint32_t pidfd;
+    };
     /* Where this descriptor is in an event device's stream, which is the one
      * kind of device whose read is a stream rather than a place in a file. */
     uint64_t input_position;
-    /* The process a descriptor watches, when the descriptor is one a pidfd open
-     * made, and zero for every other kind. */
-    uint32_t pidfd;
-    /* Set for a descriptor that is a socket, and left zero for every other kind
-     * -- which is what `ops` being null says. */
-    struct posix_socket socket;
 };
 
 int posix_install_character(struct posix_process *process,
@@ -212,6 +239,9 @@ struct posix_request {
     /* And the same fact for the event devices: the device this request is a
      * read of, or zero when it is not a read of one. */
     uint64_t file_device;
+    /* And whether the request reaches the filesystem, which decides whether it
+     * is frozen while no one serves the filesystem or run again regardless. */
+    bool file_filesystem;
     struct aether_completion file_completion;
     /* Waiting for a mount: for the service that serves a filesystem, or for a
      * call it has out to one. `mount_service` is which of the two. */

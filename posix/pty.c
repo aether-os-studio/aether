@@ -82,7 +82,7 @@ struct posix_pty *posix_pty_find(uint64_t device) {
 
 static bool side_of(const struct posix_description *description,
                     uint32_t *side) {
-    if (description->pty == NULL)
+    if (description->kind != POSIX_DESCRIPTION_PTY)
         return false;
     *side = posix_pty_side_of(description->entry.device);
     return true;
@@ -532,6 +532,7 @@ int posix_pty_open_master(struct posix_process *process, uint32_t status,
         return result;
     }
     process->descriptors[result].description->pty = pty;
+    process->descriptors[result].description->kind = POSIX_DESCRIPTION_PTY;
     *number = (uint32_t)id;
     return result;
 }
@@ -566,14 +567,15 @@ int posix_pty_open_slave(struct posix_process *process, uint32_t number,
      * pair is released only when neither end is open, and every description
      * that points at it is one of the ends. */
     process->descriptors[result].description->pty = pty;
+    process->descriptors[result].description->kind = POSIX_DESCRIPTION_PTY;
     session_pool_put(&posix_pty_pool, pty);
     return result;
 }
 
 void posix_pty_close(struct posix_description *description) {
-    struct posix_pty *pty = description->pty;
-    if (pty == NULL)
+    if (description->kind != POSIX_DESCRIPTION_PTY)
         return;
+    struct posix_pty *pty = description->pty;
     description->pty = NULL;
     uint32_t side = posix_pty_side_of(description->entry.device);
     /* This end is not the last of its side, or the pair is already gone -- in
@@ -666,7 +668,7 @@ int posix_pty_write(struct posix_description *description, const uint8_t *bytes,
 }
 
 bool posix_pty_at_end(const struct posix_description *description) {
-    if (description->pty == NULL)
+    if (description->kind != POSIX_DESCRIPTION_PTY)
         return false;
     uint32_t side = posix_pty_side_of(description->entry.device);
     return !peer_open(description->pty, side);
@@ -674,7 +676,7 @@ bool posix_pty_at_end(const struct posix_description *description) {
 
 bool posix_pty_ready(struct posix_description *description, uint32_t direction,
                      int *ready, int *hangup) {
-    if (description->pty == NULL)
+    if (description->kind != POSIX_DESCRIPTION_PTY)
         return false;
     struct posix_pty *pty = description->pty;
     uint32_t side = posix_pty_side_of(description->entry.device);
@@ -701,7 +703,7 @@ bool posix_pty_pending(void) {
 }
 
 int posix_pty_number(struct posix_description *description, uint32_t *number) {
-    if (description->pty == NULL)
+    if (description->kind != POSIX_DESCRIPTION_PTY)
         return AETHER_POSIX_NOT_TERMINAL;
     *number = AETHER_DEVICE_MINOR(description->entry.device);
     return AETHER_OK;
@@ -743,7 +745,7 @@ static void flush(struct posix_pty *pty, uint32_t what) {
 
 int posix_pty_terminal(struct posix_description *description,
                        struct aether_terminal *request) {
-    if (description->pty == NULL)
+    if (description->kind != POSIX_DESCRIPTION_PTY)
         return AETHER_POSIX_NOT_TERMINAL;
     struct posix_pty *pty = description->pty;
     if (request->version != AETHER_TERMINAL_VERSION)
@@ -821,7 +823,7 @@ int posix_pty_terminal(struct posix_description *description,
 int posix_pty_ioctl(struct posix_description *description, uint64_t request,
                     uint8_t *buffer, size_t length, size_t *actual) {
     *actual = 0;
-    if (description->pty == NULL)
+    if (description->kind != POSIX_DESCRIPTION_PTY)
         return AETHER_POSIX_NOT_TERMINAL;
     struct posix_pty *pty = description->pty;
     if (request == AETHER_POSIX_PTY_TERMINAL) {
@@ -927,6 +929,7 @@ int posix_pty_controlling_open(struct posix_process *process, uint32_t status,
         return result;
     }
     process->descriptors[result].description->pty = pty;
+    process->descriptors[result].description->kind = POSIX_DESCRIPTION_PTY;
     return result;
 }
 

@@ -17,6 +17,9 @@
 /* How often the walk asks about a name nothing has answered to. */
 #define BLOCK_RETRY_INTERVAL UINT64_C(1000000000)
 
+/* The bus prefix the walk watches, so a device arriving later wakes it. */
+#define BLOCK_PREFIX "block/"
+
 /* The cookies the bus and the connect use live below the range the requests
  * carry, and the connect's is one the walk never takes, so that a reply can be
  * told apart by its cookie alone. */
@@ -72,6 +75,7 @@ static uintptr_t queue_mapping;
 static aether_handle_t memory;
 static uint8_t *scratch;
 static uint64_t retry_at;
+static bool watching;
 static uint64_t lookup_cookie = BLOCK_LOOKUP_COOKIE;
 static uint64_t next_cookie = BLOCK_COOKIE_BASE;
 static enum blockclient_phase phase;
@@ -90,6 +94,17 @@ static struct session_pool device_pool = {.live = NULL,
 /* The channel to the device being connected to, held between the bus naming it
  * and its session answering. */
 static aether_handle_t connecting;
+/* The device a connect answers for, plus one: zero is one the walk has just
+ * found, anything else one already known that answered again. */
+static size_t connecting_for;
+/* A notice named something under the prefix, so the devices already known are
+ * asked about again: the one that changed may be one of them. */
+static bool recheck_pending;
+static size_t recheck_next;
+/* The device the lookup in flight is asking about, which is none of the walk's
+ * own questions about a name nothing has answered to yet. */
+static bool lookup_is_recheck;
+static size_t lookup_index;
 static struct block_job job;
 static _Atomic enum block_job_state job_state;
 static uint64_t job_deadline;
@@ -104,6 +119,37 @@ static const struct block_device *device_of(size_t index) {
                                                               index);
     ulock_unlock(&device_pool.lock);
     return device;
+}
+
+/* The same room, for the pass that has to write to it. */
+static struct block_device *device_at(size_t index) {
+    ulock_lock(&device_pool.lock);
+    struct block_device *device =
+        (struct block_device *)session_pool_find_locked(&device_pool, index);
+    ulock_unlock(&device_pool.lock);
+    return device;
+}
+
+/* Whether a device is one the bus still answers for. */
+static bool device_live(size_t index) {
+    ulock_lock(&device_pool.lock);
+    const struct block_device *device =
+        (const struct block_device *)session_pool_find_locked(&device_pool,
+                                                              index);
+    bool live = device != NULL && device->session != 0;
+    ulock_unlock(&device_pool.lock);
+    return live;
+}
+
+/* The bus name and the node name a device's place in the walk gives it. */
+static void device_name(char *name, size_t index) {
+    memcpy(name, "block/0", 8);
+    name[6] = (char)('0' + (int)index);
+}
+
+static void node_name(char *name, size_t index) {
+    memcpy(name, "vda", 4);
+    name[2] = (char)('a' + (int)index);
 }
 
 /* The queue, the scratch and the channel every answer comes back on. */
@@ -147,8 +193,8 @@ static int ask(void) {
     retry_at = now + BLOCK_RETRY_INTERVAL;
     /* The next name to ask about is the one after the devices already found:
      * a device's place in the walk is the number it will be given. */
-    char name[] = "block/0";
-    name[6] = (char)('0' + (int)device_pool.live_count);
+    char name[8];
+    device_name(name, device_pool.live_count);
     ++lookup_cookie;
     if (lookup_cookie == BLOCK_CONNECT_COOKIE ||
         lookup_cookie >= BLOCK_COOKIE_BASE)
@@ -156,7 +202,33 @@ static int ask(void) {
     int result = ambus_lookup(bus, reply, name, lookup_cookie);
     if (result != AETHER_OK)
         return result;
+    lookup_is_recheck = false;
     phase = BLOCK_RESOLVING;
+    return AETHER_BUSY;
+}
+
+/* Ask the bus whether a device found before is still answered for: a name
+ * nothing answers to is a device that went away. */
+static int recheck(void) {
+    if (phase != BLOCK_IDLE)
+        return AETHER_BUSY;
+    while (recheck_next < device_pool.live_count) {
+        size_t index = recheck_next++;
+        char name[8];
+        device_name(name, index);
+        ++lookup_cookie;
+        if (lookup_cookie == BLOCK_CONNECT_COOKIE ||
+            lookup_cookie >= BLOCK_COOKIE_BASE)
+            lookup_cookie = BLOCK_LOOKUP_COOKIE;
+        int result = ambus_lookup(bus, reply, name, lookup_cookie);
+        if (result != AETHER_OK)
+            continue;
+        lookup_is_recheck = true;
+        lookup_index = index;
+        phase = BLOCK_RESOLVING;
+        return AETHER_BUSY;
+    }
+    recheck_pending = false;
     return AETHER_BUSY;
 }
 
@@ -164,7 +236,14 @@ int posix_blockclient_start(aether_handle_t endpoint) {
     bus = endpoint;
     if (queue_mapping == 0 && !open_ends())
         return AETHER_LIMIT;
-    return ask();
+    /* Asking the bus to call back is what makes a device that arrives after
+     * the walk give up polling for it; a bus that refuses leaves the walk. */
+    if (!watching && ambus_watch(bus, reply, BLOCK_PREFIX, 0) == AETHER_OK)
+        watching = true;
+    int result = ask();
+    if (recheck_pending)
+        result = recheck();
+    return result;
 }
 
 bool posix_blockclient_pending(void) { return job_state == BLOCK_JOB_OUT; }
@@ -191,22 +270,11 @@ void posix_blockclient_observe(struct aether_queue_wait *wait) {
         queue, atomic_load_explicit(&header->tail, memory_order_acquire)};
 }
 
-/* A device has answered with a session, and said how big it is. */
-static void found(const struct aether_block_control *control,
-                  aether_handle_t session) {
-    size_t number = 0;
-    struct block_device *device = session_pool_acquire(&device_pool, &number);
-    if (device == NULL) {
-        /* No room to record it, so nothing is recorded: the device is given up
-         * and the walk asks its name again, which is what a device that did not
-         * answer looks like. */
-        (void)aether_destroy_handle(session);
-        if (connecting != 0) {
-            (void)aether_destroy_handle(connecting);
-            connecting = 0;
-        }
-        return;
-    }
+/* What a device answered, written where its number says it belongs: the
+ * session it is reached by, and the node it is. */
+static void record(struct block_device *device, size_t number,
+                   const struct aether_block_control *control,
+                   aether_handle_t session) {
     device->endpoint = connecting;
     connecting = 0;
     device->session = session;
@@ -222,11 +290,80 @@ static void found(const struct aether_block_control *control,
         .device = AETHER_DEVICE(AETHER_MAJOR_BLOCK, (uint32_t)number),
         .size = control->sectors * BLOCK_SECTOR,
         .subsystem = "block"};
-    node.name[0] = 'v';
-    node.name[1] = 'd';
-    node.name[2] = (char)('a' + (int)number);
-    node.name[3] = 0;
+    node_name(node.name, number);
     (void)posix_nodes_devtmpfs_publish(&node);
+}
+
+/* A device has answered with a session, and said how big it is. */
+static void found(const struct aether_block_control *control,
+                  aether_handle_t session) {
+    size_t number = 0;
+    struct block_device *device = session_pool_acquire(&device_pool, &number);
+    if (device == NULL) {
+        /* No room to record it, so the device is given up and the walk asks
+         * its name again: that is what a device that did not answer is. */
+        (void)aether_destroy_handle(session);
+        if (connecting != 0) {
+            (void)aether_destroy_handle(connecting);
+            connecting = 0;
+        }
+        return;
+    }
+    record(device, number, control, session);
+}
+
+/* A device already known answered again, so what it is reached by is the new
+ * session and the old one is let go of: a device put back keeps its place. */
+static void refreshed(size_t index, const struct aether_block_control *control,
+                      aether_handle_t session) {
+    struct block_device *device = device_at(index);
+    if (device == NULL) {
+        (void)aether_destroy_handle(session);
+        if (connecting != 0) {
+            (void)aether_destroy_handle(connecting);
+            connecting = 0;
+        }
+        return;
+    }
+    if (device->session != 0)
+        (void)aether_destroy_handle(device->session);
+    if (device->endpoint != 0)
+        (void)aether_destroy_handle(device->endpoint);
+    record(device, index, control, session);
+}
+
+/* A device the bus no longer answers for: its session and channel are let go
+ * of and its node leaves devtmpfs, so a device put back is found again. */
+static void lost(size_t index) {
+    ulock_lock(&device_pool.lock);
+    struct block_device *device =
+        (struct block_device *)session_pool_find_locked(&device_pool, index);
+    if (device == NULL || device->session == 0) {
+        ulock_unlock(&device_pool.lock);
+        return;
+    }
+    (void)aether_destroy_handle(device->session);
+    if (device->endpoint != 0)
+        (void)aether_destroy_handle(device->endpoint);
+    device->session = 0;
+    device->endpoint = 0;
+    ulock_unlock(&device_pool.lock);
+    char node[4];
+    node_name(node, index);
+    posix_nodes_devtmpfs_unpublish(node);
+    char name[8];
+    device_name(name, index);
+    const char head[] = "block: ";
+    const char tail[] = " is gone";
+    char message[sizeof(head) + sizeof(name) + sizeof(tail)];
+    size_t length = 0;
+    memcpy(message, head, sizeof(head) - 1);
+    length += sizeof(head) - 1;
+    memcpy(message + length, name, sizeof(name) - 1);
+    length += sizeof(name) - 1;
+    memcpy(message + length, tail, sizeof(tail));
+    length += sizeof(tail) - 1;
+    (void)aether_log_print(AETHER_LOG_INFO, message, length);
 }
 
 /* The bus has answered with a channel to the device. Ask it for a session on
@@ -256,13 +393,47 @@ static bool poll_locked(void) {
         if (result != AETHER_OK)
             break;
         work = true;
+        /* Nothing this client asked for carries cookie zero: that is the
+         * subscription's reply and the notices the prefix makes. */
+        if (completion.cookie == 0) {
+            struct ambus_control notice;
+            if (ambus_decode(&completion, &notice) == AETHER_OK &&
+                notice.operation == AMBUS_NOTICE) {
+                /* A name under the prefix appeared or went away: the walk asks
+                 * on, and every device known is asked about again. */
+                retry_at = 0;
+                recheck_pending = true;
+                recheck_next = 0;
+            }
+            if (capability != 0)
+                (void)aether_destroy_handle(capability);
+            continue;
+        }
         if (phase == BLOCK_RESOLVING && completion.cookie == lookup_cookie) {
             struct ambus_control control;
-            if (capability != 0 &&
-                completion.flags == AETHER_COMPLETION_CHANNEL &&
-                ambus_decode(&completion, &control) == AETHER_OK &&
-                control.operation == AMBUS_LOOKUP &&
-                control.status == AETHER_OK) {
+            bool present = completion.flags == AETHER_COMPLETION_CHANNEL &&
+                           ambus_decode(&completion, &control) == AETHER_OK &&
+                           control.operation == AMBUS_LOOKUP &&
+                           control.status == AETHER_OK;
+            bool rechecked = lookup_is_recheck;
+            size_t index = lookup_index;
+            lookup_is_recheck = false;
+            if (rechecked) {
+                if (present && capability != 0 && !device_live(index)) {
+                    /* A device that went away is answering under its name
+                     * again: it keeps its place and its new channel. */
+                    connecting_for = index + 1;
+                    resolved(capability);
+                } else {
+                    /* A device still there is reached by the session it has:
+                     * the channel here is a second way in, not that one. */
+                    if (capability != 0)
+                        (void)aether_destroy_handle(capability);
+                    if (!present)
+                        lost(index);
+                    phase = BLOCK_IDLE;
+                }
+            } else if (present && capability != 0) {
                 resolved(capability);
             } else {
                 /* Nothing answers to that name yet, so the walk stays where it
@@ -282,13 +453,20 @@ static bool poll_locked(void) {
                 control.operation == AETHER_BLOCK_CONNECT &&
                 control.status == 0 && control.sectors != 0) {
                 phase = BLOCK_IDLE;
-                found(&control, capability);
+                if (connecting_for != 0) {
+                    size_t index = connecting_for - 1;
+                    connecting_for = 0;
+                    refreshed(index, &control, capability);
+                } else {
+                    found(&control, capability);
+                }
             } else {
                 if (capability != 0)
                     (void)aether_destroy_handle(capability);
                 if (connecting != 0)
                     (void)aether_destroy_handle(connecting);
                 connecting = 0;
+                connecting_for = 0;
                 phase = BLOCK_IDLE;
             }
             continue;

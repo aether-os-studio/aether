@@ -302,7 +302,8 @@ static void attach_descriptor(struct posix_descriptor *descriptor,
     if (description->aliases != NULL)
         description->aliases->previous = descriptor;
     description->aliases = descriptor;
-    if (description->terminal != NULL)
+    if (description->kind == POSIX_DESCRIPTION_TERMINAL &&
+        description->terminal != NULL)
         posix_terminal_changed(descriptor->process);
     publish_descriptor(descriptor);
     ulock_unlock(&descriptions.lock);
@@ -455,7 +456,10 @@ static void description_release(struct posix_description *description) {
      * unlock -- and it would be a lock the next open of that file would be told
      * it cannot have. */
     posix_flock_forget(description);
-    posix_socket_close(&description->socket);
+    if (description->socket != NULL) {
+        posix_socket_close(description->socket);
+        ufree(description->socket);
+    }
     if (description->pipe != NULL)
         posix_pipe_close(description->pipe);
     /* An end of a pty is let go here for the same reason and before the same
@@ -468,7 +472,7 @@ static void description_release(struct posix_description *description) {
      * unless a program was handed the object itself -- in which case that
      * program's own handle is what keeps it alive, and this one is only ever a
      * reference to the same memory. */
-    if (description->memfd != NULL &&
+    if (description->kind == POSIX_DESCRIPTION_MEMFD &&
         atomic_fetch_sub_explicit(&description->memfd->references, 1,
                                   memory_order_acq_rel) == 1) {
         posix_dmabuf_release(description->memfd->lease);
@@ -517,7 +521,8 @@ int posix_close_fd(struct posix_process *process, uint32_t number) {
         descriptor->next->previous = descriptor->previous;
     *descriptor =
         (struct posix_descriptor){.process = process, .number = number};
-    if (description->terminal != NULL)
+    if (description->kind == POSIX_DESCRIPTION_TERMINAL &&
+        description->terminal != NULL)
         posix_terminal_changed(process);
     publish_descriptor(descriptor);
     ulock_unlock(&descriptions.lock);
@@ -858,8 +863,10 @@ int posix_install(struct posix_process *process, uint32_t minimum,
     int64_t copy = aether_duplicate_handle(channel, 0, AMBUS_CHANNEL_RIGHTS);
     if (copy < 0)
         return (int)copy;
-    const struct posix_description initial = {
-        .channel = (uint64_t)copy, .inode = inode, .status = status};
+    const struct posix_description initial = {.channel = (uint64_t)copy,
+                                              .inode = inode,
+                                              .status = status,
+                                              .kind = POSIX_DESCRIPTION_DEVICE};
     int result = install_description(process, minimum, &initial, flags);
     if (result < 0)
         (void)aether_destroy_handle((uint64_t)copy);
@@ -875,7 +882,8 @@ int posix_install_file(struct posix_process *process,
     struct posix_description initial = {.file = true,
                                         .entry = *entry,
                                         .inode = entry->identifier,
-                                        .status = status};
+                                        .status = status,
+                                        .kind = POSIX_DESCRIPTION_FILE};
     char *copied = NULL;
     if (path != NULL) {
         size_t length = strlen(path);
@@ -919,7 +927,8 @@ int posix_install_device(struct posix_process *process,
     const struct posix_description initial = {.file = true,
                                               .entry = *entry,
                                               .inode = entry->identifier,
-                                              .status = status};
+                                              .status = status,
+                                              .kind = POSIX_DESCRIPTION_DEVICE};
     int result = install_description(process, 0, &initial, flags);
     if (result >= 0) {
         struct posix_description *description =
@@ -976,6 +985,10 @@ int posix_install_pipe(struct posix_process *process,
      * description and travels the same way: a pipe end and a socket end are
      * both messages, and the client moves neither of them as a file. */
     status |= AETHER_POSIX_MESSAGE;
+    struct posix_socket *socket =
+        shape != NULL ? posix_socket_alloc(shape) : NULL;
+    if (shape != NULL && socket == NULL)
+        return AETHER_NO_MEMORY;
     int result =
         posix_install(process, 0, end->channel, inode, status | access, flags);
     if (result >= 0) {
@@ -983,13 +996,16 @@ int posix_install_pipe(struct posix_process *process,
             process->descriptors[result].description;
         description->file = true;
         description->pipe = end;
+        description->kind =
+            socket != NULL ? POSIX_DESCRIPTION_SOCKET : POSIX_DESCRIPTION_PIPE;
+        description->socket = socket;
         description->entry = (struct aether_archive_entry){
             .mode = mode, .links = 1, .identifier = inode};
-        if (shape != NULL) {
-            description->socket = *shape;
+        if (shape != NULL)
             posix_pipe_socket_options(end, shape->options);
-        }
         description_hold(description);
+    } else if (socket != NULL) {
+        posix_socket_free(socket);
     }
     return result;
 }
@@ -1017,6 +1033,7 @@ int posix_install_memfd(struct posix_process *process, aether_handle_t memory,
                   .identifier = identifier},
         .inode = identifier,
         .status = status,
+        .kind = POSIX_DESCRIPTION_MEMFD,
         .memfd = file};
     int result = install_description(process, 0, &initial, flags);
     if (result < 0)
@@ -1031,6 +1048,7 @@ int posix_reopen_memfd(struct posix_process *process,
                                         .entry = source->entry,
                                         .inode = source->inode,
                                         .status = status,
+                                        .kind = POSIX_DESCRIPTION_MEMFD,
                                         .memfd = source->memfd};
     initial.entry.size = source->memfd->length;
     atomic_fetch_add_explicit(&source->memfd->references, 1,
@@ -1054,6 +1072,7 @@ int posix_install_pidfd(struct posix_process *process, uint32_t pid,
                   .device = POSIX_DEVICE_PIDFD},
         .inode = identifier,
         .status = status,
+        .kind = POSIX_DESCRIPTION_PIDFD,
         .pidfd = pid};
     return install_description(process, 0, &initial, flags);
 }
@@ -1062,6 +1081,9 @@ int posix_install_pidfd(struct posix_process *process, uint32_t pid,
 int posix_install_socket(struct posix_process *process, uint64_t inode,
                          uint32_t status, uint32_t flags,
                          const struct posix_socket *shape) {
+    struct posix_socket *socket = posix_socket_alloc(shape);
+    if (socket == NULL)
+        return AETHER_NO_MEMORY;
     const struct posix_description initial = {
         .file = true,
         .entry = {.mode = 0140600U, .links = 1, .identifier = inode},
@@ -1071,8 +1093,12 @@ int posix_install_socket(struct posix_process *process, uint64_t inode,
            descriptor that changed kind on connect would be one the client had
            to be told about twice. */
         .status = status | AETHER_POSIX_MESSAGE,
-        .socket = *shape};
-    return install_description(process, 0, &initial, flags);
+        .kind = POSIX_DESCRIPTION_SOCKET,
+        .socket = socket};
+    int result = install_description(process, 0, &initial, flags);
+    if (result < 0)
+        posix_socket_free(socket);
+    return result;
 }
 
 int posix_connect_description(struct posix_process *process,
@@ -1082,7 +1108,7 @@ int posix_connect_description(struct posix_process *process,
         return AETHER_BAD_HANDLE;
     struct posix_description *description =
         process->descriptors[descriptor].description;
-    if (description == NULL || description->socket.ops == NULL)
+    if (description == NULL || description->socket == NULL)
         return AETHER_BAD_HANDLE;
     if (description->pipe != NULL)
         return AETHER_POSIX_ALREADY_CONNECTED;
@@ -1093,11 +1119,11 @@ int posix_connect_description(struct posix_process *process,
     description->pipe = end;
     description->channel = (uint64_t)channel;
     description->status |= AETHER_POSIX_READ | AETHER_POSIX_WRITE;
-    description->socket.peer_pid = peer;
-    description->socket.peer_uid = 0;
-    description->socket.peer_gid = 0;
-    description->socket.peer_known = peer != 0;
-    posix_pipe_socket_options(end, description->socket.options);
+    description->socket->peer_pid = peer;
+    description->socket->peer_uid = 0;
+    description->socket->peer_gid = 0;
+    description->socket->peer_known = peer != 0;
+    posix_pipe_socket_options(end, description->socket->options);
     publish_aliases(description);
     return AETHER_OK;
 }
@@ -1119,7 +1145,7 @@ int posix_read_file(struct posix_process *process, uint32_t descriptor,
         return AETHER_POSIX_IS_DIRECTORY;
     if ((description->entry.mode & 0170000U) != 0100000U)
         return AETHER_NOT_SUPPORTED;
-    if (description->memfd != NULL)
+    if (description->kind == POSIX_DESCRIPTION_MEMFD)
         description->entry.size = description->memfd->length;
     uint64_t position =
         atomic_load_explicit(&description->offset, memory_order_relaxed);
@@ -1211,7 +1237,7 @@ int64_t posix_seek(struct posix_process *process, uint32_t descriptor,
         return AETHER_POSIX_ILLEGAL_SEEK;
     if (whence > 2 || (whence == 2 && !description->file))
         return AETHER_NOT_SUPPORTED;
-    if (description->memfd != NULL)
+    if (description->kind == POSIX_DESCRIPTION_MEMFD)
         description->entry.size = description->memfd->length;
     uint64_t position =
         atomic_load_explicit(&description->offset, memory_order_relaxed);

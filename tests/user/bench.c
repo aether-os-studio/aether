@@ -37,6 +37,8 @@
 #define TIMEOUT_LOOPS 200U
 #define MAPPING_ROUNDS 2000U
 #define PING_ROUNDS 2000U
+/* How many children the wait for one that has already gone is timed over. */
+#define REAP_LOOPS 32U
 
 /* One byte-wide question asked and answered, which is the smallest transfer
  * there is: whatever this costs is the part of every other number here that
@@ -1488,6 +1490,45 @@ static int bench_server_crowd(void) {
     return 0;
 }
 
+/* What a parent pays to learn a child has gone: a child that exits at once and
+ * the `waitpid` waiting for it, which is what a shell command is behind. */
+static int bench_reap(void) {
+    double total = 0.0;
+    double worst = 0.0;
+    unsigned int counted = 0;
+    for (unsigned int index = 0; index < REAP_LOOPS; ++index) {
+        pid_t child = fork();
+        if (child == 0)
+            _exit(0);
+        if (child < 0) {
+            printf("bench: fork failed for the reap measurement (%s)\n",
+                   strerror(errno));
+            fflush(stdout);
+            return -1;
+        }
+        double start = now_seconds();
+        int status = 0;
+        if (waitpid(child, &status, 0) != child || status != 0) {
+            printf("bench: the child of the reap measurement answered %d "
+                   "status %d (%s)\n",
+                   (int)child, status, strerror(errno));
+            fflush(stdout);
+            return -1;
+        }
+        double seconds = now_seconds() - start;
+        total += seconds;
+        if (seconds > worst)
+            worst = seconds;
+        ++counted;
+    }
+    printf("bench: %-12s %10.1f us/call  (mean of %u expired children; worst "
+           "%.1f us)\n",
+           "reap", total * 1000000.0 / (double)counted, counted,
+           worst * 1000000.0);
+    fflush(stdout);
+    return 0;
+}
+
 int main(void) {
     struct aether_kernel_info memory;
     if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &memory, sizeof(memory)) !=
@@ -1518,6 +1559,8 @@ int main(void) {
     if (bench_server_parallel() != 0)
         return 1;
     if (bench_server_crowd() != 0)
+        return 1;
+    if (bench_reap() != 0)
         return 1;
     if (bench_devices() != 0)
         return 1;

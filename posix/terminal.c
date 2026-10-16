@@ -90,13 +90,12 @@ int posix_terminal_request(struct posix_process *process,
      * answer the same five operations out of different places: a console's
      * foreground group is kept in the route the driver reads, and a pair's is
      * kept in the pair. */
-    if (description->pty != NULL)
+    if (description->kind == POSIX_DESCRIPTION_PTY)
         return posix_pty_terminal_request(process, description, control);
-    if (arguments[1] == AETHER_POSIX_TERMINAL_OPEN_PEER)
+    if (description->kind != POSIX_DESCRIPTION_TERMINAL ||
+        arguments[1] == AETHER_POSIX_TERMINAL_OPEN_PEER)
         return AETHER_POSIX_NOT_TERMINAL;
     struct posix_terminal *terminal = description->terminal;
-    if (terminal == NULL)
-        return AETHER_POSIX_NOT_TERMINAL;
     uint64_t operation = arguments[1];
     if (operation < AETHER_POSIX_TERMINAL_GET_GROUP ||
         operation > AETHER_POSIX_TERMINAL_RELEASE ||

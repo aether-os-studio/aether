@@ -207,7 +207,7 @@ init | ambus | dtb | console | blockserver | netserver | display | fbcon | ps2 |
 		;;
 	ambus)
 		objects=$(compile_tree "$root/ambus/*.c")
-		libraries="$AETHER_LIBDIR/libdriver.a $libraries"
+		libraries="$AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/ambus.elf"
 		destination=/sbin/ambus.elf
 		;;

@@ -100,6 +100,11 @@ struct posix_socket {
 int posix_socket_init(struct posix_socket *socket, uint32_t domain,
                       uint32_t type, uint32_t protocol,
                       const struct posix_process *peer);
+/* A socket of its own for a description to hold, copied from `shape`, or null
+ * when there is no room for one. */
+struct posix_socket *posix_socket_alloc(const struct posix_socket *shape);
+/* Give a description's socket back, closing what it held. */
+void posix_socket_free(struct posix_socket *socket);
 void posix_socket_close(struct posix_socket *socket);
 int posix_socket_setsockopt(struct posix_socket *socket, uint32_t level,
                             uint32_t option, const void *value, size_t length);

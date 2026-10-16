@@ -4,9 +4,13 @@
 
 newroot=/mnt2
 
-if ! mount -t ext2 /dev/vda "$newroot"; then
-    echo "df: mount(8) could not mount /dev/vda at $newroot"
-    exit 1
+# The disk is mounted here unless the boot mounted it already: this script and
+# the mount table check are stages of one boot, and mounting twice is refused.
+if ! findmnt -n "$newroot" >/dev/null 2>&1; then
+    if ! mount -t ext2 /dev/vda "$newroot"; then
+        echo "df: mount(8) could not mount /dev/vda at $newroot"
+        exit 1
+    fi
 fi
 
 # -P is the portable one-line-per-filesystem form and -k asks for numbers in

@@ -30,6 +30,9 @@ int posix_fsclient_start(aether_handle_t bus);
 
 /* Whether the filesystem was reached and mounted. */
 bool posix_fsclient_ready(void);
+/* Whether a request that reaches the filesystem is frozen: one was mounted and
+ * nothing serves it now. */
+bool posix_fsclient_frozen(void);
 
 /* The client answers one request at a time, because the service does. */
 int posix_fsclient_begin(uint64_t cookie);

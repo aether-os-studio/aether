@@ -314,6 +314,30 @@ def compile_schemas(root, compiler):
         subprocess.run([compiler, "--strict", str(directory)], check=True)
 
 
+def compile_mime_database(root, compiler):
+    """Generate shared-mime-info's installed database after all packages merge.
+
+    Distribution archives carry XML; their package-manager installation hook
+    normally compiles it, and the tools that read it are what decide a file's
+    type. A GTK program loading an icon asks by content type, and an SVG is
+    `image/svg+xml` only once the glob and root-XML that name it exist: without
+    the compiled database the type is `application/octet-stream` and the icon
+    is refused as an unrecognized format. Use the host tool because the image
+    contains a cross runtime, and always regenerate so removed types cannot
+    survive in a cache.
+    """
+    for prefix in ("usr/share", "usr/local/share"):
+        directory = image_path(root, f"/{prefix}/mime", follow_last=True)
+        if not directory.is_dir() or not (
+            any(directory.glob("packages/*.xml")) or
+            (directory / "mime.cache").exists()
+        ):
+            continue
+        if shutil.which(compiler) is None:
+            raise ManifestError(f"the MIME database requires the host tool: {compiler}")
+        subprocess.run([compiler, str(directory)], check=True)
+
+
 def extract_tls_trust(root, compiler="trust"):
     """Run the distribution's certificate installation hook with a host tool.
 
@@ -509,12 +533,14 @@ def normalize_rootfs_ownership(root, output, debugfs, restored_modes=(), ownersh
 
 def build_rootfs(entries, output, block_size, minimum_blocks, mkfs, e2fsck,
                  debugfs="debugfs", package_trees=(),
-                 schema_compiler="glib-compile-schemas"):
+                 schema_compiler="glib-compile-schemas",
+                 mime_database="update-mime-database"):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         ownership = stage(entries, root, package_trees)
         compile_schemas(root, schema_compiler)
+        compile_mime_database(root, mime_database)
         extract_tls_trust(root)
         normalize_timestamps(root)
         used = sum(path.lstat().st_size for path in root.rglob("*") if path.is_file())
@@ -599,6 +625,9 @@ def main():
     parser.add_argument("--schema-compiler",
                         default=os.environ.get("GLIB_COMPILE_SCHEMAS", "glib-compile-schemas"),
                         help="host glib-compile-schemas for installed GSettings XML")
+    parser.add_argument("--mime-database",
+                        default=os.environ.get("UPDATE_MIME_DATABASE", "update-mime-database"),
+                        help="host update-mime-database for installed MIME XML")
     parser.add_argument("--runtime-root", type=Path,
                         help="complete distribution installation for this image")
     parser.add_argument("--packages-root", type=Path)
@@ -631,7 +660,7 @@ def main():
         parser.error('complete package trees are only supported for rootfs')
     settings = repr((options.kind, options.arch, options.block_size, options.minimum_blocks,
                      options.mkfs, options.debugfs, options.schema_compiler,
-                     options.strip)).encode()
+                     options.strip, options.mime_database)).encode()
     settings += options.manifest.read_bytes()
     for script in ('mkimage.py', 'package_tree.py', 'elf.py'):
         settings += Path(__file__).with_name(script).read_bytes()
@@ -650,7 +679,7 @@ def main():
             blocks = build_rootfs(
                 entries, image, options.block_size, options.minimum_blocks,
                 options.mkfs, options.e2fsck, options.debugfs, package_trees,
-                options.schema_compiler)
+                options.schema_compiler, options.mime_database)
             image.chmod(0o644)
             os.replace(image, options.output)
         print(f"{options.output}: {len(entries)} directives, {blocks * options.block_size} bytes")

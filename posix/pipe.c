@@ -1276,11 +1276,11 @@ static struct posix_pipe *message_ring(struct posix_process *process,
     if (description == NULL)
         return NULL;
     if (description->pipe == NULL) {
-        if (sending || description->socket.ops == NULL)
+        if (sending || description->socket == NULL)
             return NULL;
         if ((description->status & AETHER_POSIX_READ) == 0)
             return NULL;
-        return description->socket.inbox;
+        return description->socket->inbox;
     }
     if ((description->status &
          (sending ? AETHER_POSIX_WRITE : AETHER_POSIX_READ)) == 0)
@@ -1316,9 +1316,9 @@ static bool credentials_wanted(struct posix_process *process,
         return false;
     struct posix_description *description =
         process->descriptors[descriptor].description;
-    if (description == NULL || description->socket.ops == NULL)
+    if (description == NULL || description->socket == NULL)
         return false;
-    return (description->socket.options & POSIX_SOCKET_PASSCRED) != 0;
+    return (description->socket->options & POSIX_SOCKET_PASSCRED) != 0;
 }
 
 /* Whether the socket a descriptor names has been asked to say when each message
@@ -1329,9 +1329,9 @@ static bool timestamp_wanted(struct posix_process *process,
         return false;
     struct posix_description *description =
         process->descriptors[descriptor].description;
-    if (description == NULL || description->socket.ops == NULL)
+    if (description == NULL || description->socket == NULL)
         return false;
-    return (description->socket.options & POSIX_SOCKET_TIMESTAMP) != 0;
+    return (description->socket->options & POSIX_SOCKET_TIMESTAMP) != 0;
 }
 
 /* Whether the stream a waiting receive named has a message to be given. */
@@ -1342,8 +1342,9 @@ bool posix_pipe_room_ready(struct posix_process *process, uint64_t descriptor,
     if (descriptor < AETHER_POSIX_FD_LIMIT) {
         struct posix_description *description =
             process->descriptors[descriptor].description;
-        if (description != NULL && description->socket.inet != NULL)
-            return posix_inet_ready(&description->socket, true);
+        if (description != NULL && description->socket != NULL &&
+            description->socket->inet != NULL)
+            return posix_inet_ready(description->socket, true);
     }
 
     struct posix_pipe *ring = message_ring(process, descriptor, true);
@@ -1363,8 +1364,9 @@ bool posix_pipe_message_ready(struct posix_process *process,
     if (descriptor < AETHER_POSIX_FD_LIMIT) {
         struct posix_description *description =
             process->descriptors[descriptor].description;
-        if (description != NULL && description->socket.inet != NULL)
-            return posix_inet_ready(&description->socket, false);
+        if (description != NULL && description->socket != NULL &&
+            description->socket->inet != NULL)
+            return posix_inet_ready(description->socket, false);
     }
 
     struct posix_pipe *ring = message_ring(process, descriptor, false);
@@ -1450,8 +1452,8 @@ int posix_pipe_stream_ring(struct posix_process *process,
         const struct posix_description *description =
             process->descriptors[arguments[0]].description;
         if (description != NULL && description->pipe == NULL &&
-            description->socket.ops != NULL &&
-            description->socket.ops->pending != NULL)
+            description->socket != NULL &&
+            description->socket->ops->pending != NULL)
             return AETHER_NOT_SUPPORTED;
     }
     struct posix_pipe *ring =
@@ -1478,7 +1480,8 @@ int posix_pipe_send_message(struct posix_process *process,
     if (control->arguments[0] < AETHER_POSIX_FD_LIMIT) {
         struct posix_description *description =
             process->descriptors[control->arguments[0]].description;
-        if (description != NULL && description->socket.inet != NULL)
+        if (description != NULL && description->socket != NULL &&
+            description->socket->inet != NULL)
             return posix_inet_message(process, control, memory, completion,
                                       page, true);
     }
@@ -1546,8 +1549,8 @@ int posix_pipe_send_message(struct posix_process *process,
                (size_t)address_length);
         if (control->arguments[0] >= AETHER_POSIX_FD_LIMIT ||
             process->descriptors[control->arguments[0]].description == NULL ||
-            process->descriptors[control->arguments[0]]
-                    .description->socket.ops == NULL) {
+            process->descriptors[control->arguments[0]].description->socket ==
+                NULL) {
             (void)aether_unmap(0, (uint64_t)window, size);
             return AETHER_BAD_HANDLE;
         }
@@ -1596,7 +1599,7 @@ int posix_pipe_send_message(struct posix_process *process,
         struct posix_description *description =
             process->descriptors[control->arguments[0]].description;
         plain_stream = description != NULL && description->pipe != NULL &&
-                       description->socket.type == POSIX_SOCKET_STREAM;
+                       description->socket->type == POSIX_SOCKET_STREAM;
     }
     if (result == AETHER_OK && reads_ended(ring) && ring->readers == 0)
         result = AETHER_CLOSED;
@@ -1775,7 +1778,8 @@ int posix_pipe_receive_message(struct posix_process *process,
     if (control->arguments[0] < AETHER_POSIX_FD_LIMIT) {
         struct posix_description *description =
             process->descriptors[control->arguments[0]].description;
-        if (description != NULL && description->socket.inet != NULL)
+        if (description != NULL && description->socket != NULL &&
+            description->socket->inet != NULL)
             return posix_inet_message(process, control, memory, completion,
                                       page, false);
     }
@@ -1790,7 +1794,7 @@ int posix_pipe_receive_message(struct posix_process *process,
             ? process->descriptors[descriptor].description
             : NULL;
     bool stream =
-        description != NULL && description->socket.type == POSIX_SOCKET_STREAM;
+        description != NULL && description->socket->type == POSIX_SOCKET_STREAM;
     if (payload_room > AETHER_POSIX_TRANSFER_MAX ||
         control_room > AETHER_POSIX_MESSAGE_CONTROL_MAX ||
         descriptor_room > AETHER_POSIX_MESSAGE_FD_MAX ||
@@ -1816,8 +1820,8 @@ int posix_pipe_receive_message(struct posix_process *process,
         message_ring(process, control->arguments[0], false);
     if (ring == NULL) {
         if (description != NULL && description->pipe == NULL &&
-            description->socket.ops != NULL &&
-            description->socket.type == POSIX_SOCKET_STREAM)
+            description->socket != NULL &&
+            description->socket->type == POSIX_SOCKET_STREAM)
             return AETHER_POSIX_NOT_CONNECTED;
         return AETHER_BAD_HANDLE;
     }

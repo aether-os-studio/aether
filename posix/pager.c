@@ -246,7 +246,8 @@ int posix_pager_sync(struct posix_process *process, uint32_t descriptor,
         return AETHER_INVALID;
     struct posix_description *description =
         process->descriptors[descriptor].description;
-    if (description == NULL || !description->file || description->memfd ||
+    if (description == NULL || !description->file ||
+        description->kind == POSIX_DESCRIPTION_MEMFD ||
         description->filesystem == NULL ||
         description->filesystem->write == NULL)
         return AETHER_NOT_SUPPORTED;
@@ -437,7 +438,8 @@ int posix_map_file(struct posix_process *process,
     struct posix_description *description =
         process->descriptors[descriptor].description;
     /* Only a file whose bytes are somewhere else than here. */
-    if (description == NULL || !description->file || description->memfd ||
+    if (description == NULL || !description->file ||
+        description->kind == POSIX_DESCRIPTION_MEMFD ||
         description->pipe != NULL || description->entry.device != 0) {
         map_note("posix map_file: descriptor is not a file\n");
         return AETHER_NOT_SUPPORTED;

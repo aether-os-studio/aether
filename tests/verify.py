@@ -1532,6 +1532,68 @@ def ipc_latency_main(argv):
     )
 
 
+def markers_main(argv):
+    """Require the stages of a merged check to have each reported in turn.
+
+    One boot that runs several stages can only be trusted if every stage said
+    so: the guest's last marker proves the last stage and nothing before it.
+    Stages a boot runs beside each other rather than after each other say so
+    in whatever order they finish, which is what --unordered is for.
+    """
+    parser = argparse.ArgumentParser(description="Check a merged check's log")
+    parser.add_argument("--log", type=Path, required=True)
+    parser.add_argument(
+        "--marker",
+        action="append",
+        default=[],
+        help="a stage's marker, in the order the stages run",
+    )
+    parser.add_argument(
+        "--unordered",
+        action="store_true",
+        help="require every marker, without the order they report in",
+    )
+    parser.add_argument(
+        "--forbid",
+        action="append",
+        default=[],
+        help="text the log must not contain; [ERROR] unless given",
+    )
+    parser.add_argument("extra", nargs="*", help=argparse.SUPPRESS)
+    options = parser.parse_args(argv)
+    if not options.marker:
+        parser.error("give at least one --marker")
+    try:
+        text = options.log.read_text(errors="replace")
+    except OSError as error:
+        print(f"markers: {error}", file=sys.stderr)
+        return 1
+    if options.unordered:
+        for marker in options.marker:
+            if marker not in text:
+                print(f"markers: {marker!r} is missing", file=sys.stderr)
+                return 1
+    else:
+        position = 0
+        for marker in options.marker:
+            found = text.find(marker, position)
+            if found < 0:
+                where = "out of order" if marker in text else "missing"
+                print(f"markers: {marker!r} is {where}", file=sys.stderr)
+                return 1
+            position = found + len(marker)
+    for word in options.forbid or ("[ERROR]",):
+        if word in text:
+            print(f"markers: the log contains {word!r}", file=sys.stderr)
+            return 1
+    order = "any order" if options.unordered else "in order"
+    print(
+        f"markers: {len(options.marker)} stage(s) reported {order}; "
+        f"{options.log}"
+    )
+    return 0
+
+
 CHECKERS = {
     "ext2": ext2_main,
     "display": display_main,
@@ -1549,6 +1611,7 @@ CHECKERS = {
     "session-clients": session_clients_main,
     "greeter-clients": greeter_clients_main,
     "ipc-latency": ipc_latency_main,
+    "markers": markers_main,
 }
 
 

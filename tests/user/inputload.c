@@ -16,6 +16,10 @@
 static const char burden[] = "/tests/inputload.elf";
 static const char burden_argument[] = "--burden";
 
+/* The argument that says something else in the boot keeps the machine running
+ * after this program's marker. */
+static const char paired_argument[] = "--paired";
+
 /* How many times the program is loaded. See the note at the top. */
 #define ROUNDS 8
 
@@ -24,6 +28,11 @@ static const char keyboard[] = "/dev/input/event0";
 
 /* How long a read of the keyboard may take while a program is loading. */
 #define ALLOWED_MICROSECONDS 20000
+
+/* How long to wait for the keyboard node: the server publishes it, and may not
+ * have found the device when a program started beside it runs. */
+#define OPEN_ATTEMPTS 2000U
+#define OPEN_PAUSE_NS 1000000L
 
 static void say(const char *text) {
     (void)aether_log_print(AETHER_LOG_INFO, text, strlen(text));
@@ -49,8 +58,18 @@ int main(int count, char **arguments) {
      * it has to do then is be a program, and return. */
     if (count > 1 && strcmp(arguments[1], burden_argument) == 0)
         return 0;
+    /* Started beside other work rather than as the boot's whole reason for
+     * being: that work is what keeps the machine up afterwards. */
+    bool paired = count > 1 && strcmp(arguments[1], paired_argument) == 0;
 
-    int descriptor = open(keyboard, O_RDONLY | O_NONBLOCK);
+    int descriptor = -1;
+    for (unsigned int attempt = 0; attempt < OPEN_ATTEMPTS; ++attempt) {
+        descriptor = open(keyboard, O_RDONLY | O_NONBLOCK);
+        if (descriptor >= 0)
+            break;
+        struct timespec pause = {.tv_sec = 0, .tv_nsec = OPEN_PAUSE_NS};
+        (void)nanosleep(&pause, NULL);
+    }
     if (descriptor < 0) {
         say("inputload: the keyboard node cannot be opened");
         return 1;
@@ -152,8 +171,12 @@ int main(int count, char **arguments) {
         "loaded");
     (void)close(descriptor);
     /* The check is over and the machine is not: the runner reads the marker and
-     * then wants the machine still running, so this waits on a read that only a
-     * keypress would answer. */
+     * then wants the machine still running. In a boot that runs this program
+     * beside other work, that work is what keeps the machine up; where it is
+     * the whole boot, this waits on a read that only a keypress would answer.
+     */
+    if (paired)
+        return 0;
     int waiting = open(keyboard, O_RDONLY);
     if (waiting >= 0) {
         char one[64];

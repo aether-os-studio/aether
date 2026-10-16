@@ -103,6 +103,7 @@ static uint8_t *scratch;
 static size_t scratch_size;
 static uint64_t lookup_cookie = FSCLIENT_CONNECT_COOKIE;
 static uint64_t retry_at;
+static bool watching;
 
 /* Where this filesystem answers for. */
 static struct posix_mount_names mount_names;
@@ -290,6 +291,11 @@ int posix_fsclient_start(aether_handle_t bus) {
         ulock_unlock(&lock);
         return AETHER_LIMIT;
     }
+    /* Left with the bus so that the service registering later wakes this wait
+     * rather than being asked about on a timer. */
+    if (!watching && wanted_service[0] != 0 &&
+        ambus_watch(bus, reply, wanted_service, 0) == AETHER_OK)
+        watching = true;
     uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
     if (now < retry_at) {
         ulock_unlock(&lock);
@@ -317,6 +323,10 @@ int posix_fsclient_start(aether_handle_t bus) {
 }
 
 bool posix_fsclient_ready(void) { return mounted; }
+
+/* Whether a request that reaches the filesystem has no one to ask: it was
+ * mounted, and the service that answered for it has gone. */
+bool posix_fsclient_frozen(void) { return mounted && state != FSCLIENT_READY; }
 
 void posix_fsclient_observe(struct aether_queue_wait *wait) {
     if (queue_mapping == 0) {
@@ -374,6 +384,12 @@ static bool fail_waiting(int32_t status) {
 static bool drop_session(void) {
     fs_metadata_clear(&metadata_cache);
     bool waking = fail_waiting(AETHER_CLOSED);
+    /* A call on the wire when the session went was never answered: it comes
+     * out of the transcript to be run again, not read back as its answer. */
+    if (inflight && !serial && transcript_count != 0 &&
+        transcript[transcript_count - 1].status == AETHER_BUSY)
+        --transcript_count;
+    inflight = false;
     if (session != 0)
         (void)aether_destroy_handle(session);
     session = 0;
@@ -408,6 +424,17 @@ bool posix_fsclient_poll(void) {
             break;
         }
         work = true;
+        /* Nothing this client asks for carries cookie zero: that is the
+         * subscription's reply and the notices the name makes. */
+        if (completion.cookie == 0) {
+            struct ambus_control notice;
+            if (ambus_decode(&completion, &notice) == AETHER_OK &&
+                notice.operation == AMBUS_NOTICE)
+                retry_at = 0;
+            if (capability != 0)
+                (void)aether_destroy_handle(capability);
+            continue;
+        }
         if (state == FSCLIENT_RESOLVING) {
             struct ambus_control control = {0};
             if (capability != 0 && completion.cookie == lookup_cookie &&
@@ -770,6 +797,12 @@ static int submit(uint32_t operation, uint64_t inode, uint64_t offset,
         return cached_status;
     }
     fs_metadata_invalidate(&metadata_cache, operation, inode);
+    if (session == 0 && mounted) {
+        /* Mounted and its service not there: the call is frozen rather than
+         * failed, and runs again once the service is. */
+        ulock_unlock(&lock);
+        return AETHER_BUSY;
+    }
     if (serial) {
         /* A serial hold appends nothing, so its limit is not the transcript's
          * and it is not a size at all: what bounds this call is the service
@@ -834,6 +867,10 @@ static int submit(uint32_t operation, uint64_t inode, uint64_t offset,
          * service, which is a filesystem gone for the rest of the boot. */
         if (result == AETHER_CLOSED && state == FSCLIENT_READY)
             drop_session();
+        /* A service that is not there is not an answer: a call made just as it
+         * went away is frozen like any other. */
+        if (result == AETHER_CLOSED && mounted)
+            result = AETHER_BUSY;
         ulock_unlock(&lock);
         return result;
     }

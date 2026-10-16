@@ -863,11 +863,14 @@ int address_space_demand(struct address_space *space, uint64_t address,
         return AETHER_DENIED;
     }
     /* A concurrent fault can install the page before this cursor opens. An
-     * installed page already answering the access leaves nothing to do, and a
-     * caller that faulted on one faulted for a reason this does not fix. */
+     * installed page already answering the access leaves nothing to make -- a
+     * lookup that faulted on one is one whose translation is older than the
+     * entry, so that translation is dropped here and the access runs again. */
     if (installed && (access & needed) == needed) {
+        if (!missing)
+            arch_user_invalidate(space->asid, address, PAGE_SIZE);
         page_cursor_close(&cursor);
-        return missing ? AETHER_OK : AETHER_FAULT;
+        return AETHER_OK;
     }
     if (!missing && (!installed || (needed & AETHER_PROT_WRITE) == 0 ||
                      !owner.memory->cow)) {

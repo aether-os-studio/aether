@@ -132,6 +132,43 @@ class FrameworkTests(unittest.TestCase):
             },
         )
 
+    def test_merged_check_markers_are_required_in_order(self):
+        import verify
+
+        def check(log, *markers):
+            arguments = ["--log", str(log)]
+            for marker in markers:
+                arguments += ["--marker", marker]
+            with redirect_stderr(io.StringIO()):
+                return verify.markers_main(arguments)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "guest.log"
+            log.write_text("stage one\nstage two\n")
+            self.assertEqual(check(log, "stage one", "stage two"), 0)
+            self.assertEqual(check(log, "stage two", "stage one"), 1)
+            self.assertEqual(check(log, "stage three"), 1)
+            log.write_text("stage one\n[ERROR] init: a service died\n")
+            self.assertEqual(check(log, "stage one"), 1)
+
+    def test_merged_check_markers_can_be_unordered(self):
+        import verify
+
+        def check(log, *markers):
+            arguments = ["--log", str(log), "--unordered"]
+            for marker in markers:
+                arguments += ["--marker", marker]
+            with redirect_stderr(io.StringIO()):
+                return verify.markers_main(arguments)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "guest.log"
+            log.write_text("second\nfirst\nthird\n")
+            self.assertEqual(check(log, "first", "second", "third"), 0)
+            self.assertEqual(check(log, "first", "fourth"), 1)
+            log.write_text("first\n[ERROR] init: a service died\n")
+            self.assertEqual(check(log, "first"), 1)
+
     @unittest.skipUnless(
         shutil.which("mke2fs") and shutil.which("debugfs"),
         "host ext2 tools are unavailable",
@@ -516,6 +553,38 @@ class PackageImages(unittest.TestCase):
             (root / directory / "first.gschema.xml").unlink()
             mkimage.compile_schemas(root, "glib-compile-schemas")
             self.assertFalse(cache.exists())
+
+    @unittest.skipUnless(
+        shutil.which("update-mime-database"), "host MIME compiler is unavailable"
+    )
+    def test_merged_mime_types_and_removed_package_cache(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root = base / "image"
+            directory = Path("usr/share/mime")
+            for name in ("first", "second"):
+                package = base / name
+                (package / directory / "packages").mkdir(parents=True)
+                (package / directory / "packages" / f"{name}.xml").write_text(
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">'
+                    f'<mime-type type="application/x-aether-{name}">'
+                    f"<comment>{name}</comment>"
+                    f'<glob pattern="*.aether{name}"/>'
+                    "</mime-type></mime-info>"
+                )
+                merge_tree(package, root)
+            mkimage.compile_mime_database(root, "update-mime-database")
+            globs = root / directory / "globs2"
+            self.assertIn(b"application/x-aether-first", globs.read_bytes())
+            self.assertIn(b"application/x-aether-second", globs.read_bytes())
+            (root / directory / "packages" / "second.xml").unlink()
+            mkimage.compile_mime_database(root, "update-mime-database")
+            self.assertIn(b"application/x-aether-first", globs.read_bytes())
+            self.assertNotIn(b"application/x-aether-second", globs.read_bytes())
+            (root / directory / "packages" / "first.xml").unlink()
+            mkimage.compile_mime_database(root, "update-mime-database")
+            self.assertNotIn(b"application/x-aether-first", globs.read_bytes())
 
     @unittest.skipUnless(
         all(shutil.which(tool) for tool in ("mkfs.ext2", "debugfs", "e2fsck")),

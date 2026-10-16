@@ -150,7 +150,7 @@ int posix_memfd_request(struct posix_process *process,
             return AETHER_POSIX_ACCESS;
         aether_handle_t memory;
         uint64_t used, capacity;
-        if (description->memfd) {
+        if (description->kind == POSIX_DESCRIPTION_MEMFD) {
             memory = description->memfd->memory;
             used = description->memfd->length;
             capacity = description->memfd->capacity;
@@ -165,7 +165,7 @@ int posix_memfd_request(struct posix_process *process,
                           AETHER_RIGHT_DUPLICATE;
         uint32_t access = AETHER_PROT_READ;
         if ((description->status & AETHER_POSIX_WRITE) != 0 &&
-            (description->memfd == NULL ||
+            (description->kind != POSIX_DESCRIPTION_MEMFD ||
              (description->memfd->seals & AETHER_POSIX_SEAL_WRITE) == 0)) {
             rights |= AETHER_RIGHT_WRITE;
             access |= AETHER_PROT_WRITE;
@@ -181,7 +181,7 @@ int posix_memfd_request(struct posix_process *process,
         arguments[2] = access;
         return AETHER_OK;
     }
-    if (!description->memfd)
+    if (description->kind != POSIX_DESCRIPTION_MEMFD)
         return AETHER_BAD_HANDLE;
     if (command == AETHER_POSIX_MEMFD_MEMORY) {
         if (arguments[2] != 0)

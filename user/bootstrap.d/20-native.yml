@@ -53,7 +53,7 @@ packages:
   - name: aether-ambus
     architecture: "@OPTION:arch@"
     from_source: ambus
-    pkgs_required: ["aether-libdriver"]
+    pkgs_required: ["aether-libdriver", "aether-libnative"]
     build:
       - containerless: true
         environ:

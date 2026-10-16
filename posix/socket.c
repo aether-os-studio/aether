@@ -744,6 +744,18 @@ void posix_socket_close(struct posix_socket *socket) {
     *socket = (struct posix_socket){0};
 }
 
+struct posix_socket *posix_socket_alloc(const struct posix_socket *shape) {
+    struct posix_socket *socket = umalloc(sizeof(*socket));
+    if (socket != NULL)
+        *socket = *shape;
+    return socket;
+}
+
+void posix_socket_free(struct posix_socket *socket) {
+    posix_socket_close(socket);
+    ufree(socket);
+}
+
 int posix_socket_setsockopt(struct posix_socket *socket, uint32_t level,
                             uint32_t option, const void *value, size_t length) {
     if (socket->ops == NULL || socket->ops->setsockopt == NULL)
@@ -949,7 +961,7 @@ socket_description(struct posix_process *process, uint64_t descriptor) {
         return NULL;
     struct posix_description *description =
         process->descriptors[descriptor].description;
-    if (description == NULL || description->socket.ops == NULL)
+    if (description == NULL || description->socket == NULL)
         return NULL;
     return description;
 }
@@ -1067,7 +1079,7 @@ static int unix_connect_address(struct posix_socket *socket,
                                 uint32_t descriptor) {
     struct posix_description *description =
         socket_description(process, descriptor);
-    if (description == NULL || &description->socket != socket)
+    if (description == NULL || description->socket != socket)
         return AETHER_BAD_HANDLE;
     /* The same refusal the other door makes, for the same reason -- see
      * `unix_connect` for both and for why being named is not one of them. */
@@ -1217,7 +1229,7 @@ static int unix_dgram_connect(struct posix_socket *socket, const char *path,
                               uint32_t descriptor) {
     struct posix_description *description =
         socket_description(process, descriptor);
-    if (description == NULL || &description->socket != socket)
+    if (description == NULL || description->socket != socket)
         return AETHER_BAD_HANDLE;
     /* A socket that already sends somewhere, or that is connected to a stream,
      * is not one that can be given a second place to send to: a connection is
@@ -1311,7 +1323,7 @@ static int unix_connect(struct posix_socket *socket, const char *path,
                         struct posix_process *process, uint32_t descriptor) {
     struct posix_description *description =
         socket_description(process, descriptor);
-    if (description == NULL || &description->socket != socket)
+    if (description == NULL || description->socket != socket)
         return AETHER_BAD_HANDLE;
     if (description->pipe != NULL ||
         (socket->listener != NULL && socket->listener->listening))
@@ -1491,9 +1503,9 @@ int posix_socket_bind(struct posix_process *process, uint64_t descriptor,
         socket_description(process, descriptor);
     if (description == NULL)
         return AETHER_BAD_HANDLE;
-    if (description->socket.ops->bind == NULL)
+    if (description->socket->ops->bind == NULL)
         return AETHER_NOT_SUPPORTED;
-    return description->socket.ops->bind(&description->socket, process, path);
+    return description->socket->ops->bind(description->socket, process, path);
 }
 
 /* Which of the two calls an address is arriving for: the one that gives a
@@ -1510,9 +1522,9 @@ static int address_request(struct posix_process *process,
         return AETHER_BAD_HANDLE;
     struct posix_description *description =
         process->descriptors[descriptor].description;
-    if (description == NULL || description->socket.ops == NULL)
+    if (description == NULL || description->socket == NULL)
         return AETHER_BAD_HANDLE;
-    const struct posix_socket_ops *ops = description->socket.ops;
+    const struct posix_socket_ops *ops = description->socket->ops;
     /* Whether the family has the call being made, which is asked before
      * anything is mapped: a family that cannot do this should not be handed a
      * window to fail on. */
@@ -1536,8 +1548,8 @@ static int address_request(struct posix_process *process,
     size_t length = (size_t)completion->length;
     int result =
         kind == ADDRESS_NAMING
-            ? ops->bind_address(&description->socket, process, bytes, length)
-            : ops->connect_address(&description->socket, bytes, length, process,
+            ? ops->bind_address(description->socket, process, bytes, length)
+            : ops->connect_address(description->socket, bytes, length, process,
                                    (uint32_t)descriptor);
     int released = aether_unmap(0, (uint64_t)window, size);
     return result == AETHER_OK ? released : result;
@@ -1567,10 +1579,10 @@ int posix_socket_connect(struct posix_process *process, uint64_t descriptor,
         socket_description(process, descriptor);
     if (description == NULL)
         return AETHER_BAD_HANDLE;
-    if (description->socket.ops->connect == NULL)
+    if (description->socket->ops->connect == NULL)
         return AETHER_NOT_SUPPORTED;
-    return description->socket.ops->connect(&description->socket, path, process,
-                                            (uint32_t)descriptor);
+    return description->socket->ops->connect(description->socket, path, process,
+                                             (uint32_t)descriptor);
 }
 
 int posix_socket_shutdown(struct posix_process *process, uint64_t descriptor,
@@ -1583,8 +1595,8 @@ int posix_socket_shutdown(struct posix_process *process, uint64_t descriptor,
      * so the direction is stopped on that end rather than on the socket: what a
      * program on the far side observes is a stream that has ended one way,
      * which is exactly what shutting an end down does. */
-    if (description->socket.inet != NULL)
-        return posix_inet_shutdown(&description->socket, how);
+    if (description->socket->inet != NULL)
+        return posix_inet_shutdown(description->socket, how);
     if (description->pipe == NULL)
         return AETHER_POSIX_NOT_CONNECTED;
     return posix_pipe_shutdown(description->pipe, how);
@@ -1596,9 +1608,9 @@ int posix_socket_listen(struct posix_process *process, uint64_t descriptor,
         socket_description(process, descriptor);
     if (description == NULL)
         return AETHER_BAD_HANDLE;
-    if (description->socket.ops->listen == NULL)
+    if (description->socket->ops->listen == NULL)
         return AETHER_NOT_SUPPORTED;
-    return description->socket.ops->listen(&description->socket, backlog);
+    return description->socket->ops->listen(description->socket, backlog);
 }
 
 bool posix_socket_accept_ready(struct posix_process *process,
@@ -1607,9 +1619,9 @@ bool posix_socket_accept_ready(struct posix_process *process,
         socket_description(process, descriptor);
     /* A descriptor that is no longer a socket is a request to run rather than
      * one to keep waiting: what it answers is that the descriptor is gone. */
-    if (description == NULL || description->socket.ops->pending == NULL)
+    if (description == NULL || description->socket->ops->pending == NULL)
         return true;
-    return description->socket.ops->pending(&description->socket);
+    return description->socket->ops->pending(description->socket);
 }
 
 int posix_socket_accept(struct posix_process *process, uint64_t descriptor,
@@ -1623,10 +1635,10 @@ int posix_socket_accept(struct posix_process *process, uint64_t descriptor,
         socket_description(process, descriptor);
     if (description == NULL)
         return AETHER_BAD_HANDLE;
-    if (description->socket.ops->accept == NULL)
+    if (description->socket->ops->accept == NULL)
         return AETHER_NOT_SUPPORTED;
-    int result = description->socket.ops->accept(&description->socket, process,
-                                                 status, flags, accepted, peer);
+    int result = description->socket->ops->accept(
+        description->socket, process, status, flags, accepted, peer);
     /* A listener with nothing waiting answers the way a non-blocking accept is
      * answered, and a blocking one waits for the connection instead: the
      * request is parked on its own completion and run again from the top once
@@ -1649,19 +1661,19 @@ bool posix_socket_poll(const struct posix_process *process, uint32_t descriptor,
         return false;
     const struct posix_description *description =
         process->descriptors[descriptor].description;
-    if (description == NULL || description->socket.ops == NULL ||
+    if (description == NULL || description->socket == NULL ||
         description->pipe != NULL)
         return false;
     /* A socket that has been connected to a name is a socket with a ring, just
      * as a connected stream socket is. */
-    if (description->socket.inet != NULL) {
-        *net_events = posix_inet_events(&description->socket);
+    if (description->socket->inet != NULL) {
+        *net_events = posix_inet_events(description->socket);
         *ready = (*net_events & (direction != 0 ? AETHER_NET_WRITABLE
                                                 : AETHER_NET_READABLE)) != 0;
         return true;
     }
-    if (description->socket.destination != NULL) {
-        if (direction == 0 && description->socket.inbox == NULL) {
+    if (description->socket->destination != NULL) {
+        if (direction == 0 && description->socket->inbox == NULL) {
             *ready = 0;
             return true;
         }
@@ -1680,15 +1692,15 @@ bool posix_socket_poll(const struct posix_process *process, uint32_t descriptor,
      * arrive -- which for a socket listening for connections is nowhere, so a
      * listener answered by its inbox would report itself unreadable with a
      * connection waiting on it for ever. */
-    if (description->socket.ops->pending != NULL &&
-        description->socket.ops->pending(&description->socket)) {
+    if (description->socket->ops->pending != NULL &&
+        description->socket->ops->pending(description->socket)) {
         *ready = direction == 0 ? 1 : 0;
         return true;
     }
     /* A socket with an inbox is answered by the inbox rather than here: what
      * makes one of those readable is a message having arrived, and the ring is
      * the only thing that knows. */
-    if (description->socket.inbox != NULL)
+    if (description->socket->inbox != NULL)
         return false;
     /* Nothing else is left: a socket that is not connected, not listening and
      * not bound has nothing for either direction to be ready for. */
@@ -1708,7 +1720,7 @@ int posix_socket_address(struct posix_process *process,
         socket_description(process, control->arguments[0]);
     if (description == NULL)
         return AETHER_BAD_HANDLE;
-    if (description->socket.ops->address == NULL)
+    if (description->socket->ops->address == NULL)
         return AETHER_NOT_SUPPORTED;
     if (completion->flags != AETHER_COMPLETION_MEMORY ||
         completion->offset != 0 || completion->length == 0 ||
@@ -1720,9 +1732,9 @@ int posix_socket_address(struct posix_process *process,
     if (window < 0)
         return (int)window;
     size_t used = 0;
-    bool structured = description->socket.domain != AF_UNIX;
-    int result = description->socket.ops->address(
-        &description->socket, peer != 0, (void *)(uintptr_t)window,
+    bool structured = description->socket->domain != AF_UNIX;
+    int result = description->socket->ops->address(
+        description->socket, peer != 0, (void *)(uintptr_t)window,
         (size_t)completion->length, &used, &structured);
     int released = aether_unmap(0, (uint64_t)window, size);
     if (result != AETHER_OK)
@@ -1732,7 +1744,7 @@ int posix_socket_address(struct posix_process *process,
      * the same thing to read: a path goes into a sockaddr_un at the offset a
      * path starts at and is read to a terminator the caller puts there, and a
      * structure goes into the caller's buffer as it stands, length and all. */
-    control->arguments[1] = structured ? description->socket.domain : 0;
+    control->arguments[1] = structured ? description->socket->domain : 0;
     return released;
 }
 
@@ -1770,7 +1782,7 @@ int posix_socket_addressed_destination(struct posix_process *process,
     /* An address of a family the socket is not is a mistake about the two, and
      * reading it as though it were would be resolving one family's bytes by
      * another's rules. */
-    if (description == NULL || description->socket.domain != family)
+    if (description == NULL || description->socket->domain != family)
         return AETHER_INVALID;
     if (family == AF_UNIX) {
         if (length <= POSIX_UNIX_PATH_AT)
@@ -1793,7 +1805,7 @@ int posix_socket_addressed_destination(struct posix_process *process,
         memcpy(&named, address, sizeof(named));
         /* A port names one socket and a group names every socket in it, which
          * is the whole of what an address of this family can say. */
-        return netlink_send(&description->socket, process, &named, payload,
+        return netlink_send(description->socket, process, &named, payload,
                             payload_length);
     }
     return AETHER_POSIX_NOT_SUPPORTED;
@@ -1832,15 +1844,15 @@ int posix_socket_destination(const struct posix_process *process,
         return AETHER_BAD_HANDLE;
     const struct posix_description *description =
         process->descriptors[descriptor].description;
-    if (description == NULL || description->socket.ops == NULL)
+    if (description == NULL || description->socket == NULL)
         return AETHER_BAD_HANDLE;
     /* A socket with nowhere to send is not a bad descriptor and not a name that
      * is gone: it is the state every socket of this kind starts in, and the
      * answer a program is given for sending from one is the answer a program
      * sending from an unconnected socket has always been given. */
-    if (description->socket.destination == NULL)
+    if (description->socket->destination == NULL)
         return AETHER_POSIX_NOT_CONNECTED;
-    return posix_socket_inbox(description->socket.destination, ring);
+    return posix_socket_inbox(description->socket->destination, ring);
 }
 
 void posix_socket_unbind(uint64_t node) {
@@ -1866,7 +1878,7 @@ int posix_socket_request(struct posix_process *process,
         return AETHER_BAD_HANDLE;
     struct posix_description *description =
         process->descriptors[descriptor].description;
-    if (description == NULL || description->socket.ops == NULL)
+    if (description == NULL || description->socket == NULL)
         return AETHER_BAD_HANDLE;
     if (completion->flags != AETHER_COMPLETION_MEMORY ||
         completion->offset != 0 || completion->length == 0 ||
@@ -1887,15 +1899,15 @@ int posix_socket_request(struct posix_process *process,
     uint32_t option = (uint32_t)control->arguments[2];
     int result;
     if (setting) {
-        result = posix_socket_setsockopt(&description->socket, level, option,
+        result = posix_socket_setsockopt(description->socket, level, option,
                                          region, (size_t)completion->length);
         if (result == AETHER_OK)
             posix_pipe_socket_options(description->pipe,
-                                      description->socket.options);
+                                      description->socket->options);
     } else {
         size_t used = 0;
         result =
-            posix_socket_getsockopt(&description->socket, level, option, region,
+            posix_socket_getsockopt(description->socket, level, option, region,
                                     (size_t)completion->length, &used);
         /* What came back is shorter than the room whenever the option is
          * smaller than what the caller allowed for, which is the ordinary case:

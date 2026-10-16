@@ -514,6 +514,34 @@ static bool any_waiting(void) {
     return false;
 }
 
+/* The service the devices came from is gone: every device it described is let
+ * go of, and the walk starts again for a service that comes back. */
+static void service_lost(void) {
+    for (;;) {
+        ulock_lock(&device_pool.lock);
+        struct input_device *device = (struct input_device *)device_pool.live;
+        size_t id = device != NULL ? device->link.id : 0;
+        ulock_unlock(&device_pool.lock);
+        if (device == NULL)
+            break;
+        session_pool_release(&device_pool, device);
+        reads[id] = (struct input_read){0};
+        char name[16];
+        node_name((uint32_t)id, name);
+        posix_nodes_devtmpfs_unpublish(name);
+    }
+    (void)aether_destroy_handle(endpoint);
+    endpoint = 0;
+    describing = 0;
+    devices_wanted = 0;
+    /* Asked about on the interval, not at once: the bus goes on naming the
+     * service until its next sweep reads the name as unanswered. */
+    lookup_deadline = now_ns() + INPUT_RETRY_INTERVAL;
+    phase = INPUT_IDLE;
+    const char message[] = "input: the input service is gone";
+    (void)aether_log_print(AETHER_LOG_INFO, message, sizeof(message) - 1);
+}
+
 /* Ask the service about the devices, or ask it again about the one being asked
  * about. */
 int posix_inputclient_start(aether_handle_t endpoint_handle, uint32_t page) {
@@ -523,6 +551,10 @@ int posix_inputclient_start(aether_handle_t endpoint_handle, uint32_t page) {
         if (!open_ends())
             return AETHER_LIMIT;
     }
+    /* The service that described the devices is gone: nothing that came from
+     * it is a device any more. */
+    if (endpoint != 0 && aether_channel_status(endpoint) != AETHER_OK)
+        service_lost();
     /* A question whose answer never came is given up on here, and the device it
      * was about is left as though nothing had been asked. */
     if (endpoint != 0) {
@@ -572,7 +604,8 @@ bool posix_inputclient_poll(void) {
             if (memory != 0 && completion.flags == AETHER_COMPLETION_CHANNEL &&
                 ambus_decode(&completion, &control) == AETHER_OK &&
                 control.operation == AMBUS_LOOKUP &&
-                control.status == AETHER_OK) {
+                control.status == AETHER_OK &&
+                aether_channel_status(memory) == AETHER_OK) {
                 endpoint = memory;
                 int asked =
                     aether_input_request(endpoint, reply, AETHER_INPUT_COUNT, 0,
@@ -582,7 +615,8 @@ bool posix_inputclient_poll(void) {
             }
             /* Nothing answers to that name yet, so the walk stays where it is:
              * a driver that registers later is still found, and a machine with
-             * no keyboard pays one message per interval. */
+             * no keyboard pays one message per interval. A name the bus still
+             * names whose service has stopped answering is the same thing. */
             if (memory != 0)
                 (void)aether_destroy_handle(memory);
             phase = INPUT_IDLE;

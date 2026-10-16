@@ -4705,25 +4705,113 @@ static int check_record_locks(void) {
     return 0;
 }
 
+/* Each stage below is one of the checks this program can be asked for by name:
+ * the mode that runs one and the mode that runs all share one table. */
+static int stage_file_paths(void) {
+    int error = check_file_paths();
+    if (error != 0) {
+        printf("libc: file paths stage=%d errno=%d\n", error, errno);
+        return error;
+    }
+    puts("libc: creation rejects missing parents and preserves paths passed");
+    return 0;
+}
+
+static int stage_record_locks(void) {
+    int error = check_record_locks();
+    if (error != 0) {
+        printf("libc: record locks stage=%d errno=%d\n", error, errno);
+        return error;
+    }
+    puts("libc: record lock conflicts, ranges, fork and close passed");
+    return 0;
+}
+
+static int stage_segment_bases(void) {
+    int error = check_segment_bases();
+    if (error != 0) {
+        printf("libc: segment bases stage=%d errno=%d\n", error, errno);
+        return error;
+    }
+    puts("libc: GS access, scheduling, signals and fork passed");
+    return 0;
+}
+
+static int stage_jit_memory(void) {
+    int error = check_jit_memory();
+    if (error != 0) {
+        printf("libc: JIT memory stage=%d errno=%d\n", error, errno);
+        return error;
+    }
+    puts("libc: JIT execution, permission transitions and fork isolation "
+         "passed");
+    return 0;
+}
+
+static int stage_signal_stack(void) {
+    int error = check_signal_stack();
+    if (error != 0) {
+        printf("libc: alternate signal stack stage=%d handler=%d errno=%d\n",
+               error, signal_stack_error, errno);
+        return error;
+    }
+    puts("libc: alternate signal stack, nesting and inheritance passed");
+    return 0;
+}
+
+static int stage_supervision(void) {
+    int error = check_waitid();
+    if (error == 0)
+        error = check_named_sockets();
+    if (error == 0)
+        error = check_datagram_sockets();
+    if (error == 0)
+        error = check_uevents();
+    if (error != 0) {
+        fprintf(stderr, "libc: supervision stage=%d errno=%d\n", error, errno);
+        return error;
+    }
+    puts("libc: child supervision and credentials passed");
+    return 0;
+}
+
+static int stage_thread_stacks(void) {
+    int error = check_thread_stacks();
+    if (error != 0) {
+        printf("libc: thread stacks stage=%d errno=%d\n", error, errno);
+        return error;
+    }
+    puts("libc: initial, pthread and custom stacks across fork passed");
+    return 0;
+}
+
+static int stage_unix_messages(void) {
+    int error = check_messages();
+    if (error == 0)
+        error = check_memfd_namespace();
+    if (error != 0) {
+        fprintf(stderr, "libc: Unix messages stage=%d errno=%d\n", error,
+                errno);
+        return error;
+    }
+    puts("libc: partial SCM_RIGHTS and anonymous inode namespaces passed");
+    return 0;
+}
+
+/* The order here is the order the markers appear in, which is what the merged
+ * check's verifier reads back out of the console. */
+static int (*const stage_table[])(void) = {
+    stage_file_paths,    stage_record_locks,  stage_segment_bases,
+    stage_jit_memory,    stage_signal_stack,  stage_supervision,
+    stage_thread_stacks, stage_unix_messages,
+};
+
 int main(int count, char **arguments) {
     if (count == 2 && strcmp(arguments[1], "file-paths-check") == 0) {
-        int error = check_file_paths();
-        if (error != 0) {
-            printf("libc: file paths stage=%d errno=%d\n", error, errno);
-            return error;
-        }
-        puts("libc: creation rejects missing parents and preserves paths "
-             "passed");
-        return 0;
+        return stage_file_paths();
     }
     if (count == 2 && strcmp(arguments[1], "record-lock-check") == 0) {
-        int error = check_record_locks();
-        if (error != 0) {
-            printf("libc: record locks stage=%d errno=%d\n", error, errno);
-            return error;
-        }
-        puts("libc: record lock conflicts, ranges, fork and close passed");
-        return 0;
+        return stage_record_locks();
     }
     if (count == 2 && strcmp(arguments[1], "paged-fork-check") == 0) {
         int error = check_paged_fork();
@@ -4735,23 +4823,10 @@ int main(int count, char **arguments) {
         return 0;
     }
     if (count == 2 && strcmp(arguments[1], "segment-bases-check") == 0) {
-        int error = check_segment_bases();
-        if (error != 0) {
-            printf("libc: segment bases stage=%d errno=%d\n", error, errno);
-            return error;
-        }
-        puts("libc: GS access, scheduling, signals and fork passed");
-        return 0;
+        return stage_segment_bases();
     }
     if (count == 2 && strcmp(arguments[1], "jit-memory-check") == 0) {
-        int error = check_jit_memory();
-        if (error != 0) {
-            printf("libc: JIT memory stage=%d errno=%d\n", error, errno);
-            return error;
-        }
-        puts("libc: JIT execution, permission transitions and fork isolation "
-             "passed");
-        return 0;
+        return stage_jit_memory();
     }
     if (count == 2 && strcmp(arguments[1], "signal-workers-check") == 0) {
         int error = check_signal_workers();
@@ -4765,35 +4840,22 @@ int main(int count, char **arguments) {
         return 0;
     }
     if (count == 2 && strcmp(arguments[1], "signal-stack-check") == 0) {
-        int error = check_signal_stack();
-        if (error != 0) {
-            printf(
-                "libc: alternate signal stack stage=%d handler=%d errno=%d\n",
-                error, signal_stack_error, errno);
-            return error;
-        }
-        puts("libc: alternate signal stack, nesting and inheritance passed");
-        return 0;
+        return stage_signal_stack();
     }
     if (count == 2 && strcmp(arguments[1], "thread-stacks-check") == 0) {
-        int error = check_thread_stacks();
-        if (error != 0) {
-            printf("libc: thread stacks stage=%d errno=%d\n", error, errno);
-            return error;
-        }
-        puts("libc: initial, pthread and custom stacks across fork passed");
-        return 0;
+        return stage_thread_stacks();
     }
     if (count == 2 && strcmp(arguments[1], "unix-messages-check") == 0) {
-        int error = check_messages();
-        if (error == 0)
-            error = check_memfd_namespace();
-        if (error != 0) {
-            fprintf(stderr, "libc: Unix messages stage=%d errno=%d\n", error,
-                    errno);
-            return error;
+        return stage_unix_messages();
+    }
+    if (count == 2 && strcmp(arguments[1], "stages-check") == 0) {
+        for (size_t stage = 0;
+             stage < sizeof(stage_table) / sizeof(stage_table[0]); ++stage) {
+            int error = stage_table[stage]();
+            if (error != 0)
+                return error;
         }
-        puts("libc: partial SCM_RIGHTS and anonymous inode namespaces passed");
+        puts("libc: every libc stage passed");
         return 0;
     }
     if (count == 2 && strcmp(arguments[1], "shared-file-check") == 0) {

@@ -30,7 +30,8 @@ static int request(aether_handle_t bus, aether_handle_t endpoint,
     struct aether_message message = {.capability = endpoint,
                                      .cookie = cookie,
                                      .control_length = sizeof(control),
-                                     .rights = operation == AMBUS_REGISTER
+                                     .rights = operation == AMBUS_REGISTER ||
+                                                       operation == AMBUS_WATCH
                                                    ? AMBUS_CHANNEL_RIGHTS
                                                    : AETHER_RIGHT_WRITE};
     memcpy(message.control, &control, sizeof(control));
@@ -45,6 +46,11 @@ int ambus_register(aether_handle_t bus, aether_handle_t endpoint,
 int ambus_lookup(aether_handle_t bus, aether_handle_t reply, const char *name,
                  uint64_t cookie) {
     return request(bus, reply, name, cookie, AMBUS_LOOKUP);
+}
+
+int ambus_watch(aether_handle_t bus, aether_handle_t notices,
+                const char *prefix, uint64_t cookie) {
+    return request(bus, notices, prefix, cookie, AMBUS_WATCH);
 }
 
 int ambus_decode(const struct aether_completion *completion,

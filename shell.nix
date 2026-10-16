@@ -31,6 +31,7 @@ pkgs.mkShell {
     pkgs.dtc
     pkgs.e2fsprogs
     pkgs.glib.dev
+    pkgs.shared-mime-info
     pkgs.p11-kit
     pkgs.cpio
     buildPython

@@ -38,6 +38,9 @@ int64_t ambus_resolve(aether_handle_t bus, const char *name,
         result = started;
         goto release;
     }
+    /* Left with the bus so a service registering later wakes this wait rather
+     * than being polled for; a bus that refuses it is polled as before. */
+    int watching = ambus_watch(bus, (uint64_t)channel, name, 0) == AETHER_OK;
     uint64_t cookie = 1;
     int pending = 0;
     result = AETHER_BUSY;
@@ -57,6 +60,21 @@ int64_t ambus_resolve(aether_handle_t bus, const char *name,
         if (result == AETHER_OK) {
             struct ambus_control control;
             int decoded = ambus_decode(&completion, &control);
+            if (decoded == AETHER_OK && control.operation == AMBUS_WATCH) {
+                /* The bus took the subscription, or refused it and the walk
+                 * goes back to asking on its own. */
+                watching = control.status == AETHER_OK;
+                if (capability != 0)
+                    (void)aether_destroy_handle(capability);
+                continue;
+            }
+            if (decoded == AETHER_OK && control.operation == AMBUS_NOTICE) {
+                /* Something under the name appeared or went away: ask again. */
+                if (capability != 0)
+                    (void)aether_destroy_handle(capability);
+                pending = 0;
+                continue;
+            }
             if (decoded != AETHER_OK || completion.cookie != cookie ||
                 control.operation != AMBUS_LOOKUP) {
                 if (capability != 0)
@@ -82,7 +100,7 @@ int64_t ambus_resolve(aether_handle_t bus, const char *name,
         } else if (result != AETHER_BUSY) {
             goto release;
         }
-        if (pending)
+        if (pending || watching)
             (void)aether_queue_wait((uint64_t)queue, mapping,
                                     (uint64_t)started + timeout_ns);
         else

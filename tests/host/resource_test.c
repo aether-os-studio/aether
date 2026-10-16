@@ -860,8 +860,12 @@ static void mappings(void) {
     /* A second CPU can report the same missing page after it was installed. */
     assert(address_space_demand(first, TEST_VA + PAGE_SIZE, true, READ_WRITE,
                                 &parked) == AETHER_OK);
+    /* A write fault on a writable entry is the CPU holding a translation from
+     * before the page was installed: dropping it lets the access run again. */
+    uint64_t stale = atomic_load(&test_invalidations);
     assert(address_space_demand(first, TEST_VA + PAGE_SIZE, false, READ_WRITE,
-                                &parked) != AETHER_OK);
+                                &parked) == AETHER_OK);
+    assert(atomic_load(&test_invalidations) > stale);
     assert(address_space_demand(first, TEST_VA + PAGE_SIZE, true,
                                 AETHER_PROT_EXECUTE, &parked) != AETHER_OK);
     assert(address_space_unmap(first, TEST_VA + PAGE_SIZE, PAGE_SIZE) ==
