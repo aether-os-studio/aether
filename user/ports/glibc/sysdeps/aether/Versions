@@ -520,6 +520,9 @@ libc {
     aether_channel_close;
     aether_channel_create;
     aether_channel_create_tagged;
+    aether_channel_fork_child;
+    aether_channel_map;
+    aether_channel_notify;
     aether_channel_send;
     aether_channel_status;
     aether_clock;

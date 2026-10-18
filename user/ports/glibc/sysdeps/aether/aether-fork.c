@@ -162,6 +162,7 @@ pid_t __aether_clone_child(aether_handle_t endpoint,
         clone_request_dispose(request);
     }
     __aether_posix_fork(endpoint);
+    aether_channel_fork_child();
 
     int error = __aether_connect();
     pid_t tid = (pid_t)__aether_gettid();

@@ -2026,7 +2026,7 @@ int posix_file_request(struct posix_process *process,
                                   (uint32_t)arguments[mkdir ? 0 : 4];
         /* What the caller asked for, less what this process asked not to be
          * given by default. */
-        mode &= ~process->mask;
+        mode &= ~posix_umask(process);
         struct posix_owner owner = posix_credential_owner(process);
         result =
             control->operation == AETHER_POSIX_MKNOD

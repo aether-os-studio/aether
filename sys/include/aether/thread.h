@@ -51,6 +51,9 @@ struct aether_thread_options {
     uint64_t tls;
 };
 
+/* Reserved option bit: give this thread service wake-up priority. */
+#define AETHER_THREAD_SERVICE 1U
+
 struct aether_thread_clone_result {
     aether_handle_t thread;
     aether_handle_t address_space;

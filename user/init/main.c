@@ -337,7 +337,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                                          UINT64_C(5000000000));
             if (endpoint < 0) {
                 if (!optional) {
-                    report("init: service readiness deadline exceeded");
+                    report_error("init: service readiness failed", endpoint);
                     report(path);
                     return (int)endpoint;
                 }
@@ -377,6 +377,9 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             .image_memory = bootstrap->initramfs,
             .devices = is_driver ? bootstrap->devices : 0,
             .management = admin ? management_channel : 0,
+            .reserved = is_stdio || is_program || is_environment
+                            ? 0
+                            : AETHER_SPAWN_SERVICE,
             .endpoint = is_bus ? bus_queue : bus_channel,
             .endpoint_rights = is_bus ? AETHER_RIGHT_READ | AETHER_RIGHT_MAP
                                       : AETHER_RIGHT_WRITE |

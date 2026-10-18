@@ -2,12 +2,19 @@
 #define ARCH_CPU_H
 
 #include <kernel/base.h>
+#include <arch/thread.h>
 #include <stdatomic.h>
 
 struct cpu;
+struct thread;
 
 struct arch_cpu {
     atomic_uint ipi_pending;
+    /* Where this processor runs when no thread does, and the context of that
+       flow: its own stack, which an idle thread is not. */
+    uintptr_t idle_stack_top;
+    struct arch_context idle;
+    struct thread *fp_owner;
 };
 
 static inline struct cpu *arch_cpu_current(void) {

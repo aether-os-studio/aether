@@ -11,6 +11,8 @@ struct wait_link;
 struct wait_source {
     struct wait_link *first;
     atomic_uint listeners;
+    /* Optional user-visible count, updated with the link lifetime. */
+    atomic_uint *registered;
     atomic_uint notifier_cpu; /* CPU index + 1; zero is unknown. */
     const _Atomic uint64_t *sequence;
     const _Atomic uint32_t *closed;

@@ -199,7 +199,7 @@ aether_process_prepare_source(const struct aether_image_source *source,
                               const char *path,
                               const struct aether_spawn_options *settings) {
     if (source == NULL || source->open == NULL || path == NULL ||
-        settings == NULL || settings->reserved != 0 ||
+        settings == NULL || (settings->reserved & ~AETHER_SPAWN_SERVICE) != 0 ||
         settings->abi > AETHER_EXEC_SYSV ||
         (settings->endpoint == 0 && settings->endpoint_rights != 0) ||
         settings->argument_count > AETHER_EXEC_MAX_VECTORS ||
@@ -368,6 +368,7 @@ aether_process_prepare_source(const struct aether_image_source *source,
         .stack = layout.pointer,
         .argument = settings->abi == AETHER_EXEC_NATIVE ? argument : 0,
         .cpu = AETHER_CPU_ANY,
+        .reserved = settings->reserved & AETHER_SPAWN_SERVICE,
         .tls = pointer};
     thread = aether_thread_create(&options);
     if (thread < 0) {

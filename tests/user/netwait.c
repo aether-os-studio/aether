@@ -21,13 +21,19 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     if (channel < 0)
         return (int)channel;
     if (ambus_watch(bootstrap->endpoint, (uint64_t)channel, "net/0", 0) !=
-        AETHER_OK)
+        AETHER_OK) {
+        static const char text[] = "netwait: watch failed";
+        (void)aether_log_print(AETHER_LOG_ERROR, text, sizeof(text) - 1);
         return AETHER_FAULT;
+    }
     /* The boot waits for this name, so the service that follows is started
      * after the subscription above, whenever that is. */
     if (ambus_register(bootstrap->endpoint, (uint64_t)channel, READY_NAME, 0) !=
-        AETHER_OK)
+        AETHER_OK) {
+        static const char text[] = "netwait: register failed";
+        (void)aether_log_print(AETHER_LOG_ERROR, text, sizeof(text) - 1);
         return AETHER_FAULT;
+    }
     int64_t endpoint =
         ambus_resolve(bootstrap->endpoint, "net/0", WAIT_TIMEOUT);
     if (endpoint < 0)

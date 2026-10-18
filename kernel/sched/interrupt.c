@@ -46,8 +46,7 @@ int thread_context_restore(const struct aether_registers *registers) {
     return AETHER_OK;
 }
 
-bool thread_interrupt_prepare(struct thread *thread,
-                              struct aether_registers *registers) {
+bool thread_interrupt_prepare(struct thread *thread) {
     if (!atomic_load_explicit(&thread->interrupt_pending, memory_order_acquire))
         return true;
     struct address_space *space = thread_address_space(thread);
@@ -67,14 +66,17 @@ bool thread_interrupt_prepare(struct thread *thread,
                               memory_order_release);
         thread->interrupt_wait_pending = false;
         wait_unlock(flags);
-        struct aether_registers saved = *registers;
+        struct aether_registers registers;
+        arch_thread_frame_load(thread, &registers);
+        struct aether_registers saved = registers;
         uint64_t address;
-        if (!arch_thread_interrupt(registers, thread->interrupt_entry,
+        if (!arch_thread_interrupt(&registers, thread->interrupt_entry,
                                    &address)) {
             result = AETHER_FAULT;
         } else {
             result = address_space_write(space, address, &saved, sizeof(saved));
             if (result == AETHER_OK) {
+                arch_thread_frame_store(thread, &registers);
                 state = (struct aether_interrupt_gate){.disabled = 1};
                 result =
                     address_space_write(space, gate, &state, sizeof(state));

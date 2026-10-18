@@ -372,8 +372,7 @@ size_t blockserver_fs_waits(struct aether_queue_wait *waits, size_t limit) {
         const struct aether_queue_header *header =
             (void *)filesystems[index].mapping;
         waits[count++] = (struct aether_queue_wait){
-            filesystems[index].queue,
-            atomic_load_explicit(&header->tail, memory_order_acquire)};
+            filesystems[index].queue, aether_queue_sequence(header)};
     }
     for (unsigned int index = 0; index < SESSION_LIMIT; ++index) {
         if (sessions[index].queue == 0 || sessions[index].queue_mapping == 0)
@@ -383,8 +382,7 @@ size_t blockserver_fs_waits(struct aether_queue_wait *waits, size_t limit) {
         const struct aether_queue_header *header =
             (void *)sessions[index].queue_mapping;
         waits[count++] = (struct aether_queue_wait){
-            sessions[index].queue,
-            atomic_load_explicit(&header->tail, memory_order_acquire)};
+            sessions[index].queue, aether_queue_sequence(header)};
     }
     return count;
 }

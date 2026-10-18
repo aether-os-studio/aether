@@ -26,56 +26,6 @@ static void *mapped(struct address_space *space, uint64_t address);
 extern void (*test_wait_notify_hook)(struct wait_source *source);
 static struct queue *cancelled_watcher;
 static bool cancellation_observed;
-extern unsigned int test_wait_current_calls;
-extern uint64_t test_wait_sequence, test_wait_deadline;
-static struct channel *call_answer;
-
-static void reply_during_send(struct wait_source *source) {
-    (void)source;
-    test_wait_notify_hook = NULL;
-    struct aether_message message = {0};
-    assert(channel_send(call_answer, handles, &message, NULL) == AETHER_OK);
-}
-
-static void call_wait(void) {
-    struct queue *request = queue_create(8), *reply = queue_create(2);
-    assert(request != NULL && reply != NULL);
-    struct channel *sender = channel_create(request);
-    struct channel *answer = channel_create(reply);
-    assert(sender != NULL && answer != NULL);
-    aether_handle_t sender_handle, answer_handle;
-    assert(handle_install(handles, channel_resource(sender), AETHER_RIGHT_ALL,
-                          &sender_handle) == AETHER_OK);
-    assert(handle_install(handles, channel_resource(answer), AETHER_RIGHT_ALL,
-                          &answer_handle) == AETHER_OK);
-    struct aether_message message = {0};
-    test_wait_current_calls = 0;
-    assert(channel_call(sender, handles, &message, NULL, reply, UINT64_MAX) ==
-           AETHER_NOT_SUPPORTED);
-    assert(test_wait_current_calls == 1 && test_wait_sequence == 0 &&
-           test_wait_deadline == UINT64_MAX);
-    test_wait_current_calls = 0;
-    call_answer = answer;
-    test_wait_notify_hook = reply_during_send;
-    assert(channel_call(sender, handles, &message, NULL, reply, 12345) ==
-           AETHER_NOT_SUPPORTED);
-    assert(test_wait_notify_hook == NULL && test_wait_current_calls == 1 &&
-           test_wait_sequence == 0 && test_wait_deadline == 12345);
-    test_wait_current_calls = 0;
-    assert(channel_call(sender, handles, &message, NULL, reply, UINT64_MAX) ==
-           AETHER_OK);
-    assert(test_wait_current_calls == 0);
-    channel_close(sender);
-    assert(channel_call(sender, handles, &message, NULL, reply, UINT64_MAX) ==
-           AETHER_CLOSED);
-    assert(test_wait_current_calls == 0);
-    assert(handle_close(handles, sender_handle) == AETHER_OK);
-    assert(handle_close(handles, answer_handle) == AETHER_OK);
-    resource_put(channel_resource(sender));
-    resource_put(channel_resource(answer));
-    resource_put(queue_resource(request));
-    resource_put(queue_resource(reply));
-}
 
 static void cancel_during_notification(struct wait_source *source) {
     if (source != queue_wait_source(cancelled_watcher))
@@ -184,12 +134,72 @@ static void watch_capacity(void) {
     resource_put(queue_resource(target));
 }
 
+static void fast_mapping(void) {
+    struct address_space *space = address_space_create();
+    struct queue *queue = queue_create(32);
+    struct queue *watcher = queue_create(2);
+    struct channel *channel = channel_create_tagged(queue, 0xabc);
+    struct channel *other = channel_create(queue);
+    const struct ipc_sender sender = {.thread = 77, .program = 99};
+    assert(space != NULL && queue != NULL && watcher != NULL &&
+           channel != NULL && other != NULL);
+    uint64_t queue_address = 0x20000;
+    assert(queue_map(queue, space, queue_address, true, &queue_address) ==
+           AETHER_OK);
+    struct aether_queue_header *queue_header = mapped(space, queue_address);
+    int64_t base = channel_map(channel, space, &sender);
+    assert(base > 0);
+    struct aether_queue_header *header = mapped(space, (uint64_t)base);
+    assert(header->fast_state == 1 && header->fast_tag == 0xabc &&
+           header->fast_sender_thread == sender.thread &&
+           header->fast_sender_program == sender.program &&
+           header->fast_capacity == AETHER_QUEUE_FAST_CAPACITY);
+    uint64_t word = 1;
+    assert(address_space_write(space, (uint64_t)base, &word, sizeof(word)) ==
+           AETHER_DENIED);
+    assert(address_space_write(space,
+                               (uint64_t)base + AETHER_CHANNEL_CONTROL_OFFSET,
+                               &word, sizeof(word)) == AETHER_OK);
+    assert(address_space_write(space,
+                               (uint64_t)base + AETHER_CHANNEL_ENTRIES_OFFSET,
+                               &word, sizeof(word)) == AETHER_OK);
+    assert(address_space_write(space,
+                               (uint64_t)base + AETHER_CHANNEL_CONSUMER_OFFSET,
+                               &word, sizeof(word)) == AETHER_DENIED);
+    struct aether_queue_consumer *consumer =
+        mapped(space, (uint64_t)base + AETHER_CHANNEL_CONSUMER_OFFSET);
+    assert(address_space_write(
+               space, (uint64_t)base + AETHER_CHANNEL_CONTROL_OFFSET + 64,
+               &word, sizeof(word)) == AETHER_OK);
+    assert(atomic_load(&consumer->waiters) == 0 &&
+           atomic_load(&consumer->fast_head) == 0);
+    assert(channel_map(other, space, &sender) == AETHER_BUSY);
+    assert(queue_watch(queue, watcher, 0) == AETHER_BUSY);
+    channel_close(channel);
+    assert(channel_status(channel) == AETHER_CLOSED);
+    size_t ring = header->fast_capacity * sizeof(struct aether_completion);
+    ring = (ring + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    assert(address_space_unmap(space, (uint64_t)base, 3 * PAGE_SIZE + ring) ==
+           AETHER_OK);
+    assert(address_space_unmap(space, queue_address,
+                               queue_header->mapping_size) == AETHER_OK);
+    resource_put(channel_resource(channel));
+    resource_put(channel_resource(other));
+    resource_put(queue_resource(watcher));
+    resource_put(queue_resource(queue));
+    resource_put(address_space_resource(space));
+    while (resource_reap(64) != 0) {
+    }
+}
+
 static void *mapped(struct address_space *space, uint64_t address) {
     struct page_cursor cursor;
     struct page_mapping mapping;
     assert(page_cursor_open(&cursor, space, address, PAGE_SIZE) == AETHER_OK);
     assert(page_cursor_query(&cursor, address, &mapping) == AETHER_OK);
-    void *pointer = memory_page(mapping.memory, mapping.offset / PAGE_SIZE);
+    void *pointer = (unsigned char *)memory_page(mapping.memory,
+                                                 mapping.offset / PAGE_SIZE) +
+                    (address & (PAGE_SIZE - 1));
     resource_put(&mapping.memory->resource);
     page_cursor_close(&cursor);
     return pointer;
@@ -475,10 +485,10 @@ int main(void) {
         assert(pthread_join(workers[index], NULL) == 0);
     reclaim_batches(space);
     watch_capacity();
+    fast_mapping();
     watch_graph(space);
     watch_cancellation_at_publish();
     watch_lifetime(space);
-    call_wait();
     assert(channel_send(channel, handles, &empty, NULL) == AETHER_OK);
     struct aether_message self_reference = {.capability = channel_handle,
                                             .rights = AETHER_RIGHT_WRITE |

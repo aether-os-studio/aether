@@ -116,6 +116,12 @@ int __aether_posix_state(uint32_t descriptor,
                          struct aether_posix_snapshot *snapshot)
     attribute_hidden;
 
+/* `umask` lives in the shared process view and is updated without a request. */
+mode_t __aether_umask(mode_t mask) attribute_hidden;
+int __aether_group_count(uint32_t *count) attribute_hidden;
+/* The process itself or its parent, answered from the shared view. */
+int __aether_own_id(pid_t pid, int session, pid_t *id) attribute_hidden;
+
 /* A buffer the server may read from and write into, made once per thread.
    Every transfer of a file's bytes that the server performs itself goes
    through it, and independent regions let concurrent requests keep their
@@ -387,5 +393,11 @@ struct aether_posix_connection {
 };
 
 extern struct aether_posix_connection __aether_posix_connection;
+
+/* The process's shared view; valid once `__aether_connect` has succeeded. */
+static inline const struct aether_posix_view *__aether_view(void) {
+    return (const struct aether_posix_view *)(uintptr_t)
+        __aether_posix_connection.client.view_address;
+}
 
 #endif /* aether-posix.h */

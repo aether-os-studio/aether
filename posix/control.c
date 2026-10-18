@@ -58,8 +58,7 @@ int posix_control_open(struct posix_process *process) {
 
 void posix_control_observe(struct aether_queue_wait *wait) {
     const struct aether_queue_header *header = (void *)queue_mapping;
-    *wait = (struct aether_queue_wait){
-        queue, atomic_load_explicit(&header->tail, memory_order_acquire)};
+    *wait = (struct aether_queue_wait){queue, aether_queue_sequence(header)};
 }
 
 /* The control queue is drained by the dispatcher. Jobs retain a process

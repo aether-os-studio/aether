@@ -35,8 +35,9 @@ int aether_posix_call(struct aether_posix_client *client,
                       uint32_t rights, uint64_t cookie, uint64_t deadline) {
     struct aether_message message;
     build_request(&message, control, capability, length, rights, cookie);
-    return aether_channel_call(client->session, &message, client->queue,
-                               deadline);
+    return aether_channel_call(
+        client->session, &message, client->queue,
+        (const struct aether_queue_header *)client->queue_address, deadline);
 }
 
 int aether_posix_receive(struct aether_posix_client *client,
@@ -208,8 +209,8 @@ int aether_posix_open(struct aether_posix_client *client,
         result = result == AETHER_OK ? AETHER_INVALID : result;
         goto fail_endpoint;
     }
-    int64_t mapped =
-        aether_map_any(0, received, 0, control.arguments[0], AETHER_PROT_READ);
+    int64_t mapped = aether_map_any(0, received, 0, control.arguments[0],
+                                    AETHER_PROT_READ | AETHER_PROT_WRITE);
     result = mapped < 0 ? (int)mapped : AETHER_OK;
     if (result != AETHER_OK)
         goto fail_endpoint;
@@ -313,6 +314,8 @@ int aether_posix_snapshot(const struct aether_posix_view *view,
             .egid = atomic_load_explicit(&view->egid, memory_order_relaxed),
             .suid = atomic_load_explicit(&view->suid, memory_order_relaxed),
             .sgid = atomic_load_explicit(&view->sgid, memory_order_relaxed),
+            .group_count =
+                atomic_load_explicit(&view->group_count, memory_order_relaxed),
             .object = atomic_load_explicit(&fd->object, memory_order_relaxed),
             .offset = atomic_load_explicit(&fd->offset, memory_order_relaxed),
             .inode = atomic_load_explicit(&fd->inode, memory_order_relaxed),

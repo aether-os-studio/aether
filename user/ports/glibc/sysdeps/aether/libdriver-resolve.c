@@ -72,11 +72,19 @@ int64_t ambus_resolve(aether_handle_t bus, const char *name,
                 /* Something under the name appeared or went away: ask again. */
                 if (capability != 0)
                     (void)aether_destroy_handle(capability);
+                if (pending)
+                    ++cookie;
                 pending = 0;
                 continue;
             }
-            if (decoded != AETHER_OK || completion.cookie != cookie ||
-                control.operation != AMBUS_LOOKUP) {
+            if (decoded == AETHER_OK && control.operation == AMBUS_LOOKUP &&
+                completion.cookie != cookie) {
+                /* Notices may race lookup replies; ignore stale replies. */
+                if (capability != 0)
+                    (void)aether_destroy_handle(capability);
+                continue;
+            }
+            if (decoded != AETHER_OK || control.operation != AMBUS_LOOKUP) {
                 if (capability != 0)
                     (void)aether_destroy_handle(capability);
                 result = AETHER_INVALID;

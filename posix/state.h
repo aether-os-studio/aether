@@ -294,10 +294,11 @@ struct posix_process {
     struct session_link link;
     uint32_t pid;
     uint32_t ppid;
+    uint32_t parent_pgid;
+    uint32_t parent_sid;
     uint32_t pgid;
     uint32_t sid;
     uint32_t state;
-    uint32_t mask;
     /* Who this process is. */
     uint32_t uid;
     uint32_t gid;
@@ -454,6 +455,8 @@ extern struct session_pool posix_process_pool;
 /* How far the table reaches: an index that is past this is one the pool has
  * never grown to, and reading the table there is reading past it. */
 #define posix_process_capacity (posix_process_pool.table_capacity)
+#define posix_process_scan_limit()                                             \
+    (atomic_load_explicit(&posix_process_pool.next_id, memory_order_acquire))
 /* The queue the server is told on when a program's queue has something in it.
  */
 extern aether_handle_t posix_watcher;
@@ -504,7 +507,8 @@ struct posix_process *posix_find(uint32_t pid);
 bool posix_sender_matches(struct posix_process *process, uint64_t identifier);
 struct posix_process *posix_find_sender(uint64_t identifier);
 void posix_publish(struct posix_process *process);
-void posix_publish_umask(struct posix_process *process);
+uint32_t posix_umask(const struct posix_process *process);
+uint32_t posix_set_umask(struct posix_process *process, uint32_t mask);
 /* A mount has moved from one name to another, so every name a process has
  * written down below the first is written down again below the second -- see
  * the note where it is defined, which is where the reason it is needed is. */

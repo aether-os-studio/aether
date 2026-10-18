@@ -2057,8 +2057,7 @@ int posix_pipe_receive_message(struct posix_process *process,
 
 void posix_pipe_observe(struct aether_queue_wait *wait) {
     const struct aether_queue_header *header = (void *)queue_mapping;
-    *wait = (struct aether_queue_wait){
-        queue, atomic_load_explicit(&header->tail, memory_order_acquire)};
+    *wait = (struct aether_queue_wait){queue, aether_queue_sequence(header)};
 }
 
 bool posix_pipe_poll(uint64_t now) {

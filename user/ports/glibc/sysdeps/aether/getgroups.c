@@ -30,18 +30,16 @@ int __getgroups(int size, gid_t *list) {
     if (size < 0 || (size > 0 && list == NULL))
         return __aether_finish(EINVAL);
 
-    struct aether_posix_control control = {
-        .version = AETHER_POSIX_VERSION,
-        .operation = AETHER_POSIX_GROUPS,
-        .arguments = {AETHER_POSIX_CREDENTIAL_GET, (uint64_t)size}};
-    if (size == 0) {
-        int error = __aether_posix_request(&control, 0, 0, NULL, NULL);
-        return error != 0 ? __aether_finish(error) : (int)control.arguments[1];
-    }
+    uint32_t count;
+    int error = __aether_group_count(&count);
+    if (error != 0)
+        return __aether_finish(error);
+    if (size == 0 || count == 0)
+        return (int)count;
 
     void *address;
     size_t capacity;
-    int error = __aether_scratch(&address, &capacity);
+    error = __aether_scratch(&address, &capacity);
     if (error != 0)
         return __aether_finish(error);
     /* The room the request names is bounded by the region that carries the
@@ -49,12 +47,15 @@ int __getgroups(int size, gid_t *list) {
        asking a question, not making a claim. */
     if ((size_t)size > capacity / sizeof(uint32_t))
         size = (int)(capacity / sizeof(uint32_t));
-    control.arguments[1] = (uint64_t)size;
+    struct aether_posix_control control = {
+        .version = AETHER_POSIX_VERSION,
+        .operation = AETHER_POSIX_GROUPS,
+        .arguments = {AETHER_POSIX_CREDENTIAL_GET, (uint64_t)size}};
     error = __aether_posix_request(&control, __aether_scratch_memory(),
                                    capacity, NULL, NULL);
     if (error != 0)
         return __aether_finish(error);
-    int count = (int)control.arguments[1];
+    count = (uint32_t)control.arguments[1];
     /* The reply's count is the whole list, which may be longer than the room
        this call had. What was written is the part that fit. */
     if (count > size)

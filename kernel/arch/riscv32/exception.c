@@ -20,7 +20,9 @@ static bool linux_gateway_enter(struct arch_frame *frame, uint64_t gateway) {
 
     uint64_t address =
         ALIGN_DOWN(stack - sizeof(saved), AETHER_VECTOR_STATE_ALIGNMENT);
-    arch_thread_save(&saved, frame);
+    struct thread *thread = thread_current();
+    arch_thread_state_save(thread);
+    arch_thread_frame_load(thread, &saved);
     if (address_space_write(thread_address_space(thread_current()), address,
                             &saved, sizeof(saved)) != AETHER_OK)
         return false;

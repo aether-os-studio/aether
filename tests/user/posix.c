@@ -143,6 +143,24 @@ static int check_foreign_connection(aether_handle_t console, size_t page) {
     if (info.state != AETHER_THREAD_DEAD ||
         info.exit_reason != AETHER_EXIT_NORMAL || info.exit_code != AETHER_OK)
         return fail(__LINE__);
+    struct aether_posix_control control = {0};
+    aether_handle_t received = 0;
+    uint64_t cookie = 0;
+    int result;
+    for (;;) {
+        result = aether_posix_receive(&client, &control, &received, &cookie);
+        if (result != AETHER_BUSY)
+            break;
+        if ((uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) >= deadline)
+            break;
+        result = aether_queue_wait(client.queue, (void *)client.queue_address,
+                                   deadline);
+        if (result != AETHER_OK && result != AETHER_INTERRUPTED)
+            break;
+    }
+    if (result != AETHER_OK || cookie != 99 || received != 0 ||
+        control.operation != AETHER_POSIX_UMASK)
+        return fail(__LINE__);
     (void)aether_destroy_handle((uint64_t)thread);
     (void)aether_destroy_handle((uint64_t)handles);
     (void)aether_unmap(0, address, 4 * page);
@@ -628,8 +646,18 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                       AETHER_RIGHT_READ | AETHER_RIGHT_MAP, &forked_memory);
     (void)aether_unmap(0, (uint64_t)clone_mapping, AETHER_PAGE_SIZE);
     (void)aether_destroy_handle((uint64_t)clone_memory);
-    if (result != AETHER_OK || forked_memory != 0 || forking.arguments[0] == 0)
+    if (result != AETHER_OK)
         return fail(__LINE__);
+    if (forked_memory != 0) {
+        const char failure[] = "posix: structured clone carried a handle";
+        (void)aether_log_print(AETHER_LOG_ERROR, failure, sizeof(failure) - 1);
+        return fail(__LINE__);
+    }
+    if (forking.arguments[0] == 0) {
+        const char failure[] = "posix: structured clone returned no pid";
+        (void)aether_log_print(AETHER_LOG_ERROR, failure, sizeof(failure) - 1);
+        return fail(__LINE__);
+    }
     uint64_t forked = forking.arguments[0];
     /* Waiting for it is half the claim: a fork that answers but leaves a
      * process that never runs is not a fork, and the only thing that says the

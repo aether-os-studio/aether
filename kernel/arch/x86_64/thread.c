@@ -1,6 +1,7 @@
 #include <arch/thread.h>
 #include <kernel/cpu.h>
 #include <kernel/memory.h>
+#include <kernel/page.h>
 #include <kernel/thread.h>
 #include <aether/syscall.h>
 
@@ -8,6 +9,9 @@
 #define USER_STATUS (UINT64_C(0x202))
 #define IA32_FS_BASE UINT32_C(0xc0000100)
 #define USER_RED_ZONE_SIZE UINT64_C(128)
+/* A thread's own stack holds the same call chains the processor's did, and the
+   frame of the program it is in at the top of it. */
+#define THREAD_STACK_ORDER 3
 
 static uint8_t initial_extended_state[AETHER_VECTOR_STATE_BYTES]
     __attribute__((aligned(AETHER_VECTOR_STATE_ALIGNMENT)));
@@ -57,8 +61,7 @@ static void vector_state_restore(const struct aether_registers *registers) {
                      : "memory");
 }
 
-extern void x86_enter_frame(struct arch_frame *frame) __attribute__((noreturn));
-extern void x86_idle_resume(void);
+extern void arch_thread_enter(void);
 void arch_descriptor_cpu_init(void);
 
 _Static_assert(offsetof(struct cpu, arch) +
@@ -140,6 +143,10 @@ void arch_thread_initialize(struct aether_registers *registers,
 }
 
 void arch_thread_cpu_init(void) {
+    /* This processor's own stack, which only its idle flow runs on: a thread's
+       stack takes its place at every switch. */
+    arch_cpu_current()->arch.idle_stack_top = arch_cpu_current()->stack_top;
+    arch_cpu_current()->arch.fp_owner = NULL;
     arch_descriptor_cpu_init();
     bool expected = false;
     if (!atomic_compare_exchange_strong_explicit(
@@ -223,32 +230,83 @@ static void registers_to_frame(const struct aether_registers *registers,
             : 0;
 }
 
-/* The thread's segment base, moved as an instruction rather than an MSR. */
-void arch_thread_save(struct aether_registers *registers,
-                      const struct arch_frame *frame) {
-    frame_to_registers(registers, frame);
-    registers->tls = x86_fs_base();
-    registers->general[15] = x86_user_gs_base();
-    vector_state_save(registers);
+/* Where a program left the kernel: at the top of its own thread's stack, which
+   is where every entry into the kernel leaves it for the next switch. */
+static struct arch_frame *thread_frame(const struct thread *thread) {
+    return (struct arch_frame *)(thread->arch.stack_top -
+                                 sizeof(struct arch_frame));
 }
 
-void arch_thread_restore(const struct aether_registers *registers,
-                         struct arch_frame *frame) {
+bool arch_thread_create(struct thread *thread) {
+    thread->arch.stack_allocation = page_alloc(THREAD_STACK_ORDER);
+    if (thread->arch.stack_allocation == NULL)
+        return false;
+    thread->arch.stack_top = (uintptr_t)thread->arch.stack_allocation +
+                             (PAGE_SIZE << THREAD_STACK_ORDER);
+    struct arch_frame *frame = thread_frame(thread);
+    registers_to_frame(&thread->registers, frame);
+    /* Below that frame, the one the switch keeps: the callee-saved registers,
+       and the entry a thread is resumed into before it has ever run. */
+    uintptr_t *saved = (uintptr_t *)frame - 7;
+    saved[6] = (uintptr_t)arch_thread_enter;
+    thread->arch.context.sp = (uintptr_t)saved;
+    return true;
+}
+
+/* The segment bases and the vector unit, which are in the processor rather
+   than in the frame. The vector unit is saved only when the thread owns it. */
+void arch_thread_state_save(struct thread *thread) {
+    thread->registers.tls = x86_fs_base();
+    thread->registers.general[15] = x86_user_gs_base();
+    struct cpu *cpu = arch_cpu_current();
+    if (cpu->arch.fp_owner != thread)
+        return;
+    x86_cpu_clear_ts();
+    vector_state_save(&thread->registers);
+    cpu->arch.fp_owner = NULL;
+    x86_cpu_set_ts();
+}
+
+void arch_thread_state_restore(struct thread *thread) {
+    x86_cpu_clear_ts();
+    x86_fs_base_write(thread->registers.tls);
+    x86_user_gs_base_write(thread->registers.general[15]);
+    vector_state_restore(&thread->registers);
+    arch_cpu_current()->arch.fp_owner = thread;
+}
+
+void arch_thread_fp_load(struct thread *thread) {
+    x86_cpu_clear_ts();
+    vector_state_restore(&thread->registers);
+    arch_cpu_current()->arch.fp_owner = thread;
+}
+
+/* What the thread kept of its own, with the registers of the frame on the
+   top: the frame is where the program is, and the rest is where it stays. */
+void arch_thread_frame_load(const struct thread *thread,
+                            struct aether_registers *registers) {
+    *registers = thread->registers;
+    frame_to_registers(registers, thread_frame(thread));
+}
+
+void arch_thread_frame_store(struct thread *thread,
+                             const struct aether_registers *registers) {
+    thread->registers = *registers;
+    registers_to_frame(registers, thread_frame(thread));
+}
+
+void arch_thread_frame_result(struct thread *thread, int result) {
+    arch_frame_result(thread_frame(thread), result);
+}
+
+/* A register set as a thread last wrote it, put back in the frame it returned
+   through: what a program that restores a context asks for. */
+void arch_thread_apply(const struct aether_registers *registers,
+                       struct arch_frame *frame) {
     registers_to_frame(registers, frame);
     x86_fs_base_write(registers->tls);
     x86_user_gs_base_write(registers->general[15]);
-    vector_state_restore(registers);
-}
-
-void arch_thread_idle_frame(struct arch_frame *frame) {
-    memset(frame, 0, sizeof(*frame));
-    frame->pc = (uintptr_t)x86_idle_resume;
-    frame->code = 8;
-    frame->status = 2;
-}
-
-void arch_thread_result(struct aether_registers *registers, int result) {
-    registers->general[0] = (uint64_t)(int64_t)result;
+    arch_cpu_current()->arch.fp_owner = NULL;
 }
 
 int arch_thread_set_tls(struct thread *thread, uint64_t pointer) {
@@ -276,12 +334,6 @@ int64_t arch_thread_pointer(struct thread *thread, uint32_t operation,
 
 void arch_frame_result(struct arch_frame *frame, int result) {
     frame->rax = (uint64_t)(int64_t)result;
-}
-
-NORETURN void arch_thread_enter(const struct aether_registers *registers) {
-    struct arch_frame frame = {0};
-    arch_thread_restore(registers, &frame);
-    x86_enter_frame(&frame);
 }
 
 uintptr_t arch_boot_stack_top(void) {
@@ -316,14 +368,24 @@ static void io_bitmap_update(uint8_t *bitmap, uint32_t base, uint32_t length,
 }
 
 void arch_thread_activate(struct thread *thread) {
-    struct arch_cpu *cpu = &arch_cpu_current()->arch;
+    struct cpu *current = arch_cpu_current();
+    struct arch_cpu *cpu = &current->arch;
+    /* The stack the next entry into the kernel is taken on: the thread's own
+       while it runs, this processor's while its idle flow does. */
+    uintptr_t top =
+        thread != NULL ? thread->arch.stack_top : cpu->idle_stack_top;
+    current->stack_top = top;
+    memcpy(cpu->tss + 4, &top, sizeof(top));
     uint8_t *bitmap = cpu->tss + X86_TSS_FIXED_SIZE;
     for (size_t index = 0; index < cpu->active_io_count; ++index)
         io_bitmap_update(bitmap, cpu->active_io[index].base,
                          cpu->active_io[index].length, true);
     cpu->active_io_count = 0;
-    if (thread == NULL)
+    if (thread == NULL) {
+        cpu->fp_owner = NULL;
+        x86_cpu_set_ts();
         return;
+    }
     for (size_t index = 0; index < thread->arch.io_count; ++index) {
         const struct arch_io_permission *permission = &thread->arch.io[index];
         io_bitmap_update(bitmap, permission->base, permission->length, false);
@@ -331,12 +393,23 @@ void arch_thread_activate(struct thread *thread) {
         cpu->active_io[index].length = permission->length;
     }
     cpu->active_io_count = thread->arch.io_count;
+    x86_fs_base_write(thread->registers.tls);
+    x86_user_gs_base_write(thread->registers.general[15]);
+    if (cpu->fp_owner == thread)
+        x86_cpu_clear_ts();
+    else {
+        cpu->fp_owner = NULL;
+        x86_cpu_set_ts();
+    }
 }
 
 void arch_thread_destroy(struct thread *thread) {
     for (size_t index = 0; index < thread->arch.io_count; ++index)
         resource_put(&thread->arch.io[index].capability->resource);
     thread->arch.io_count = 0;
+    if (thread->arch.stack_allocation != NULL)
+        (void)page_free(thread->arch.stack_allocation);
+    thread->arch.stack_allocation = NULL;
 }
 
 int arch_thread_io_access(struct thread *thread, struct memory *memory,

@@ -103,27 +103,3 @@ arch_frame_return:
     ld t6, 248(sp)
     ld sp, 16(sp)
     sret
-
-.global arch_enter_frame
-arch_enter_frame:
-    csrci sstatus, 2
-    ld t0, 0(tp)
-    addi t0, t0, -288
-    li t1, 288
-5:
-    addi t1, t1, -8
-    add t2, a0, t1
-    ld t3, 0(t2)
-    add t2, t0, t1
-    sd t3, 0(t2)
-    bnez t1, 5b
-    mv sp, t0
-    j arch_frame_return
-.global arch_idle_resume
-arch_idle_resume:
-    ld sp, 0(tp)
-    csrsi sstatus, 2
-    call cpu_idle
-6:
-    wfi
-    j 6b

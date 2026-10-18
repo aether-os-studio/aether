@@ -365,8 +365,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             const struct aether_queue_header *header =
                 (void *)services[index].mapping;
             waits[live++] = (struct aether_queue_wait){
-                services[index].queue,
-                atomic_load_explicit(&header->tail, memory_order_acquire)};
+                services[index].queue, aether_queue_sequence(header)};
         }
         for (unsigned int index = 0; index < CONNECTION_LIMIT; ++index) {
             if (connections[index].queue_mapping == 0)
@@ -374,8 +373,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             const struct aether_queue_header *header =
                 (void *)connections[index].queue_mapping;
             waits[live++] = (struct aether_queue_wait){
-                connections[index].queue,
-                atomic_load_explicit(&header->tail, memory_order_acquire)};
+                connections[index].queue, aether_queue_sequence(header)};
         }
         live += blockserver_fs_waits(waits + live, WAIT_LIMIT - live);
         for (unsigned int index = 0; index < count; ++index) {

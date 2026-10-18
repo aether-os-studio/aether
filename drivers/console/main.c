@@ -641,15 +641,13 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     for (;;) {
         struct aether_queue_wait waits[CONNECTION_LIMIT + 1] = {0};
         const struct aether_queue_header *header = (void *)endpoint_mapping;
-        waits[0] = (struct aether_queue_wait){
-            (uint64_t)queue,
-            atomic_load_explicit(&header->tail, memory_order_acquire)};
+        waits[0] = (struct aether_queue_wait){(uint64_t)queue,
+                                              aether_queue_sequence(header)};
         for (unsigned int index = 0; index < CONNECTION_LIMIT; ++index) {
             if (connections[index].mapping != 0) {
                 header = (void *)connections[index].mapping;
                 waits[index + 1] = (struct aether_queue_wait){
-                    connections[index].queue,
-                    atomic_load_explicit(&header->tail, memory_order_acquire)};
+                    connections[index].queue, aether_queue_sequence(header)};
             }
         }
         terminal_poll(&serial);

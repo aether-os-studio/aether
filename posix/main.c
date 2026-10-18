@@ -30,6 +30,7 @@
 #include "work.h"
 #include <aether/ambus.h>
 #include <aether/boot.h>
+#include <aether/cpu.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
 
@@ -37,9 +38,10 @@
 #define MONITOR_INTERVAL UINT64_C(20000000)
 #define RESPONSE_TIMEOUT UINT64_C(1000000000)
 
-/* How many turns that found nothing are spent asking the queues again before
- * the server blocks. */
-#define IDLE_TURNS 64U
+/* A short hot window after work keeps request bursts off the sleep path. */
+#define IDLE_GRACE_NS UINT64_C(100000)
+/* Bound how long request bursts can postpone the service loop's own work. */
+#define HOT_TURNS 32U
 
 /* The queue this server is told on when a program's queue has something in it.
  */
@@ -1491,7 +1493,8 @@ static void dispatch(struct posix_request *request,
     case AETHER_POSIX_VIEW:
         request->response.memory = process->view_memory;
         request->response.length = process->view_size;
-        request->response.rights = AETHER_RIGHT_READ | AETHER_RIGHT_MAP;
+        request->response.rights =
+            AETHER_RIGHT_READ | AETHER_RIGHT_WRITE | AETHER_RIGHT_MAP;
         arguments[0] = process->view_size;
         result = AETHER_OK;
         break;
@@ -1766,10 +1769,7 @@ static void dispatch(struct posix_request *request,
     }
     case AETHER_POSIX_UMASK:
         if (arguments[0] <= 0777) {
-            uint32_t old = process->mask;
-            process->mask = (uint32_t)arguments[0];
-            posix_publish_umask(process);
-            arguments[0] = old;
+            arguments[0] = posix_set_umask(process, (uint32_t)arguments[0]);
             result = AETHER_OK;
         }
         break;
@@ -2103,6 +2103,41 @@ completion_operation(const struct aether_completion *completion) {
     return operation;
 }
 
+/* These requests touch only server state and never wait for another service. */
+static bool immediate_request(const struct aether_completion *completion) {
+    switch (completion_operation(completion)) {
+    case AETHER_POSIX_GROUPS:
+    case AETHER_POSIX_UID:
+    case AETHER_POSIX_GID:
+    case AETHER_POSIX_CAPABILITY:
+    case AETHER_POSIX_PRCTL:
+    case AETHER_POSIX_GETRLIMIT:
+    case AETHER_POSIX_SETRLIMIT:
+    case AETHER_POSIX_FD_GET:
+    case AETHER_POSIX_FD_SETFD:
+    case AETHER_POSIX_FD_SETFL:
+    case AETHER_POSIX_SETPGID:
+    case AETHER_POSIX_GETPGID:
+    case AETHER_POSIX_GETSID:
+    case AETHER_POSIX_SETSID:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool run_immediate(struct posix_request *request) {
+    if (!take_request(request)) {
+        request->queued = true;
+        return false;
+    }
+    request->queued = false;
+    const struct posix_work work = {.argument = (uintptr_t)request,
+                                    .kind = POSIX_WORK_FRESH};
+    run_work(&work);
+    return true;
+}
+
 static void monitor_process(struct posix_process *process) {
     posix_exec_progress(process);
     posix_clone_progress(process);
@@ -2185,6 +2220,75 @@ static bool post_control(struct posix_process *process, uintptr_t argument) {
     return false;
 }
 
+/* Serve the clients the watcher says have something, without the full scan. */
+static bool serve_ready(void) {
+    bool work = false;
+    for (size_t index = 0; index < posix_process_scan_limit(); ++index) {
+        if (!posix_ready_set(index))
+            continue;
+        struct posix_process *process = posix_processes[index];
+        if (process == NULL || process->pid == 0) {
+            (void)posix_ready_take(index);
+            continue;
+        }
+        if (!process_available(process) ||
+            process->state != AETHER_POSIX_RUNNING || process->cloning ||
+            process->replacement.pending || process_answering(process) ||
+            process_waiting(process)) {
+            posix_ready_restore(index);
+            continue;
+        }
+        if (!posix_ready_take(index))
+            continue;
+        for (;;) {
+            struct posix_process *current = posix_processes[index];
+            if (current == NULL || current->pid == 0)
+                break;
+            if (!process_available(current) ||
+                current->state != AETHER_POSIX_RUNNING || current->cloning ||
+                current->replacement.pending || process_answering(current) ||
+                process_waiting(current)) {
+                posix_ready_restore(index);
+                break;
+            }
+            struct aether_completion completion = {0};
+            struct posix_request *request =
+                posix_request_begin(current, &completion, 0);
+            if (request == NULL) {
+                posix_ready_restore(index);
+                break;
+            }
+            const struct aether_queue_header *mapping =
+                (void *)current->queue_mapping;
+            aether_handle_t capability;
+            int fetched = aether_queue_receive(current->queue, mapping,
+                                               &completion, &capability);
+            if (fetched != AETHER_OK) {
+                posix_request_end(request);
+                if (!queue_empty(mapping))
+                    posix_ready_restore(index);
+                break;
+            }
+            request->completion = completion;
+            request->capability = capability;
+            request->response.cookie = completion.cookie;
+            bool posted;
+            if (immediate_request(&completion))
+                posted = run_immediate(request);
+            else if (posix_work_prepare(current->slot))
+                posted = post_request(request, POSIX_WORK_FRESH);
+            else
+                posted = false;
+            if (!posted) {
+                posix_ready_restore(index);
+                break;
+            }
+            work = true;
+        }
+    }
+    return work;
+}
+
 static void service_main(void) {
     for (;;) {
         uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
@@ -2197,9 +2301,8 @@ static void service_main(void) {
         posix_pipe_observe(&observed[0]);
         posix_terminal_observe(&observed[1]);
         const struct aether_queue_header *header = (void *)service_mapping;
-        observed[2] = (struct aether_queue_wait){
-            service_queue,
-            atomic_load_explicit(&header->tail, memory_order_acquire)};
+        observed[2] = (struct aether_queue_wait){service_queue,
+                                                 aether_queue_sequence(header)};
         struct aether_completion notice;
         aether_handle_t received;
         while (aether_queue_receive(service_queue, header, &notice,
@@ -2407,9 +2510,9 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         uint64_t probe;
         uint64_t signal;
     } deadlines[POSIX_PROCESS_LIMIT] = {0};
-    /* Turns that found nothing are spent asking again before the wait is
-     * committed to. See the bottom of the loop. */
-    unsigned int idle_turns = 0;
+    /* The hot window ends here; see the bottom of the loop. */
+    uint64_t idle_until = 0;
+    unsigned int hot_turns = 0;
     /* And the turns themselves, which are here rather than earlier because
      * everything they run against -- the filesystems, the clients, the watches,
      * the queue that reports back -- has to exist first. */
@@ -2419,10 +2522,20 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         return AETHER_NO_MEMORY;
     struct posix_connection connection;
     for (;;) {
+        if (hot_turns < HOT_TURNS && serve_ready()) {
+            /* A served request starts a new burst: stay awake long enough for
+             * the next one instead of blocking between every request. */
+            if (aether_online_cpus() > 1)
+                idle_until = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
+                             IDLE_GRACE_NS;
+            ++hot_turns;
+            continue;
+        }
+        hot_turns = 0;
         uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
         monitor_deadline = now + SIGNAL_INTERVAL;
         bool controls = posix_control_poll(post_control);
-        for (size_t index = 0; index < posix_process_capacity; ++index) {
+        for (size_t index = 0; index < posix_process_scan_limit(); ++index) {
             struct posix_process *process = posix_processes[index];
             if (process == NULL || !process->dispatchable ||
                 process->pid == 0) {
@@ -2464,21 +2577,18 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         size_t count = 1;
         const struct aether_queue_header *mapping = (void *)endpoint_mapping;
         observed[0] = (struct aether_queue_wait){
-            endpoint_queue,
-            atomic_load_explicit(&mapping->tail, memory_order_acquire)};
+            endpoint_queue, aether_queue_sequence(mapping)};
         /* The programs' queues are not named here. */
         const struct aether_queue_header *watcher_header =
             (void *)watcher_mapping;
         observed[count++] = (struct aether_queue_wait){
-            posix_watcher,
-            atomic_load_explicit(&watcher_header->tail, memory_order_acquire)};
+            posix_watcher, aether_queue_sequence(watcher_header)};
         /* And the queue the turns report on, which is the other thing that
          * happens while the loop is not looking. */
         const struct aether_queue_header *poke_header =
             (const struct aether_queue_header *)poke_mapping;
         observed[count++] = (struct aether_queue_wait){
-            poke_queue,
-            atomic_load_explicit(&poke_header->tail, memory_order_acquire)};
+            poke_queue, aether_queue_sequence(poke_header)};
         posix_control_observe(&observed[count++]);
         /* The notices are taken off the queues without being read for anything:
          * what one says is that some program has something to be served, or
@@ -2600,77 +2710,6 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                                           POSIX_WORK_CONNECT);
             }
         }
-        /* Asking comes before answering, and both in one pass. */
-        /* A short burst can arrive while the previous reply is being sent. */
-        for (size_t index = 0; index < posix_process_capacity; ++index) {
-            if (!posix_ready_set(index))
-                continue;
-            struct posix_process *process = posix_processes[index];
-            if (process == NULL || process->pid == 0) {
-                /* Nothing lives in this place, so a word still set for it is
-                 * one a program left behind. */
-                if (posix_ready_set(index))
-                    (void)posix_ready_take(index);
-                continue;
-            }
-            /* The word is read before anything else about the process, and that
-             * order is the whole of what the pass costs: a program with nothing
-             * to say is one word and nothing else -- see `posix_ready_set`. */
-            if (!process_available(process) ||
-                process->state != AETHER_POSIX_RUNNING || process->cloning ||
-                process->replacement.pending || process_answering(process) ||
-                process_waiting(process)) {
-                posix_ready_restore(index);
-                continue;
-            }
-            if (!posix_ready_take(index))
-                continue;
-            /* One request, and not everything it has. */
-            for (;;) {
-                struct posix_process *current = posix_processes[index];
-                if (current == NULL || current->pid == 0)
-                    break;
-                if (!process_available(current) ||
-                    current->state != AETHER_POSIX_RUNNING ||
-                    current->cloning || current->replacement.pending ||
-                    process_answering(current) || process_waiting(current)) {
-                    posix_ready_restore(index);
-                    break;
-                }
-                if (!posix_work_prepare(current->slot)) {
-                    posix_ready_restore(index);
-                    break;
-                }
-                struct aether_completion pending = {0};
-                struct posix_request *request =
-                    posix_request_begin(current, &pending, 0);
-                if (request == NULL) {
-                    posix_ready_restore(index);
-                    break;
-                }
-                mapping = (void *)current->queue_mapping;
-                int fetched = aether_queue_receive(current->queue, mapping,
-                                                   &completion, &capability);
-                if (fetched != AETHER_OK) {
-                    posix_request_end(request);
-                    /* A queue with nothing left in it is what taking the word
-                     * was for: the next arrival is a transition and sets it
-                     * again. */
-                    if (!queue_empty(mapping))
-                        posix_ready_restore(index);
-                    break;
-                }
-                request->completion = completion;
-                request->capability = capability;
-                request->response.cookie = completion.cookie;
-                if (!post_request(request, POSIX_WORK_FRESH)) {
-                    /* No room on the ring. */
-                    posix_ready_restore(index);
-                    break;
-                }
-                work = true;
-            }
-        }
         for (;;) {
             struct posix_request *ready =
                 posix_request_scan(fresh_request_ready, NULL);
@@ -2695,10 +2734,8 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
          * whole machine shares -- one per process, so forty-odd of them on a
          * machine with a system running. */
         if (work) {
-            idle_turns = IDLE_TURNS;
-        } else if (idle_turns != 0) {
-            --idle_turns;
-        } else {
+            idle_until = aether_online_cpus() > 1 ? now + IDLE_GRACE_NS : 0;
+        } else if (now >= idle_until) {
             uint64_t deadline =
                 congested && now + UINT64_C(1000000) < monitor_deadline
                     ? now + UINT64_C(1000000)

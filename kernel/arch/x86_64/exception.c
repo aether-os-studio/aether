@@ -1,5 +1,6 @@
 #include <arch/mmu.h>
 #include <arch/platform.h>
+#include <arch/thread.h>
 #include <kernel/cpu.h>
 #include <kernel/log.h>
 #include <kernel/scheduler.h>
@@ -19,6 +20,15 @@ static bool user_frame(const struct arch_frame *frame) {
 void arch_exception(struct arch_frame *frame) {
     uint32_t vector = (uint32_t)frame->vector;
     uint64_t fault_address = 0;
+    if (vector == 7) {
+        struct thread *thread = thread_current();
+        if (!user_frame(frame) || thread == NULL) {
+            log_printf(LOG_ERROR, "device-not-available exception in kernel");
+            kernel_fatal("unhandled privileged exception");
+        }
+        arch_thread_fp_load(thread);
+        return;
+    }
     if (UNLIKELY(vector == 14))
         __asm__ volatile("movq %%cr2, %0" : "=r"(fault_address));
     if (LIKELY(vector == SYSCALL_VECTOR && user_frame(frame) &&

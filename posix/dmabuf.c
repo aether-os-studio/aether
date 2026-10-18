@@ -59,8 +59,9 @@ static int exchange(struct shared_display *display, aether_handle_t channel,
     *capability = 0;
     int result;
     do {
-        result =
-            aether_channel_call(channel, message, display->queue, deadline);
+        result = aether_channel_call(
+            channel, message, display->queue,
+            (const struct aether_queue_header *)display->mapping, deadline);
         if (result == AETHER_BUSY)
             (void)aether_yield();
     } while (result == AETHER_BUSY &&

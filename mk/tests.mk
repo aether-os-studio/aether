@@ -93,6 +93,7 @@ $(BUILD)/kernel.elf: $(KERNEL_EXTRA_OBJECTS)
 endif
 
 .PHONY: test test-boot test-smp test-release _test-boot _test-release
+TEST_QEMU_DISPLAY = $(if $(findstring -display,$(QEMU_FLAGS)),,-display none)
 TESTS ?= host kernel.boot
 test:
 	$(PYTHON) tests/run.py run $(TESTS) --arch $(ARCH) --cpus $(SMP) --build $(BUILD)
@@ -109,12 +110,12 @@ test-release:
 _test-boot: $(if $(filter 1,$(TEST_NO_BUILD)),,all $(ARCH_BOOT_DEPS))
 	$(PYTHON) tests/run.py qemu --name kernel.boot --log $(BUILD)/boot-$(SMP).log \
 		--boot-command '$(QEMU_BOOT_COMMAND)' --test --cpus $(SMP) \
-		-- $(QEMU) $(QEMU_FLAGS)
+		-- $(QEMU) $(QEMU_FLAGS) $(TEST_QEMU_DISPLAY)
 
 _test-release: $(if $(filter 1,$(TEST_NO_BUILD)),,all $(ARCH_BOOT_DEPS))
 	$(PYTHON) tests/run.py qemu --name kernel.release --log $(BUILD)/boot-$(SMP).log \
 		--boot-command '$(QEMU_BOOT_COMMAND)' --smoke --cpus $(SMP) \
-		-- $(QEMU) $(QEMU_FLAGS)
+		-- $(QEMU) $(QEMU_FLAGS) $(TEST_QEMU_DISPLAY)
 
 DISTRO_PACKAGES := bash coreutils util-linux sed curl iputils iperf3 networkmanager db tcl tk
 FS_BLOCK_SIZE ?= 1024

@@ -1,14 +1,18 @@
 #include "work.h"
 #include "state.h"
 
+#include <aether/cpu.h>
 #include <aether/syscall.h>
 
 #define POSIX_WORK_STACK (512U * 1024U)
+/* Keep a busy service worker hot without spinning through an idle period. */
+#define WORKER_SPIN 256U
 
 enum worker_state { WORKER_IDLE, WORKER_POSTED, WORKER_RUNNING, WORKER_STOP };
 
 struct posix_worker {
     _Atomic uint32_t state;
+    _Atomic bool sleeping;
     struct posix_work work;
     aether_handle_t thread;
     aether_handle_t memory;
@@ -41,7 +45,23 @@ static void worker_main(uint64_t argument) {
             work_done((size_t)(worker - workers));
             continue;
         }
-        (void)aether_futex_wait(state_word(worker), WORKER_IDLE, UINT64_MAX);
+        unsigned int spins = aether_online_cpus() > 1 ? WORKER_SPIN : 0;
+        for (unsigned int spin = 0; spin < spins; ++spin) {
+            aether_cpu_relax();
+            state = atomic_load_explicit(&worker->state, memory_order_acquire);
+            if (state != WORKER_IDLE)
+                break;
+        }
+        if (state == WORKER_IDLE) {
+            atomic_store_explicit(&worker->sleeping, true,
+                                  memory_order_release);
+            if (atomic_load_explicit(&worker->state, memory_order_acquire) ==
+                WORKER_IDLE)
+                (void)aether_futex_wait(state_word(worker), WORKER_IDLE,
+                                        UINT64_MAX);
+            atomic_store_explicit(&worker->sleeping, false,
+                                  memory_order_relaxed);
+        }
     }
 }
 
@@ -94,7 +114,8 @@ bool posix_work_prepare(size_t slot) {
         .entry = (uintptr_t)worker_main,
         .stack = aether_thread_entry_stack(worker->stack + POSIX_WORK_STACK),
         .argument = (uintptr_t)worker,
-        .cpu = AETHER_CPU_ANY};
+        .cpu = AETHER_CPU_ANY,
+        .reserved = AETHER_THREAD_SERVICE};
     handle = aether_thread_create(&options);
     if (handle < 0) {
         worker_release(worker);
@@ -120,7 +141,8 @@ bool posix_work_try_post(size_t slot, uintptr_t argument, uint32_t kind) {
         return false;
     worker->work = (struct posix_work){.argument = argument, .kind = kind};
     atomic_store_explicit(&worker->state, WORKER_POSTED, memory_order_release);
-    (void)aether_futex_wake(state_word(worker), 1);
+    if (atomic_load_explicit(&worker->sleeping, memory_order_acquire))
+        (void)aether_futex_wake(state_word(worker), 1);
     return true;
 }
 

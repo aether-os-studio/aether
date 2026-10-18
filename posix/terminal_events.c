@@ -34,6 +34,7 @@ static uint32_t page_size;
 static _Atomic uint64_t next_tag = 1;
 /* Which process rows are owed to the terminals, one bit per slot. */
 static _Atomic uint64_t dirty_processes[(POSIX_PROCESS_LIMIT + 63) / 64];
+static atomic_uint dirty_count;
 static struct posix_terminal *response_terminal;
 static struct aether_message response;
 static uint64_t response_deadline;
@@ -42,9 +43,11 @@ _Static_assert(sizeof(struct aether_terminal_process) == 64,
                "terminal process ABI");
 
 void posix_terminal_changed(struct posix_process *process) {
-    atomic_fetch_or_explicit(&dirty_processes[process->slot / 64],
-                             UINT64_C(1) << (process->slot % 64),
-                             memory_order_release);
+    uint64_t mask = UINT64_C(1) << (process->slot % 64);
+    uint64_t previous = atomic_fetch_or_explicit(
+        &dirty_processes[process->slot / 64], mask, memory_order_release);
+    if ((previous & mask) == 0)
+        atomic_fetch_add_explicit(&dirty_count, 1, memory_order_release);
 }
 
 static size_t route_size(void) {
@@ -142,9 +145,11 @@ void posix_terminal_publish(struct posix_terminal *terminal) {
 }
 
 void posix_terminal_flush(void) {
+    if (atomic_load_explicit(&dirty_count, memory_order_acquire) == 0)
+        return;
     uint64_t changed[(POSIX_PROCESS_LIMIT + 63) / 64];
     ulock_lock(&terminal_pool.lock);
-    bool any = false;
+    unsigned int cleared = 0;
     for (size_t word = 0; word < sizeof(changed) / sizeof(changed[0]); ++word) {
         /* An empty word needs no cache-line write. */
         changed[word] =
@@ -152,12 +157,13 @@ void posix_terminal_flush(void) {
         if (changed[word] != 0)
             changed[word] = atomic_exchange_explicit(&dirty_processes[word], 0,
                                                      memory_order_acquire);
-        any = any || changed[word] != 0;
+        cleared += (unsigned int)__builtin_popcountll(changed[word]);
     }
-    if (!any) {
+    if (cleared == 0) {
         ulock_unlock(&terminal_pool.lock);
         return;
     }
+    atomic_fetch_sub_explicit(&dirty_count, cleared, memory_order_release);
     /* The walk holds the pool's lock for its length. */
     for (struct session_link *link = terminal_pool.live; link != NULL;
          link = link->next)
@@ -245,8 +251,7 @@ static void disconnect(struct posix_terminal *terminal) {
 
 void posix_terminal_observe(struct aether_queue_wait *wait) {
     const struct aether_queue_header *header = (void *)queue_mapping;
-    *wait = (struct aether_queue_wait){
-        queue, atomic_load_explicit(&header->tail, memory_order_acquire)};
+    *wait = (struct aether_queue_wait){queue, aether_queue_sequence(header)};
 }
 
 static void receive_event(struct posix_terminal *terminal,
@@ -421,6 +426,8 @@ static int connect_terminal(struct posix_terminal *terminal,
     terminal->error = AETHER_OK;
     uint64_t deadline =
         (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + CONNECT_TIMEOUT;
+    /* Set before sending: another service turn may take the reply. */
+    terminal->connecting = 1;
     do {
         result = aether_console_connect(
             endpoint, terminal->reply,
@@ -429,20 +436,20 @@ static int connect_terminal(struct posix_terminal *terminal,
             (void)aether_yield();
     } while (result == AETHER_BUSY &&
              (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) < deadline);
-    terminal->connecting = 1;
     while (result == AETHER_OK && terminal->connecting != 0) {
         struct aether_queue_wait wait;
         posix_terminal_observe(&wait);
         bool work = posix_terminal_poll();
         result = terminal->error;
         if (result == AETHER_OK && terminal->connecting == 2) {
+            terminal->connecting = 3;
             result = aether_console_request(
                 terminal->channel, AETHER_CONSOLE_BIND_TERMINAL,
                 terminal->memory, 0, (uint32_t)route_size(), 0, 2);
-            if (result == AETHER_OK)
-                terminal->connecting = 3;
-            else if (result == AETHER_BUSY)
+            if (result == AETHER_BUSY) {
+                terminal->connecting = 2;
                 result = AETHER_OK;
+            }
         }
         if (result != AETHER_OK || terminal->connecting == 0)
             break;

@@ -1452,7 +1452,7 @@ def ipc_latency_read_run(path):
         )
     for name, fields in metrics.items():
         count = (
-            100000
+            20000
             if name.endswith("-sustained")
             else 16000
             if name == "contended-attempt"

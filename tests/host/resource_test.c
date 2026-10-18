@@ -73,7 +73,8 @@ int scheduler_wait_begin(struct thread *thread, bool poll) {
     (void)poll;
     return thread->interrupt_wait_pending ? AETHER_INTERRUPTED : AETHER_OK;
 }
-void scheduler_wait_wake(struct thread *thread, int result) {
+void scheduler_wait_wake(struct thread *thread, int result, bool preempt) {
+    (void)preempt;
     assert(thread->wait == NULL && wake_count < ARRAY_SIZE(wake_order));
     thread->wait_result = result;
     wake_order[wake_count++] = thread->identifier;
@@ -81,6 +82,7 @@ void scheduler_wait_wake(struct thread *thread, int result) {
 void scheduler_wait_cancel(struct thread *thread, int result) {
     thread->wait_result = result;
 }
+void scheduler_ipc_peer(uint32_t cpu) { (void)cpu; }
 
 static void cancel_wait(struct thread *thread) {
     uint64_t flags = wait_lock();
@@ -187,7 +189,8 @@ static void source_waits(void) {
     assert(wake_count == 3);
     for (unsigned int i = 0; i < 2; ++i) {
         assert(targets[i].source->first == NULL &&
-               atomic_load(&targets[i].source->listeners) == 0);
+               atomic_load(&targets[i].source->listeners) == 0 &&
+               atomic_load(targets[i].source->registered) == 0);
         resource_put(queue_resource(queues[i]));
     }
     wait_thread = &threads[0];
@@ -257,6 +260,7 @@ static void wait_lifetime(void) {
     assert(pthread_join(notifier, NULL) == 0);
     assert(thread.wait == NULL && targets[0].source->first == NULL &&
            atomic_load(&targets[0].source->listeners) == 0 &&
+           atomic_load(targets[0].source->registered) == 0 &&
            atomic_load(&queue_resource(queue)->references) == 1);
     wait_thread = NULL;
     wait_cache_release();

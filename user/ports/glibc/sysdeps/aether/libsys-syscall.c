@@ -1,4 +1,5 @@
 #include <aether/syscall.h>
+#include <aether/ipc.h>
 
 int64_t aether_memory_view(aether_handle_t source, size_t source_offset,
                            size_t file_size, size_t total, size_t prefix,
@@ -46,7 +47,11 @@ int aether_thread_clone(aether_handle_t source,
                              0, 0, 0, 0);
 }
 int aether_destroy_handle(aether_handle_t handle) {
-    return (int)aether_call6(AETHER_SYS_DESTROY_HANDLE, handle, 0, 0, 0, 0, 0);
+    int result =
+        (int)aether_call6(AETHER_SYS_DESTROY_HANDLE, handle, 0, 0, 0, 0, 0);
+    if (result == AETHER_OK)
+        aether_channel_handle_destroyed(handle);
+    return result;
 }
 int64_t aether_duplicate_handle(aether_handle_t handle,
                                 aether_handle_t destination, uint32_t rights) {

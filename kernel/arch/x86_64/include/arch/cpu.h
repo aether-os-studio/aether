@@ -2,8 +2,10 @@
 #define ARCH_CPU_H
 
 #include <kernel/base.h>
+#include <arch/thread.h>
 
 struct cpu;
+struct thread;
 
 #define X86_IO_BITMAP_BYTES 8192
 #define X86_TSS_FIXED_SIZE 104
@@ -77,6 +79,17 @@ extern bool x86_xsaveopt;
 
 bool x86_cpu_enable_vector_state(void);
 
+static inline void x86_cpu_set_ts(void) {
+    uint64_t control;
+    __asm__ volatile("movq %%cr0, %0" : "=r"(control));
+    control |= UINT64_C(1) << 3;
+    __asm__ volatile("movq %0, %%cr0" : : "r"(control) : "memory");
+}
+
+static inline void x86_cpu_clear_ts(void) {
+    __asm__ volatile("clts" ::: "memory");
+}
+
 /* What a processor has to arrange for itself before any of the kernel's own
  * code runs on it: on this architecture, permission to read the segment bases
  * with the instructions that do not leave the guest, and the vector states the
@@ -90,10 +103,16 @@ struct arch_cpu {
     uintptr_t syscall_stack;
     void *ist_allocation;
     uintptr_t ist_top;
+    /* Where this processor runs when no thread does, and the context of that
+       flow: its own stack, which an idle thread is not. */
+    uintptr_t idle_stack_top;
+    struct arch_context idle;
     uint32_t apic_id;
     bool timer_periodic;
     uint64_t gdt[7];
     uint8_t tss[X86_TSS_FIXED_SIZE + X86_IO_BITMAP_BYTES + 1];
+    /* Whose vector state is live in the processor, if any. */
+    struct thread *fp_owner;
     struct {
         uint32_t base;
         uint32_t length;

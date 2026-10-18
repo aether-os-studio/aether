@@ -23,6 +23,9 @@ struct aether_spawn_options {
     const char *const *envp;
 };
 
+/* Reserved option bit: the new program runs with service wake-up priority. */
+#define AETHER_SPAWN_SERVICE 1U
+
 /* Where a program's bytes come from. */
 struct aether_image_source {
     int (*open)(void *context, const char *path, const void **data,

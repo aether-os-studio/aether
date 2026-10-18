@@ -1,5 +1,6 @@
 #include <kernel/ipc.h>
 #include <kernel/heap.h>
+#include <kernel/scheduler.h>
 #include <kernel/wait.h>
 #include <kernel/spinlock.h>
 
@@ -8,6 +9,8 @@ struct pending_message {
     uint32_t rights;
     bool claimed;
 };
+
+/* Control, consumer cursor and watch flags use separate pages. */
 
 struct queue_watch {
     struct queue *target;
@@ -23,6 +26,23 @@ static int publish(struct queue *queue, struct resource *resource,
 static int publish_and_notify(struct queue *queue, struct resource *resource,
                               const struct aether_message *message,
                               uint64_t tag, const struct ipc_sender *sender);
+static bool queue_has_message(struct queue *queue);
+static _Atomic uint64_t *watch_flags(struct queue *queue);
+
+static bool notify_edge(struct queue *watcher, uint64_t tag) {
+    if (atomic_exchange_explicit(&watch_flags(watcher)[tag], 1,
+                                 memory_order_acq_rel) != 0)
+        return false;
+    struct aether_message message = {.cookie = tag};
+    int result = AETHER_BUSY;
+    for (unsigned int attempt = 0; attempt < 64; ++attempt) {
+        result = publish(watcher, NULL, &message, 0, NULL);
+        if (result != AETHER_BUSY)
+            break;
+        arch_relax();
+    }
+    return result == AETHER_OK;
+}
 
 /* Freeze topology for admission and snapshots; publish after unlock. */
 static struct spinlock watch_graph_lock;
@@ -34,12 +54,15 @@ struct queue {
     struct memory *input;
     struct aether_queue_header *header;
     struct aether_queue_consumer *consumer;
+    struct aether_queue_control *control;
     _Atomic uint64_t *watch_flags;
     void **output_pages;
     struct pending_message *pending;
     uint64_t tail;
     uint64_t retired;
     uint32_t capacity;
+    uint32_t ring_bytes;
+    uint32_t fast_ring_bytes;
     /* Producer-protected; zero skips per-slot reclaim. */
     uint32_t pending_resources;
     struct wait_source waiters;
@@ -47,6 +70,10 @@ struct queue {
     struct queue_watch *incoming;
     uint32_t watch_count;
     uint16_t graph_index;
+    struct channel *fast_channel;
+    struct address_space *fast_space;
+    uint64_t fast_address;
+    _Atomic uint32_t producer_cpu;
     /* Skip the graph lock when no watches exist. */
     atomic_bool watched;
 };
@@ -55,10 +82,17 @@ struct channel {
     struct resource resource;
     struct queue *queue;
     uint64_t tag;
+    bool fast;
     atomic_bool closed;
 };
 
 _Static_assert(sizeof(struct aether_completion) == 128, "completion ring ABI");
+_Static_assert(sizeof(struct aether_queue_control) == 64, "queue control ABI");
+_Static_assert(sizeof(struct aether_queue_consumer) == 256,
+               "queue consumer ABI");
+_Static_assert(AETHER_QUEUE_FAST_CAPACITY * sizeof(struct aether_completion) <=
+                   PAGE_SIZE,
+               "fast ring must fit one page");
 /* 32-bit targets reach the queue's 64-bit counters through libatomic, which
  * the compiler reports as only sometimes lock free. */
 _Static_assert(ATOMIC_LLONG_LOCK_FREE != 0, "queue requires 64-bit atomics");
@@ -68,6 +102,10 @@ static struct aether_queue_header *header(struct queue *queue) {
 }
 static struct aether_queue_consumer *consumer(struct queue *queue) {
     return queue->consumer;
+}
+
+static struct aether_queue_control *control(struct queue *queue) {
+    return queue->control;
 }
 
 static _Atomic uint64_t *watch_flags(struct queue *queue) {
@@ -91,6 +129,7 @@ static void drop_pending(struct pending_message *pending) {
 static void queue_close(struct resource *resource) {
     struct queue *queue = (struct queue *)resource;
     atomic_store_explicit(&header(queue)->closed, 1, memory_order_seq_cst);
+    atomic_store_explicit(&header(queue)->fast_closed, 1, memory_order_release);
     wait_notify(&queue->waiters);
     while (atomic_flag_test_and_set_explicit(&queue->producer,
                                              memory_order_acquire))
@@ -142,12 +181,28 @@ struct wait_source *queue_wait_source(struct queue *queue) {
     return &queue->waiters;
 }
 
+uint32_t queue_producer_cpu(struct queue *queue) {
+    return atomic_load_explicit(&queue->producer_cpu, memory_order_acquire);
+}
+
+uint64_t queue_sequence(struct queue *queue) {
+    return atomic_load_explicit(&control(queue)->generation,
+                                memory_order_acquire);
+}
+
+bool queue_pending(struct queue *queue) { return queue_has_message(queue); }
+
 static bool queue_has_message(struct queue *queue) {
     uint64_t head =
         atomic_load_explicit(&consumer(queue)->head, memory_order_acquire);
     uint64_t tail =
         atomic_load_explicit(&header(queue)->tail, memory_order_acquire);
-    return head != tail;
+    if (head != tail)
+        return true;
+    return atomic_load_explicit(&consumer(queue)->fast_head,
+                                memory_order_acquire) !=
+           atomic_load_explicit(&control(queue)->fast_tail,
+                                memory_order_acquire);
 }
 
 static bool graph_add(struct queue **nodes, size_t *count,
@@ -193,6 +248,9 @@ static bool graph_can_join(struct queue *target, struct queue *watcher) {
 int queue_watch(struct queue *target, struct queue *watcher, uint64_t tag) {
     if (target == watcher)
         return AETHER_INVALID;
+    if (atomic_load_explicit(&header(target)->fast_state,
+                             memory_order_acquire) != 0)
+        return AETHER_BUSY;
     if (tag >= header(watcher)->watch_count)
         return AETHER_INVALID;
     if (!resource_get(&watcher->resource))
@@ -208,6 +266,13 @@ int queue_watch(struct queue *target, struct queue *watcher, uint64_t tag) {
     const struct aether_message message = {.cookie = tag};
     uint64_t flags = spin_lock_irqsave(&watch_graph_lock);
     int result = AETHER_OK;
+    if (atomic_load_explicit(&header(target)->fast_state,
+                             memory_order_acquire) != 0) {
+        spin_unlock_irqrestore(&watch_graph_lock, flags);
+        resource_put(&watcher->resource);
+        (void)heap_free(watch);
+        return AETHER_BUSY;
+    }
     /* Notify immediately if the target already has unread messages. */
     bool tell_now = queue_has_message(target);
     struct queue_watch *existing = target->watches;
@@ -270,22 +335,30 @@ struct queue *queue_create(uint32_t capacity) {
     struct queue *queue = heap_alloc(sizeof(*queue));
     if (queue == NULL)
         return NULL;
-    queue->output =
-        memory_create(PAGE_SIZE + capacity * sizeof(struct aether_completion),
-                      AETHER_PROT_READ);
+    size_t ring_bytes = capacity * sizeof(struct aether_completion);
+    ring_bytes = (ring_bytes + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    uint32_t fast_capacity = MIN(capacity, AETHER_QUEUE_FAST_CAPACITY);
+    size_t fast_ring_bytes = fast_capacity * sizeof(struct aether_completion);
+    fast_ring_bytes = (fast_ring_bytes + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    queue->output = memory_create(PAGE_SIZE + ring_bytes + fast_ring_bytes,
+                                  AETHER_PROT_READ | AETHER_PROT_WRITE);
     queue->input =
-        memory_create(2 * PAGE_SIZE, AETHER_PROT_READ | AETHER_PROT_WRITE);
+        memory_create(3 * PAGE_SIZE, AETHER_PROT_READ | AETHER_PROT_WRITE);
     queue->pending = heap_alloc(capacity * sizeof(*queue->pending));
-    /* Allocate ring pages before the first send. */
-    if (queue->output != NULL)
-        (void)memory_materialise(queue->output);
-    if (queue->input != NULL)
-        (void)memory_materialise(queue->input);
+    for (size_t index = 0;
+         queue->output != NULL && index < queue->output->size / PAGE_SIZE;
+         ++index)
+        (void)memory_page(queue->output, index);
+    for (size_t index = 0; queue->input != NULL && index < 3; ++index)
+        (void)memory_page(queue->input, index);
     if (queue->output == NULL || queue->input == NULL ||
         queue->pending == NULL || memory_page_owned(queue->output, 0) == NULL ||
         memory_page_owned(queue->output, 1) == NULL ||
+        memory_page_owned(queue->output, queue->output->size / PAGE_SIZE - 1) ==
+            NULL ||
         memory_page_owned(queue->input, 0) == NULL ||
-        memory_page_owned(queue->input, 1) == NULL) {
+        memory_page_owned(queue->input, 1) == NULL ||
+        memory_page_owned(queue->input, 2) == NULL) {
         if (queue->output != NULL)
             resource_put(&queue->output->resource);
         if (queue->input != NULL)
@@ -296,9 +369,12 @@ struct queue *queue_create(uint32_t capacity) {
     }
     queue->header = memory_page_owned(queue->output, 0);
     queue->output_pages = queue->output->pages;
-    queue->consumer = memory_page_owned(queue->input, 0);
-    queue->watch_flags = memory_page_owned(queue->input, 1);
+    queue->control = memory_page_owned(queue->input, 0);
+    queue->consumer = memory_page_owned(queue->input, 1);
+    queue->watch_flags = memory_page_owned(queue->input, 2);
     queue->capacity = capacity;
+    queue->ring_bytes = (uint32_t)ring_bytes;
+    queue->fast_ring_bytes = (uint32_t)fast_ring_bytes;
     queue->pending_resources = 0;
     atomic_flag_clear(&queue->producer);
     struct aether_queue_header *mapping = header(queue);
@@ -306,23 +382,45 @@ struct queue *queue_create(uint32_t capacity) {
     queue->input->clone_shared = true;
     atomic_init(&mapping->tail, 0);
     atomic_init(&mapping->closed, 0);
+    mapping->reserved = 0;
     atomic_init(&consumer(queue)->head, 0);
+    atomic_init(&consumer(queue)->fast_budget, 8);
+    atomic_init(&control(queue)->generation, 0);
+    atomic_init(&consumer(queue)->fast_head, 0);
+    atomic_init(&control(queue)->fast_tail, 0);
+    atomic_init(&consumer(queue)->waiters, 0);
+    queue->waiters.registered = &consumer(queue)->waiters;
+    atomic_init(&queue->producer_cpu, UINT32_MAX);
+    control(queue)->fast_capacity = fast_capacity;
+    control(queue)->reserved = 0;
     atomic_init(&queue->waiters.listeners, 0);
     atomic_init(&queue->waiters.notifier_cpu, 0);
-    queue->waiters.sequence = &mapping->tail;
+    queue->waiters.sequence = &control(queue)->generation;
     queue->waiters.closed = &mapping->closed;
     queue->watches = NULL;
     queue->incoming = NULL;
     queue->watch_count = 0;
     queue->graph_index = UINT16_MAX;
+    queue->fast_channel = NULL;
+    queue->fast_space = NULL;
+    queue->fast_address = 0;
     atomic_init(&queue->watched, false);
     mapping->capacity = capacity;
-    mapping->consumer_offset = PAGE_SIZE;
-    mapping->entries_offset = 2 * PAGE_SIZE;
-    /* Readiness has its own writable page after the read-only entries. */
-    mapping->watch_offset = queue->output->size + PAGE_SIZE;
+    uint64_t input_offset = PAGE_SIZE + ring_bytes + fast_ring_bytes;
+    mapping->consumer_offset = input_offset + PAGE_SIZE;
+    mapping->entries_offset = PAGE_SIZE;
+    mapping->watch_offset = input_offset + 2 * PAGE_SIZE;
     mapping->watch_count = PAGE_SIZE / sizeof(uint64_t);
-    mapping->mapping_size = queue->output->size + 2 * PAGE_SIZE;
+    mapping->fast_offset = PAGE_SIZE + ring_bytes;
+    mapping->control_offset = input_offset;
+    mapping->fast_tag = 0;
+    mapping->fast_sender_thread = 0;
+    mapping->fast_sender_program = 0;
+    atomic_init(&mapping->fast_state, 0);
+    mapping->fast_capacity = fast_capacity;
+    atomic_init(&mapping->fast_closed, 0);
+    atomic_init(&mapping->fast_watched, 0);
+    mapping->mapping_size = input_offset + 3 * PAGE_SIZE;
     for (uint32_t index = 0; index < mapping->watch_count; ++index)
         atomic_init(&watch_flags(queue)[index], 0);
     resource_init(&queue->resource, AETHER_QUEUE, &queue_ops);
@@ -335,10 +433,13 @@ int queue_map(struct queue *queue, struct address_space *space, uint64_t hint,
         return AETHER_CLOSED;
     const struct memory_segment segments[] = {
         {queue->output, 0, PAGE_SIZE, AETHER_PROT_READ},
+        {queue->output, PAGE_SIZE, queue->ring_bytes, AETHER_PROT_READ},
+        {queue->output, PAGE_SIZE + queue->ring_bytes, queue->fast_ring_bytes,
+         AETHER_PROT_READ | AETHER_PROT_WRITE},
         {queue->input, 0, PAGE_SIZE, AETHER_PROT_READ | AETHER_PROT_WRITE},
-        {queue->output, PAGE_SIZE, queue->output->size - PAGE_SIZE,
-         AETHER_PROT_READ},
         {queue->input, PAGE_SIZE, PAGE_SIZE,
+         AETHER_PROT_READ | AETHER_PROT_WRITE},
+        {queue->input, 2 * PAGE_SIZE, PAGE_SIZE,
          AETHER_PROT_READ | AETHER_PROT_WRITE}};
     if (fixed) {
         int result = address_space_map_segments(space, hint, segments,
@@ -377,6 +478,23 @@ static void notify_watches(struct queue *root) {
     if (!atomic_load_explicit(&root->watched, memory_order_acquire) ||
         !resource_get(&root->resource))
         return;
+    /* A single leaf watcher is the common service-queue shape. */
+    uint64_t flags = spin_lock_irqsave(&watch_graph_lock);
+    struct queue_watch *only = root->watches;
+    bool direct = only != NULL && only->next == NULL &&
+                  ((struct queue *)only->watcher)->watches == NULL;
+    struct queue *direct_watcher =
+        direct ? (struct queue *)only->watcher : NULL;
+    uint64_t direct_tag = direct ? only->tag : 0;
+    if (direct && !resource_get(&direct_watcher->resource))
+        direct = false;
+    spin_unlock_irqrestore(&watch_graph_lock, flags);
+    if (direct) {
+        (void)notify_edge(direct_watcher, direct_tag);
+        resource_put(&direct_watcher->resource);
+        resource_put(&root->resource);
+        return;
+    }
     struct queue *nodes[AETHER_QUEUE_MAX_WATCH_GRAPH_EDGES + 1U];
     struct {
         uint64_t tag;
@@ -385,7 +503,7 @@ static void notify_watches(struct queue *root) {
     uint16_t starts[AETHER_QUEUE_MAX_WATCH_GRAPH_EDGES + 2U];
     size_t count = 1, edge_count = 0;
     nodes[0] = root;
-    uint64_t flags = spin_lock_irqsave(&watch_graph_lock);
+    flags = spin_lock_irqsave(&watch_graph_lock);
     root->graph_index = 0;
     for (size_t index = 0; index < count; ++index) {
         struct queue *queue = nodes[index];
@@ -418,18 +536,9 @@ static void notify_watches(struct queue *root) {
             size_t destination = edges[edge].destination;
             struct queue *watcher = nodes[destination];
             uint64_t tag = edges[edge].tag;
-            if (atomic_exchange_explicit(&watch_flags(watcher)[tag], 1,
-                                         memory_order_acq_rel) != 0)
+            if (!notify_edge(watcher, tag))
                 continue;
-            struct aether_message message = {.cookie = tag};
-            int result = AETHER_BUSY;
-            for (unsigned int attempt = 0; attempt < 64; ++attempt) {
-                result = publish(watcher, NULL, &message, 0, NULL);
-                if (result != AETHER_BUSY)
-                    break;
-                arch_relax();
-            }
-            if (result == AETHER_OK && !scheduled[destination]) {
+            if (!scheduled[destination]) {
                 scheduled[destination] = true;
                 pending[ready++] = (uint16_t)destination;
             }
@@ -479,6 +588,8 @@ static int publish(struct queue *queue, struct resource *resource,
             ++queue->pending_resources;
         atomic_store_explicit(&header(queue)->tail, ++queue->tail,
                               memory_order_release);
+        atomic_fetch_add_explicit(&control(queue)->generation, 1,
+                                  memory_order_release);
     }
     atomic_flag_clear_explicit(&queue->producer, memory_order_release);
     if (result == AETHER_OK)
@@ -530,7 +641,20 @@ int64_t queue_claim(struct queue *queue, uint64_t sequence,
 }
 
 static void channel_destroy(struct resource *resource) {
-    resource_put(queue_resource(((struct channel *)resource)->queue));
+    struct channel *channel = (struct channel *)resource;
+    struct queue *queue = channel->queue;
+    if (channel->fast) {
+        atomic_store_explicit(&header(queue)->fast_closed, 1,
+                              memory_order_release);
+        uint64_t flags = spin_lock_irqsave(&watch_graph_lock);
+        if (queue->fast_channel == channel) {
+            queue->fast_channel = NULL;
+            queue->fast_space = NULL;
+            queue->fast_address = 0;
+        }
+        spin_unlock_irqrestore(&watch_graph_lock, flags);
+    }
+    resource_put(queue_resource(queue));
 }
 
 static const struct resource_ops channel_ops = {.destroy = channel_destroy};
@@ -542,13 +666,78 @@ struct resource *channel_resource(struct channel *channel) {
 int channel_status(struct channel *channel) {
     return atomic_load_explicit(&channel->closed, memory_order_acquire) ||
                    atomic_load_explicit(&header(channel->queue)->closed,
-                                        memory_order_acquire)
+                                        memory_order_acquire) ||
+                   (channel->fast &&
+                    atomic_load_explicit(&header(channel->queue)->fast_closed,
+                                         memory_order_acquire) != 0)
                ? AETHER_CLOSED
                : AETHER_OK;
 }
 
 void channel_close(struct channel *channel) {
     atomic_store_explicit(&channel->closed, true, memory_order_release);
+    if (channel->fast)
+        atomic_store_explicit(&header(channel->queue)->fast_closed, 1,
+                              memory_order_release);
+}
+
+int64_t channel_map(struct channel *channel, struct address_space *space,
+                    const struct ipc_sender *sender) {
+    if (channel_status(channel) != AETHER_OK)
+        return AETHER_CLOSED;
+    struct queue *queue = channel->queue;
+    uint64_t flags = spin_lock_irqsave(&watch_graph_lock);
+    uint32_t expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(
+            &header(queue)->fast_state, &expected, 1, memory_order_acq_rel,
+            memory_order_acquire)) {
+        if (queue->fast_channel == channel && queue->fast_space == space) {
+            uint64_t address = queue->fast_address;
+            spin_unlock_irqrestore(&watch_graph_lock, flags);
+            return (int64_t)address;
+        }
+        spin_unlock_irqrestore(&watch_graph_lock, flags);
+        return AETHER_BUSY;
+    }
+    header(queue)->fast_tag = channel->tag;
+    header(queue)->fast_sender_thread = sender->thread;
+    header(queue)->fast_sender_program = sender->program;
+    atomic_store_explicit(&queue->producer_cpu, sender->cpu,
+                          memory_order_release);
+    channel->fast = true;
+    queue->fast_channel = channel;
+    spin_unlock_irqrestore(&watch_graph_lock, flags);
+    const struct memory_segment segments[] = {
+        {queue->output, 0, PAGE_SIZE, AETHER_PROT_READ},
+        {queue->input, 0, PAGE_SIZE, AETHER_PROT_READ | AETHER_PROT_WRITE},
+        {queue->output, PAGE_SIZE + queue->ring_bytes, queue->fast_ring_bytes,
+         AETHER_PROT_READ | AETHER_PROT_WRITE},
+        {queue->input, PAGE_SIZE, PAGE_SIZE, AETHER_PROT_READ}};
+    uint64_t address = 0;
+    int result = address_space_map_segments_any(space, 0, segments,
+                                                ARRAY_SIZE(segments), &address);
+    if (result != AETHER_OK) {
+        channel->fast = false;
+        queue->fast_channel = NULL;
+        atomic_store_explicit(&header(queue)->fast_state, 0,
+                              memory_order_release);
+        return result;
+    }
+    atomic_store_explicit(
+        &header(queue)->fast_watched,
+        atomic_load_explicit(&queue->watched, memory_order_acquire) ? 1 : 0,
+        memory_order_release);
+    queue->fast_space = space;
+    queue->fast_address = address;
+    return (int64_t)address;
+}
+
+int channel_notify(struct channel *channel) {
+    if (channel_status(channel) != AETHER_OK)
+        return AETHER_CLOSED;
+    wait_notify(&channel->queue->waiters);
+    notify_watches(channel->queue);
+    return AETHER_OK;
 }
 
 struct channel *channel_create(struct queue *queue) {
@@ -565,6 +754,7 @@ struct channel *channel_create_tagged(struct queue *queue, uint64_t tag) {
     }
     channel->queue = queue;
     channel->tag = tag;
+    channel->fast = false;
     atomic_init(&channel->closed, false);
     resource_init(&channel->resource, AETHER_CHANNEL, &channel_ops);
     return channel;
@@ -625,25 +815,4 @@ int channel_send_kernel(struct channel *channel, uint64_t cookie,
                                            .cookie = cookie};
     return publish_and_notify(channel->queue, NULL, &message, channel->tag,
                               NULL);
-}
-
-int channel_call(struct channel *channel, struct handle_space *handles,
-                 const struct aether_message *message,
-                 const struct ipc_sender *sender, struct queue *reply,
-                 uint64_t deadline) {
-    /* Capture before sending so an early reply cannot be missed. */
-    uint64_t tail =
-        atomic_load_explicit(&header(reply)->tail, memory_order_acquire);
-    int result = channel_send(channel, handles, message, sender);
-    if (result != AETHER_OK)
-        return result;
-    /* Unread replies also satisfy the wait; userspace matches them. */
-    uint64_t head =
-        atomic_load_explicit(&consumer(reply)->head, memory_order_acquire);
-    if (head != tail)
-        return AETHER_OK;
-    const struct wait_target target = {.resource = &reply->resource,
-                                       .source = &reply->waiters,
-                                       .sequence = tail};
-    return wait_current(&target, 1, deadline);
 }

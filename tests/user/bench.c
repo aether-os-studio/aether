@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -464,6 +465,10 @@ static int raw_exchange(struct raw_side *side, bool sending) {
 
 static void *raw_responder(void *pointer) {
     struct raw_side *side = pointer;
+    if (aether_channel_map(side->peer) < 0) {
+        side->error = -1;
+        return NULL;
+    }
     side->rounds = RAW_WARM_ROUNDS;
     side->error = raw_exchange(side, false);
     side->rounds = RAW_ROUNDS;
@@ -503,6 +508,8 @@ static int bench_raw(void) {
     if (handle < 0)
         return -1;
     caller.peer = (uint64_t)handle;
+    if (aether_channel_map(caller.peer) < 0)
+        return -1;
     pthread_t thread;
     if (pthread_create(&thread, NULL, raw_responder, &responder) != 0)
         return -1;
@@ -516,9 +523,64 @@ static int bench_raw(void) {
     if (caller.error != 0 || pthread_join(thread, NULL) != 0 ||
         responder.error != 0)
         return -1;
-    printf("bench: %-12s %10.3f us/round-trip  (%u kernel round trips in "
+    printf("bench: %-12s %10.3f us/round-trip  (%u fast ring round trips in "
            "%.3f s)\n",
            "raw-ipc", seconds * 1000000.0 / (double)RAW_ROUNDS, RAW_ROUNDS,
+           seconds);
+    fflush(stdout);
+    /* The same exchange across two address spaces, to price the switch. */
+    struct raw_side process_responder = {.rounds = RAW_ROUNDS};
+    struct raw_side process_caller = {.rounds = RAW_ROUNDS};
+    handle = aether_queue_create(2);
+    if (handle < 0)
+        return -1;
+    process_responder.queue = (uint64_t)handle;
+    address = aether_queue_map(process_responder.queue, 0, 0);
+    if (address < 0)
+        return -1;
+    process_responder.mapping = (const struct aether_queue_header *)address;
+    handle = aether_queue_create(2);
+    if (handle < 0)
+        return -1;
+    process_caller.queue = (uint64_t)handle;
+    address = aether_queue_map(process_caller.queue, 0, 0);
+    if (address < 0)
+        return -1;
+    process_caller.mapping = (const struct aether_queue_header *)address;
+    handle = aether_channel_create(process_caller.queue);
+    if (handle < 0)
+        return -1;
+    process_responder.peer = (uint64_t)handle;
+    handle = aether_channel_create(process_responder.queue);
+    if (handle < 0)
+        return -1;
+    process_caller.peer = (uint64_t)handle;
+    pid_t echo = fork();
+    if (echo == 0) {
+        if (aether_channel_map(process_responder.peer) < 0)
+            _exit(1);
+        process_responder.rounds = RAW_WARM_ROUNDS;
+        if (raw_exchange(&process_responder, false) != 0)
+            _exit(1);
+        process_responder.rounds = RAW_ROUNDS;
+        _exit(raw_exchange(&process_responder, false) != 0);
+    }
+    if (echo < 0 || aether_channel_map(process_caller.peer) < 0)
+        return -1;
+    process_caller.rounds = RAW_WARM_ROUNDS;
+    if (raw_exchange(&process_caller, true) != 0)
+        return -1;
+    process_caller.rounds = RAW_ROUNDS;
+    start = now_seconds();
+    process_caller.error = raw_exchange(&process_caller, true);
+    seconds = now_seconds() - start;
+    int echo_status;
+    if (process_caller.error != 0 || waitpid(echo, &echo_status, 0) != echo ||
+        echo_status != 0)
+        return -1;
+    printf("bench: %-12s %10.3f us/round-trip  (%u cross-process round trips "
+           "in %.3f s)\n",
+           "raw-process", seconds * 1000000.0 / (double)RAW_ROUNDS, RAW_ROUNDS,
            seconds);
     fflush(stdout);
     /* What the send alone costs, with nobody waiting for it: the same call,
@@ -536,6 +598,8 @@ static int bench_raw(void) {
     if (handle < 0)
         return -1;
     solo.peer = (uint64_t)handle;
+    if (aether_channel_map(solo.peer) < 0)
+        return -1;
     start = now_seconds();
     for (unsigned int index = 0; index < SERVER_LOOPS; ++index) {
         struct aether_message message = {.cookie = index + 1};
@@ -591,8 +655,8 @@ static int raw_call_exchange(struct raw_side *side, bool sending) {
                 return -1;
             break;
         }
-        int result =
-            aether_channel_call(side->peer, &message, side->queue, UINT64_MAX);
+        int result = aether_channel_call(side->peer, &message, side->queue,
+                                         side->mapping, UINT64_MAX);
         if (result != AETHER_OK)
             return -1;
         if (sending) {
@@ -615,6 +679,10 @@ static int raw_call_exchange(struct raw_side *side, bool sending) {
 
 static void *raw_call_responder(void *pointer) {
     struct raw_side *side = pointer;
+    if (aether_channel_map(side->peer) < 0) {
+        side->error = -1;
+        return NULL;
+    }
     side->rounds = RAW_WARM_ROUNDS;
     side->error = raw_call_exchange(side, false);
     side->rounds = RAW_ROUNDS;
@@ -666,7 +734,7 @@ static int bench_call(void) {
         fflush(stdout);
         return -1;
     }
-    printf("bench: %-12s %10.3f us/round-trip  (%u kernel round trips in "
+    printf("bench: %-12s %10.3f us/round-trip  (%u call round trips in "
            "%.3f s)\n",
            "raw-call", seconds * 1000000.0 / (double)RAW_ROUNDS, RAW_ROUNDS,
            seconds);
@@ -692,10 +760,10 @@ static int check_inline_ipc(void) {
                                              .control_length = lengths[index]};
             for (unsigned int byte = 0; byte < message.control_length; ++byte)
                 message.control[byte] = (uint8_t)(byte + 0x80);
-            int result = call
-                             ? aether_channel_call((uint64_t)channel, &message,
-                                                   (uint64_t)queue, UINT64_MAX)
-                             : aether_channel_send((uint64_t)channel, &message);
+            int result =
+                call ? aether_channel_call((uint64_t)channel, &message,
+                                           (uint64_t)queue, mapping, UINT64_MAX)
+                     : aether_channel_send((uint64_t)channel, &message);
             struct aether_completion completion;
             aether_handle_t held;
             if (result != AETHER_OK ||
@@ -711,10 +779,8 @@ static int check_inline_ipc(void) {
     }
     if (aether_call6(AETHER_SYS_CHANNEL_SEND_INLINE, (uint64_t)channel, 0, 25,
                      0, 0, 0) != AETHER_INVALID ||
-        aether_call6(AETHER_SYS_CHANNEL_CALL_INLINE, (uint64_t)channel,
-                     (uint64_t)queue, 0, 0, 9, 0) != AETHER_INVALID ||
         aether_call6(AETHER_SYS_WAIT_QUEUE, (uint64_t)queue, 0, 0, 1, 0, 0) !=
-            AETHER_INVALID ||
+            AETHER_BAD_HANDLE ||
         aether_call6(AETHER_SYS_WAIT_QUEUE, (uint64_t)channel, 0, 0, 0, 0, 0) !=
             AETHER_WRONG_TYPE ||
         aether_call6(0x0f, 0, 0, 0, 0, 0, 0) != AETHER_NOT_SUPPORTED ||
@@ -725,9 +791,8 @@ static int check_inline_ipc(void) {
     struct aether_message empty = {0};
     if (restricted < 0 ||
         aether_channel_send((uint64_t)restricted, &empty) != AETHER_DENIED ||
-        aether_channel_call((uint64_t)channel, &empty, 0, UINT64_MAX) !=
-            AETHER_BAD_HANDLE ||
-        atomic_load(&mapping->tail) != 2 * sizeof(lengths) / sizeof(lengths[0]))
+        aether_channel_call((uint64_t)channel, &empty, 0, NULL, UINT64_MAX) !=
+            AETHER_BAD_HANDLE)
         return -1;
     if (aether_destroy_handle((uint64_t)restricted) != AETHER_OK ||
         aether_destroy_handle((uint64_t)channel) != AETHER_OK ||
@@ -736,6 +801,83 @@ static int check_inline_ipc(void) {
         aether_destroy_handle((uint64_t)queue) != AETHER_OK)
         return -1;
     puts("bench: inline IPC lengths, rights and rejected calls passed");
+    fflush(stdout);
+    return 0;
+}
+
+static int check_fast_ipc(void) {
+    int64_t queue = aether_queue_create(32);
+    int64_t watcher = aether_queue_create(2);
+    int64_t channel = aether_channel_create_tagged((uint64_t)queue, 0x5151);
+    int64_t other = aether_channel_create((uint64_t)queue);
+    if (queue < 0 || watcher < 0 || channel < 0 || other < 0)
+        return -1;
+    int64_t address = aether_queue_map((uint64_t)queue, 0, 0);
+    int64_t channel_address = aether_channel_map((uint64_t)channel);
+    if (address < 0 || channel_address < 0)
+        return -1;
+    const struct aether_queue_header *mapping = (const void *)address;
+    const struct aether_queue_header *view = (const void *)channel_address;
+    if (view->fast_tag != 0x5151 ||
+        view->fast_capacity != AETHER_QUEUE_FAST_CAPACITY ||
+        view->fast_sender_thread == 0 || view->fast_sender_program == 0 ||
+        aether_channel_map((uint64_t)other) != AETHER_BUSY ||
+        aether_queue_watch((uint64_t)watcher, (uint64_t)queue, 0) !=
+            AETHER_BUSY)
+        return -1;
+    const volatile unsigned char *pages = (const void *)mapping;
+    for (uint64_t offset = 0; offset < mapping->mapping_size; offset += 4096)
+        (void)pages[offset];
+    enum {
+        FAST = AETHER_QUEUE_FAST_CAPACITY,
+        LEGACY = 32,
+        TOTAL = FAST + LEGACY
+    };
+    bool seen[TOTAL + 1] = {0};
+    for (unsigned int index = 0; index < TOTAL; ++index) {
+        struct aether_message message = {.cookie = index + 1,
+                                         .control_length = 8};
+        memcpy(message.control, &message.cookie, sizeof(message.cookie));
+        if (aether_channel_send((uint64_t)channel, &message) != AETHER_OK)
+            return -1;
+    }
+    struct aether_message extra = {.cookie = TOTAL + 1};
+    if (aether_channel_send((uint64_t)channel, &extra) != AETHER_BUSY ||
+        !aether_queue_pending(mapping) ||
+        aether_queue_wait((uint64_t)queue, mapping, UINT64_MAX) != AETHER_OK)
+        return -1;
+    for (unsigned int count = 0; count < TOTAL; ++count) {
+        struct aether_completion completion;
+        aether_handle_t held = 1;
+        if (aether_queue_receive((uint64_t)queue, mapping, &completion,
+                                 &held) != AETHER_OK ||
+            held != 0 || completion.cookie == 0 || completion.cookie > TOTAL ||
+            seen[completion.cookie] || completion.control_length != 8 ||
+            completion.sender_thread != view->fast_sender_thread ||
+            completion.sender_program != view->fast_sender_program)
+            return -1;
+        uint64_t cookie;
+        memcpy(&cookie, completion.control, sizeof(cookie));
+        if (cookie != completion.cookie)
+            return -1;
+        seen[completion.cookie] = true;
+    }
+    if (aether_channel_close((uint64_t)channel) != AETHER_OK ||
+        aether_channel_send((uint64_t)channel, &extra) != AETHER_CLOSED)
+        return -1;
+    size_t ring = view->fast_capacity * sizeof(struct aether_completion);
+    ring = (ring + 4095) & ~(size_t)4095;
+    if (aether_unmap(0, (uint64_t)channel_address, 3 * 4096 + ring) !=
+            AETHER_OK ||
+        aether_unmap(0, (uint64_t)address, mapping->mapping_size) != AETHER_OK)
+        return -1;
+    if (aether_destroy_handle((uint64_t)channel) != AETHER_OK ||
+        aether_destroy_handle((uint64_t)other) != AETHER_OK ||
+        aether_destroy_handle((uint64_t)watcher) != AETHER_OK ||
+        aether_destroy_handle((uint64_t)queue) != AETHER_OK)
+        return -1;
+    puts(
+        "bench: fast ring identity, backpressure fallback and fairness passed");
     fflush(stdout);
     return 0;
 }
@@ -846,13 +988,35 @@ static int bench_baseline(void) {
     return bench_high_clock();
 }
 
-/* The measured cost of a pipe request is ~20x a raw kernel round trip, which
- * says the time is not in the bytes: it is in what surrounds them. */
+/* View-backed calls, then the smallest request the POSIX server answers. */
 static int bench_server(void) {
+    struct rlimit limit;
+    volatile pid_t sink = 0;
+    pid_t (*volatile getppid_call)(void) = getppid;
+    pid_t (*volatile getpgid_call)(pid_t) = getpgid;
     double start = now_seconds();
     for (unsigned int index = 0; index < SERVER_LOOPS; ++index)
-        (void)umask(022);
+        sink += getppid_call();
     double seconds = now_seconds() - start;
+    printf("bench: %-12s %10.3f us/call\n", "getppid-view",
+           seconds * 1000000.0 / (double)SERVER_LOOPS);
+    start = now_seconds();
+    for (unsigned int index = 0; index < SERVER_LOOPS; ++index)
+        sink += getpgid_call(0);
+    seconds = now_seconds() - start;
+    printf("bench: %-12s %10.3f us/call\n", "getpgid-view",
+           seconds * 1000000.0 / (double)SERVER_LOOPS);
+    start = now_seconds();
+    volatile pid_t target = 1;
+    for (unsigned int index = 0; index < SERVER_LOOPS; ++index)
+        sink += getpgid_call(target);
+    seconds = now_seconds() - start;
+    printf("bench: %-12s %10.3f us/call\n", "getpgid-parent",
+           seconds * 1000000.0 / (double)SERVER_LOOPS);
+    start = now_seconds();
+    for (unsigned int index = 0; index < SERVER_LOOPS; ++index)
+        (void)getrlimit(RLIMIT_NOFILE, &limit);
+    seconds = now_seconds() - start;
     printf("bench: %-12s %10.3f us/request  (%u server requests in %.3f s)\n",
            "server-bare", seconds * 1000000.0 / (double)SERVER_LOOPS,
            SERVER_LOOPS, seconds);
@@ -1394,8 +1558,9 @@ static int bench_server_parallel(void) {
             if (child == 0) {
                 char token;
                 (void)read(gate[0], &token, 1);
+                struct rlimit limit;
                 for (unsigned int turn = 0; turn < SERVER_LOOPS; ++turn)
-                    (void)umask(022);
+                    (void)getrlimit(RLIMIT_NOFILE, &limit);
                 _exit(0);
             }
             if (child < 0) {
@@ -1451,9 +1616,10 @@ static int bench_server_crowd(void) {
             }
             kids[forked++] = child;
         }
+        struct rlimit limit;
         double start = now_seconds();
         for (unsigned int index = 0; index < SERVER_LOOPS; ++index)
-            (void)umask(022);
+            (void)getrlimit(RLIMIT_NOFILE, &limit);
         double seconds = now_seconds() - start;
         printf("bench: %-12s %10.3f us/request  (%u requests with %u programs "
                "parked in %.3f s)\n",
@@ -1547,6 +1713,8 @@ int main(void) {
     if (bench_call() != 0)
         return 1;
     if (check_inline_ipc() != 0)
+        return 1;
+    if (check_fast_ipc() != 0)
         return 1;
     if (check_mixed_waits() != 0)
         return 1;

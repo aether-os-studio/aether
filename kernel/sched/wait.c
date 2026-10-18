@@ -299,6 +299,9 @@ static void unlink_sources(struct wait_group *group) {
         if (link->next != NULL)
             link->next->previous = link->previous;
         atomic_fetch_sub_explicit(&source->listeners, 1, memory_order_seq_cst);
+        if (source->registered != NULL)
+            atomic_fetch_sub_explicit(source->registered, 1,
+                                      memory_order_seq_cst);
     }
 }
 
@@ -334,17 +337,17 @@ bool wait_cancel_locked(struct thread *thread) {
     return true;
 }
 
-static void wake_group(struct wait_group *group, int result) {
+static void wake_group(struct wait_group *group, int result, bool preempt) {
     struct thread *thread = group->thread;
     (void)remove_group(thread);
-    scheduler_wait_wake(thread, result);
+    scheduler_wait_wake(thread, result, preempt);
     defer_group(group);
 }
 
 void wait_interrupt_locked(struct thread *thread) {
     if (thread->wait != NULL) {
         thread->interrupt_wait_pending = false;
-        wake_group(thread->wait, AETHER_INTERRUPTED);
+        wake_group(thread->wait, AETHER_INTERRUPTED, false);
     }
 }
 
@@ -360,7 +363,7 @@ void wait_notify(struct wait_source *source) {
         return;
     uint64_t flags = wait_lock();
     while (source->first != NULL)
-        wake_group(source->first->group, AETHER_OK);
+        wake_group(source->first->group, AETHER_OK, true);
     wait_unlock(flags);
 }
 
@@ -369,9 +372,10 @@ void wait_expire(uint64_t now) {
         return;
     uint64_t flags = wait_lock();
     while (first_deadline != NULL && first_deadline->deadline <= now)
-        wake_group(first_deadline, first_deadline->futex_memory != NULL
-                                       ? AETHER_TIMED_OUT
-                                       : AETHER_OK);
+        wake_group(first_deadline,
+                   first_deadline->futex_memory != NULL ? AETHER_TIMED_OUT
+                                                        : AETHER_OK,
+                   false);
     wait_unlock(flags);
 }
 
@@ -459,6 +463,9 @@ static int wait_current_enter(const struct wait_target *targets, size_t count,
             source->first->previous = link;
         source->first = link;
         atomic_fetch_add_explicit(&source->listeners, 1, memory_order_seq_cst);
+        if (source->registered != NULL)
+            atomic_fetch_add_explicit(source->registered, 1,
+                                      memory_order_seq_cst);
     }
     bool ready = deadline != UINT64_MAX && deadline <= arch_time_ns();
     for (size_t index = 0; index < count; ++index) {
@@ -606,7 +613,7 @@ int64_t futex_wake(uint64_t address, uint32_t count) {
         if (futex_compare(&mapping, group) != 0)
             break;
         struct wait_node *next = tree_next(node);
-        wake_group(group, AETHER_OK);
+        wake_group(group, AETHER_OK, true);
         ++woken;
         node = next;
     }

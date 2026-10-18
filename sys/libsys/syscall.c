@@ -1,4 +1,7 @@
 #include <aether/syscall.h>
+#include <aether/ipc.h>
+#include <aether/cpu.h>
+#include <aether/info.h>
 
 int64_t aether_memory_view(aether_handle_t source, size_t source_offset,
                            size_t file_size, size_t total, size_t prefix,
@@ -15,6 +18,21 @@ int64_t aether_get_kernel_info(uint64_t selector, uint64_t offset, void *buffer,
                                size_t capacity) {
     return aether_call6(AETHER_SYS_GET_KERNEL_INFO, selector, offset,
                         (uintptr_t)buffer, capacity, 0, 0);
+}
+
+uint32_t aether_online_cpus(void) {
+    static _Atomic uint32_t cached;
+    uint32_t count = atomic_load_explicit(&cached, memory_order_acquire);
+    if (count == 0) {
+        struct aether_kernel_info info;
+        int64_t result =
+            aether_get_kernel_info(AETHER_INFO_BASIC, 0, &info, sizeof(info));
+        count = result == sizeof(info) && info.online_cpu_count != 0
+                    ? info.online_cpu_count
+                    : 1;
+        atomic_store_explicit(&cached, count, memory_order_release);
+    }
+    return count;
 }
 
 int64_t aether_clock(enum aether_clock clock) {
@@ -62,7 +80,11 @@ int aether_thread_clone(aether_handle_t source,
                              0, 0, 0, 0);
 }
 int aether_destroy_handle(aether_handle_t handle) {
-    return (int)aether_call6(AETHER_SYS_DESTROY_HANDLE, handle, 0, 0, 0, 0, 0);
+    int result =
+        (int)aether_call6(AETHER_SYS_DESTROY_HANDLE, handle, 0, 0, 0, 0, 0);
+    if (result == AETHER_OK)
+        aether_channel_handle_destroyed(handle);
+    return result;
 }
 int64_t aether_duplicate_handle(aether_handle_t handle,
                                 aether_handle_t destination, uint32_t rights) {

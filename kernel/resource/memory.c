@@ -248,6 +248,7 @@ struct memory *memory_create(size_t size, uint32_t protections) {
     /* The words a wait on this object's pages sleeps on. */
     memory->page_waiters.sequence = &memory->page_sequence;
     memory->page_waiters.closed = &memory->page_closed;
+    memory->page_waiters.registered = NULL;
     return memory;
 }
 

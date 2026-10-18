@@ -986,7 +986,7 @@ static int unix_bind(struct posix_socket *socket, struct posix_process *process,
     struct unix_listener *listener = listener_claim();
     if (listener == NULL)
         return AETHER_LIMIT;
-    result = posix_vfs_create(path, 0140000U | (0777U & ~process->mask),
+    result = posix_vfs_create(path, 0140000U | (0777U & ~posix_umask(process)),
                               posix_credential_owner(process), &entry);
     if (result != AETHER_OK) {
         /* A name that was not made is a listener that is not there, so the room
@@ -1175,7 +1175,7 @@ static int unix_dgram_bind(struct posix_socket *socket,
         session_pool_release(&listener_pool, listener);
         return result;
     }
-    result = posix_vfs_create(path, 0140000U | (0777U & ~process->mask),
+    result = posix_vfs_create(path, 0140000U | (0777U & ~posix_umask(process)),
                               posix_credential_owner(process), &entry);
     if (result != AETHER_OK) {
         unix_dgram_unreceive(socket, listener);

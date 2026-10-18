@@ -125,8 +125,7 @@ static int transact(aether_handle_t channel, struct aether_net_control *control,
         (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + UINT64_C(5000000000);
     bool sent = false;
     for (;;) {
-        struct aether_queue_wait wait = {
-            queue, atomic_load_explicit(&header->tail, memory_order_acquire)};
+        struct aether_queue_wait wait = {queue, aether_queue_sequence(header)};
         if (!sent) {
             int result = aether_channel_send(channel, &message);
             if (result != AETHER_OK && result != AETHER_BUSY)
@@ -654,9 +653,7 @@ void posix_inet_observe(struct aether_queue_wait *wait) {
     ulock_lock(&lock);
     const struct aether_queue_header *header = (void *)mapping;
     *wait = (struct aether_queue_wait){
-        queue, header != NULL
-                   ? atomic_load_explicit(&header->tail, memory_order_acquire)
-                   : 0};
+        queue, header != NULL ? aether_queue_sequence(header) : 0};
     ulock_unlock(&lock);
 }
 bool posix_inet_poll(void) {

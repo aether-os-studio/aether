@@ -10,6 +10,7 @@ enum cpu_state { CPU_OFFLINE, CPU_STARTING, CPU_ONLINE, CPU_FAILED };
 enum ipi_kind { IPI_RESCHEDULE, IPI_NOTIFY, IPI_TLB, IPI_STOP };
 
 struct wait_group;
+struct thread;
 
 struct wait_cache {
     struct wait_group *first;
@@ -25,9 +26,13 @@ struct cpu {
     atomic_uint_fast64_t timer_ticks;
     atomic_uint_fast64_t notifications;
     atomic_bool need_reschedule;
+    atomic_bool wake_preempt;
     struct arch_cpu arch;
     struct address_space *address_space;
     struct run_queue run_queue;
+    /* The thread this processor has switched away from, whose stack stays
+       pinned until the switch has left it. */
+    struct thread *releasing;
     struct wait_cache waits[2];
     atomic_bool idle_polling;
     uint64_t idle_poll_until;

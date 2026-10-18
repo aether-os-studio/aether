@@ -21,10 +21,12 @@ static const struct resource_ops thread_ops = {last_thread_capability,
                                                destroy_thread};
 
 static struct thread *allocate_thread(const struct aether_registers *registers,
-                                      uint32_t affinity, int *error) {
+                                      uint32_t affinity, uint32_t flags,
+                                      int *error) {
     *error = AETHER_INVALID;
     if (!arch_registers_valid(registers))
         return NULL;
+    bool service = (flags & AETHER_THREAD_SERVICE) != 0;
     struct cpu *cpu = scheduler_choose_cpu(affinity);
     if (cpu == NULL)
         return NULL;
@@ -39,6 +41,8 @@ static struct thread *allocate_thread(const struct aether_registers *registers,
     atomic_init(&thread->interrupt_pending, false);
     atomic_init(&thread->cpu, cpu);
     thread->affinity = affinity;
+    thread->service = service;
+    thread->switching = false;
     scheduler_thread_init(thread);
     uint64_t identifier =
         atomic_load_explicit(&next_identifier, memory_order_relaxed);
@@ -52,6 +56,11 @@ static struct thread *allocate_thread(const struct aether_registers *registers,
         &next_identifier, &identifier, identifier + 1, memory_order_relaxed,
         memory_order_relaxed));
     thread->identifier = identifier;
+    if (!arch_thread_create(thread)) {
+        (void)heap_free(thread);
+        *error = AETHER_NO_MEMORY;
+        return NULL;
+    }
     *error = AETHER_OK;
     return thread;
 }
@@ -61,11 +70,12 @@ struct thread *thread_create(struct address_space *space,
                              const struct aether_thread_options *options,
                              int *error) {
     *error = AETHER_INVALID;
-    if (options->reserved != 0)
+    if ((options->reserved & ~AETHER_THREAD_SERVICE) != 0)
         return NULL;
     struct aether_registers registers = {0};
     arch_thread_initialize(&registers, options);
-    struct thread *thread = allocate_thread(&registers, options->cpu, error);
+    struct thread *thread =
+        allocate_thread(&registers, options->cpu, options->reserved, error);
     if (thread == NULL)
         return NULL;
     *error = program_attach(thread, space, handles);
@@ -100,7 +110,9 @@ struct thread *thread_clone(struct thread *source, int *error) {
         *error = handles != NULL ? AETHER_OK : AETHER_NO_MEMORY;
     }
     if (*error == AETHER_OK)
-        thread = allocate_thread(&registers, source->affinity, error);
+        thread =
+            allocate_thread(&registers, source->affinity,
+                            source->service ? AETHER_THREAD_SERVICE : 0, error);
     if (*error == AETHER_OK)
         *error =
             resource_clone_bind(&clone, &source->resource, &thread->resource);

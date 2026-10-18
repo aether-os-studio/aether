@@ -19,52 +19,45 @@
 #define SCHED_AVERAGE_NEW 1
 #define SCHED_AVERAGE_OLD 3
 
+/* Bound front insertions so IPC cannot starve an ordinary thread. */
+#define SCHED_WAKE_BURST 256U
+
 static atomic_uint placement_cursor;
 
 static void balance(struct cpu *cpu);
-static bool migrate(struct thread *thread, struct cpu *destination);
+static bool migrate(struct thread *thread, struct cpu *destination, bool front);
 
-static void queue_append(struct run_queue *queue, struct thread *thread,
-                         unsigned int level) {
-    thread->queue_next = NULL;
-    thread->queue_previous = queue->tail[level];
-    if (queue->tail[level] != NULL)
-        queue->tail[level]->queue_next = thread;
+static void queue_prepend(struct run_queue *queue, struct thread *thread) {
+    thread->queue_previous = NULL;
+    thread->queue_next = queue->head;
+    if (queue->head != NULL)
+        queue->head->queue_previous = thread;
     else
-        queue->head[level] = thread;
-    queue->tail[level] = thread;
+        queue->tail = thread;
+    queue->head = thread;
 }
 
-static void queue_remove(struct run_queue *queue, struct thread *thread,
-                         unsigned int level) {
+static void queue_append(struct run_queue *queue, struct thread *thread) {
+    thread->queue_next = NULL;
+    thread->queue_previous = queue->tail;
+    if (queue->tail != NULL)
+        queue->tail->queue_next = thread;
+    else
+        queue->head = thread;
+    queue->tail = thread;
+}
+
+static void queue_remove(struct run_queue *queue, struct thread *thread) {
     if (thread->queue_previous != NULL)
         thread->queue_previous->queue_next = thread->queue_next;
     else
-        queue->head[level] = thread->queue_next;
+        queue->head = thread->queue_next;
     if (thread->queue_next != NULL)
         thread->queue_next->queue_previous = thread->queue_previous;
     else
-        queue->tail[level] = thread->queue_previous;
+        queue->tail = thread->queue_previous;
     thread->queue_next = NULL;
     thread->queue_previous = NULL;
-}
-
-/* Which level a thread has earned. */
-static unsigned int classify(const struct thread *thread) {
-    uint64_t rate = thread->ipc_rate >> 8;
-    if (rate >= 4)
-        return 0;
-    if (rate >= 2)
-        return 1;
-    if (rate >= 1)
-        return 2;
-    return 3;
-}
-
-static uint64_t slice_ns(unsigned int level) {
-    if (level == 0)
-        return SCHED_SLICE_URGENT_NS;
-    return level <= 2 ? SCHED_SLICE_NORMAL_NS : SCHED_SLICE_BATCH_NS;
 }
 
 /* Where a thread starts before it has done anything to be measured on. */
@@ -75,49 +68,61 @@ void scheduler_thread_init(struct thread *thread) {
     thread->demand_ns = 0;
     thread->ipc_rate = (uint64_t)SCHED_INITIAL_IPC_RATE << 8;
     thread->ipc_turn = 0;
-    thread->ipc_calls = 0;
-    thread->queued_ns = 0;
+    thread->ipc_peer_cpu = AETHER_CPU_ANY;
     thread->weight = SCHED_WEIGHT_FLOOR;
-    thread->level = classify(thread);
 }
 
 /* What a thread costs the processor it is on, as the balancer counts it. */
 static uint64_t thread_weight(const struct thread *thread) {
-    return (thread->demand_ns >> 8) + SCHED_WEIGHT_FLOOR;
+    uint64_t ipc = thread->ipc_rate >> 8;
+    if (ipc > 255)
+        ipc = 255;
+    return (thread->demand_ns >> 8) + SCHED_WEIGHT_FLOOR + (ipc << 4);
 }
 
 static void account_turn(struct thread *thread, uint64_t run_ns) {
+    uint32_t calls = thread->ipc_turn;
+    thread->ipc_turn = 0;
+    /* Placement statistics have no consumer on a single processor. */
+    if (cpu_count() <= 1) {
+        program_account(thread, run_ns, calls);
+        return;
+    }
     thread->demand_ns = (thread->demand_ns * SCHED_AVERAGE_OLD + run_ns) /
                         (SCHED_AVERAGE_OLD + SCHED_AVERAGE_NEW);
-    uint64_t calls = thread->ipc_turn;
     if (calls > SCHED_IPC_TURN_LIMIT)
         calls = SCHED_IPC_TURN_LIMIT;
     /* Round up so low IPC rates reach classification thresholds. */
     thread->ipc_rate = (thread->ipc_rate * SCHED_AVERAGE_OLD + (calls << 8) +
                         SCHED_AVERAGE_OLD) /
                        (SCHED_AVERAGE_OLD + SCHED_AVERAGE_NEW);
-    thread->ipc_calls += thread->ipc_turn;
-    program_account(thread, run_ns, thread->ipc_turn);
-    thread->ipc_turn = 0;
+    program_account(thread, run_ns, calls);
 }
 
-/* Put a thread on the back of the queue for its level. */
-static void queue_insert(struct run_queue *queue, struct thread *thread,
-                         bool counted) {
-    if (counted)
+/* Put a thread on the queue, returning whether it needs an immediate switch. */
+static bool queue_insert(struct run_queue *queue, struct thread *thread,
+                         bool counted, bool front) {
+    bool balanced = cpu_count() > 1;
+    if (counted && balanced)
         atomic_fetch_sub_explicit(&queue->weight, thread->weight,
                                   memory_order_relaxed);
-    else
+    else if (!counted)
         atomic_fetch_add_explicit(&queue->load, 1, memory_order_relaxed);
-    unsigned int level = classify(thread);
-    thread->level = level;
-    thread->queued_ns = arch_time_ns();
-    thread->weight = thread_weight(thread);
-    queue_append(queue, thread, level);
-    atomic_fetch_add_explicit(&queue->weight, thread->weight,
-                              memory_order_relaxed);
+    thread->weight = balanced ? thread_weight(thread) : 0;
+    if (front && queue->wake_streak >= SCHED_WAKE_BURST)
+        front = false;
+    else if (front)
+        ++queue->wake_streak;
+    if (front)
+        queue_prepend(queue, thread);
+    else
+        queue_append(queue, thread);
+    if (balanced)
+        atomic_fetch_add_explicit(&queue->weight, thread->weight,
+                                  memory_order_relaxed);
     atomic_store_explicit(&thread->state, AETHER_THREAD_READY,
                           memory_order_release);
+    return queue->current == NULL || front;
 }
 
 /* The other half: a thread that stops being runnable here. */
@@ -127,20 +132,15 @@ static void queue_release(struct run_queue *queue, struct thread *thread) {
                               memory_order_relaxed);
 }
 
-static struct thread *runnable_head(struct run_queue *queue,
-                                    unsigned int level) {
-    struct thread *thread = queue->head[level];
+static struct thread *runnable_head(struct run_queue *queue) {
+    struct thread *thread = queue->head;
     while (thread != NULL && program_paused(thread))
         thread = thread->queue_next;
     return thread;
 }
 
 static bool any_runnable(struct run_queue *queue) {
-    for (unsigned int level = 0; level < SCHED_LEVELS; ++level) {
-        if (runnable_head(queue, level) != NULL)
-            return true;
-    }
-    return false;
+    return runnable_head(queue) != NULL;
 }
 
 /* How much work a processor is carrying: every thread assigned to it, including
@@ -151,6 +151,10 @@ static uint64_t cpu_load(struct cpu *cpu) {
         atomic_load_explicit(&cpu->run_queue.weight, memory_order_relaxed);
     spin_unlock_irqrestore(&cpu->run_queue.lock, flags);
     return weight;
+}
+
+static uint64_t cpu_threads(struct cpu *cpu) {
+    return atomic_load_explicit(&cpu->run_queue.load, memory_order_relaxed);
 }
 
 static bool cpu_online(size_t index) {
@@ -169,16 +173,20 @@ struct cpu *scheduler_choose_cpu(uint32_t affinity) {
                    ? cpu
                    : NULL;
     }
-    unsigned int begin =
+    unsigned int cursor =
         atomic_fetch_add_explicit(&placement_cursor, 1, memory_order_relaxed);
     struct cpu *best = NULL;
+    uint64_t best_threads = UINT64_MAX;
     uint64_t best_load = UINT64_MAX;
     for (size_t offset = 0; offset < cpu_count(); ++offset) {
-        size_t index = ((size_t)begin + offset) % cpu_count();
+        size_t index = ((size_t)cursor + offset) % cpu_count();
         if (!cpu_online(index))
             continue;
+        uint64_t threads = cpu_threads(cpu_get(index));
         uint64_t load = cpu_load(cpu_get(index));
-        if (load < best_load) {
+        if (best == NULL || threads < best_threads ||
+            (threads == best_threads && load < best_load)) {
+            best_threads = threads;
             best_load = load;
             best = cpu_get(index);
         }
@@ -195,11 +203,21 @@ void scheduler_place_thread(struct thread *thread) {
         thread->group == NULL)
         return;
     size_t mine = program_placement(thread->group, current->index);
+    /* The first thread of a program has no sibling to stay beside. */
+    if (mine == 1) {
+        struct cpu *best = scheduler_choose_cpu(AETHER_CPU_ANY);
+        if (best != NULL && best != current) {
+            program_placement_move(thread, current->index, best->index);
+            atomic_store_explicit(&thread->cpu, best, memory_order_release);
+        }
+        return;
+    }
     /* The thread is already counted where it is, so what the program has there
      * without it is one less than the count says. */
     size_t here = mine != 0 ? mine - 1 : 0;
     struct cpu *best = NULL;
     size_t best_share = 0;
+    uint64_t best_threads = 0;
     uint64_t best_load = 0;
     for (size_t index = 0; index < cpu_count(); ++index) {
         if (!cpu_online(index) || index == current->index)
@@ -210,11 +228,15 @@ void scheduler_place_thread(struct thread *thread) {
          * costs the thread the caches it would have shared. */
         if (share >= here)
             continue;
+        uint64_t threads = cpu_threads(cpu_get(index));
         uint64_t load = cpu_load(cpu_get(index));
         if (best == NULL || share < best_share ||
-            (share == best_share && load < best_load)) {
+            (share == best_share &&
+             (threads < best_threads ||
+              (threads == best_threads && load < best_load)))) {
             best = cpu_get(index);
             best_share = share;
+            best_threads = threads;
             best_load = load;
         }
     }
@@ -247,6 +269,12 @@ static void kick_cpu(struct cpu *cpu) {
         return;
     }
     atomic_store_explicit(&cpu->need_reschedule, true, memory_order_release);
+}
+
+/* The next return to a program should hand the CPU to the woken thread. */
+static void kick_wake(struct cpu *cpu) {
+    atomic_store_explicit(&cpu->wake_preempt, true, memory_order_release);
+    kick_cpu(cpu);
 }
 
 bool scheduler_program_quiescent(const struct thread *anchor) {
@@ -286,6 +314,9 @@ struct thread *thread_current(void) {
 bool scheduler_can_poll(const struct wait_source *source) {
     struct cpu *cpu = arch_cpu_current();
     if (atomic_load_explicit(&cpu->need_reschedule, memory_order_relaxed))
+        return false;
+    /* Polling only helps when another processor can publish. */
+    if (cpu_count() <= 1)
         return false;
     if (atomic_load_explicit(&cpu->run_queue.load, memory_order_relaxed) <= 1)
         return true;
@@ -358,7 +389,7 @@ int thread_get_registers(struct thread *thread,
         atomic_load_explicit(&thread->state, memory_order_relaxed);
     int result = AETHER_BUSY;
     if (state == AETHER_THREAD_BLOCKED || state == AETHER_THREAD_DEAD) {
-        *registers = thread->registers;
+        arch_thread_frame_load(thread, registers);
         result = AETHER_OK;
     }
     spin_unlock_irqrestore(&cpu->run_queue.lock, flags);
@@ -377,7 +408,7 @@ int thread_set_registers(struct thread *thread,
                      ? AETHER_CLOSED
                      : AETHER_BUSY;
     if (state == AETHER_THREAD_BLOCKED && !thread->snapshot_active) {
-        thread->registers = *registers;
+        arch_thread_frame_store(thread, registers);
         result = AETHER_OK;
     }
     spin_unlock_irqrestore(&cpu->run_queue.lock, flags);
@@ -398,7 +429,7 @@ int thread_snapshot_begin(struct thread *thread,
     } else if (state == AETHER_THREAD_BLOCKED && thread->wait == NULL &&
                !thread->snapshot_active) {
         thread->snapshot_active = true;
-        *registers = thread->registers;
+        arch_thread_frame_load(thread, registers);
         result = AETHER_OK;
     }
     spin_unlock_irqrestore(&cpu->run_queue.lock, flags);
@@ -419,10 +450,38 @@ int thread_snapshot_end(struct thread *thread) {
     return result;
 }
 
-/* Whether a processor should stop what it is doing for a thread that has just
- * become runnable on it. */
-static bool outranks(const struct thread *running, unsigned int level) {
-    return running == NULL || level < running->level;
+void scheduler_ipc_peer(uint32_t cpu) {
+    struct thread *thread = thread_current();
+    if (thread != NULL)
+        thread->ipc_peer_cpu = cpu;
+}
+
+/* Keep a thread off the processor its IPC peer produces on. */
+static void spread_ipc_peer(struct cpu *source, struct thread *thread) {
+    uint32_t peer = thread->ipc_peer_cpu;
+    thread->ipc_peer_cpu = AETHER_CPU_ANY;
+    if (cpu_count() < 2 || peer != source->index ||
+        thread->affinity != AETHER_CPU_ANY)
+        return;
+    struct cpu *destination = NULL;
+    uint64_t least = UINT64_MAX;
+    for (size_t index = 0; index < cpu_count(); ++index) {
+        struct cpu *cpu = cpu_get(index);
+        if (index == peer ||
+            atomic_load_explicit(&cpu->state, memory_order_acquire) !=
+                CPU_ONLINE)
+            continue;
+        uint64_t weight =
+            atomic_load_explicit(&cpu->run_queue.weight, memory_order_relaxed);
+        if (destination == NULL || weight < least) {
+            destination = cpu;
+            least = weight;
+        }
+    }
+    if (destination == NULL)
+        return;
+    program_placement_move(thread, source->index, destination->index);
+    atomic_store_explicit(&thread->cpu, destination, memory_order_release);
 }
 
 int thread_unblock(struct thread *thread) {
@@ -450,8 +509,7 @@ int thread_unblock(struct thread *thread) {
         if (!resource_get(&thread->resource)) {
             result = AETHER_LIMIT;
         } else {
-            queue_insert(queue, thread, false);
-            kick = outranks(queue->current, thread->level);
+            kick = queue_insert(queue, thread, false, thread->service);
         }
     }
     spin_unlock_irqrestore(&queue->lock, flags);
@@ -503,7 +561,7 @@ int thread_block(struct thread *thread) {
     if (state == AETHER_THREAD_DEAD || state == AETHER_THREAD_STOPPING) {
         result = AETHER_CLOSED;
     } else if (state == AETHER_THREAD_READY) {
-        queue_remove(queue, thread, thread->level);
+        queue_remove(queue, thread);
         queue_release(queue, thread);
         atomic_store_explicit(&thread->state, AETHER_THREAD_BLOCKED,
                               memory_order_release);
@@ -550,7 +608,7 @@ void thread_stop(struct thread *thread, enum aether_exit_reason reason,
         thread->exit_reason = (uint32_t)reason;
         if (state == AETHER_THREAD_READY || state == AETHER_THREAD_BLOCKED) {
             if (state == AETHER_THREAD_READY) {
-                queue_remove(queue, thread, thread->level);
+                queue_remove(queue, thread);
                 queue_release(queue, thread);
                 release = true;
             }
@@ -612,12 +670,12 @@ void scheduler_wait_cancel(struct thread *thread, int result) {
         thread->wait_result_pending = true;
     } else if (state == AETHER_THREAD_BLOCKED) {
         if (!thread->wait_keeps_registers)
-            arch_thread_result(&thread->registers, result);
+            arch_thread_frame_result(thread, result);
     }
     spin_unlock_irqrestore(&cpu->run_queue.lock, flags);
 }
 
-void scheduler_wait_wake(struct thread *thread, int result) {
+void scheduler_wait_wake(struct thread *thread, int result, bool preempt) {
     uint64_t flags;
     struct cpu *cpu = lock_thread(thread, &flags);
     unsigned int state =
@@ -626,6 +684,7 @@ void scheduler_wait_wake(struct thread *thread, int result) {
     bool colocate = false;
     struct cpu *here = arch_cpu_current();
     struct thread *caller = thread_current();
+    bool front = thread->wait_poll || thread->service;
     if (resource_has_capabilities(&thread->resource)) {
         if (state == AETHER_THREAD_BLOCKING) {
             /* The waiter had not reached the scheduler yet, so it is still on a
@@ -639,12 +698,11 @@ void scheduler_wait_wake(struct thread *thread, int result) {
         } else if (state == AETHER_THREAD_BLOCKED &&
                    resource_get(&thread->resource)) {
             if (!thread->wait_keeps_registers)
-                arch_thread_result(&thread->registers, result);
-            queue_insert(&cpu->run_queue, thread, false);
-            kick = outranks(cpu->run_queue.current, thread->level);
+                arch_thread_frame_result(thread, result);
+            kick = queue_insert(&cpu->run_queue, thread, false, front);
             /* A queue handover within one program can avoid a remote wake when
              * both CPUs have only this pair of runnable threads. */
-            colocate = thread->wait_poll && cpu != here && caller != NULL &&
+            colocate = front && cpu != here && caller != NULL &&
                        caller->group == thread->group &&
                        thread->affinity == AETHER_CPU_ANY &&
                        cpu->run_queue.current == NULL &&
@@ -655,11 +713,14 @@ void scheduler_wait_wake(struct thread *thread, int result) {
         }
     }
     spin_unlock_irqrestore(&cpu->run_queue.lock, flags);
-    if (colocate && migrate(thread, here)) {
-        if (outranks(caller, thread->level))
-            kick_cpu(here);
-    } else if (kick)
-        kick_cpu(cpu);
+    if (colocate && migrate(thread, here, true)) {
+        kick_cpu(here);
+    } else if (kick) {
+        if (preempt)
+            kick_wake(cpu);
+        else
+            kick_cpu(cpu);
+    }
 }
 
 void thread_fault_current(uint64_t syndrome, uint64_t address, uint64_t pc,
@@ -680,10 +741,13 @@ void thread_fault_current(uint64_t syndrome, uint64_t address, uint64_t pc,
 
 /* Move one thread from where it is to another processor, if it is still there
  * to be moved. */
-static bool migrate(struct thread *thread, struct cpu *destination) {
+static bool migrate(struct thread *thread, struct cpu *destination,
+                    bool front) {
     struct cpu *source =
         atomic_load_explicit(&thread->cpu, memory_order_acquire);
     if (source == NULL || source == destination ||
+        atomic_load_explicit(&destination->state, memory_order_acquire) !=
+            CPU_ONLINE ||
         source->index == destination->index)
         return false;
     struct cpu *first =
@@ -694,13 +758,14 @@ static bool migrate(struct thread *thread, struct cpu *destination) {
     uint64_t second_flags = spin_lock_irqsave(&second->run_queue.lock);
     bool moved = false;
     if (atomic_load_explicit(&thread->cpu, memory_order_relaxed) == source &&
+        !thread->switching &&
         atomic_load_explicit(&thread->state, memory_order_relaxed) ==
             AETHER_THREAD_READY) {
-        queue_remove(&source->run_queue, thread, thread->level);
+        queue_remove(&source->run_queue, thread);
         queue_release(&source->run_queue, thread);
         program_placement_move(thread, source->index, destination->index);
         atomic_store_explicit(&thread->cpu, destination, memory_order_release);
-        queue_insert(&destination->run_queue, thread, false);
+        (void)queue_insert(&destination->run_queue, thread, false, front);
         moved = true;
     }
     bool kick = moved && destination->run_queue.current == NULL;
@@ -714,20 +779,17 @@ static bool migrate(struct thread *thread, struct cpu *destination) {
 /* Take a thread off an overloaded processor. */
 static struct thread *choose_victim(struct cpu *cpu) {
     struct run_queue *queue = &cpu->run_queue;
-    for (unsigned int level = SCHED_LEVELS; level-- > 0;) {
-        struct thread *thread = queue->tail[level];
-        while (thread != NULL &&
-               (thread->affinity != AETHER_CPU_ANY || program_paused(thread)))
-            thread = thread->queue_previous;
-        if (thread != NULL)
-            return thread;
-    }
-    return NULL;
+    struct thread *thread = queue->tail;
+    while (thread != NULL && (thread->affinity != AETHER_CPU_ANY ||
+                              program_paused(thread) || thread->switching))
+        thread = thread->queue_previous;
+    return thread;
 }
 
 /* Take work from whoever has the most of it, for a processor that has none. */
 static bool steal_work(struct cpu *destination) {
     struct cpu *busiest = NULL;
+    uint64_t busiest_threads = 0;
     uint64_t busiest_load = 0;
     for (size_t index = 0; index < cpu_count(); ++index) {
         struct cpu *source = cpu_get(index);
@@ -735,8 +797,11 @@ static bool steal_work(struct cpu *destination) {
             atomic_load_explicit(&source->state, memory_order_acquire) !=
                 CPU_ONLINE)
             continue;
+        uint64_t threads = cpu_threads(source);
         uint64_t load = cpu_load(source);
-        if (load > busiest_load) {
+        if (busiest == NULL || threads > busiest_threads ||
+            (threads == busiest_threads && load > busiest_load)) {
+            busiest_threads = threads;
             busiest_load = load;
             busiest = source;
         }
@@ -746,7 +811,7 @@ static bool steal_work(struct cpu *destination) {
     uint64_t flags = spin_lock_irqsave(&busiest->run_queue.lock);
     struct thread *thread = choose_victim(busiest);
     spin_unlock_irqrestore(&busiest->run_queue.lock, flags);
-    return thread != NULL && migrate(thread, destination);
+    return thread != NULL && migrate(thread, destination, false);
 }
 
 /* Give work away, for a processor that has more than its share. */
@@ -758,29 +823,36 @@ static void balance(struct cpu *cpu) {
     queue->balanced_ns = now;
 
     size_t online = 0;
-    uint64_t total = 0;
     size_t least_index = SIZE_MAX;
+    uint64_t least_threads = UINT64_MAX;
     uint64_t least_load = UINT64_MAX;
     for (size_t index = 0; index < cpu_count(); ++index) {
         if (!cpu_online(index))
             continue;
+        uint64_t threads = cpu_threads(cpu_get(index));
         uint64_t load = cpu_load(cpu_get(index));
-        total += load;
         ++online;
-        if (load < least_load) {
+        if (threads < least_threads ||
+            (threads == least_threads && load < least_load)) {
+            least_threads = threads;
             least_load = load;
             least_index = index;
         }
     }
     if (online < 2 || least_index == SIZE_MAX)
         return;
-    uint64_t average = total / online;
+    uint64_t mine_threads = cpu_threads(cpu);
     uint64_t mine = cpu_load(cpu);
-    if (mine * 100 <= (average + average * SCHED_BALANCE_SLACK / 100 + 1) * 100)
+    bool too_many_threads = mine_threads > least_threads + 1;
+    bool too_heavy =
+        mine_threads > least_threads &&
+        mine * 100 > (least_load + 1) * (100 + SCHED_BALANCE_SLACK);
+    if (!too_many_threads && !too_heavy)
         return;
     if (least_index == cpu->index)
         return;
 
+    struct cpu *destination = cpu_get(least_index);
     uint64_t flags = spin_lock_irqsave(&queue->lock);
     struct thread *thread = choose_victim(cpu);
     spin_unlock_irqrestore(&queue->lock, flags);
@@ -789,57 +861,42 @@ static void balance(struct cpu *cpu) {
     /* Among the processors that would take the thread, the one where its own
      * program is least represented is the one that gives the program the most
      * of the machine; among those, the emptiest. */
-    struct cpu *destination = cpu_get(least_index);
     size_t best_share = program_placement(thread->group, least_index);
+    uint64_t best_threads = least_threads;
     uint64_t best_load = least_load;
     for (size_t index = 0; index < cpu_count(); ++index) {
         if (!cpu_online(index) || index == cpu->index || index == least_index)
             continue;
-        uint64_t load = cpu_load(cpu_get(index));
-        if (load > least_load + least_load * SCHED_BALANCE_SLACK / 100 + 1)
+        uint64_t threads = cpu_threads(cpu_get(index));
+        if (threads > least_threads)
             continue;
+        uint64_t load = cpu_load(cpu_get(index));
         size_t share = program_placement(thread->group, index);
-        if (share < best_share || (share == best_share && load < best_load)) {
+        if (threads < best_threads ||
+            (threads == best_threads &&
+             (share < best_share ||
+              (share == best_share && load < best_load)))) {
             best_share = share;
+            best_threads = threads;
             best_load = load;
             destination = cpu_get(index);
         }
     }
-    (void)migrate(thread, destination);
+    (void)migrate(thread, destination, false);
 }
 
 static struct thread *pick_thread(struct cpu *cpu, uint64_t now) {
     struct run_queue *queue = &cpu->run_queue;
-    struct thread *chosen = NULL;
-    unsigned int chosen_level = SCHED_LEVELS;
-    struct thread *aged = NULL;
-    unsigned int aged_level = SCHED_LEVELS;
-    for (unsigned int level = 0; level < SCHED_LEVELS; ++level) {
-        struct thread *thread = runnable_head(queue, level);
-        if (thread == NULL)
-            continue;
-        if (chosen == NULL) {
-            chosen = thread;
-            chosen_level = level;
-        }
-        /* A thread that has waited past the boost window is taken now, at
-         * whatever level it is waiting in. */
-        if (now - thread->queued_ns >= SCHED_BOOST_NS &&
-            (aged == NULL || thread->queued_ns < aged->queued_ns)) {
-            aged = thread;
-            aged_level = level;
-        }
-    }
-    struct thread *thread = aged != NULL ? aged : chosen;
-    unsigned int level = aged != NULL ? aged_level : chosen_level;
+    struct thread *thread = runnable_head(queue);
     if (thread == NULL)
         return NULL;
-    queue_remove(queue, thread, level);
+    queue_remove(queue, thread);
     queue->current = thread;
-    /* Short aging slices preserve IPC responsiveness. */
-    queue->current_slice_ns =
-        aged != NULL ? SCHED_SLICE_URGENT_NS : slice_ns(level);
-    thread->level = level;
+    queue->current_slice_ns = SCHED_SLICE_NS;
+    bool ordinary = !thread->service && !thread->wait_poll;
+    thread->wait_poll = false;
+    if (ordinary)
+        queue->wake_streak = 0;
     thread->started_ns = now;
     thread->ipc_turn = 0;
     ++thread->switches;
@@ -852,7 +909,7 @@ static struct thread *pick_thread(struct cpu *cpu, uint64_t now) {
 static struct thread *activate_thread(struct cpu *cpu, struct thread *thread) {
     while (thread != NULL &&
            (!address_space_activate(thread_address_space(thread)) ||
-            !thread_interrupt_prepare(thread, &thread->registers))) {
+            !thread_interrupt_prepare(thread))) {
         uint64_t flags = spin_lock_irqsave(&cpu->run_queue.lock);
         struct thread *rejected = thread;
         if (atomic_load_explicit(&rejected->state, memory_order_relaxed) !=
@@ -877,9 +934,26 @@ static struct thread *activate_thread(struct cpu *cpu, struct thread *thread) {
     return thread;
 }
 
+void scheduler_release_pending(void) {
+    struct cpu *cpu = arch_cpu_current();
+    uint64_t saved = arch_irq_save();
+    struct thread *thread = cpu->releasing;
+    cpu->releasing = NULL;
+    if (thread != NULL) {
+        uint64_t flags = spin_lock_irqsave(&cpu->run_queue.lock);
+        thread->switching = false;
+        spin_unlock_irqrestore(&cpu->run_queue.lock, flags);
+    }
+    arch_irq_restore(saved);
+    if (thread == NULL)
+        return;
+    resource_put(&thread->resource);
+}
+
 void scheduler_idle(void) {
     struct cpu *cpu = arch_cpu_current();
     uint64_t saved = arch_irq_save();
+    atomic_store_explicit(&cpu->wake_preempt, false, memory_order_relaxed);
     atomic_store_explicit(&cpu->idle_polling, false, memory_order_seq_cst);
     uint64_t flags = spin_lock_irqsave(&cpu->run_queue.lock);
     atomic_store_explicit(&cpu->need_reschedule, false, memory_order_relaxed);
@@ -908,8 +982,15 @@ void scheduler_idle(void) {
         spin_unlock_irqrestore(&cpu->run_queue.lock, flags);
     }
     thread = activate_thread(cpu, thread);
+    /* Leaving to a thread and coming back here when it gives the processor up
+       is one switch: this flow is the processor's own, not a thread's. */
     if (thread != NULL) {
-        arch_thread_enter(&thread->registers);
+        arch_context_switch(&cpu->arch.idle, &thread->arch.context);
+        scheduler_release_pending();
+        /* Work may have arrived while this flow was away; look again before
+           sleeping, since a consumed wake-up leaves no second interrupt. */
+        arch_irq_restore(saved);
+        return;
     }
     /* Release the space before a sustained idle interval. */
     (void)address_space_activate(NULL);
@@ -934,6 +1015,7 @@ void scheduler_exception(struct arch_frame *frame) {
                               memory_order_acquire))
         return;
     for (;;) {
+        scheduler_release_pending();
         uint64_t flags = spin_lock_irqsave(&queue->lock);
         struct thread *previous = queue->current;
         if (previous == NULL) {
@@ -946,13 +1028,16 @@ void scheduler_exception(struct arch_frame *frame) {
             previous->wait_result_pending = false;
         }
         if (previous->restore_pending) {
-            arch_thread_restore(&previous->registers, frame);
+            arch_thread_apply(&previous->registers, frame);
+            arch_thread_state_restore(previous);
             previous->restore_pending = false;
         }
         unsigned int state =
             atomic_load_explicit(&previous->state, memory_order_relaxed);
         bool reschedule = atomic_exchange_explicit(&cpu->need_reschedule, false,
                                                    memory_order_acq_rel);
+        bool handoff = atomic_exchange_explicit(&cpu->wake_preempt, false,
+                                                memory_order_acq_rel);
         /* A thread that has used its slice, or that was woken by something more
          * urgent than itself, gives the processor up -- but only to somebody.
          */
@@ -961,14 +1046,13 @@ void scheduler_exception(struct arch_frame *frame) {
             spin_unlock_irqrestore(&queue->lock, flags);
             if (atomic_load_explicit(&previous->interrupt_pending,
                                      memory_order_acquire)) {
-                arch_thread_save(&previous->registers, frame);
-                if (!thread_interrupt_prepare(previous, &previous->registers))
+                arch_thread_state_save(previous);
+                if (!thread_interrupt_prepare(previous))
                     continue;
-                arch_thread_restore(&previous->registers, frame);
+                arch_thread_state_restore(previous);
             }
             return;
         }
-        arch_thread_save(&previous->registers, frame);
         uint64_t now = arch_time_ns();
         uint64_t run = now - previous->started_ns;
         previous->runtime_ns += run;
@@ -976,16 +1060,30 @@ void scheduler_exception(struct arch_frame *frame) {
         queue->current = NULL;
         bool release = state != AETHER_THREAD_RUNNING;
         bool dead = state == AETHER_THREAD_STOPPING;
-        if (!release) {
-            queue_insert(queue, previous, true);
-        } else {
+        struct thread *next = NULL;
+        bool same = false;
+        if (release) {
+            if (state == AETHER_THREAD_BLOCKING && !dead)
+                spread_ipc_peer(cpu, previous);
             queue_release(queue, previous);
             atomic_store_explicit(&previous->state,
                                   dead ? AETHER_THREAD_DEAD
                                        : AETHER_THREAD_BLOCKED,
                                   memory_order_release);
+            next = pick_thread(cpu, now);
+        } else if (reschedule && handoff && any_runnable(queue)) {
+            /* Hand the CPU to the wakeup, then keep the caller next in line. */
+            next = pick_thread(cpu, now);
+            (void)queue_insert(queue, previous, true, true);
+        } else {
+            (void)queue_insert(queue, previous, true, false);
+            next = pick_thread(cpu, now);
+            same = next == previous;
         }
-        struct thread *next = pick_thread(cpu, now);
+        if (!same) {
+            (void)resource_get(&previous->resource);
+            previous->switching = true;
+        }
         /* Queue waits often end with an IPC reply. Futex and timer waits
          * should sleep immediately instead of occupying a CPU with polling. */
         cpu->idle_poll_until = ARCH_IDLE_POLL_NS != 0 && next == NULL &&
@@ -997,15 +1095,30 @@ void scheduler_exception(struct arch_frame *frame) {
             atomic_store_explicit(&cpu->idle_polling, true,
                                   memory_order_seq_cst);
         spin_unlock_irqrestore(&queue->lock, flags);
+        if (same)
+            return;
+        arch_thread_state_save(previous);
         next = activate_thread(cpu, next);
-        if (next != NULL)
-            arch_thread_restore(&next->registers, frame);
-        else
-            arch_thread_idle_frame(frame);
+        if (next == previous) {
+            flags = spin_lock_irqsave(&queue->lock);
+            previous->switching = false;
+            spin_unlock_irqrestore(&queue->lock, flags);
+            resource_put(&previous->resource);
+            return;
+        }
         if (dead)
             program_detach(previous);
         if (release)
             resource_put(&previous->resource);
+        cpu->releasing = previous;
+        /* The frame of the program this thread is in is on the stack it left,
+           so the switch is the whole of the rest of it -- and this thread is
+           back here, with that frame, when it is given the processor again. */
+        if (next != NULL)
+            arch_context_switch(&previous->arch.context, &next->arch.context);
+        else
+            arch_context_switch(&previous->arch.context, &cpu->arch.idle);
+        scheduler_release_pending();
         return;
     }
 }

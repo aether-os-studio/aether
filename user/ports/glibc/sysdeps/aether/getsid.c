@@ -17,6 +17,9 @@
 pid_t getsid(pid_t pid) {
     if (pid < 0)
         return (pid_t)__aether_finish(EINVAL);
+    pid_t own;
+    if (__aether_own_id(pid, 1, &own))
+        return own;
     struct aether_posix_control control = {.version = AETHER_POSIX_VERSION,
                                            .operation = AETHER_POSIX_GETSID,
                                            .arguments = {(uint64_t)pid}};

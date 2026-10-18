@@ -42,14 +42,13 @@ struct thread {
     uint32_t affinity;
     uint64_t demand_ns;
     uint64_t ipc_rate;
-    uint64_t queued_ns;
-    uint64_t ipc_calls;
     /* What this thread adds to the queue it is in, fixed at the moment it is
      * queued so that what the queue adds and what it later subtracts are the
      * same number even though the measurement it comes from keeps changing. */
     uint64_t weight;
     uint32_t ipc_turn;
-    uint32_t level;
+    uint32_t ipc_peer_cpu;
+    bool service;
     bool abort_notified;
     bool wait_result_pending;
     bool wait_keeps_registers;
@@ -57,6 +56,8 @@ struct thread {
     bool snapshot_active;
     bool restore_pending;
     bool interrupt_wait_pending;
+    /* This thread's saved context is not safe to restore yet. */
+    bool switching;
     atomic_bool interrupt_pending;
     uint64_t interrupt_entry;
     uint64_t interrupt_gate;
@@ -83,8 +84,7 @@ int thread_unblock(struct thread *thread);
 int thread_interrupt(struct thread *thread);
 int thread_interrupt_configure(uint64_t entry, uint64_t gate);
 int thread_context_restore(const struct aether_registers *registers);
-bool thread_interrupt_prepare(struct thread *thread,
-                              struct aether_registers *registers);
+bool thread_interrupt_prepare(struct thread *thread);
 void thread_stop(struct thread *thread, enum aether_exit_reason reason,
                  int64_t code);
 /* Stop this thread for an access it may not make. `status` is what it died of,

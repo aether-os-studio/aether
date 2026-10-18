@@ -86,5 +86,6 @@ int posix_rlimit_set(struct posix_process *process,
         return AETHER_POSIX_PERMISSION;
     process->rlimit_soft[resource] = soft;
     process->rlimit_hard[resource] = hard;
+    posix_publish(process);
     return AETHER_OK;
 }

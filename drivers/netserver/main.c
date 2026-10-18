@@ -89,9 +89,8 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     const char ready[] = "net: lwIP service ready";
     (void)aether_log_print(AETHER_LOG_INFO, ready, sizeof(ready) - 1);
     for (;;) {
-        struct aether_queue_wait wait = {
-            service.queue,
-            atomic_load_explicit(&header->tail, memory_order_acquire)};
+        struct aether_queue_wait wait = {service.queue,
+                                         aether_queue_sequence(header)};
         bool work = false;
         for (struct net_interface *iface = service.interfaces; iface != NULL;
              iface = iface->next)

@@ -416,8 +416,7 @@ void posix_inputclient_observe(struct aether_queue_wait *wait) {
     }
     const struct aether_queue_header *header =
         (const struct aether_queue_header *)queue_mapping;
-    *wait = (struct aether_queue_wait){
-        queue, atomic_load_explicit(&header->tail, memory_order_acquire)};
+    *wait = (struct aether_queue_wait){queue, aether_queue_sequence(header)};
 }
 
 bool posix_inputclient_owns(uint64_t device) {

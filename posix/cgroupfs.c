@@ -987,7 +987,8 @@ static int cgroup_unlink(void *context, const char *path, bool directory) {
  * so, because there is nothing a program can fill up. */
 static int cgroup_stats(void *context, struct posix_filesystem_space *space) {
     (void)context;
-    size_t made = group_pool.next_id;
+    size_t made =
+        atomic_load_explicit(&group_pool.next_id, memory_order_relaxed);
     size_t used = group_pool.live_count;
     *space = (struct posix_filesystem_space){.block_size = 0,
                                              .blocks = 0,

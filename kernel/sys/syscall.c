@@ -1,6 +1,7 @@
 #include <kernel/syscall.h>
 #include <kernel/thread.h>
 #include <kernel/scheduler.h>
+#include <kernel/cpu.h>
 #include <kernel/log.h>
 #include <aether/syscall.h>
 #include <kernel/ipc.h>
@@ -111,6 +112,10 @@ static int64_t create_thread(uint64_t pointer) {
     result = select_space(options.address_space, AETHER_ADDRESS_SPACE, &space);
     if (result != AETHER_OK)
         return result;
+    struct thread *creator = thread_current();
+    if (creator != NULL && creator->service &&
+        space == address_space_resource(thread_address_space(creator)))
+        options.reserved |= AETHER_THREAD_SERVICE;
     struct resource *handles;
     result = select_space(options.handle_space, AETHER_HANDLE_SPACE, &handles);
     struct thread *thread = NULL;
@@ -432,6 +437,7 @@ static bool is_ipc_syscall(uint64_t number) {
     return (number >= AETHER_SYS_CHANNEL_SEND &&
             number <= AETHER_SYS_WAIT_QUEUES) ||
            number == AETHER_SYS_CHANNEL_STATUS ||
+           number == AETHER_SYS_CHANNEL_NOTIFY ||
            (number >= AETHER_SYS_FUTEX_WAIT && number <= AETHER_SYS_FUTEX_WAKE);
 }
 
@@ -469,19 +475,60 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
                    ? futex_wait(arguments[0], (uint32_t)arguments[1],
                                 arguments[2])
                    : futex_wake(arguments[0], (uint32_t)arguments[1]);
-    case AETHER_SYS_WAIT_QUEUE: {
-        if (arguments[3] != 0 || arguments[4] != 0 || arguments[5] != 0)
+    case AETHER_SYS_CHANNEL_MAP:
+    case AETHER_SYS_CHANNEL_NOTIFY: {
+        if (arguments[1] != 0 || arguments[2] != 0 || arguments[3] != 0 ||
+            arguments[4] != 0 || arguments[5] != 0)
             return AETHER_INVALID;
         struct resource *resource;
-        int result =
-            lookup(arguments[0], AETHER_QUEUE, AETHER_RIGHT_READ, &resource);
+        int64_t result =
+            lookup(arguments[0], AETHER_CHANNEL, AETHER_RIGHT_WRITE, &resource);
         if (result == AETHER_OK) {
-            const struct wait_target target = {
-                .resource = resource,
-                .source = queue_wait_source((struct queue *)resource),
-                .sequence = arguments[1]};
-            result = wait_current(&target, 1, arguments[2]);
+            struct channel *channel = (struct channel *)resource;
+            struct thread *current = thread_current();
+            const struct ipc_sender sender = {
+                .thread = current->identifier,
+                .program = thread_program_identifier(current),
+                .cpu = (uint32_t)arch_cpu_current()->index};
+            result = number == AETHER_SYS_CHANNEL_MAP
+                         ? channel_map(channel, thread_address_space(current),
+                                       &sender)
+                         : channel_notify(channel);
             resource_put(resource);
+        }
+        return result;
+    }
+    case AETHER_SYS_WAIT_QUEUE: {
+        if (arguments[4] != 0 || arguments[5] != 0)
+            return AETHER_INVALID;
+        struct handle_query queries[] = {
+            {arguments[0], AETHER_QUEUE, AETHER_RIGHT_READ, NULL},
+            {arguments[3], AETHER_CHANNEL, AETHER_RIGHT_WRITE, NULL}};
+        int result = handle_lookup_many(thread_handle_space(thread_current()),
+                                        queries, arguments[3] != 0 ? 2 : 1);
+        if (result == AETHER_OK) {
+            struct queue *queue = (struct queue *)queries[0].resource;
+            if (arguments[3] != 0)
+                (void)channel_notify((struct channel *)queries[1].resource);
+            uint64_t sequence = arguments[1] == AETHER_QUEUE_WAIT_NEXT
+                                    ? queue_sequence(queue)
+                                    : arguments[1];
+            bool pending =
+                arguments[1] == AETHER_QUEUE_WAIT_NEXT && queue_pending(queue);
+            const struct wait_target target = {.resource = queries[0].resource,
+                                               .source =
+                                                   queue_wait_source(queue),
+                                               .sequence = sequence};
+            if (pending)
+                result = AETHER_OK;
+            else {
+                scheduler_ipc_peer(queue_producer_cpu(queue));
+                result = wait_current(&target, 1, arguments[2]);
+                scheduler_ipc_peer(AETHER_CPU_ANY);
+            }
+            resource_put(queries[0].resource);
+            if (arguments[3] != 0)
+                resource_put(queries[1].resource);
         }
         return result;
     }
@@ -505,22 +552,28 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
             result = handle_lookup_many(thread_handle_space(thread_current()),
                                         queries, count);
         }
+        bool pending = false;
         if (result == AETHER_OK) {
             for (size_t index = 0; index < count; ++index) {
                 struct resource *resource = queries[index].resource;
-                targets[held++] = (struct wait_target){
-                    .resource = resource,
-                    .source = queue_wait_source((struct queue *)resource),
-                    .sequence = observed[index].sequence};
-                for (size_t previous = 0; previous < index; ++previous) {
+                struct queue *queue = (struct queue *)resource;
+                for (size_t previous = 0; previous < held; ++previous)
                     if (targets[previous].resource == resource)
                         result = AETHER_INVALID;
+                uint64_t sequence = observed[index].sequence;
+                if (sequence == AETHER_QUEUE_WAIT_NEXT) {
+                    sequence = queue_sequence(queue);
+                    pending = pending || queue_pending(queue);
                 }
+                targets[held++] =
+                    (struct wait_target){.resource = resource,
+                                         .source = queue_wait_source(queue),
+                                         .sequence = sequence};
             }
         }
-        if (result == AETHER_OK)
+        if (result == AETHER_OK && !pending)
             result =
-                wait_current(count != 0 ? targets : NULL, count, arguments[2]);
+                wait_current(held != 0 ? targets : NULL, held, arguments[2]);
         for (size_t index = 0; index < held; ++index)
             resource_put(targets[index].resource);
         return result;
@@ -727,47 +780,6 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
                 channel_send((struct channel *)resource,
                              thread_handle_space(current), &message, &sender);
             resource_put(resource);
-        }
-        return result;
-    }
-    case AETHER_SYS_CHANNEL_CALL:
-    case AETHER_SYS_CHANNEL_CALL_INLINE: {
-        struct aether_message message;
-        uint64_t reply, deadline;
-        int result;
-        if (number == AETHER_SYS_CHANNEL_CALL_INLINE) {
-            if (UNLIKELY(arguments[4] > 8))
-                return AETHER_INVALID;
-            reply = arguments[1];
-            deadline = arguments[2];
-            inline_message(&message, arguments[3], (uint32_t)arguments[4],
-                           &arguments[5]);
-            result = AETHER_OK;
-        } else {
-            if (UNLIKELY(arguments[4] != 0 || arguments[5] != 0))
-                return AETHER_INVALID;
-            reply = arguments[2];
-            deadline = arguments[3];
-            result = copy_in(&message, arguments[1], sizeof(message));
-        }
-        if (UNLIKELY(result != AETHER_OK))
-            return result;
-        struct thread *current = thread_current();
-        struct handle_query queries[] = {
-            {arguments[0], AETHER_CHANNEL, AETHER_RIGHT_WRITE, NULL},
-            {reply, AETHER_QUEUE, AETHER_RIGHT_READ, NULL}};
-        result = handle_lookup_many(thread_handle_space(current), queries,
-                                    ARRAY_SIZE(queries));
-        if (LIKELY(result == AETHER_OK)) {
-            const struct ipc_sender sender = {
-                .thread = current->identifier,
-                .program = thread_program_identifier(current)};
-            result =
-                channel_call((struct channel *)queries[0].resource,
-                             thread_handle_space(current), &message, &sender,
-                             (struct queue *)queries[1].resource, deadline);
-            resource_put(queries[1].resource);
-            resource_put(queries[0].resource);
         }
         return result;
     }

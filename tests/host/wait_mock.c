@@ -26,6 +26,8 @@ int wait_current_preserving(const struct wait_target *targets, size_t count,
 
 bool wait_current_installed(void) { return false; }
 
+void scheduler_ipc_peer(uint32_t cpu) { (void)cpu; }
+
 int wait_current(const struct wait_target *targets, size_t count,
                  uint64_t deadline) {
     ++test_wait_current_calls;

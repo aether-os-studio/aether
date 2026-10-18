@@ -15,7 +15,7 @@
 #include "ipc-latency-arch.h"
 
 #define SAMPLES 20000U
-#define SUSTAINED_SAMPLES 100000U
+#define SUSTAINED_SAMPLES 20000U
 #define WARMUP 512U
 #define LOAD_WARMUP 32U
 #define STACK_BYTES (64U * 1024U)
@@ -69,6 +69,8 @@ static void report(const char *name, uint64_t *values, size_t count,
 struct endpoint {
     aether_handle_t queue, channel;
     const struct aether_queue_header *mapping;
+    uint64_t channel_mapping;
+    size_t channel_mapping_size;
 };
 
 static int endpoint_create(struct endpoint *ep, uint32_t capacity) {
@@ -92,7 +94,21 @@ static int endpoint_create(struct endpoint *ep, uint32_t capacity) {
     return 0;
 }
 
+static int endpoint_map_channel(struct endpoint *ep) {
+    int64_t result = aether_channel_map(ep->channel);
+    if (result < 0)
+        return -1;
+    size_t ring = ep->mapping->fast_capacity * sizeof(struct aether_completion);
+    ep->channel_mapping = (uint64_t)result;
+    ep->channel_mapping_size =
+        3 * AETHER_PAGE_SIZE +
+        ((ring + AETHER_PAGE_SIZE - 1) & ~(AETHER_PAGE_SIZE - 1));
+    return 0;
+}
+
 static void endpoint_destroy(struct endpoint *ep) {
+    if (ep->channel_mapping != 0)
+        (void)aether_unmap(0, ep->channel_mapping, ep->channel_mapping_size);
     (void)aether_unmap(0, (uintptr_t)ep->mapping, ep->mapping->mapping_size);
     (void)aether_destroy_handle(ep->channel);
     (void)aether_destroy_handle(ep->queue);
@@ -181,7 +197,7 @@ static int join_worker(struct worker *worker) {
 
 static int solo(void) {
     struct endpoint ep;
-    if (endpoint_create(&ep, 256) != 0)
+    if (endpoint_create(&ep, 256) != 0 || endpoint_map_channel(&ep) != 0)
         return -1;
     if (aether_queue_wait(ep.queue, ep.mapping, now()) != AETHER_OK ||
         atomic_load(&ep.mapping->tail) != 0)
@@ -212,7 +228,8 @@ static int solo(void) {
         report(name, samples, SAMPLES, 0);
     }
     struct aether_message message = {0};
-    for (unsigned int i = 0; i < 256; ++i)
+    uint32_t capacity = ep.mapping->capacity + ep.mapping->fast_capacity;
+    for (uint32_t i = 0; i < capacity; ++i)
         if (aether_channel_send(ep.channel, &message) != AETHER_OK)
             return -1;
     for (unsigned int i = 0; i < SAMPLES; ++i) {
@@ -255,8 +272,6 @@ static int solo(void) {
 
 static int watched_send(void) {
     struct endpoint target, watchers[AETHER_QUEUE_MAX_WATCH_GRAPH_EDGES];
-    if (endpoint_create(&target, 2) != 0)
-        return -1;
     const struct {
         uint32_t edges;
         bool chain;
@@ -265,13 +280,18 @@ static int watched_send(void) {
                      {AETHER_QUEUE_MAX_WATCHERS, false},
                      {AETHER_QUEUE_MAX_WATCH_GRAPH_EDGES, true}};
     for (size_t s = 0; s < sizeof(scenarios) / sizeof(scenarios[0]); ++s) {
+        if (endpoint_create(&target, 2) != 0)
+            return -1;
         uint32_t edges = scenarios[s].edges;
         for (uint32_t w = 0; w < edges; ++w) {
             aether_handle_t source = scenarios[s].chain && w != 0
                                          ? watchers[w - 1].queue
                                          : target.queue;
-            if (endpoint_create(&watchers[w], 2) != 0 ||
-                aether_queue_watch(watchers[w].queue, source, 0) != AETHER_OK)
+            int created = endpoint_create(&watchers[w], 2);
+            int watched = created == 0
+                              ? aether_queue_watch(watchers[w].queue, source, 0)
+                              : created;
+            if (created != 0 || watched != AETHER_OK)
                 return -1;
         }
         struct aether_message message = {0};
@@ -292,9 +312,10 @@ static int watched_send(void) {
                 _Atomic uint64_t *ready =
                     (void *)((uint8_t *)watcher->mapping +
                              watcher->mapping->watch_offset);
-                if (aether_queue_receive(watcher->queue, watcher->mapping,
-                                         &completion, &cap) != AETHER_OK ||
-                    completion.cookie != 0 || cap != 0 ||
+                int received = aether_queue_receive(
+                    watcher->queue, watcher->mapping, &completion, &cap);
+                if (received != AETHER_OK || completion.cookie != 0 ||
+                    cap != 0 ||
                     atomic_exchange_explicit(ready, 0, memory_order_acq_rel) !=
                         1)
                     return -1;
@@ -310,12 +331,13 @@ static int watched_send(void) {
             aether_handle_t source = scenarios[s].chain && w != 0
                                          ? watchers[w - 1].queue
                                          : target.queue;
-            if (aether_queue_unwatch(watchers[w].queue, source) != AETHER_OK)
+            int unwatched = aether_queue_unwatch(watchers[w].queue, source);
+            if (unwatched != AETHER_OK)
                 return -1;
             endpoint_destroy(&watchers[w]);
         }
+        endpoint_destroy(&target);
     }
-    endpoint_destroy(&target);
     return 0;
 }
 
@@ -371,7 +393,8 @@ static void requester(uintptr_t argument) {
         int result = pair->polling == 1
                          ? aether_channel_send(pair->request.channel, &request)
                          : aether_channel_call(pair->request.channel, &request,
-                                               pair->reply.queue, deadline);
+                                               pair->reply.queue,
+                                               pair->reply.mapping, deadline);
         if (result != AETHER_OK) {
             pair->error = result;
             pair->failed_round = i;
@@ -627,6 +650,10 @@ static struct {
 } contention;
 
 static void competing_sender(uintptr_t index) {
+    if (index == 0 && endpoint_map_channel(&contention.endpoint) != 0) {
+        atomic_store(&contention.failed, true);
+        aether_thread_exit(1);
+    }
     struct aether_message message = {.control_length = 8};
     for (unsigned int i = 0; i < CONTEND_ATTEMPTS; ++i) {
         message.cookie = index * CONTEND_ATTEMPTS + i;

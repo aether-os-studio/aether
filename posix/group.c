@@ -72,6 +72,19 @@ int64_t posix_group_identity(struct posix_process *process, uint32_t pid,
     return session ? target->sid : target->pgid;
 }
 
+/* Children read their parent's identity from their own shared view. */
+static void publish_children(const struct posix_process *parent) {
+    for (size_t index = 0; index < posix_process_capacity; ++index) {
+        struct posix_process *child = posix_processes[index];
+        if (child == NULL || child->pid == 0 || child->ppid != parent->pid ||
+            child->state == AETHER_POSIX_REAPED)
+            continue;
+        child->parent_pgid = parent->pgid;
+        child->parent_sid = parent->sid;
+        posix_publish(child);
+    }
+}
+
 int posix_setpgid(struct posix_process *process, uint32_t pid, uint32_t group) {
     if (pid == 0)
         pid = process->pid;
@@ -90,6 +103,7 @@ int posix_setpgid(struct posix_process *process, uint32_t pid, uint32_t group) {
     posix_groups_snapshot(&snapshot);
     target->pgid = group;
     posix_publish(target);
+    publish_children(target);
     posix_groups_changed(&snapshot);
     return AETHER_OK;
 }
@@ -109,6 +123,7 @@ int64_t posix_setsid(struct posix_process *process) {
     process->sid = process->pid;
     process->pgid = process->pid;
     posix_publish(process);
+    publish_children(process);
     posix_groups_changed(&snapshot);
     return process->sid;
 }

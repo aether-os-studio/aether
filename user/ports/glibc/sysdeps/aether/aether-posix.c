@@ -28,6 +28,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/stat.h>
@@ -38,6 +39,7 @@
 #include <unistd.h>
 
 #include <aether/boot.h>
+#include <aether/cpu.h>
 #include <aether/exec.h>
 
 #include <aether/ipc.h>
@@ -82,6 +84,9 @@ _Static_assert(PIPE_BUF == AETHER_RING_ATOMIC_SIZE,
 #define CONNECTION_OPENING 1U
 #define CONNECTION_OPEN 2U
 #define CONNECTION_FAILED 3U
+
+/* Replies usually follow a request by a few microseconds. */
+#define REPLY_SPIN 256U
 
 static struct aether_posix_connection *const connection =
     &__aether_posix_connection;
@@ -234,8 +239,9 @@ int __aether_fd_stamp(int descriptor, uint64_t *stamp, uint64_t *write_stamp) {
 
 int __aether_posix_state(uint32_t descriptor,
                          struct aether_posix_snapshot *snapshot) {
-    if (connection->client.view_address == 0)
-        return EBADF;
+    int error = __aether_connect();
+    if (error != 0)
+        return error;
     int result;
     do {
         result =
@@ -245,6 +251,46 @@ int __aether_posix_state(uint32_t descriptor,
             (void)aether_yield();
     } while (result == AETHER_BUSY);
     return result == AETHER_OK ? 0 : __aether_errno(result);
+}
+
+mode_t __aether_umask(mode_t mask) {
+    if (__aether_connect() != 0)
+        return 0;
+    struct aether_posix_view *view = (void *)connection->client.view_address;
+    return (mode_t)atomic_exchange_explicit(
+        &view->umask, (uint32_t)mask & 0777U, memory_order_acq_rel);
+}
+
+int __aether_group_count(uint32_t *count) {
+    if (count == NULL)
+        return EINVAL;
+    int error = __aether_connect();
+    if (error != 0)
+        return error;
+    const struct aether_posix_view *view =
+        (const void *)connection->client.view_address;
+    *count = atomic_load_explicit(&view->group_count, memory_order_acquire);
+    return 0;
+}
+
+int __aether_own_id(pid_t pid, int session, pid_t *id) {
+    if (__aether_connect() != 0)
+        return 0;
+    const struct aether_posix_view *view = __aether_view();
+    uint32_t own = atomic_load_explicit(&view->pid, memory_order_acquire);
+    if (pid != 0 && (uint32_t)pid != own) {
+        uint32_t parent =
+            atomic_load_explicit(&view->ppid, memory_order_acquire);
+        if (parent == 0 || (uint32_t)pid != parent)
+            return 0;
+        *id = (pid_t)atomic_load_explicit(session ? &view->parent_sid
+                                                  : &view->parent_pgid,
+                                          memory_order_acquire);
+        return 1;
+    }
+    *id = (pid_t)atomic_load_explicit(session ? &view->sid : &view->pgid,
+                                      memory_order_acquire);
+    return 1;
 }
 
 /* The rights a request grants on the region it carries.
@@ -412,9 +458,8 @@ static int serve(struct request *mine, uint64_t deadline) {
         }
         const struct aether_queue_header *header =
             (void *)connection->client.queue_address;
-        struct aether_queue_wait observed = {
-            connection->client.queue,
-            atomic_load_explicit(&header->tail, memory_order_acquire)};
+        struct aether_queue_wait observed = {connection->client.queue,
+                                             aether_queue_sequence(header)};
         if (__atomic_load_n(&mine->answered, __ATOMIC_ACQUIRE) != 0 ||
             __atomic_load_n(&connection->broken, __ATOMIC_ACQUIRE) != 0) {
             release_reading();
@@ -435,6 +480,12 @@ static int serve(struct request *mine, uint64_t deadline) {
             continue;
         if (result != AETHER_BUSY)
             return result;
+        unsigned int spins = aether_online_cpus() > 1 ? REPLY_SPIN : 0;
+        for (unsigned int spin = 0;
+             spin < spins && !aether_queue_pending(header); ++spin)
+            aether_cpu_relax();
+        if (aether_queue_pending(header))
+            continue;
         /* Observe the tail before receiving: another reader may consume the
            next answer before this wait starts, but its arrival still changes
            the sequence and prevents sleeping through the answer. */
@@ -520,7 +571,6 @@ int __aether_posix_request(struct aether_posix_control *control,
     connection->requests = &request;
     (void)__atomic_fetch_add(&connection->request_count, 1U, __ATOMIC_RELAXED);
     unlock();
-
     /* A submitted request remains live until its response is consumed. Local
        filesystem and pager work can take longer than an arbitrary wall-clock
        timeout under load. Removing the waiter early would leave its eventual
@@ -535,8 +585,14 @@ int __aether_posix_request(struct aether_posix_control *control,
     uint64_t nonrestart = wait_interruptible ? __aether_signal_nonrestart() : 0;
     int result = AETHER_BUSY;
     for (unsigned int turn = 0;; ++turn) {
-        result = aether_posix_submit(&connection->client, control, memory,
-                                     length, rights, cookie);
+        bool alone = memory == 0 && __atomic_load_n(&connection->request_count,
+                                                    __ATOMIC_RELAXED) == 1;
+        result = alone ? aether_posix_call(&connection->client, control, 0, 0,
+                                           0, cookie, deadline)
+                       : aether_posix_submit(&connection->client, control,
+                                             memory, length, rights, cookie);
+        if (result == AETHER_INTERRUPTED)
+            result = AETHER_OK;
         if (result != AETHER_BUSY)
             break;
         /* A connection that has gone is a failure and the caller has to hear
@@ -556,7 +612,6 @@ int __aether_posix_request(struct aether_posix_control *control,
         forget(&request);
         return error;
     }
-
     error = 0;
     bool cancelled = false;
     for (;;) {

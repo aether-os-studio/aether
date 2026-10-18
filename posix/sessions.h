@@ -24,7 +24,7 @@ struct session_pool {
     struct session_link *free;
     struct session_link **table;
     size_t table_capacity;
-    size_t next_id;
+    _Atomic size_t next_id;
     /* The largest id that may be handed out, which is the width of the field
      * in a tag that carries one. See `tag_for` in `posix/pipe.c`. */
     size_t id_limit;
@@ -41,17 +41,18 @@ struct session_pool {
 
 /* Make a chunk of sessions and put them on the free list. */
 static inline bool session_pool_grow(struct session_pool *pool) {
-    if (pool->next_id >= pool->id_limit)
+    size_t next = atomic_load_explicit(&pool->next_id, memory_order_relaxed);
+    if (next >= pool->id_limit)
         return false;
     size_t count = pool->chunk;
     /* Large process records must not commit several unused records at once. */
     if (count > 1 && pool->element_size > 4096 / count)
         count = pool->element_size < 4096 ? 4096 / pool->element_size : 1;
-    if (count > pool->id_limit - pool->next_id)
-        count = pool->id_limit - pool->next_id;
-    if (pool->next_id + count > pool->table_capacity) {
+    if (count > pool->id_limit - next)
+        count = pool->id_limit - next;
+    if (next + count > pool->table_capacity) {
         size_t capacity = pool->table_capacity != 0 ? pool->table_capacity : 64;
-        while (capacity < pool->next_id + count)
+        while (capacity < next + count)
             capacity *= 2;
         /* A pool that knows how far its ids reach has its table made that
          * large once and never grown again: see `table_ceiling`. */
@@ -73,12 +74,12 @@ static inline bool session_pool_grow(struct session_pool *pool) {
         struct session_link *link =
             (struct session_link *)(void *)(block + index * pool->element_size);
         memset(link, 0, pool->element_size);
-        link->id = pool->next_id + index;
+        link->id = next + index;
         link->free_next = pool->free;
         pool->free = link;
         pool->table[link->id] = link;
     }
-    pool->next_id += count;
+    atomic_store_explicit(&pool->next_id, next + count, memory_order_release);
     return true;
 }
 
@@ -89,7 +90,7 @@ static inline void session_pool_init(struct session_pool *pool,
     pool->free = NULL;
     pool->table = NULL;
     pool->table_capacity = 0;
-    pool->next_id = 0;
+    atomic_store_explicit(&pool->next_id, 0, memory_order_relaxed);
     pool->id_limit = id_limit;
     pool->element_size = element_size;
     pool->chunk = SESSION_CHUNK;

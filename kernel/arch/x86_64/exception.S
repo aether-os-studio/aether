@@ -175,21 +175,6 @@ x86_frame_return:
 3:
     iretq
 
-.global x86_enter_frame
-x86_enter_frame:
-    cli
-    movq %rdi, %rsp
-    jmp x86_frame_return
-
-.global x86_idle_resume
-x86_idle_resume:
-    movq %gs:0, %rsp
-    sti
-    call cpu_idle
-1:
-    hlt
-    jmp 1b
-
 .section .rodata, "a"
 .global x86_vector_table
 x86_vector_table:

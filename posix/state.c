@@ -91,7 +91,7 @@ bool posix_sender_matches(struct posix_process *process, uint64_t identifier) {
 }
 
 struct posix_process *posix_find_sender(uint64_t identifier) {
-    for (size_t index = 0; index < posix_process_capacity; ++index) {
+    for (size_t index = 0; index < posix_process_scan_limit(); ++index) {
         struct posix_process *process = posix_processes[index];
         if (process != NULL && process->pid != 0 &&
             process->state == AETHER_POSIX_RUNNING &&
@@ -198,7 +198,7 @@ void posix_repath_processes(const char *from, const char *to) {
      * itself is refused before this is reached. */
     if (from_length <= 1 || to_length == 0)
         return;
-    for (size_t index = 0; index < posix_process_capacity; ++index) {
+    for (size_t index = 0; index < posix_process_scan_limit(); ++index) {
         struct posix_process *process = posix_processes[index];
         if (process == NULL || process->pid == 0)
             continue;
@@ -226,15 +226,17 @@ void posix_publish(struct posix_process *process) {
                           memory_order_relaxed);
     atomic_store_explicit(&process->view->ppid, process->ppid,
                           memory_order_relaxed);
+    atomic_store_explicit(&process->view->parent_pgid, process->parent_pgid,
+                          memory_order_relaxed);
+    atomic_store_explicit(&process->view->parent_sid, process->parent_sid,
+                          memory_order_relaxed);
     atomic_store_explicit(&process->view->pgid, process->pgid,
                           memory_order_relaxed);
     atomic_store_explicit(&process->view->sid, process->sid,
                           memory_order_relaxed);
     atomic_store_explicit(&process->view->state, process->state,
                           memory_order_relaxed);
-    atomic_store_explicit(&process->view->umask, process->mask,
-                          memory_order_relaxed);
-    /* The identity, which is published for the reason `umask` is: it is asked
+    /* The identity is published for the same reason as `umask`: it is asked
      * constantly and changes almost never. */
     atomic_store_explicit(&process->view->uid, process->uid,
                           memory_order_relaxed);
@@ -248,15 +250,27 @@ void posix_publish(struct posix_process *process) {
                           memory_order_relaxed);
     atomic_store_explicit(&process->view->sgid, process->sgid,
                           memory_order_relaxed);
+    atomic_store_explicit(&process->view->group_count, process->group_count,
+                          memory_order_relaxed);
+    for (uint32_t resource = 0; resource < AETHER_POSIX_RLIMIT_COUNT;
+         ++resource) {
+        atomic_store_explicit(&process->view->rlimit_soft[resource],
+                              process->rlimit_soft[resource],
+                              memory_order_relaxed);
+        atomic_store_explicit(&process->view->rlimit_hard[resource],
+                              process->rlimit_hard[resource],
+                              memory_order_relaxed);
+    }
     view_end(process);
 }
 
-void posix_publish_umask(struct posix_process *process) {
-    /* File creation permissions do not change terminal access or routing. */
-    view_begin(process);
-    atomic_store_explicit(&process->view->umask, process->mask,
-                          memory_order_relaxed);
-    view_end(process);
+uint32_t posix_umask(const struct posix_process *process) {
+    return atomic_load_explicit(&process->view->umask, memory_order_acquire);
+}
+
+uint32_t posix_set_umask(struct posix_process *process, uint32_t mask) {
+    return atomic_exchange_explicit(&process->view->umask, mask,
+                                    memory_order_acq_rel);
 }
 
 static void publish_descriptor(struct posix_descriptor *descriptor) {
@@ -312,7 +326,7 @@ static void attach_descriptor(struct posix_descriptor *descriptor,
 struct posix_process *posix_find(uint32_t pid) {
     if (pid == 0)
         return NULL;
-    for (size_t index = 0; index < posix_process_capacity; ++index) {
+    for (size_t index = 0; index < posix_process_scan_limit(); ++index) {
         struct posix_process *process = posix_processes[index];
         /* A collected child can retain its storage until its worker ends. */
         if (process != NULL && process->pid == pid && !process->reap_pending &&
@@ -375,7 +389,6 @@ struct posix_process *posix_create(struct posix_process *parent, uint32_t pid,
                               &next_pid, 1, memory_order_relaxed),
         .slot = (uint32_t)slot,
         .ppid = parent != NULL ? parent->pid : 0,
-        .mask = parent != NULL ? parent->mask : 022,
         .state = AETHER_POSIX_RUNNING,
         /* A process is made by a parent or by nobody, and only the first of
            those is the server starting one: `accept_root` is the call that
@@ -387,6 +400,7 @@ struct posix_process *posix_create(struct posix_process *parent, uint32_t pid,
         .view_size = size};
     process->link = link;
     process->pgid = parent != NULL ? parent->pgid : process->pid;
+    process->parent_pgid = parent != NULL ? parent->pgid : 0;
     const char *cwd = parent != NULL ? parent->cwd : "/";
     memcpy(process->cwd, cwd, strlen(cwd) + 1);
     /* The top of the filesystem, which a fork carries as the working
@@ -394,6 +408,7 @@ struct posix_process *posix_create(struct posix_process *parent, uint32_t pid,
     const char *root = parent != NULL ? parent->root : "/";
     memcpy(process->root, root, strlen(root) + 1);
     process->sid = parent != NULL ? parent->sid : process->pid;
+    process->parent_sid = parent != NULL ? parent->sid : 0;
     process->terminal = parent != NULL ? parent->terminal : NULL;
     process->pty = parent != NULL ? parent->pty : NULL;
     /* Who a process is is carried the same way and for the same reason: a fork
@@ -426,6 +441,9 @@ struct posix_process *posix_create(struct posix_process *parent, uint32_t pid,
                sizeof(process->executable));
     process->view->version = AETHER_POSIX_VERSION;
     process->view->fd_limit = AETHER_POSIX_FD_LIMIT;
+    atomic_store_explicit(&process->view->umask,
+                          parent != NULL ? posix_umask(parent) : 022,
+                          memory_order_relaxed);
     for (unsigned int index = 0; index < AETHER_POSIX_FD_LIMIT; ++index) {
         struct posix_descriptor *descriptor = &process->descriptors[index];
         descriptor->process = process;
@@ -726,6 +744,8 @@ static bool exit_owned(struct posix_process *process, uint32_t status,
          * parent has changed. */
         posix_signal_parent_died(child);
         child->ppid = adopter != NULL ? adopter->pid : 0;
+        child->parent_pgid = adopter != NULL ? adopter->pgid : 0;
+        child->parent_sid = adopter != NULL ? adopter->sid : 0;
         posix_publish(child);
     }
     posix_groups_changed(&snapshot);

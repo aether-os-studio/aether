@@ -1,6 +1,4 @@
-/* `getresuid`, all three identities at once. The reply is the one `getuid.c`
-   makes; what this adds is the third number, which no other call can reach
-   and which is the one that makes a privilege drop reversible. */
+/* `getresuid`, all three identities from one view snapshot. */
 
 #include <errno.h>
 #include <sys/types.h>
@@ -14,16 +12,13 @@ int __getresuid(uid_t *real, uid_t *effective, uid_t *saved) {
        would have no way to know which one it was missing. */
     if (real == NULL || effective == NULL || saved == NULL)
         return __aether_finish(EINVAL);
-    struct aether_posix_control control = {
-        .version = AETHER_POSIX_VERSION,
-        .operation = AETHER_POSIX_UID,
-        .arguments = {AETHER_POSIX_CREDENTIAL_GET}};
-    int error = __aether_posix_request(&control, 0, 0, NULL, NULL);
+    struct aether_posix_snapshot snapshot;
+    int error = __aether_posix_state(0, &snapshot);
     if (error != 0)
         return __aether_finish(error);
-    *real = (uid_t)control.arguments[1];
-    *effective = (uid_t)control.arguments[2];
-    *saved = (uid_t)control.arguments[3];
+    *real = (uid_t)snapshot.uid;
+    *effective = (uid_t)snapshot.euid;
+    *saved = (uid_t)snapshot.suid;
     return 0;
 }
 libc_hidden_def(__getresuid) weak_alias(__getresuid, getresuid)

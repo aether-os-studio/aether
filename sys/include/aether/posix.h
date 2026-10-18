@@ -660,12 +660,19 @@ struct aether_posix_view {
     _Atomic uint32_t egid;
     _Atomic uint32_t suid;
     _Atomic uint32_t sgid;
+    _Atomic uint32_t group_count;
     struct aether_posix_fd_view descriptors[AETHER_POSIX_FD_LIMIT];
+    /* The parent's identity, so a parent lookup needs no request. */
+    _Atomic uint32_t parent_pgid;
+    _Atomic uint32_t parent_sid;
+    _Atomic uint64_t rlimit_soft[AETHER_POSIX_RLIMIT_COUNT];
+    _Atomic uint64_t rlimit_hard[AETHER_POSIX_RLIMIT_COUNT];
 };
 
 struct aether_posix_snapshot {
     uint32_t pid, ppid, pgid, sid, state, umask;
     uint32_t uid, gid, euid, egid, suid, sgid;
+    uint32_t group_count;
     uint64_t object, offset, inode;
     uint32_t descriptor_flags, status_flags;
 };
