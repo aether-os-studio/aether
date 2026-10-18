@@ -555,6 +555,7 @@ void posix_cancel_wait(struct posix_process *process, uint64_t cookie) {
 /* The operations that can have to reach the filesystem service. */
 static bool file_operation(uint32_t operation) {
     switch (operation) {
+    case AETHER_POSIX_MAP_FILE_SYNC:
     case AETHER_POSIX_RECORD_LOCK:
     case AETHER_POSIX_OPEN:
     case AETHER_POSIX_PATH_STAT:
@@ -1775,12 +1776,6 @@ static void dispatch(struct posix_request *request,
         break;
     case AETHER_POSIX_MAP_FILE:
         result = posix_map_file(process, &control);
-        break;
-    case AETHER_POSIX_MAP_FILE_SYNC:
-        result = posix_pager_sync(
-            process, (uint32_t)arguments[AETHER_POSIX_MAP_FILE_SYNC_DESCRIPTOR],
-            arguments[AETHER_POSIX_MAP_FILE_SYNC_OFFSET],
-            arguments[AETHER_POSIX_MAP_FILE_SYNC_LENGTH]);
         break;
     case AETHER_POSIX_DEATH_SIGNAL:
         if (arguments[0] <= AETHER_SIGNAL_LIMIT) {

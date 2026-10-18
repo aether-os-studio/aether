@@ -1,30 +1,5 @@
-/* The mount API of Linux 5.2, refused.
-
-   `fsopen`, `fsconfig`, `fsmount`, `fspick`, `open_tree` and `move_mount` are
-   one interface: a filesystem is opened as a context, configured inside it,
-   and then attached -- instead of `mount` taking every option as one string.
-   The seventh, `mount_setattr`, changes a mount's attributes after the fact.
-
-   None of the seven has a server operation behind it. `mount` and `umount2`
-   here are `AETHER_POSIX_MOUNT` with its four operations, and that is the
-   whole of what the filesystem server offers; a context a program configures
-   in several steps, and a request that carries a descriptor rather than a
-   path, are not part of it. `AETHER_POSIX_MOUNT` answers `EINVAL` for an
-   operation it does not know -- so a guess at a mapping would come back as a
-   bad argument rather than as the absence it is. The new API reports a
-   privilege boundary from its initial context call, allowing systemd to use
-   its supported plain-directory credentials fallback.
-
-   They are here for the reason `personality.c` and `unshare.c` are: glibc's
-   `sys/mount.h` declares them, and a declaration the library does not answer
-   is worse than no declaration. It stops a program that *calls* one at link
-   time, and -- the failure that found this -- it makes a *probe* for one
-   answer "no", so a program compiles the arm it keeps for a system without
-   the call. systemd's `missing_syscall.h` reads `HAVE_MOUNT_SETATTR` from
-   such a probe, and took that arm: it defined `FSCONFIG_SET_FLAG` and its
-   eight neighbours itself, and `<linux/mount.h>` -- which `sys/mount.h`
-   includes, and which spells those names as an enumerator -- could no longer
-   compile. Answering here is what makes the question answerable. */
+/* Mount contexts backed by private paths and the existing mount RPC.
+   Namespace, id-mapping and detached ext2 operations remain unsupported. */
 
 #include <errno.h>
 #include <fcntl.h>
@@ -96,9 +71,11 @@ static int copy_text(char *destination, size_t capacity, const char *source) {
 
 static int mount_flags_from_attributes(unsigned int attributes,
                                        unsigned long *flags) {
-    const unsigned int supported =
-        MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV |
-        MOUNT_ATTR_NOEXEC | MOUNT_ATTR_STRICTATIME | MOUNT_ATTR_NOSYMFOLLOW;
+    const unsigned int supported = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID |
+                                   MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC |
+                                   MOUNT_ATTR_STRICTATIME;
+    if ((attributes & MOUNT_ATTR_NOSYMFOLLOW) != 0)
+        return EINVAL;
     if ((attributes & ~supported) != 0)
         return EOPNOTSUPP;
     *flags = 0;
@@ -112,8 +89,6 @@ static int mount_flags_from_attributes(unsigned int attributes,
         *flags |= MS_NOEXEC;
     if ((attributes & MOUNT_ATTR_STRICTATIME) != 0)
         *flags |= MS_STRICTATIME;
-    /* The POSIX server has no symlink-following operation to alter; the
-       no-symlink-follow attribute is therefore already true of its paths. */
     return 0;
 }
 
@@ -140,12 +115,8 @@ int __fsopen(const char *fs_name, unsigned int flags) {
        API with the former before choosing its credential-mount strategy. */
     if (fs_name == NULL || (flags & ~FSOPEN_CLOEXEC) != 0)
         return __aether_finish(EINVAL);
-    /* Detached mount descriptors cannot yet carry the ext2 filesystem session
-       through the POSIX server.  tmpfs is also sent through the legacy path
-       mount RPC so util-linux can use its established directory mount path;
-       systemd's credential setup probes tmpfs and then uses ramfs, for which
-       the context implementation below remains available. */
-    if (strcmp(fs_name, "ext2") == 0 || strcmp(fs_name, "tmpfs") == 0)
+    /* Detached descriptors cannot yet carry an ext2 filesystem session. */
+    if (strcmp(fs_name, "ext2") == 0)
         return __aether_finish(ENOSYS);
     struct aether_mount_context context = {.magic = AETHER_MOUNT_CONTEXT_MAGIC,
                                            .version =
@@ -246,6 +217,7 @@ int __fsmount(int fd, unsigned int flags, unsigned int mount_flags) {
     int error = mount_flags_from_attributes(mount_flags, &flags_for_mount);
     if (error != 0)
         return __aether_finish(error);
+    context.flags = mount_flags;
     error = private_mount_path(context.mount_path);
     if (error != 0)
         return __aether_finish(error);

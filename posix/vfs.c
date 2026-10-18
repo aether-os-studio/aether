@@ -319,6 +319,18 @@ static size_t child_mounts(const struct posix_mount *mount, const char *path) {
 int posix_vfs_volume(aether_handle_t memory, const uint8_t *data, size_t size) {
     if (data == NULL || size == 0)
         return AETHER_LIMIT;
+    ulock_lock(&volume_pool.lock);
+    for (struct session_link *link = volume_pool.live; link != NULL;
+         link = link->next) {
+        struct posix_volume *volume = (struct posix_volume *)link;
+        if (volume->memory == memory) {
+            volume->data = data;
+            volume->size = size;
+            ulock_unlock(&volume_pool.lock);
+            return AETHER_OK;
+        }
+    }
+    ulock_unlock(&volume_pool.lock);
     size_t id = 0;
     struct posix_volume *volume = session_pool_acquire(&volume_pool, &id);
     if (volume == NULL)
@@ -827,7 +839,7 @@ static void put_mount_flags(struct mount_text *text,
                  {AETHER_POSIX_MOUNT_STRICTATIME, ",strictatime"}};
     for (size_t index = 0; index < sizeof(names) / sizeof(names[0]); ++index)
         if ((mount->flags & names[index].flag) != 0)
-            put_literal(text, names[index].name);
+            put(text, names[index].name, strlen(names[index].name));
 }
 
 uint64_t posix_vfs_mount_id(const char *path) {

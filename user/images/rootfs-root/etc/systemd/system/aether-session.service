@@ -1,0 +1,20 @@
+[Unit]
+Description=Aether Desktop
+Requires=dbus.service systemd-udevd.service
+Wants=systemd-logind.service systemd-user-sessions.service NetworkManager.service
+After=dbus.service systemd-udevd.service systemd-logind.service systemd-user-sessions.service
+Conflicts=getty@tty1.service console-getty.service
+After=getty@tty1.service console-getty.service
+
+[Service]
+ExecStart=/usr/sbin/aether-session --managed
+PassEnvironment=AETHER_COMPOSITOR
+Restart=on-failure
+StandardInput=tty-force
+StandardOutput=journal
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+
+[Install]
+Alias=display-manager.service

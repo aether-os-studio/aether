@@ -251,6 +251,8 @@ int posix_pager_sync(struct posix_process *process, uint32_t descriptor,
         description->filesystem == NULL ||
         description->filesystem->write == NULL)
         return AETHER_NOT_SUPPORTED;
+    if ((description->status & AETHER_POSIX_WRITE) == 0)
+        return AETHER_BAD_HANDLE;
     uint64_t end = offset + length;
     bool found = false;
     int result = AETHER_OK;
@@ -261,26 +263,36 @@ int posix_pager_sync(struct posix_process *process, uint32_t descriptor,
         if (!entry->used || entry->description != description)
             continue;
         uint64_t map_end = entry->base + entry->size;
+        if (map_end > entry->length)
+            map_end = entry->length;
         uint64_t begin = offset > entry->base ? offset : entry->base;
         uint64_t limit = end < map_end ? end : map_end;
         if (begin >= limit)
             continue;
         found = true;
+        if ((entry->protections & AETHER_PROT_WRITE) == 0)
+            continue;
         for (uint64_t position = begin; position < limit;) {
-            uint64_t count = limit - position;
-            if (count > PAGER_CHUNK)
-                count = PAGER_CHUNK;
             uint64_t first = (position - entry->base) / page;
-            uint64_t last = (position - entry->base + count - 1) / page;
-            for (uint64_t at = first; at <= last; ++at) {
-                if (!page_filled(entry, at)) {
-                    result = fill_chunk(entry, at);
-                    if (result != AETHER_OK)
-                        break;
-                }
+            uint64_t count = page - ((position - entry->base) % page);
+            if (count > limit - position)
+                count = limit - position;
+            /* Absent pages have no writes to persist. Keep replay independent
+             * of reads that complete while this request is parked. */
+            if (!page_filled(entry, first)) {
+                position += count;
+                continue;
             }
-            if (result != AETHER_OK)
-                break;
+            while (
+                count < limit - position && count < PAGER_CHUNK &&
+                page_filled(entry, (position - entry->base + count) / page)) {
+                uint64_t more = limit - position - count;
+                if (more > page)
+                    more = page;
+                if (more > PAGER_CHUNK - count)
+                    more = PAGER_CHUNK - count;
+                count += more;
+            }
             result = aether_memory_copy(entry->memory, position - entry->base,
                                         scratch, 0, (size_t)count);
             if (result != AETHER_OK)

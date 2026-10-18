@@ -1939,8 +1939,11 @@ int posix_pipe_receive_message(struct posix_process *process,
         }
         if (!fits) {
             /* The bytes were taken and what came with them was not. */
+            bool truncated = !stream && message->length > payload_room;
             message_release(message);
-            control->arguments[3] = AETHER_POSIX_MESSAGE_TRUNCATED;
+            control->arguments[3] =
+                AETHER_POSIX_MESSAGE_TRUNCATED |
+                (truncated ? AETHER_POSIX_MESSAGE_PAYLOAD_TRUNCATED : 0U);
         } else {
             struct posix_description *carried[AETHER_POSIX_MESSAGE_FD_MAX];
             unsigned char carried_control[AETHER_POSIX_MESSAGE_CONTROL_MAX];

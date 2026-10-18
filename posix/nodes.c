@@ -12,6 +12,7 @@
 struct posix_node {
     uint64_t identifier;
     uint64_t size;
+    uint64_t capacity;
     uint64_t modified;
     uint64_t device;
     /* The directory that holds a name for this node, or zero for the root of
@@ -21,7 +22,7 @@ struct posix_node {
     uint32_t mode;
     uint32_t uid;
     uint32_t gid;
-    uint32_t block;
+    aether_handle_t memory;
     /* How many things hold this node: the names leading to it and the
      * descriptors open on it. */
     /* Counters and not fields: a node is held by every open file description of
@@ -90,29 +91,10 @@ static struct session_pool published_pool = {.live = NULL,
                                              .chunk = PUBLISHED_CHUNK,
                                              .live_count = 0};
 
-/* The room a file's bytes are kept in, one block per file that has any. */
-struct posix_node_block {
-    aether_handle_t memory;
-    uint8_t *data;
-};
-
-static struct posix_node_block blocks[POSIX_NODE_BLOCKS];
+static _Atomic uint64_t blocks_used;
 static uint64_t next_identifier;
-
-static bool block_taken(uint32_t index) { return blocks[index].memory != 0; }
-
-/* A block that was claimed and did not become one: the room behind it could not
- * be made, so the table goes back to saying the block is free. */
-static void block_unclaim(uint32_t index) {
-    ulock_lock(&nodes_lock);
-    blocks[index].memory = 0;
-    ulock_unlock(&nodes_lock);
-}
-
-/* Named here because the first thing that gives a block back is a node being
- * let go of, which is defined above the place blocks are talked about at
- * length. */
-static void block_release(uint32_t index);
+static void block_release(aether_handle_t memory, uint8_t *data,
+                          size_t capacity);
 
 static uint64_t now(void) {
     int64_t seconds = aether_clock(AETHER_CLOCK_RTC);
@@ -182,8 +164,8 @@ static void node_free(struct posix_node *node) {
         }
         ufree(entry);
     }
-    if (node->block != UINT32_MAX)
-        block_release(node->block);
+    if (node->memory != 0)
+        block_release(node->memory, node->data, node->capacity);
     ufree(node);
 }
 
@@ -276,7 +258,6 @@ static struct posix_node *node_make(uint32_t mode, struct posix_owner owner,
     *node = (struct posix_node){.mode = mode,
                                 .uid = owner.uid,
                                 .gid = owner.gid,
-                                .block = UINT32_MAX,
                                 .identifier = POSIX_NODE_IDENTIFIER_BASE +
                                               ++next_identifier,
                                 .modified = modified,
@@ -352,69 +333,76 @@ static struct posix_name *name_of(const struct posix_node *directory,
 
 /* Blocks are zeroed when handed out, which is what makes a hole in a file read
  * back as zeros without anything having to fill it. */
-static uint8_t *block_alloc(uint32_t *index) {
-    for (uint32_t candidate = 0; candidate < POSIX_NODE_BLOCKS; ++candidate) {
-        /* The free block is claimed before the room behind it exists, because
-         * everything between here and the entry below is work that can wait on
-         * the kernel -- and two turns making a file at once would otherwise
-         * both find the same free block and both put a file in it. */
-        ulock_lock(&nodes_lock);
-        if (block_taken(candidate)) {
-            ulock_unlock(&nodes_lock);
-            continue;
-        }
-        blocks[candidate].memory = (aether_handle_t)UINT64_MAX;
-        ulock_unlock(&nodes_lock);
-        int64_t memory = aether_memory_create(
-            POSIX_NODE_BLOCK, AETHER_PROT_READ | AETHER_PROT_WRITE);
-        if (memory < 0) {
-            block_unclaim(candidate);
-            return NULL;
-        }
-        int64_t mapping =
-            aether_map_any(0, (uint64_t)memory, 0, POSIX_NODE_BLOCK,
-                           AETHER_PROT_READ | AETHER_PROT_WRITE);
-        if (mapping < 0) {
-            (void)aether_destroy_handle((uint64_t)memory);
-            block_unclaim(candidate);
-            return NULL;
-        }
-        uint8_t *data = (uint8_t *)(uintptr_t)mapping;
-        memset(data, 0, POSIX_NODE_BLOCK);
-        if (posix_vfs_volume((uint64_t)memory, data, POSIX_NODE_BLOCK) !=
-            AETHER_OK) {
-            (void)aether_unmap(0, (uint64_t)mapping, POSIX_NODE_BLOCK);
-            (void)aether_destroy_handle((uint64_t)memory);
-            block_unclaim(candidate);
-            return NULL;
-        }
-        ulock_lock(&nodes_lock);
-        blocks[candidate] = (struct posix_node_block){
-            .memory = (aether_handle_t)memory, .data = data};
-        ulock_unlock(&nodes_lock);
-        *index = candidate;
-        return data;
+static uint8_t *block_alloc(aether_handle_t *result) {
+    int64_t memory = aether_memory_create(POSIX_NODE_BLOCK,
+                                          AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (memory < 0)
+        return NULL;
+    int64_t mapping = aether_map_any(0, (uint64_t)memory, 0, POSIX_NODE_BLOCK,
+                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (mapping < 0) {
+        (void)aether_destroy_handle((uint64_t)memory);
+        return NULL;
     }
-    return NULL;
+    uint8_t *data = (uint8_t *)(uintptr_t)mapping;
+    if (posix_vfs_volume((uint64_t)memory, data, POSIX_NODE_BLOCK) !=
+        AETHER_OK) {
+        (void)aether_unmap(0, (uint64_t)mapping, POSIX_NODE_BLOCK);
+        (void)aether_destroy_handle((uint64_t)memory);
+        return NULL;
+    }
+    atomic_fetch_add_explicit(&blocks_used, 1, memory_order_relaxed);
+    *result = (aether_handle_t)memory;
+    return data;
 }
 
 /* Give a block back, and with it the room behind it. */
-static void block_release(uint32_t index) {
-    if (index >= POSIX_NODE_BLOCKS)
-        return;
-    ulock_lock(&nodes_lock);
-    aether_handle_t memory = blocks[index].memory;
-    uint8_t *data = blocks[index].data;
-    if (memory != 0)
-        blocks[index] = (struct posix_node_block){0};
-    ulock_unlock(&nodes_lock);
-    /* A block that was only claimed never had a room behind it: see
-     * `block_alloc`. */
-    if (memory == 0 || memory == (aether_handle_t)UINT64_MAX)
-        return;
+static void block_release(aether_handle_t memory, uint8_t *data,
+                          size_t capacity) {
     posix_vfs_forget_volume(memory);
-    (void)aether_unmap(0, (uintptr_t)data, POSIX_NODE_BLOCK);
+    (void)aether_unmap(0, (uintptr_t)data, capacity);
     (void)aether_destroy_handle(memory);
+    atomic_fetch_sub_explicit(&blocks_used, capacity / POSIX_NODE_BLOCK,
+                              memory_order_relaxed);
+}
+
+static int node_reserve(struct posix_node *node, uint64_t length) {
+    if (length <= node->capacity)
+        return AETHER_OK;
+    size_t capacity = node->capacity ? node->capacity : POSIX_NODE_BLOCK;
+    while (capacity < length) {
+        if (capacity > SIZE_MAX / 2)
+            return AETHER_NO_SPACE;
+        capacity *= 2;
+    }
+    if (node->data == NULL) {
+        node->data = block_alloc(&node->memory);
+        if (node->data == NULL)
+            return AETHER_NO_SPACE;
+        node->capacity = POSIX_NODE_BLOCK;
+        if (capacity == POSIX_NODE_BLOCK)
+            return AETHER_OK;
+    }
+    int result = aether_memory_resize(node->memory, capacity);
+    if (result != AETHER_OK)
+        return result;
+    int64_t mapping = aether_map_any(0, node->memory, 0, capacity,
+                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (mapping < 0)
+        return (int)mapping;
+    result =
+        posix_vfs_volume(node->memory, (void *)(uintptr_t)mapping, capacity);
+    if (result != AETHER_OK) {
+        (void)aether_unmap(0, (uint64_t)mapping, capacity);
+        return result;
+    }
+    (void)aether_unmap(0, (uintptr_t)node->data, node->capacity);
+    atomic_fetch_add_explicit(&blocks_used,
+                              (capacity - node->capacity) / POSIX_NODE_BLOCK,
+                              memory_order_relaxed);
+    node->data = (void *)(uintptr_t)mapping;
+    node->capacity = capacity;
+    return AETHER_OK;
 }
 
 /* The mode a node reports is its own and its link count is not: a link count is
@@ -706,8 +694,7 @@ static int mount_symlink(void *context, const char *path, const char *target,
     struct posix_node *node = node_make(0120777U, owner, holder->identifier);
     if (node == NULL)
         return AETHER_LIMIT;
-    node->data = block_alloc(&node->block);
-    if (node->data == NULL) {
+    if (node_reserve(node, length) != AETHER_OK) {
         node_put(node);
         return AETHER_LIMIT;
     }
@@ -800,11 +787,9 @@ static int mount_read(void *context, uint64_t identifier, uint64_t offset,
     if (type != 0100000U)
         return AETHER_POSIX_NO_DEVICE;
     *actual = 0;
-    if (length == 0 || offset >= node->size || offset >= POSIX_NODE_BLOCK)
+    if (length == 0 || offset >= node->size)
         return AETHER_OK;
     size_t available = (size_t)(node->size - offset);
-    if (available > POSIX_NODE_BLOCK - (size_t)offset)
-        available = POSIX_NODE_BLOCK - (size_t)offset;
     if (length > available)
         length = available;
     if (node->data != NULL)
@@ -826,20 +811,14 @@ static int mount_write(void *context, uint64_t identifier, uint64_t offset,
         return AETHER_POSIX_IS_DIRECTORY;
     if (type != 0100000U)
         return AETHER_POSIX_NO_DEVICE;
-    if (length == 0 || offset >= POSIX_NODE_BLOCK) {
+    if (length == 0 || offset > SIZE_MAX - length) {
         *actual = 0;
         return length == 0 ? AETHER_OK : AETHER_NO_SPACE;
     }
-    if (length > POSIX_NODE_BLOCK - offset)
-        length = POSIX_NODE_BLOCK - offset;
-    if (node->data == NULL) {
-        uint32_t block;
-        node->data = block_alloc(&block);
-        if (node->data == NULL) {
-            *actual = 0;
-            return AETHER_NO_SPACE;
-        }
-        node->block = block;
+    int result = node_reserve(node, offset + length);
+    if (result != AETHER_OK) {
+        *actual = 0;
+        return result;
     }
     memcpy(node->data + offset, bytes, length);
     if (offset + length > node->size)
@@ -897,17 +876,11 @@ static int mount_truncate(void *context, uint64_t identifier, uint64_t length) {
         return AETHER_POSIX_IS_DIRECTORY;
     if (type != 0100000U)
         return AETHER_POSIX_NO_DEVICE;
-    if (length > POSIX_NODE_BLOCK)
-        return AETHER_NO_SPACE;
-    if (length != 0 && node->data == NULL) {
-        uint32_t block;
-        node->data = block_alloc(&block);
-        if (node->data == NULL)
-            return AETHER_NO_SPACE;
-        node->block = block;
-    }
-    if (length > node->size)
-        memset(node->data + node->size, 0, (size_t)(length - node->size));
+    int result = node_reserve(node, length);
+    if (result != AETHER_OK)
+        return result;
+    if (length < node->size)
+        memset(node->data + length, 0, (size_t)(node->size - length));
     node->size = length;
     node->modified = now();
     return AETHER_OK;
@@ -929,14 +902,16 @@ static int mount_detach(void *context, const char *path) {
 /* How much room this filesystem has. */
 static int mount_stats(void *context, struct posix_filesystem_space *space) {
     (void)context;
-    uint64_t taken = 0;
-    for (uint32_t block = 0; block < POSIX_NODE_BLOCKS; ++block)
-        if (block_taken(block))
-            ++taken;
+    struct aether_kernel_info info;
+    if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &info, sizeof(info)) !=
+        (int64_t)sizeof(info))
+        return AETHER_NOT_SUPPORTED;
+    uint64_t available =
+        info.available_pages * info.page_size / POSIX_NODE_BLOCK;
+    uint64_t taken = atomic_load_explicit(&blocks_used, memory_order_relaxed);
     *space = (struct posix_filesystem_space){.block_size = POSIX_NODE_BLOCK,
-                                             .blocks = POSIX_NODE_BLOCKS,
-                                             .free_blocks =
-                                                 POSIX_NODE_BLOCKS - taken,
+                                             .blocks = available + taken,
+                                             .free_blocks = available,
                                              .reserved_blocks = 0,
                                              .inodes = 0,
                                              .free_inodes = 0};
@@ -969,7 +944,7 @@ static const struct posix_filesystem node_filesystem = {
  * will cost is decided by the files that are put in it, not by whether it
  * exists. */
 void posix_nodes_init(void) {
-    memset(blocks, 0, sizeof(blocks));
+    atomic_store_explicit(&blocks_used, 0, memory_order_relaxed);
     next_identifier = 0;
     nodes = NULL;
     nodes_capacity = 0;
@@ -1301,9 +1276,9 @@ int posix_nodes_memory(uint64_t identifier, aether_handle_t *memory,
         return AETHER_NOT_SUPPORTED;
     if (node->data == NULL)
         return AETHER_INVALID;
-    *memory = blocks[node->block].memory;
+    *memory = node->memory;
     *size = node->size;
-    *capacity = POSIX_NODE_BLOCK;
+    *capacity = node->capacity;
     return AETHER_OK;
 }
 

@@ -314,6 +314,67 @@ def compile_schemas(root, compiler):
         subprocess.run([compiler, "--strict", str(directory)], check=True)
 
 
+def compile_hwdb(root, compiler):
+    """Compile the image's hardware rules with a host tool before boot."""
+    directories = [image_path(root, f"/{prefix}/udev/hwdb.d", follow_last=True)
+                   for prefix in ("usr/lib", "etc")]
+    cache = image_path(root, "/usr/lib/udev/hwdb.bin", follow_last=True)
+    if not any(directory.is_dir() for directory in directories):
+        return
+    if shutil.which(compiler) is None:
+        raise ManifestError(f"hardware rules require the host tool: {compiler}")
+    # Use /etc in a private root so host-specific vendor prefixes cannot leak in.
+    with tempfile.TemporaryDirectory() as temporary:
+        staging = Path(temporary)
+        rules = staging / "etc/udev/hwdb.d"
+        rules.mkdir(parents=True)
+        for directory in directories:
+            if directory.is_dir():
+                merge_tree(directory, rules)
+        subprocess.run([compiler, "--root", str(staging), "--strict", "update"],
+                       check=True)
+        generated = staging / "etc/udev/hwdb.bin"
+        if generated.exists():
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(generated, cache)
+        else:
+            cache.unlink(missing_ok=True)
+
+
+def prepare_systemd(root, sysusers, journalctl):
+    """Finish image-time configuration before recording systemd's update stamp."""
+    if not image_path(root, "/usr/lib/systemd/systemd", follow_last=True).is_file():
+        return
+    for tool in (sysusers, journalctl):
+        if shutil.which(tool) is None:
+            raise ManifestError(f"systemd image preparation requires the host tool: {tool}")
+    subprocess.run([sysusers, "--root", str(root)], check=True,
+                   env=dict(os.environ, SOURCE_DATE_EPOCH=str(EPOCH)))
+    with tempfile.TemporaryDirectory() as temporary:
+        staging = Path(temporary)
+        catalogs = staging / "usr/lib/systemd/catalog"
+        catalogs.mkdir(parents=True)
+        for prefix in ("usr/lib", "usr/local/lib"):
+            source = image_path(root, f"/{prefix}/systemd/catalog", follow_last=True)
+            if source.is_dir():
+                merge_tree(source, catalogs)
+        environment = dict(os.environ, SYSTEMD_CATALOG_SOURCES="/usr/lib/systemd/catalog",
+                           SYSTEMD_CATALOG="/var/lib/systemd/catalog/database")
+        subprocess.run([journalctl, "--root", str(staging), "--update-catalog"],
+                       env=environment, check=True)
+        generated = staging / "var/lib/systemd/catalog/database"
+        cache = image_path(root, "/var/lib/systemd/catalog/database", follow_last=True)
+        if generated.exists():
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(generated, cache)
+        else:
+            cache.unlink(missing_ok=True)
+    for directory in ("etc", "var"):
+        stamp = image_path(root, f"/{directory}/.updated", follow_last=True)
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(f"TIMESTAMP_NSEC={EPOCH * 1000000000}\n")
+
+
 def compile_mime_database(root, compiler):
     """Generate shared-mime-info's installed database after all packages merge.
 
@@ -534,13 +595,16 @@ def normalize_rootfs_ownership(root, output, debugfs, restored_modes=(), ownersh
 def build_rootfs(entries, output, block_size, minimum_blocks, mkfs, e2fsck,
                  debugfs="debugfs", package_trees=(),
                  schema_compiler="glib-compile-schemas",
-                 mime_database="update-mime-database"):
+                 mime_database="update-mime-database", hwdb_compiler="systemd-hwdb",
+                 sysusers="systemd-sysusers", journalctl="journalctl"):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         ownership = stage(entries, root, package_trees)
         compile_schemas(root, schema_compiler)
         compile_mime_database(root, mime_database)
+        compile_hwdb(root, hwdb_compiler)
+        prepare_systemd(root, sysusers, journalctl)
         extract_tls_trust(root)
         normalize_timestamps(root)
         used = sum(path.lstat().st_size for path in root.rglob("*") if path.is_file())
@@ -630,6 +694,12 @@ def main():
                         help="host update-mime-database for installed MIME XML")
     parser.add_argument("--runtime-root", type=Path,
                         help="complete distribution installation for this image")
+    parser.add_argument("--hwdb-compiler", default="systemd-hwdb",
+                        help="host compiler for the installed hardware rules")
+    parser.add_argument("--sysusers", default="systemd-sysusers",
+                        help="host tool for the installed system account rules")
+    parser.add_argument("--journalctl", default="journalctl",
+                        help="host compiler for the installed journal catalogs")
     parser.add_argument("--packages-root", type=Path)
     parser.add_argument("--package-list", type=Path,
                         help="names of current xbstrap packages to merge")
@@ -660,7 +730,8 @@ def main():
         parser.error('complete package trees are only supported for rootfs')
     settings = repr((options.kind, options.arch, options.block_size, options.minimum_blocks,
                      options.mkfs, options.debugfs, options.schema_compiler,
-                     options.strip, options.mime_database)).encode()
+                     options.strip, options.mime_database, options.hwdb_compiler,
+                     options.sysusers, options.journalctl)).encode()
     settings += options.manifest.read_bytes()
     for script in ('mkimage.py', 'package_tree.py', 'elf.py'):
         settings += Path(__file__).with_name(script).read_bytes()
@@ -679,7 +750,8 @@ def main():
             blocks = build_rootfs(
                 entries, image, options.block_size, options.minimum_blocks,
                 options.mkfs, options.e2fsck, options.debugfs, package_trees,
-                options.schema_compiler, options.mime_database)
+                options.schema_compiler, options.mime_database, options.hwdb_compiler,
+                options.sysusers, options.journalctl)
             image.chmod(0o644)
             os.replace(image, options.output)
         print(f"{options.output}: {len(entries)} directives, {blocks * options.block_size} bytes")

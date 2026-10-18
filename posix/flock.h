@@ -11,8 +11,7 @@ void posix_flock_forget(struct posix_description *description);
 
 int posix_record_lock(struct posix_process *process,
                       struct aether_posix_control *control);
-/* POSIX record locks belong to a process and vanish on any close of the file.
- */
+/* NULL releases OFD locks at final close; otherwise release process locks. */
 void posix_record_forget(struct posix_process *process,
                          const struct posix_description *description);
 

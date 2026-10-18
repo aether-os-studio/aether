@@ -474,6 +474,7 @@ static void description_release(struct posix_description *description) {
      * unlock -- and it would be a lock the next open of that file would be told
      * it cannot have. */
     posix_flock_forget(description);
+    posix_record_forget(NULL, description);
     if (description->socket != NULL) {
         posix_socket_close(description->socket);
         ufree(description->socket);
@@ -692,8 +693,10 @@ static bool reap_owned(struct posix_process *process) {
             (void *)process->queue_mapping;
         (void)aether_unmap(0, process->queue_mapping, header->mapping_size);
     }
-    if (process->queue != 0)
+    if (process->queue != 0) {
+        (void)aether_queue_unwatch(posix_watcher, process->queue);
         (void)aether_destroy_handle(process->queue);
+    }
     if (process->channel != 0)
         (void)aether_destroy_handle(process->channel);
     if (process->reply != 0)

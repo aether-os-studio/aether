@@ -239,6 +239,9 @@ static int routes(int type, int family) {
     REQUIRE(fd >= 0);
     struct sockaddr_nl local = {.nl_family = AF_NETLINK};
     REQUIRE(bind(fd, (void *)&local, sizeof(local)) == 0);
+    socklen_t local_size = sizeof(local);
+    REQUIRE(getsockname(fd, (void *)&local, &local_size) == 0);
+    REQUIRE(local_size == sizeof(local) && local.nl_pid != 0);
     struct {
         struct nlmsghdr header;
         struct rtgenmsg body;
@@ -251,12 +254,17 @@ static int routes(int type, int family) {
     REQUIRE(sendto(fd, &request, request.header.nlmsg_len, 0, (void *)&kernel,
                    sizeof(kernel)) == request.header.nlmsg_len);
     unsigned char bytes[8192];
-    ssize_t length = recv(fd, bytes, sizeof(bytes), 0);
+    struct sockaddr_nl sender = {0};
+    socklen_t sender_size = sizeof(sender);
+    ssize_t length =
+        recvfrom(fd, bytes, sizeof(bytes), 0, (void *)&sender, &sender_size);
     REQUIRE(length > 0);
+    REQUIRE(sender_size == sizeof(sender) && sender.nl_pid == 0);
     int count = 0, done = 0, external = 0;
     for (struct nlmsghdr *header = (void *)bytes; NLMSG_OK(header, length);
          header = NLMSG_NEXT(header, length)) {
         REQUIRE(header->nlmsg_seq == 123);
+        REQUIRE(header->nlmsg_pid == local.nl_pid);
         REQUIRE(header->nlmsg_type != NLMSG_ERROR);
         if (header->nlmsg_type == NLMSG_DONE) {
             done = 1;

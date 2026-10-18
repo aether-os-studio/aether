@@ -75,6 +75,9 @@ static int current_thread_sets(void) {
 
 static int restrictions(void) {
     uint64_t sets[3];
+    if (!refused(prctl(-1), EINVAL) ||
+        !refused((int)syscall(SYS_prctl, -1L, 0L, 0L, 0L, 0L), EINVAL))
+        return failure("unknown prctl option");
     if (current_thread_sets() != 0)
         return 1;
     if (get_sets(0, sets) != 0 || sets[0] != ALL_CAPS || sets[1] != ALL_CAPS ||

@@ -1219,8 +1219,8 @@ int __aether_message_receive(int descriptor, struct msghdr *message, int flags,
         message->msg_namelen = sizeof(from);
     }
     if ((control.arguments[3] & AETHER_POSIX_MESSAGE_TRUNCATED) != 0)
-        message->msg_flags |= MSG_CTRUNC | MSG_TRUNC;
-    else if (reported > payload_room || offered > payload_room)
+        message->msg_flags |= MSG_CTRUNC;
+    if (reported > payload_room)
         message->msg_flags |= MSG_TRUNC;
     /* A caller that asked to be told a message's size gets it, which is the
        one call whose answer is not the part that was written. */

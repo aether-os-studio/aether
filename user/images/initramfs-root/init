@@ -61,11 +61,7 @@ if [ -z "$roottype" ]; then
 	roottype=ext2
 fi
 
-# What the machine is handed to when nothing has said otherwise. There are two
-# answers to that, and which one applies is not known yet: a machine whose disk
-# else. The heavier answer is still on the disk and is still one word away --
-# `init=/usr/lib/systemd/systemd` -- and so is every other program a boot might
-# want to be handed to.
+# An explicit command or init= overrides the disk root's service manager.
 default_handover=no
 if [ "$#" -eq 0 ]; then
 	cmdline_value init
@@ -128,7 +124,7 @@ if [ "$default_handover" = yes ]; then
 		echo "init: low memory; starting a shell on the disk root"
 		set -- /usr/bin/busybox sh -i
 	else
-		set -- /usr/sbin/aether-session
+		set -- /usr/lib/systemd/systemd
 	fi
 fi
 

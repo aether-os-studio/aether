@@ -174,8 +174,10 @@ int main(int argc, char **argv) {
     /* greetd launches only the authenticated desktop. System services and
      * mounts belong to the outer session and must survive a logout. */
     bool desktop = argc == 2 && strcmp(argv[1], "--desktop") == 0;
-    if (argc != 1 && !desktop) {
-        say("usage: aether-session [--desktop]");
+    bool managed = argc == 2 && strcmp(argv[1], "--managed") == 0;
+    bool system_services = !desktop && !managed;
+    if (argc != 1 && !desktop && !managed) {
+        say("usage: aether-session [--desktop|--managed]");
         return 1;
     }
     const char *selection = getenv("AETHER_COMPOSITOR");
@@ -193,7 +195,7 @@ int main(int argc, char **argv) {
     (void)setenv("TERM", "vt100", 1);
 
     /* 1. */
-    if (!desktop && mount("tmpfs", "/run", "tmpfs", 0, "") != 0) {
+    if (system_services && mount("tmpfs", "/run", "tmpfs", 0, "") != 0) {
         complain("cannot mount a tmpfs on /run");
         return 1;
     }
@@ -203,7 +205,7 @@ int main(int argc, char **argv) {
     }
     /* POSIX shm objects are shared tmpfs files used for Wayland format
      * tables and client buffers. Keep them independent of the root disk. */
-    if (!desktop && ((mkdir("/dev/shm", 01777) != 0 && errno != EEXIST) ||
+    if (system_services && ((mkdir("/dev/shm", 01777) != 0 && errno != EEXIST) ||
         mount("tmpfs", "/dev/shm", "tmpfs", 0, "") != 0 ||
         chmod("/dev/shm", 01777) != 0)) {
         complain("cannot prepare /dev/shm");
@@ -211,7 +213,7 @@ int main(int argc, char **argv) {
     }
 
     /* 2. */
-    if (!desktop) {
+    if (system_services) {
         char *const udev[] = {(char *)UDEV_DAEMON, NULL};
         pid_t udevd = start(udev);
         if (udevd < 0) {
@@ -255,7 +257,7 @@ int main(int argc, char **argv) {
     pid_t system_bus = -1;
     pid_t network_manager = -1;
     pid_t login_manager = -1;
-    if (!desktop) {
+    if (system_services) {
         if (mkdir("/run/dbus", 0755) == 0 || errno == EEXIST) {
             char *const system_bus_argv[] = {"/usr/bin/dbus-daemon", "--system",
                                              "--nofork", "--nopidfile", "--nosyslog", NULL};
@@ -469,7 +471,7 @@ int main(int argc, char **argv) {
             say_number("with status", (long)WEXITSTATUS(status));
         break;
     }
-    if (desktop) {
+    if (desktop || managed) {
         /* Returning to greetd logs out. Release the compositor and bus so
          * the next greeter can acquire the display and bind its sockets. */
         stop_child(running);
@@ -477,7 +479,7 @@ int main(int argc, char **argv) {
         stop_child(compositor);
         stop_child(bus_daemon);
         while (waitpid(-1, NULL, 0) > 0 || errno == EINTR) {}
-        return 0;
+        return managed ? 1 : 0;
     }
     hand_over_to_a_shell();
     return 1;

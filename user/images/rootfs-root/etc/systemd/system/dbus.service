@@ -3,10 +3,12 @@
 [Unit]
 Description=D-Bus System Message Bus
 Documentation=man:dbus-daemon(1)
+Requires=dbus.socket
+After=dbus.socket
 
 [Service]
-Type=simple
-ExecStart=/usr/bin/dbus-daemon --system --nofork --nopidfile --nosyslog
+Type=notify
+ExecStart=/usr/bin/dbus-daemon --system --address=systemd: --nofork --nopidfile --systemd-activation --nosyslog
 
 # `--nosyslog` is not one of the two --nofork/--nopidfile above and is here for
 # a different reason: the daemon's own configuration asks for syslog, and the

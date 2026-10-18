@@ -1,0 +1,11 @@
+[Unit]
+Description=Aether Default Boot Validation
+Requires=multi-user.target
+After=multi-user.target aether-session.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sh /systemd-desktop.sh
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console

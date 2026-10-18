@@ -555,6 +555,70 @@ class PackageImages(unittest.TestCase):
             self.assertFalse(cache.exists())
 
     @unittest.skipUnless(
+        shutil.which("systemd-sysusers") and shutil.which("journalctl"),
+        "host systemd tools are unavailable",
+    )
+    def test_systemd_image_prepares_accounts_catalog_and_update_stamps(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for directory in ("etc", "usr/lib/systemd", "usr/lib/sysusers.d",
+                              "usr/lib/systemd/catalog"):
+                (root / directory).mkdir(parents=True, exist_ok=True)
+            (root / "usr/lib/systemd/systemd").touch()
+            for name, contents in {
+                "passwd": "root:x:0:0:root:/root:/bin/sh\n",
+                "group": "root:x:0:\n",
+                "shadow": "root:!:0:0:99999:7:::\n",
+                "gshadow": "root:!::\n",
+            }.items():
+                path = root / "etc" / name
+                path.write_text(contents)
+                path.chmod(0o600 if "shadow" in name else 0o644)
+            (root / "usr/lib/sysusers.d/cache.conf").write_text(
+                'u aether-cache 991 "Image Cache Test" / /bin/sh\n')
+            catalog = root / "usr/lib/systemd/catalog/cache.catalog"
+            identifier = "0123456789abcdef0123456789abcdef"
+            catalog.write_text(f"-- {identifier}\nSubject: Image catalog test\n\nImage entry.\n")
+            mkimage.prepare_systemd(root, "systemd-sysusers", "journalctl")
+            self.assertIn("aether-cache:x:991:", (root / "etc/passwd").read_text())
+            account = next(line.split(":") for line in (root / "etc/shadow").read_text().splitlines()
+                           if line.startswith("aether-cache:"))
+            self.assertTrue(account[1].startswith("!"))
+            self.assertEqual(account[2], str(mkimage.EPOCH // 86400))
+            self.assertIn("root:!:0:", (root / "etc/shadow").read_text())
+            for name in ("shadow", "gshadow"):
+                self.assertEqual((root / "etc" / name).stat().st_mode & 0o777, 0o600)
+            database = root / "var/lib/systemd/catalog/database"
+            self.assertTrue(database.read_bytes().startswith(b"RHHHKSLP"))
+            self.assertIn(b"Subject: Image catalog test", database.read_bytes())
+            for directory in ("etc", "var"):
+                self.assertTrue((root / directory / ".updated").is_file())
+            catalog.unlink()
+            mkimage.prepare_systemd(root, "systemd-sysusers", "journalctl")
+            self.assertFalse(database.exists())
+
+    @unittest.skipUnless(shutil.which("systemd-hwdb"), "host hwdb compiler is unavailable")
+    def test_hwdb_image_rules_override_and_remove_vendor_entries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            vendor = root / "usr/lib/udev/hwdb.d"
+            local = root / "etc/udev/hwdb.d"
+            vendor.mkdir(parents=True)
+            local.mkdir(parents=True)
+            (vendor / "90-test.hwdb").write_text("aether:test*\n AETHER_TEST=vendor\n")
+            mkimage.compile_hwdb(root, "systemd-hwdb")
+            cache = root / "usr/lib/udev/hwdb.bin"
+            self.assertIn(b"vendor", cache.read_bytes())
+            (local / "90-test.hwdb").write_text("aether:test*\n AETHER_TEST=local\n")
+            mkimage.compile_hwdb(root, "systemd-hwdb")
+            self.assertIn(b"local", cache.read_bytes())
+            self.assertNotIn(b"vendor", cache.read_bytes())
+            (vendor / "90-test.hwdb").unlink()
+            (local / "90-test.hwdb").unlink()
+            mkimage.compile_hwdb(root, "systemd-hwdb")
+            self.assertFalse(cache.exists())
+
+    @unittest.skipUnless(
         shutil.which("update-mime-database"), "host MIME compiler is unavailable"
     )
     def test_merged_mime_types_and_removed_package_cache(self):

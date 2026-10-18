@@ -162,7 +162,7 @@ static int prctl_locked(struct posix_process *process,
         break;
     }
     default:
-        return AETHER_NOT_SUPPORTED;
+        return AETHER_INVALID;
     }
     arguments[0] = 0;
     return AETHER_OK;

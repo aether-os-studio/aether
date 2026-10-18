@@ -426,7 +426,7 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
 
     if (error != 0)
         return failed(error);
-    if (paged && (flags & MAP_SHARED) != 0)
+    if (paged && (flags & MAP_SHARED) != 0 && (prot & PROT_WRITE) != 0)
         (void)__aether_window_record_file((uintptr_t)placed, length, fd,
                                           (uint64_t)offset);
     return (void *)(uintptr_t)placed;

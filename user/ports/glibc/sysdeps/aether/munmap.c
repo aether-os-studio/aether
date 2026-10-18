@@ -28,13 +28,11 @@ int __munmap(void *addr, size_t len) {
        nothing here to do and the caller is not told otherwise. */
     if (__aether_card_mapped((uintptr_t)addr, len))
         return 0;
-    /* The kernel unmaps pages, so a range that is not a whole number of them
-       is a caller and a library disagreeing about where the mapping ends.
-       Refusing is what Linux does and what glibc's own `free` expects, having
-       taken the trouble to check before asking. */
+    /* Only the address must be aligned; the final partial page is unmapped. */
     if (((uintptr_t)addr & (AETHER_PAGE_SIZE - 1)) != 0 ||
-        (len & (AETHER_PAGE_SIZE - 1)) != 0)
+        len > SIZE_MAX - (AETHER_PAGE_SIZE - 1))
         return __aether_finish(EINVAL);
+    len = (len + AETHER_PAGE_SIZE - 1) & ~(AETHER_PAGE_SIZE - 1);
 
     struct aether_window found;
     if (__aether_window_find((uintptr_t)addr, len, &found) &&

@@ -291,12 +291,13 @@ enum aether_posix_operation {
     AETHER_POSIX_MAP_FILE_SYNC
 };
 
-/* RECORD_LOCK: fd, query (1) or set (0), type, whence, start, length.
- * A query returns type, absolute start, length and owning PID in slots 2..5.
- * Ranges are signed 64-bit offsets; zero length extends through future EOF. */
+/* RECORD_LOCK: fd, QUERY|OFD flags, type, whence, signed start, signed length.
+ * Queries return type/start/length/PID in slots 2..5; zero length means EOF. */
 #define AETHER_POSIX_RECORD_READ 0U
 #define AETHER_POSIX_RECORD_WRITE 1U
 #define AETHER_POSIX_RECORD_UNLOCK 2U
+#define AETHER_POSIX_RECORD_QUERY 1U
+#define AETHER_POSIX_RECORD_OFD 2U
 
 #define AETHER_POSIX_CAP_GET 0U
 #define AETHER_POSIX_CAP_SET 1U

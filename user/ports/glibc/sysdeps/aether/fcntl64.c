@@ -89,7 +89,10 @@ int __libc_fcntl64(int fd, int command, ...) {
     switch (command) {
     case F_GETLK:
     case F_SETLK:
-    case F_SETLKW: {
+    case F_SETLKW:
+    case F_OFD_GETLK:
+    case F_OFD_SETLK:
+    case F_OFD_SETLKW: {
         va_list arguments;
         va_start(arguments, command);
         struct flock *lock = va_arg(arguments, struct flock *);
@@ -99,6 +102,12 @@ int __libc_fcntl64(int fd, int command, ...) {
         if (lock->l_type < F_RDLCK || lock->l_type > F_UNLCK ||
             lock->l_whence < SEEK_SET || lock->l_whence > SEEK_END)
             return __aether_finish(EINVAL);
+        int ofd = command == F_OFD_GETLK || command == F_OFD_SETLK ||
+                  command == F_OFD_SETLKW;
+        int query = command == F_GETLK || command == F_OFD_GETLK;
+        int wait = command == F_SETLKW || command == F_OFD_SETLKW;
+        if (ofd && lock->l_pid != 0)
+            return __aether_finish(EINVAL);
         _Static_assert(F_RDLCK == AETHER_POSIX_RECORD_READ &&
                            F_WRLCK == AETHER_POSIX_RECORD_WRITE &&
                            F_UNLCK == AETHER_POSIX_RECORD_UNLOCK,
@@ -106,7 +115,9 @@ int __libc_fcntl64(int fd, int command, ...) {
         struct aether_posix_control control = {
             .version = AETHER_POSIX_VERSION,
             .operation = AETHER_POSIX_RECORD_LOCK,
-            .arguments = {(uint64_t)(uint32_t)fd, command == F_GETLK,
+            .arguments = {(uint64_t)(uint32_t)fd,
+                          (query ? AETHER_POSIX_RECORD_QUERY : 0U) |
+                              (ofd ? AETHER_POSIX_RECORD_OFD : 0U),
                           (uint64_t)lock->l_type, (uint64_t)lock->l_whence,
                           (uint64_t)lock->l_start, (uint64_t)lock->l_len}};
         int error;
@@ -116,7 +127,7 @@ int __libc_fcntl64(int fd, int command, ...) {
         for (;;) {
             control.status = 0;
             error = __aether_posix_request(&control, 0, 0, NULL, NULL);
-            if (error != EAGAIN || command != F_SETLKW)
+            if (error != EAGAIN || !wait)
                 break;
             int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
             if (now < 0)
@@ -126,7 +137,7 @@ int __libc_fcntl64(int fd, int command, ...) {
             if (waited != AETHER_TIMED_OUT && waited != AETHER_OK)
                 return __aether_finish(__aether_errno(waited));
         }
-        if (error == 0 && command == F_GETLK) {
+        if (error == 0 && query) {
             lock->l_type = (short)control.arguments[2];
             if (lock->l_type != F_UNLCK) {
                 lock->l_whence = SEEK_SET;

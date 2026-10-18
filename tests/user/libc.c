@@ -6,6 +6,7 @@
 #include <linux/sched.h>
 #include <linux/futex.h>
 #include <math.h>
+#include <mntent.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -2646,9 +2647,65 @@ static int check_mount_by_descriptor(void) {
     return aether_log_print(AETHER_LOG_INFO, passed, sizeof(passed) - 1);
 }
 
-/* getrandom(2), which is how a program asks for entropy without opening a
- * device node -- what systemd and dbus reach for when they generate a machine
- * id or seed a hash. */
+static int check_mount_context(void) {
+    for (unsigned int index = 0; index < 96; ++index) {
+        char name[64];
+        snprintf(name, sizeof(name), "/tmp/tmpfs-many-%u", index);
+        int file = open(name, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (file < 0 || write(file, "x", 1) != 1 || close(file))
+            return 1110;
+    }
+    for (unsigned int index = 0; index < 96; ++index) {
+        char name[64];
+        snprintf(name, sizeof(name), "/tmp/tmpfs-many-%u", index);
+        if (unlink(name))
+            return 1111;
+    }
+    int context = fsopen("tmpfs", FSOPEN_CLOEXEC);
+    if (context < 0 ||
+        fsconfig(context, FSCONFIG_SET_STRING, "mode", "0700", 0) ||
+        fsconfig(context, FSCONFIG_CMD_CREATE, NULL, NULL, 0))
+        return 1101;
+    errno = 0;
+    if (fsmount(context, FSMOUNT_CLOEXEC, MOUNT_ATTR_NOSYMFOLLOW) != -1 ||
+        errno != EINVAL)
+        return 1102;
+    int tree =
+        fsmount(context, FSMOUNT_CLOEXEC,
+                MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC);
+    if (tree < 0)
+        return 1103;
+    char descriptor[64], path[256];
+    snprintf(descriptor, sizeof(descriptor), "/proc/self/fd/%d", tree);
+    ssize_t length = readlink(descriptor, path, sizeof(path) - 1);
+    if (length < 0)
+        return 1104;
+    path[length] = 0;
+    if (fsconfig(context, FSCONFIG_SET_FLAG, "ro", NULL, 0) ||
+        fsconfig(context, FSCONFIG_CMD_RECONFIGURE, NULL, NULL, 0))
+        return 1105;
+    FILE *mounts = setmntent("/proc/self/mounts", "r");
+    if (mounts == NULL)
+        return 1106;
+    bool found = false;
+    struct mntent *entry;
+    while ((entry = getmntent(mounts)) != NULL) {
+        if (strcmp(entry->mnt_dir, path) == 0 && hasmntopt(entry, "ro") &&
+            hasmntopt(entry, "nosuid") && hasmntopt(entry, "nodev") &&
+            hasmntopt(entry, "noexec"))
+            found = true;
+    }
+    endmntent(mounts);
+    if (!found)
+        return 1106;
+    if (close(tree) || close(context) || umount2(path, MNT_DETACH) ||
+        rmdir(path))
+        return 1107;
+    return 0;
+}
+
+/* Entropy without opening a device node, used for machine IDs and hash seeds.
+ */
 static int check_random(void) {
     unsigned char small[32], other[32], large[1000];
     memset(small, 0, sizeof(small));
@@ -2992,6 +3049,16 @@ static int check_messages(void) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0)
         return 200;
+    char *large = malloc(128 * 1024);
+    if (large == NULL)
+        return 1108;
+    struct iovec large_vector = {.iov_base = large, .iov_len = 128 * 1024};
+    struct msghdr large_message = {.msg_iov = &large_vector, .msg_iovlen = 1};
+    if (write(pair[0], "test", 4) != 4 ||
+        recvmsg(pair[1], &large_message, 0) != 4 ||
+        large_message.msg_flags != 0 || memcmp(large, "test", 4))
+        return 1109;
+    free(large);
     int pending = -1;
     if (ioctl(pair[1], FIONREAD, &pending) != 0 || pending != 0 ||
         ioctl(pair[1], FIONREAD, NULL) != -1 || errno != EFAULT ||
@@ -3663,7 +3730,8 @@ static int check_named_sockets(void) {
     getting.msg_controllen = CMSG_SPACE(sizeof(int));
     errno = 0;
     if (recvmsg(served, &getting, 0) != (ssize_t)sizeof(claim) ||
-        (getting.msg_flags & MSG_CTRUNC) == 0)
+        (getting.msg_flags & MSG_CTRUNC) == 0 ||
+        (getting.msg_flags & MSG_TRUNC) != 0)
         return 292;
     /* And a socket that is no longer asked to pass credentials passes none:
      * what the sender wrote is there, and nothing is said about the sender. */
@@ -4184,7 +4252,22 @@ static int check_shared_file(void) {
         return 456;
     if (mprotect((void *)reading, 4096, PROT_READ | PROT_WRITE) != -1)
         return 457;
-    if (close(rw) != 0 || close(ro) != 0 || reading[0] != 'b')
+    const size_t grown = 8 * 1024 * 1024;
+    if (ftruncate(rw, grown) != 0 || reading[0] != 'b' ||
+        pwrite(rw, "q", 1, grown - 1) != 1 ||
+        pread(ro, &byte, 1, grown - 1) != 1 || byte != 'q')
+        return 460;
+    char *expanded =
+        mmap(NULL, grown, PROT_READ | PROT_WRITE, MAP_SHARED, rw, 0);
+    if (expanded == MAP_FAILED || expanded[grown - 1] != 'q' ||
+        expanded[4096] != 0)
+        return 461;
+    expanded[0] = 'c';
+    if (reading[0] != 'c' || ftruncate(rw, 4096) != 0 ||
+        ftruncate(rw, grown) != 0 || expanded[grown - 1] != 0 ||
+        munmap(expanded, grown - 1) != 0)
+        return 462;
+    if (close(rw) != 0 || close(ro) != 0 || reading[0] != 'c')
         return 458;
     if (munmap(writing, 4096) != 0 || munmap((void *)reading, 4096) != 0)
         return 459;
@@ -4465,6 +4548,38 @@ static int check_jit_memory(void) {
     return munmap(area, 4 * page) != 0 ? 12 : 0;
 }
 
+static int check_paged_shared(void) {
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    const size_t length = 32 * page + 13;
+    int fd = open("/disk/shared", O_CREAT | O_TRUNC | O_RDWR, 0600);
+    if (fd < 0 || ftruncate(fd, length) || pwrite(fd, "abc", 3, 0) != 3)
+        return 31;
+    int ro = open("/disk/shared", O_RDONLY);
+    const char *reading = mmap(NULL, length, PROT_READ, MAP_SHARED, ro, 0);
+    if (reading == MAP_FAILED || memcmp(reading, "abc", 3) ||
+        munmap((void *)reading, length))
+        return 32;
+    struct stat info;
+    if (fstat(fd, &info) || info.st_size != (off_t)length || close(ro))
+        return 33;
+    char *writing =
+        mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (writing == MAP_FAILED)
+        return 34;
+    writing[0] = 'z';
+    writing[length - 1] = 'q';
+    if (munmap(writing, length) || fstat(fd, &info) ||
+        info.st_size != (off_t)length)
+        return 35;
+    char byte;
+    if (pread(fd, &byte, 1, 0) != 1 || byte != 'z' ||
+        pread(fd, &byte, 1, length - 1) != 1 || byte != 'q' ||
+        pread(fd, &byte, 1, page) != 1 || byte != 0 || close(fd))
+        return 36;
+    puts("libc: shared disk mappings preserve bytes and file size passed");
+    return 0;
+}
+
 static int check_paged_fork(void) {
     for (unsigned int attempt = 0;; ++attempt) {
         if (mount("/dev/vda", "/disk", "ext2", 0, NULL) == 0)
@@ -4473,6 +4588,9 @@ static int check_paged_fork(void) {
             return 2;
         usleep(10000);
     }
+    int shared = check_paged_shared();
+    if (shared != 0)
+        return shared;
     const size_t page = (size_t)sysconf(_SC_PAGESIZE), pages = 512;
     unsigned char *buffer = malloc(page);
     int fd = open("/disk/paged", O_CREAT | O_TRUNC | O_RDWR, 0600);
@@ -4701,6 +4819,30 @@ static int check_record_locks(void) {
     }
     close(fd);
     close(ready[0]);
+    fd = open("/tmp/record-lock", O_RDWR);
+    alias = dup(fd);
+    int other = open("/tmp/record-lock", O_RDWR);
+    lock = (struct flock){.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    if (fd < 0 || alias < 0 || other < 0 || fcntl(fd, F_OFD_SETLKW, &lock))
+        return 24;
+    struct flock query = lock;
+    if (fcntl(other, F_OFD_GETLK, &query) || query.l_type != F_WRLCK ||
+        query.l_pid != -1)
+        return 25;
+    if (fcntl(other, F_OFD_SETLK, &lock) != -1 || errno != EAGAIN ||
+        fcntl(other, F_SETLK, &lock) != -1 || errno != EAGAIN)
+        return 26;
+    child = fork();
+    if (child < 0)
+        return 27;
+    if (child == 0)
+        _exit(fcntl(alias, F_OFD_SETLK, &lock) == 0 ? 0 : 28);
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0 || close(fd))
+        return 29;
+    if (fcntl(other, F_OFD_SETLK, &lock) != -1 || errno != EAGAIN ||
+        close(alias) || fcntl(other, F_OFD_SETLK, &lock) || close(other))
+        return 30;
     unlink("/tmp/record-lock");
     return 0;
 }
@@ -5071,6 +5213,8 @@ int main(int count, char **arguments) {
     if (pipe_error == 0)
         pipe_error = check_mount_by_descriptor();
     if (pipe_error == 0)
+        pipe_error = check_mount_context();
+    if (pipe_error == 0)
         pipe_error = check_random();
     if (pipe_error == 0)
         pipe_error = check_truncate();
@@ -5220,7 +5364,7 @@ int main(int count, char **arguments) {
         return 28;
     mapping[0] = 0x35;
     mapping[2 * page] = 0x72;
-    if (munmap(mapping + page, page) != 0 ||
+    if (munmap(mapping + page, 1) != 0 ||
         syscall(SYS_mincore, mapping, 3 * page, resident) != -1 ||
         errno != ENOMEM || syscall(SYS_mincore, mapping, page, resident) != 0 ||
         mprotect(mapping, 3 * page, PROT_NONE) != -1 || errno != ENOMEM ||

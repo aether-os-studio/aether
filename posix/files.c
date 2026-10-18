@@ -10,6 +10,7 @@
 #include "inet.h"
 #include "memfd.h"
 #include "nodes.h"
+#include "pager.h"
 #include "pipe.h"
 #include "procfs.h"
 #include "pty.h"
@@ -1667,6 +1668,11 @@ int posix_file_request(struct posix_process *process,
                     : posix_fsclient_begin(process->request->identifier);
     if (begun != AETHER_OK)
         return begun;
+    if (control->operation == AETHER_POSIX_MAP_FILE_SYNC)
+        return posix_pager_sync(
+            process, (uint32_t)arguments[AETHER_POSIX_MAP_FILE_SYNC_DESCRIPTOR],
+            arguments[AETHER_POSIX_MAP_FILE_SYNC_OFFSET],
+            arguments[AETHER_POSIX_MAP_FILE_SYNC_LENGTH]);
     if (control->operation == AETHER_POSIX_RECORD_LOCK)
         return posix_record_lock(process, control);
     /* Starting a program is one of these too: its bytes may be a file on a

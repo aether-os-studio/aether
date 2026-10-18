@@ -30,8 +30,10 @@ static void discard(struct posix_execution *execution) {
         const struct aether_queue_header *header = (void *)execution->mapping;
         (void)aether_unmap(0, execution->mapping, header->mapping_size);
     }
-    if (execution->queue != 0)
+    if (execution->queue != 0) {
+        (void)aether_queue_unwatch(posix_watcher, execution->queue);
         (void)aether_destroy_handle(execution->queue);
+    }
     if (execution->channel != 0)
         (void)aether_destroy_handle(execution->channel);
     *execution = (struct posix_execution){0};

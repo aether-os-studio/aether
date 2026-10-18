@@ -142,6 +142,7 @@ int posix_flock(struct posix_process *process, uint32_t descriptor,
 struct record_lock {
     struct record_lock *next;
     struct posix_process *owner;
+    const struct posix_description *description;
     const void *filesystem;
     uint64_t inode;
     uint64_t first;
@@ -165,7 +166,9 @@ void posix_record_forget(struct posix_process *process,
     ulock_lock(&record_mutex);
     for (struct record_lock **at = &records; *at != NULL;) {
         struct record_lock *lock = *at;
-        if (lock->owner == process && same_file(lock, inode, filesystem)) {
+        if ((process != NULL ? lock->owner == process
+                             : lock->description == description) &&
+            same_file(lock, inode, filesystem)) {
             *at = lock->next;
             ufree(lock);
         } else {
@@ -200,16 +203,20 @@ int posix_record_lock(struct posix_process *process,
         process->descriptors[args[0]].description;
     if (description == NULL)
         return AETHER_BAD_HANDLE;
-    if (args[1] > 1 || args[2] > AETHER_POSIX_RECORD_UNLOCK || args[3] > 2 ||
-        (args[1] == 1 && args[2] == AETHER_POSIX_RECORD_UNLOCK))
+    bool query = (args[1] & AETHER_POSIX_RECORD_QUERY) != 0;
+    bool ofd = (args[1] & AETHER_POSIX_RECORD_OFD) != 0;
+    if ((args[1] &
+         ~(uint64_t)(AETHER_POSIX_RECORD_QUERY | AETHER_POSIX_RECORD_OFD)) ||
+        args[2] > AETHER_POSIX_RECORD_UNLOCK || args[3] > 2 ||
+        (query && args[2] == AETHER_POSIX_RECORD_UNLOCK))
         return AETHER_INVALID;
     if (!description->file || (description->entry.mode & 0170000U) != 0100000U)
         return AETHER_BAD_HANDLE;
     uint32_t type = (uint32_t)args[2];
-    if (args[1] == 0 && ((type == AETHER_POSIX_RECORD_READ &&
-                          (description->status & AETHER_POSIX_READ) == 0) ||
-                         (type == AETHER_POSIX_RECORD_WRITE &&
-                          (description->status & AETHER_POSIX_WRITE) == 0)))
+    if (!query && ((type == AETHER_POSIX_RECORD_READ &&
+                    (description->status & AETHER_POSIX_READ) == 0) ||
+                   (type == AETHER_POSIX_RECORD_WRITE &&
+                    (description->status & AETHER_POSIX_WRITE) == 0)))
         return AETHER_BAD_HANDLE;
 
     uint64_t size = description->entry.size;
@@ -253,21 +260,25 @@ int posix_record_lock(struct posix_process *process,
     uint64_t inode;
     const void *filesystem;
     identity(description, &inode, &filesystem);
+    struct posix_process *owner = ofd ? NULL : process;
+    const struct posix_description *lock_description = ofd ? description : NULL;
     ulock_lock(&record_mutex);
     if (type != AETHER_POSIX_RECORD_UNLOCK) {
         for (struct record_lock *lock = records; lock != NULL;
              lock = lock->next) {
-            if (lock->owner == process || !same_file(lock, inode, filesystem) ||
-                lock->last < first || lock->first > last ||
+            if ((lock->owner == owner &&
+                 lock->description == lock_description) ||
+                !same_file(lock, inode, filesystem) || lock->last < first ||
+                lock->first > last ||
                 (type == AETHER_POSIX_RECORD_READ &&
                  lock->type == AETHER_POSIX_RECORD_READ))
                 continue;
-            if (args[1] == 1) {
+            if (query) {
                 args[2] = lock->type;
                 args[3] = lock->first;
                 args[4] =
                     lock->last == INT64_MAX ? 0 : lock->last - lock->first + 1;
-                args[5] = lock->owner->pid;
+                args[5] = lock->owner != NULL ? lock->owner->pid : UINT64_MAX;
                 ulock_unlock(&record_mutex);
                 return AETHER_OK;
             }
@@ -275,13 +286,14 @@ int posix_record_lock(struct posix_process *process,
             return AETHER_POSIX_WOULD_BLOCK;
         }
     }
-    if (args[1] == 1) {
+    if (query) {
         args[2] = AETHER_POSIX_RECORD_UNLOCK;
         ulock_unlock(&record_mutex);
         return AETHER_OK;
     }
     struct record_lock *replacement = NULL;
-    struct record_lock shape = {.owner = process,
+    struct record_lock shape = {.owner = owner,
+                                .description = lock_description,
                                 .filesystem = filesystem,
                                 .inode = inode,
                                 .type = type};
@@ -289,7 +301,8 @@ int posix_record_lock(struct posix_process *process,
                  record_add(&replacement, &shape, first, last);
     for (struct record_lock *lock = records; ready && lock != NULL;
          lock = lock->next) {
-        if (lock->owner != process || !same_file(lock, inode, filesystem))
+        if (lock->owner != owner || lock->description != lock_description ||
+            !same_file(lock, inode, filesystem))
             continue;
         if (lock->last < first || lock->first > last) {
             ready = record_add(&replacement, lock, lock->first, lock->last);
@@ -324,7 +337,8 @@ int posix_record_lock(struct posix_process *process,
         }
         for (struct record_lock **at = &records; *at != NULL;) {
             struct record_lock *lock = *at;
-            if (lock->owner == process && same_file(lock, inode, filesystem)) {
+            if (lock->owner == owner && lock->description == lock_description &&
+                same_file(lock, inode, filesystem)) {
                 *at = lock->next;
                 ufree(lock);
             } else {

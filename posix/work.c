@@ -53,9 +53,11 @@ static void worker_main(uint64_t argument) {
                 break;
         }
         if (state == WORKER_IDLE) {
+            /* Order both sides of the sleep handshake so posting and parking
+             * cannot each miss the other's store. */
             atomic_store_explicit(&worker->sleeping, true,
-                                  memory_order_release);
-            if (atomic_load_explicit(&worker->state, memory_order_acquire) ==
+                                  memory_order_seq_cst);
+            if (atomic_load_explicit(&worker->state, memory_order_seq_cst) ==
                 WORKER_IDLE)
                 (void)aether_futex_wait(state_word(worker), WORKER_IDLE,
                                         UINT64_MAX);
@@ -140,8 +142,8 @@ bool posix_work_try_post(size_t slot, uintptr_t argument, uint32_t kind) {
         WORKER_IDLE)
         return false;
     worker->work = (struct posix_work){.argument = argument, .kind = kind};
-    atomic_store_explicit(&worker->state, WORKER_POSTED, memory_order_release);
-    if (atomic_load_explicit(&worker->sleeping, memory_order_acquire))
+    atomic_store_explicit(&worker->state, WORKER_POSTED, memory_order_seq_cst);
+    if (atomic_load_explicit(&worker->sleeping, memory_order_seq_cst))
         (void)aether_futex_wake(state_word(worker), 1);
     return true;
 }

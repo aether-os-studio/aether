@@ -562,6 +562,10 @@ def prepare(spec, image, context, block_size=1024):
     if spec.get("copy"):
         source = spec["copy"].format(**context)
         subprocess.run(["cp", "--reflink=auto", source, str(image)], check=True)
+        for directory in spec.get("directories", []):
+            if any(c in directory for c in ('"', '\n', '\r')):
+                raise ValueError("unsupported debugfs directory")
+            debugfs(image, f'mkdir "{directory}"')
     else:
         with image.open("wb") as stream:
             stream.truncate(size_bytes(spec["size"].format(**context)))

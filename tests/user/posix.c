@@ -339,10 +339,16 @@ static int parallel_child(void) {
     uint32_t mask = state.pid & 0777U;
     if (command(AETHER_POSIX_UMASK, mask, 0, 0, 0, &control) != AETHER_OK)
         return fail(__LINE__);
-    for (unsigned int index = 0; index < 64; ++index)
+    for (unsigned int index = 0; index < 128; ++index) {
+        if (index % 4 == 0)
+            (void)aether_wait_queues(
+                NULL, 0,
+                (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
+                    UINT64_C(100000));
         if (command(AETHER_POSIX_UMASK, mask, 0, 0, 0, &control) != AETHER_OK ||
             control.arguments[0] != mask)
             return fail(__LINE__);
+    }
     const char *script =
         (state.pid & 1U) != 0 ? "/tests/shebang.sh" : "/tests/shebang-bare.sh";
     uint64_t status = (state.pid & 1U) != 0 ? 44U : 45U;

@@ -8,9 +8,9 @@
  * it, and devtmpfs, which holds the device nodes. */
 /* Every mount of this filesystem is its own directory tree, so a program that
  * mounts a tmpfs of its own gets somewhere nothing else has a file in. */
-/* One block per regular file, and therefore the largest file tmpfs holds. */
+/* Initial file capacity and filesystem accounting unit; files grow as needed.
+ */
 #define POSIX_NODE_BLOCK 524288
-#define POSIX_NODE_BLOCKS 64
 /* Node inodes are numbered from a base no other filesystem can reach. */
 #define POSIX_NODE_IDENTIFIER_BASE (UINT64_C(1) << 40)
 

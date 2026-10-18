@@ -63,7 +63,7 @@ int __prctl(int option, ...) {
         break;
     default:
         va_end(arguments);
-        return __aether_finish(ENOSYS);
+        return __aether_finish(EINVAL);
     }
     va_end(arguments);
     return __aether_prctl(option, second, third, 0, 0);
