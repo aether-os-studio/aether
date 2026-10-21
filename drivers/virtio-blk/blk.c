@@ -233,19 +233,30 @@ bool virtio_blk_busy(const struct virtio_blk *block) {
 }
 
 int virtio_blk_poll(struct virtio_blk *block) {
-    if (block->failed ||
-        (block->transport.ops->status(&block->transport) &
-         (VIRTIO_STATUS_NEEDS_RESET | VIRTIO_STATUS_FAILED)) != 0)
+    if (block->failed)
         return fail_requests(block);
+    /* Cached filesystem work has no device completion to poll. */
+    if (!virtio_blk_busy(block))
+        return AETHER_OK;
     int result =
         aether_dma_sync(block->dma, USED_OFFSET, 4096, AETHER_DMA_FROM_DEVICE);
     if (result != AETHER_OK)
         return fail_requests(block);
     volatile struct used_ring *used = (void *)(block->mapping + USED_OFFSET);
     uint16_t end = used->index;
+    bool progressed = block->used != end;
     atomic_thread_fence(memory_order_acquire);
     if ((uint16_t)(end - block->used) > VIRTIO_BLK_SLOTS)
         return fail_requests(block);
+    if (progressed) {
+        uint32_t pending = block->transport.ops->acknowledge(&block->transport);
+        /* VirtIO 1.2 2.1.2 requires a config notification for NEEDS_RESET.
+         * Normal completions need no device-status MMIO read. */
+        if ((pending & VIRTIO_INTERRUPT_CONFIG) != 0 &&
+            (block->transport.ops->status(&block->transport) &
+             (VIRTIO_STATUS_NEEDS_RESET | VIRTIO_STATUS_FAILED)) != 0)
+            return fail_requests(block);
+    }
     while (block->used != end) {
         struct used_element element =
             used->entries[block->used % VIRTIO_BLK_QUEUE_SIZE];
@@ -275,7 +286,6 @@ int virtio_blk_poll(struct virtio_blk *block) {
                          (void *)(buffer_mapping + 8192),
                          result == AETHER_OK ? request.length : 0);
     }
-    block->transport.ops->acknowledge(&block->transport);
     int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
     for (unsigned int slot = 0; slot < VIRTIO_BLK_SLOTS; ++slot) {
         if (block->requests[slot].active &&

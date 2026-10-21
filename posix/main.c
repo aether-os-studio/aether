@@ -38,8 +38,6 @@
 #define MONITOR_INTERVAL UINT64_C(20000000)
 #define RESPONSE_TIMEOUT UINT64_C(1000000000)
 
-/* A short hot window after work keeps request bursts off the sleep path. */
-#define IDLE_GRACE_NS UINT64_C(100000)
 /* Bound how long request bursts can postpone the service loop's own work. */
 #define HOT_TURNS 32U
 
@@ -514,9 +512,16 @@ static bool wait_child(struct posix_process *parent, int64_t pid,
             (void)post_process(child, POSIX_WORK_MONITOR);
         if (child->state == AETHER_POSIX_ZOMBIE &&
             (flags & AETHER_POSIX_WAIT_NOEXIT) == 0) {
+            ulock_lock(&posix_process_pool.lock);
+            if (child->tearing_down || child->reap_pending ||
+                child->state != AETHER_POSIX_ZOMBIE) {
+                ulock_unlock(&posix_process_pool.lock);
+                continue;
+            }
             control->arguments[0] = child->pid;
             control->arguments[1] = child->wait_status;
             control->arguments[2] = child->uid;
+            ulock_unlock(&posix_process_pool.lock);
             if (keeping == 0)
                 posix_reap(child);
             *result = AETHER_OK;
@@ -2505,8 +2510,6 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         uint64_t probe;
         uint64_t signal;
     } deadlines[POSIX_PROCESS_LIMIT] = {0};
-    /* The hot window ends here; see the bottom of the loop. */
-    uint64_t idle_until = 0;
     unsigned int hot_turns = 0;
     /* And the turns themselves, which are here rather than earlier because
      * everything they run against -- the filesystems, the clients, the watches,
@@ -2518,11 +2521,6 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     struct posix_connection connection;
     for (;;) {
         if (hot_turns < HOT_TURNS && serve_ready()) {
-            /* A served request starts a new burst: stay awake long enough for
-             * the next one instead of blocking between every request. */
-            if (aether_online_cpus() > 1)
-                idle_until = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
-                             IDLE_GRACE_NS;
             ++hot_turns;
             continue;
         }
@@ -2723,14 +2721,8 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             }
             work = true;
         }
-        /* A turn that found nothing is a turn that would end in the wait, and
-         * the wait is not cheap: it names every queue this server listens on,
-         * and naming them is a lookup and a reference taken under a lock the
-         * whole machine shares -- one per process, so forty-odd of them on a
-         * machine with a system running. */
-        if (work) {
-            idle_until = aether_online_cpus() > 1 ? now + IDLE_GRACE_NS : 0;
-        } else if (now >= idle_until) {
+        /* Queue and worker notifications wake an idle dispatcher. */
+        if (!work) {
             uint64_t deadline =
                 congested && now + UINT64_C(1000000) < monitor_deadline
                     ? now + UINT64_C(1000000)

@@ -711,7 +711,8 @@ struct posix_process *posix_signal_owner(uint64_t tag) {
     return process;
 }
 
-void posix_signal_request(const struct aether_posix_control *request,
+void posix_signal_request(struct posix_process *process,
+                          const struct aether_posix_control *request,
                           const struct aether_completion *completion) {
     uint64_t tag = completion->tag, cookie = completion->cookie;
     /* The session is held from here to the end, because the request is worked
@@ -720,10 +721,10 @@ void posix_signal_request(const struct aether_posix_control *request,
      * answer is written as it was when the tag was matched. */
     struct signal_session *session = NULL;
     ulock_lock(&sessions.lock);
-    for (struct session_link *link = sessions.live; link != NULL;
-         link = link->next)
-        if (((struct signal_session *)link)->tag == tag) {
-            session = (struct signal_session *)link;
+    for (struct signal_session *candidate = process->signal_sessions;
+         candidate != NULL; candidate = candidate->process_next)
+        if (candidate->tag == tag) {
+            session = candidate;
             break;
         }
     session_pool_hold_locked(&sessions, session);
@@ -735,7 +736,6 @@ void posix_signal_request(const struct aether_posix_control *request,
         return;
     }
     struct aether_posix_control control = *request;
-    struct posix_process *process = session->process;
     bool sending = control.operation == AETHER_SIGNAL_SEND;
     if (!sending)
         ulock_lock(&process->signal_lock);

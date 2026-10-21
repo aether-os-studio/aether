@@ -392,7 +392,7 @@ struct queue *queue_create(uint32_t capacity) {
     queue->waiters.registered = &consumer(queue)->waiters;
     atomic_init(&queue->producer_cpu, UINT32_MAX);
     control(queue)->fast_capacity = fast_capacity;
-    control(queue)->reserved = 0;
+    atomic_init(&control(queue)->fast_publishing, 0);
     atomic_init(&queue->waiters.listeners, 0);
     atomic_init(&queue->waiters.notifier_cpu, 0);
     queue->waiters.sequence = &control(queue)->generation;

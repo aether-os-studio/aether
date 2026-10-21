@@ -94,18 +94,23 @@ struct refresh_range {
     uint64_t end;
 };
 
-static void refresh_subtree(struct page_table_node *node, uint64_t base,
-                            struct memory *memory, size_t first, size_t count,
-                            struct refresh_range *changed) {
+/* Visit one leaf per hold, so a COW snapshot cannot monopolize the tree lock.
+ */
+static bool refresh_subtree(struct page_table_node *node, uint64_t base,
+                            uint64_t start, struct memory *memory, size_t first,
+                            size_t count, struct refresh_range *changed,
+                            uint64_t *resume) {
     if ((node->memories & memory_filter(memory)) == 0)
-        return;
+        return false;
     uint64_t span = arch_pt_span(node->level);
-    for (size_t index = 0; index < ARCH_PT_ENTRIES; ++index) {
+    size_t begin = start > base ? (size_t)((start - base) / span) : 0;
+    for (size_t index = begin; index < ARCH_PT_ENTRIES; ++index) {
         uint64_t address = base + index * span;
         if (node->level + 1 != ARCH_PT_LEVELS) {
-            if (node->children[index] != NULL)
-                refresh_subtree(node->children[index], address, memory, first,
-                                count, changed);
+            if (node->children[index] != NULL &&
+                refresh_subtree(node->children[index], address, start, memory,
+                                first, count, changed, resume))
+                return true;
             continue;
         }
         struct mapping_owner owner = node->owners[index];
@@ -120,6 +125,10 @@ static void refresh_subtree(struct page_table_node *node, uint64_t base,
             changed->end = MAX(changed->end, address + PAGE_SIZE);
         }
     }
+    if (node->level + 1 != ARCH_PT_LEVELS)
+        return false;
+    *resume = base + ARCH_PT_ENTRIES * span;
+    return true;
 }
 
 /* Retain one registry member at a time. Remote TLB shootdowns must run with
@@ -141,9 +150,14 @@ void address_space_memory_refresh(struct memory *memory, size_t first,
     struct address_space *space = next_space(NULL);
     while (space != NULL) {
         struct refresh_range changed = {.first = USER_LIMIT};
-        uint64_t flags = spin_lock_irqsave(&space->tree_lock);
-        refresh_subtree(space->root, 0, memory, first, count, &changed);
-        spin_unlock_irqrestore(&space->tree_lock, flags);
+        uint64_t resume = 0;
+        bool visited;
+        do {
+            uint64_t flags = spin_lock_irqsave(&space->tree_lock);
+            visited = refresh_subtree(space->root, 0, resume, memory, first,
+                                      count, &changed, &resume);
+            spin_unlock_irqrestore(&space->tree_lock, flags);
+        } while (visited && resume < USER_LIMIT);
         if (changed.end != 0)
             arch_user_invalidate(space->asid, changed.first,
                                  changed.end - changed.first);
@@ -185,7 +199,6 @@ static void node_free(struct page_table_node *node) {
 }
 
 static void release_path(struct page_cursor *cursor, unsigned int first) {
-    struct address_space *space = cursor->space;
     for (unsigned int level = ARCH_PT_LEVELS; level > first;) {
         --level;
         struct page_table_node *node = cursor->path[level];
@@ -198,8 +211,9 @@ static void release_path(struct page_cursor *cursor, unsigned int first) {
             parent->children[node->parent_index] = NULL;
             arch_pt_store(&parent->table[node->parent_index], 0);
             --parent->populated;
-            arch_user_invalidate(space->asid, 0, USER_LIMIT);
-            node_free(node);
+            /* Detached tables remain allocated until an unlocked shootdown. */
+            node->parent = cursor->retired;
+            cursor->retired = node;
         }
     }
 }
@@ -281,6 +295,13 @@ void page_cursor_close(struct page_cursor *cursor) {
     uint64_t flags = spin_lock_irqsave(&space->tree_lock);
     release_path(cursor, 0);
     spin_unlock_irqrestore(&space->tree_lock, flags);
+    if (cursor->retired != NULL)
+        arch_user_invalidate(space->asid, 0, USER_LIMIT);
+    while (cursor->retired != NULL) {
+        struct page_table_node *node = cursor->retired;
+        cursor->retired = node->parent;
+        node_free(node);
+    }
     flags = spin_lock_irqsave(&space->range_lock);
     struct page_cursor **link = &space->ranges;
     while (*link != cursor)
@@ -557,6 +578,8 @@ static bool mapping_range_valid(uint64_t address, size_t length) {
 /* The first address at or after `start` that carries no mapping. */
 static bool next_free(const struct page_table_node *node, uint64_t base,
                       uint64_t start, uint64_t *address) {
+    if (node->level + 1 == ARCH_PT_LEVELS && node->populated == ARCH_PT_ENTRIES)
+        return false;
     uint64_t span = arch_pt_span(node->level);
     size_t first = start > base ? (size_t)((start - base) / span) : 0;
     if (first >= ARCH_PT_ENTRIES)
@@ -1234,19 +1257,22 @@ int address_space_unmap(struct address_space *space, uint64_t address,
         struct mapping_owner retired[UNMAP_BATCH];
         size_t count = 0;
         size_t start = offset;
+        bool invalidate = false;
         uint64_t flags = spin_lock_irqsave(&space->tree_lock);
         while (offset < length && count < UNMAP_BATCH) {
             struct page_table_node *node =
                 cursor_seek(&cursor, address + offset, false);
             size_t index = arch_pt_index(address + offset, ARCH_PT_LEVELS - 1);
             retired[count++] = node->owners[index];
+            invalidate |= node->table[index] != 0;
             arch_pt_store(&node->table[index], 0);
             node->owners[index] = (struct mapping_owner){0};
             --node->populated;
             offset += PAGE_SIZE;
         }
         spin_unlock_irqrestore(&space->tree_lock, flags);
-        arch_user_invalidate(space->asid, address + start, offset - start);
+        if (invalidate)
+            arch_user_invalidate(space->asid, address + start, offset - start);
         for (size_t index = 0; index < count; ++index)
             memory_mapping_release(retired[index].memory, 1,
                                    retired[index].protections);

@@ -96,6 +96,8 @@ struct blockfs_request {
     bool lookup_any;
     bool lookup_found;
     bool busy;
+    bool counts_dirty;
+    int completion_result;
 
     blockfs_resume step;
     blockfs_resume inode_resume;
@@ -202,6 +204,12 @@ struct blockfs_request {
     uint32_t done_bytes;
     uint32_t chunk;
     uint64_t chunk_position;
+    /* A content read that covers several blocks at once: how many, how many
+       bytes, and the block whose bytes the walk last read, which is the one
+       worth keeping for the walks that follow it. */
+    uint32_t content_run;
+    uint32_t content_length;
+    uint32_t reading_block;
     uint32_t frames;
     uint32_t meta_copy;
     uint32_t meta_block;
@@ -210,6 +218,13 @@ struct blockfs_request {
     uint32_t image_pointers[15];
     uint8_t buffer_data[BLOCKFS_BLOCK_MAX];
     uint8_t spare[BLOCKFS_BLOCK_MAX];
+    /* Indirect blocks a walk has already read. A sequential read asks for the
+       same tables again and again; keeping them here turns every later walk
+       into a lookup, and lets one transfer cover a run of data blocks. The
+       numbers are cleared when a request starts and the bytes are not: a slot
+       whose number is set is one this request has filled. */
+    uint32_t indirect_cache_block[4];
+    uint8_t indirect_cache[4][BLOCKFS_BLOCK_MAX];
 };
 
 int blockfs_mount(struct blockfs *fs, struct blockfs_request *request,

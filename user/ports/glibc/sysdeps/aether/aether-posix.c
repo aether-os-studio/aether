@@ -49,6 +49,7 @@
 #include <aether/types.h>
 
 #include "aether-console.h"
+#include "aether-card.h"
 #include "aether-libc.h"
 #include "aether-posix.h"
 #include "aether-stream.h"
@@ -193,11 +194,8 @@ int __aether_fd_poll(int descriptor, int writing, int *ready, int *hangup,
         return 0;
     if (descriptor < 0 || descriptor >= (int)AETHER_POSIX_FD_LIMIT)
         return EBADF;
-    /* A stream whose ring this program already maps is a question the ring
-       answers, and asking the server about it is the same answer with a round
-       trip in front of it. The probe answers only for a ring it holds, so a
-       descriptor it cannot answer for -- one never read or written, a socket
-       that is listening -- is asked the way it always was. */
+    /* Shared streams retain their ring across probes; listening sockets and
+       other descriptors still need the server's readiness query. */
     if (__aether_stream_readiness(descriptor, writing ? 1 : 0, ready) == 0)
         return 0;
     struct aether_posix_control control = {
@@ -220,11 +218,15 @@ int __aether_fd_stamp(int descriptor, uint64_t *stamp, uint64_t *write_stamp) {
         return EFAULT;
     *stamp = 0;
     *write_stamp = 0;
-    int ready = 0;
-    if (__aether_local_poll(descriptor, 0, &ready))
+    /* Classify local descriptors without polling signals or nested sets twice.
+     */
+    if (__aether_local_for(descriptor) != NULL ||
+        __aether_card_known(descriptor))
         return 0;
     if (descriptor < 0 || descriptor >= (int)AETHER_POSIX_FD_LIMIT)
         return EBADF;
+    if (__aether_stream_stamp(descriptor, stamp, write_stamp) == 0)
+        return 0;
     struct aether_posix_control control = {
         .version = AETHER_POSIX_VERSION,
         .operation = AETHER_POSIX_FD_STAMP,
@@ -377,9 +379,11 @@ static bool take_reading(void) {
                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
 
-static void release_reading(void) {
+static void release_reading(bool changed) {
     __atomic_store_n(&connection->reading, 0U, __ATOMIC_RELEASE);
-    wake_waiters();
+    /* Empty polls must not wake contenders into another empty poll. */
+    if (changed)
+        wake_waiters();
 }
 
 /* Give one answer to the call it belongs to. Called by the turn that took it
@@ -400,7 +404,6 @@ static void demux(uint64_t cookie, const struct aether_posix_control *control,
         if (received != 0)
             (void)aether_destroy_handle(received);
         __atomic_store_n(&connection->broken, EPROTO, __ATOMIC_RELEASE);
-        wake_waiters();
         return;
     }
     *request->control = *control;
@@ -422,7 +425,6 @@ static void demux(uint64_t cookie, const struct aether_posix_control *control,
     request->failed = failed;
     __atomic_store_n(&request->answered, 1U, __ATOMIC_RELEASE);
     unlock();
-    wake_waiters();
 }
 
 /* Read the queue until this thread's own call has been answered, handing each
@@ -462,7 +464,7 @@ static int serve(struct request *mine, uint64_t deadline) {
                                              aether_queue_sequence(header)};
         if (__atomic_load_n(&mine->answered, __ATOMIC_ACQUIRE) != 0 ||
             __atomic_load_n(&connection->broken, __ATOMIC_ACQUIRE) != 0) {
-            release_reading();
+            release_reading(false);
             __aether_signal_release();
             return AETHER_OK;
         }
@@ -474,7 +476,7 @@ static int serve(struct request *mine, uint64_t deadline) {
             &connection->client, &control, &received, &cookie, &completion);
         if (result == AETHER_OK)
             demux(cookie, &control, received, &completion);
-        release_reading();
+        release_reading(result != AETHER_BUSY);
         __aether_signal_release();
         if (result == AETHER_OK)
             continue;

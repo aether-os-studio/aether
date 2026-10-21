@@ -113,7 +113,7 @@ void posix_control_run(uintptr_t argument) {
                 posix_cancel_wait(process, job->completion.cookie);
         } else if (!job->connecting && job->capability == 0 &&
                    job->completion.flags == 0) {
-            posix_signal_request(&control, &job->completion);
+            posix_signal_request(process, &control, &job->completion);
         }
         (void)posix_signal_poll(process,
                                 (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC));

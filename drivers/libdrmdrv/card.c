@@ -4,6 +4,7 @@
 #include <aether/syscall.h>
 #include <aether/umalloc.h>
 #include <aether/string.h>
+#include <aether/lock.h>
 #include <drmdrv.h>
 #include <drmioctl.h>
 
@@ -13,6 +14,8 @@
 struct drmdrv_connection {
     struct drmdrv_connection *next;
     unsigned int names;
+    unsigned int users;
+    struct ulock lock;
     struct drmdrv drm;
 };
 
@@ -27,6 +30,7 @@ struct drmdrv_card {
  * Connections stay at fixed addresses while the hash table grows. */
 static struct uhashmap cards;
 static struct drmdrv_connection *connections;
+static struct ulock cards_lock = ULOCK_INITIALIZER;
 
 static void connection_release(struct drmdrv_connection *connection) {
     struct drmdrv_connection **link = &connections;
@@ -131,33 +135,67 @@ static void card_name(struct drmdrv_card *name, const struct drmdrv_card *card,
     ++name->connection->names;
 }
 
+static int connection_get(int descriptor, uint32_t number, bool create,
+                          struct drmdrv_connection **out) {
+    ulock_lock(&cards_lock);
+    struct drmdrv_card *card = card_of(descriptor);
+    int status = card != NULL ? AETHER_OK : AETHER_NOT_FOUND;
+    if (create)
+        status = card_acquire(descriptor, number, &card);
+    if (status == AETHER_OK) {
+        *out = card->connection;
+        ++(*out)->users;
+    }
+    ulock_unlock(&cards_lock);
+    if (status == AETHER_OK)
+        ulock_lock(&(*out)->lock);
+    return status;
+}
+
+static void connection_put(struct drmdrv_connection *connection) {
+    ulock_unlock(&connection->lock);
+    ulock_lock(&cards_lock);
+    if (--connection->users == 0 && connection->names == 0)
+        connection_release(connection);
+    ulock_unlock(&cards_lock);
+}
+
+static int card_close(int descriptor);
+
 /* The machine's renderer, asked for through a card node. */
 int drmdrv_card_capset(int descriptor, struct drmdrv_renderer *info, void *blob,
                        size_t length, size_t *written) {
     if (descriptor < 0)
         return AETHER_INVALID;
-    struct drmdrv_card *card;
-    int status = card_acquire(descriptor, 0, &card);
+    struct drmdrv_connection *connection;
+    int status = connection_get(descriptor, 0, true, &connection);
     if (status != AETHER_OK)
         return status;
-    return drmdrv_capset(&card->connection->drm, info, blob, length, written);
+    status = drmdrv_capset(&connection->drm, info, blob, length, written);
+    connection_put(connection);
+    return status;
 }
 
 int drmdrv_card_parameter(int descriptor, uint32_t parameter, uint64_t *value) {
     if (descriptor < 0)
         return AETHER_INVALID;
-    struct drmdrv_card *card;
-    int status = card_acquire(descriptor, 0, &card);
+    struct drmdrv_connection *connection;
+    int status = connection_get(descriptor, 0, true, &connection);
     if (status != AETHER_OK)
         return status;
-    return drmdrv_parameter(&card->connection->drm, parameter, value);
+    status = drmdrv_parameter(&connection->drm, parameter, value);
+    connection_put(connection);
+    return status;
 }
 
 int drmdrv_card_connect(int descriptor, uint32_t number) {
     if (descriptor < 0)
         return AETHER_INVALID;
     struct drmdrv_card *card;
-    return card_acquire(descriptor, number, &card);
+    ulock_lock(&cards_lock);
+    int status = card_acquire(descriptor, number, &card);
+    ulock_unlock(&cards_lock);
+    return status;
 }
 
 /* The one entry point that matters: every ioctl a program makes on a card node
@@ -166,22 +204,26 @@ int drmdrv_card_ioctl(int descriptor, uint32_t number, unsigned long request,
                       void *argument) {
     if (descriptor < 0)
         return AETHER_INVALID;
-    struct drmdrv_card *card;
-    int status = card_acquire(descriptor, number, &card);
+    struct drmdrv_connection *connection;
+    int status = connection_get(descriptor, number, true, &connection);
     if (status != AETHER_OK)
         return status;
-    return drmdrv_ioctl(&card->connection->drm, request, argument);
+    status = drmdrv_ioctl(&connection->drm, request, argument);
+    connection_put(connection);
+    return status;
 }
 
 int drmdrv_card_buffer_memory(int descriptor, uint32_t number, uint32_t handle,
                               aether_handle_t *memory, uint64_t *size) {
     if (descriptor < 0)
         return AETHER_INVALID;
-    struct drmdrv_card *card;
-    int status = card_acquire(descriptor, number, &card);
+    struct drmdrv_connection *connection;
+    int status = connection_get(descriptor, number, true, &connection);
     if (status != AETHER_OK)
         return status;
-    return drmdrv_buffer_memory(&card->connection->drm, handle, memory, size);
+    status = drmdrv_buffer_memory(&connection->drm, handle, memory, size);
+    connection_put(connection);
+    return status;
 }
 
 int drmdrv_card_buffer_import(int descriptor, uint32_t number,
@@ -189,13 +231,14 @@ int drmdrv_card_buffer_import(int descriptor, uint32_t number,
                               uint32_t *handle) {
     if (descriptor < 0)
         return AETHER_INVALID;
-    struct drmdrv_card *card;
-    int status = card_acquire(descriptor, number, &card);
+    struct drmdrv_connection *connection;
+    int status = connection_get(descriptor, number, true, &connection);
     if (status != AETHER_OK)
         return status;
     struct drmdrv_buffer buffer;
     int result =
-        drmdrv_buffer_import(&card->connection->drm, memory, length, &buffer);
+        drmdrv_buffer_import(&connection->drm, memory, length, &buffer);
+    connection_put(connection);
     if (result != AETHER_OK)
         return result;
     if (handle != NULL)
@@ -205,7 +248,7 @@ int drmdrv_card_buffer_import(int descriptor, uint32_t number,
 
 /* Tells the table that a descriptor the server has just copied names the same
  * card as the one it was copied from. */
-int drmdrv_card_dup(int descriptor, int copy) {
+static int card_dup(int descriptor, int copy) {
     struct drmdrv_card *card = card_of(descriptor);
     if (card == NULL)
         return AETHER_NOT_FOUND;
@@ -219,7 +262,7 @@ int drmdrv_card_dup(int descriptor, int copy) {
      * about it. */
     struct drmdrv_card *replaced = card_of(copy);
     if (replaced != NULL)
-        (void)drmdrv_card_close(copy);
+        (void)card_close(copy);
     struct drmdrv_card *slot = ucalloc(1, sizeof(*slot));
     if (slot == NULL)
         return AETHER_NO_MEMORY;
@@ -229,6 +272,13 @@ int drmdrv_card_dup(int descriptor, int copy) {
     }
     card_name(slot, card, copy);
     return AETHER_OK;
+}
+
+int drmdrv_card_dup(int descriptor, int copy) {
+    ulock_lock(&cards_lock);
+    int status = card_dup(descriptor, copy);
+    ulock_unlock(&cards_lock);
+    return status;
 }
 
 /* The events a card has finished, written out the way DRM writes them: what a
@@ -257,73 +307,102 @@ static size_t pack_events(struct drmdrv *drm, void *buffer, size_t size) {
 /* `mmap` on a card, which is a lookup and not a mapping. */
 int drmdrv_card_map(int descriptor, uint64_t offset, size_t size,
                     void **address) {
-    struct drmdrv_card *card = card_of(descriptor);
-    if (card == NULL)
-        return AETHER_NOT_FOUND;
-    if (!drmdrv_buffer_mapped(&card->connection->drm, (uintptr_t)offset, size))
-        return AETHER_INVALID;
-    if (address != NULL)
+    struct drmdrv_connection *connection;
+    int status = connection_get(descriptor, 0, false, &connection);
+    if (status != AETHER_OK)
+        return status;
+    bool mapped =
+        drmdrv_buffer_mapped(&connection->drm, (uintptr_t)offset, size);
+    connection_put(connection);
+    if (mapped && address != NULL)
         *address = (void *)(uintptr_t)offset;
-    return AETHER_OK;
+    return mapped ? AETHER_OK : AETHER_INVALID;
 }
 
 bool drmdrv_card_mapped(uintptr_t address, size_t size) {
+    bool mapped = false;
+    ulock_lock(&cards_lock);
     for (struct drmdrv_connection *connection = connections; connection != NULL;
-         connection = connection->next)
-        if (drmdrv_buffer_mapped(&connection->drm, address, size))
-            return true;
-    return false;
+         connection = connection->next) {
+        ulock_lock(&connection->lock);
+        mapped = drmdrv_buffer_mapped(&connection->drm, address, size);
+        ulock_unlock(&connection->lock);
+        if (mapped)
+            break;
+    }
+    ulock_unlock(&cards_lock);
+    return mapped;
 }
 
 int drmdrv_card_pending(int descriptor, bool *pending) {
-    struct drmdrv_card *card = card_of(descriptor);
-    if (card == NULL)
-        return AETHER_NOT_FOUND;
+    struct drmdrv_connection *connection;
+    int status = connection_get(descriptor, 0, false, &connection);
+    if (status != AETHER_OK)
+        return status;
     /* Asking the device is part of answering: an answer that arrived while the
      * program was elsewhere is on the connection's queue and has not been
      * turned into an event yet, so a caller that skipped this would be told
      * there is nothing to read until it read something. */
-    (void)drmdrv_poll(&card->connection->drm);
-    *pending = drmdrv_event_count(&card->connection->drm) != 0;
+    (void)drmdrv_poll(&connection->drm);
+    *pending = drmdrv_event_count(&connection->drm) != 0;
+    connection_put(connection);
     return AETHER_OK;
 }
 
 int drmdrv_card_read(int descriptor, void *buffer, size_t size, bool wait,
                      size_t *actual) {
-    struct drmdrv_card *card = card_of(descriptor);
-    if (card == NULL)
-        return AETHER_NOT_FOUND;
+    struct drmdrv_connection *connection;
+    int status = connection_get(descriptor, 0, false, &connection);
+    if (status != AETHER_OK)
+        return status;
+    struct drmdrv *drm = &connection->drm;
     *actual = 0;
-    (void)drmdrv_poll(&card->connection->drm);
-    if (drmdrv_event_count(&card->connection->drm) == 0) {
-        if (!wait)
+    const struct aether_queue_wait observed = {
+        .queue = drm->queue,
+        .sequence = aether_queue_sequence((void *)drm->mapping)};
+    (void)drmdrv_poll(drm);
+    if (drmdrv_event_count(drm) == 0) {
+        if (!wait) {
+            connection_put(connection);
             return AETHER_BUSY;
-        int result = drmdrv_wait(&card->connection->drm);
-        if (result != AETHER_OK)
+        }
+        ulock_unlock(&connection->lock);
+        int result = aether_wait_queues(&observed, 1, AETHER_WAIT_FOREVER);
+        ulock_lock(&connection->lock);
+        if (result != AETHER_OK && result != AETHER_BUSY) {
+            connection_put(connection);
             return result;
-        (void)drmdrv_poll(&card->connection->drm);
+        }
+        (void)drmdrv_poll(drm);
         /* A wait can end for a reason that is not this: an answer to something
          * else, or a device that has gone. */
-        if (drmdrv_event_count(&card->connection->drm) == 0)
+        if (drmdrv_event_count(drm) == 0) {
+            connection_put(connection);
             return AETHER_BUSY;
+        }
     }
-    *actual = pack_events(&card->connection->drm, buffer, size);
+    *actual = pack_events(drm, buffer, size);
+    connection_put(connection);
     return AETHER_OK;
 }
 
 /* Gives up one name for a card, and the card itself when it was the last one.
  */
-int drmdrv_card_close(int descriptor) {
+static int card_close(int descriptor) {
     struct drmdrv_card *card = card_of(descriptor);
     if (card == NULL)
         return AETHER_NOT_FOUND;
     struct drmdrv_connection *connection = card->connection;
     (void)uhashmap_remove(&cards, (uint32_t)descriptor);
     ufree(card);
-    if (connection->names > 1) {
-        --connection->names;
-        return AETHER_OK;
-    }
-    connection_release(connection);
+    if (--connection->names == 0 && connection->users == 0)
+        connection_release(connection);
     return AETHER_OK;
+}
+
+int drmdrv_card_close(int descriptor) {
+    ulock_lock(&cards_lock);
+    int status = card_close(descriptor);
+    ulock_unlock(&cards_lock);
+    return status;
 }

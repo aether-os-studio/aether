@@ -87,7 +87,7 @@ struct aether_queue_control {
     _Atomic uint64_t generation;
     _Atomic uint64_t fast_tail;
     uint32_t fast_capacity;
-    uint32_t reserved;
+    _Atomic uint32_t fast_publishing;
     uint8_t reserved_padding[40];
 };
 

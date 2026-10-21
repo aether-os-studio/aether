@@ -6,6 +6,7 @@ unsigned int riscv_pt_levels = 3;
 static struct spinlock lock;
 static bool identifiers[65536];
 atomic_uint_fast64_t test_invalidations;
+void (*test_invalidate_observer)(uint16_t, uint64_t, uint64_t);
 
 void arch_user_memory_init(void) { identifiers[0] = true; }
 void arch_user_memory_cpu_init(void) {}
@@ -43,6 +44,8 @@ void arch_user_invalidate(uint16_t asid, uint64_t start, uint64_t length) {
     (void)start;
     (void)length;
     atomic_fetch_add_explicit(&test_invalidations, 1, memory_order_seq_cst);
+    if (test_invalidate_observer != NULL)
+        test_invalidate_observer(asid, start, length);
 }
 
 void arch_user_sync_code(const void *page) { (void)page; }

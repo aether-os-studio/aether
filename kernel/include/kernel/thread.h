@@ -48,7 +48,13 @@ struct thread {
     uint64_t weight;
     uint32_t ipc_turn;
     uint32_t ipc_peer_cpu;
+    /* When this thread was put on the queue it is on, so that the queue can
+     * tell how long each of its threads has been waiting. */
+    uint64_t queued_ns;
     bool service;
+    /* This thread sits ahead of the ordinary tail of its queue because it was
+     * woken into work rather than turned loose to run. */
+    bool front_queued;
     bool abort_notified;
     bool wait_result_pending;
     bool wait_keeps_registers;

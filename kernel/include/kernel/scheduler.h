@@ -11,6 +11,13 @@ struct wait_source;
 /* Every ready thread gets the same turn. */
 #define SCHED_SLICE_NS UINT64_C(1000000)
 
+/* How many wakes in a row may pass an ordinary thread before it is handed the
+ * processor regardless, so that a stream of wakes cannot starve it. */
+#define SCHED_FRONT_RUN_LIMIT 16U
+
+/* How far down a queue the search for that thread is allowed to go. */
+#define SCHED_FRONT_SCAN_LIMIT 1024U
+
 /* How often the timer interrupts a processor, and with it the only moment at
  * which a turn can end. */
 #define SCHED_TICK_HZ 1000
@@ -33,6 +40,7 @@ struct run_queue {
     /* When this processor last looked at the others. */
     uint64_t balanced_ns;
     uint32_t wake_streak;
+    uint32_t front_picks;
     uint64_t switches;
 };
 

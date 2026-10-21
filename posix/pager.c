@@ -14,7 +14,7 @@
 
 /* The demands that may be in flight. */
 #define PAGER_QUEUE 128U
-/* Maximum read ahead; random access starts with one page. */
+/* Maximum read ahead; isolated faults fetch a small neighboring run. */
 #define PAGER_CHUNK AETHER_POSIX_TRANSFER_MAX
 /* How many demands one turn answers, so that a machine loading a library does
  * not keep the server from answering the program that is loading it. */
@@ -151,7 +151,7 @@ static bool page_filled(const struct pager_entry *entry, uint64_t index) {
 /* Grow only across sequential misses. Under pressure leave room for the page
  * tables, COW writes and servers that will complete the outstanding I/O. */
 static size_t read_ahead(struct pager_entry *entry, uint64_t index) {
-    size_t pages = 1;
+    size_t pages = 4;
     if (entry->read_ahead != 0 && index == entry->next_page)
         pages = entry->read_ahead < PAGER_CHUNK / page ? entry->read_ahead * 2
                                                        : PAGER_CHUNK / page;
@@ -346,11 +346,7 @@ void posix_pager_observe(struct aether_queue_wait *wait) {
     }
     const struct aether_queue_header *header =
         (const struct aether_queue_header *)queue_mapping;
-    const struct aether_queue_consumer *consumer =
-        (const void *)((const uint8_t *)queue_mapping +
-                       header->consumer_offset);
-    *wait = (struct aether_queue_wait){
-        queue, atomic_load_explicit(&consumer->head, memory_order_acquire)};
+    *wait = (struct aether_queue_wait){queue, aether_queue_sequence(header)};
 }
 
 /* Take the demand at the front out of the queue, keeping the order of the ones

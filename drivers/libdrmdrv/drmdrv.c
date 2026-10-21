@@ -105,7 +105,7 @@ static int take(struct drmdrv *drm, struct aether_display_control *control,
             result = aether_queue_wait(
                 drm->queue, (const struct aether_queue_header *)drm->mapping,
                 deadline);
-            if (result == AETHER_BUSY || result == AETHER_TIMED_OUT)
+            if (result != AETHER_OK)
                 return result;
             continue;
         }

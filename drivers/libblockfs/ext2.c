@@ -1,14 +1,17 @@
 #include <blockfs.h>
 #include <aether/string.h>
+#include <stddef.h>
 
 /* SUPERBLOCK reads the primary superblock, SUPERBLOCK_WRITE puts a 1024 byte
-   copy of it back; both carry a payload shorter than a block. */
+   copy of it back; both carry a payload shorter than a block. CONTENT_RUN is
+   one transfer carrying several consecutive data blocks. */
 enum state {
     SUPERBLOCK,
     SUPERBLOCK_WRITE,
     INODE,
     INDIRECT,
     CONTENT,
+    CONTENT_RUN,
     STEP,
     FLUSH
 };
@@ -65,6 +68,8 @@ static void received(void *context, int result, void *data, uint32_t length);
 static void finish(struct blockfs_request *request, int result);
 static void mutated(struct blockfs_request *request, int result);
 static void complete_mutation(struct blockfs_request *request, int result);
+static void write_counts_now(struct blockfs_request *request,
+                             blockfs_resume resume);
 
 static void read_block(struct blockfs_request *request, uint32_t block,
                        enum state state);
@@ -156,6 +161,10 @@ static void dirent_write(struct blockfs *fs, uint8_t *bytes, uint32_t offset,
 /* ---------------------------------------------------------------- helpers */
 
 static void finish(struct blockfs_request *request, int result) {
+    if (request->counts_dirty) {
+        complete_mutation(request, result);
+        return;
+    }
     blockfs_done done = request->done;
     void *context = request->context;
     request->busy = false;
@@ -169,7 +178,39 @@ static uint32_t expected_length(struct blockfs_request *request) {
         return 1024;
     if (request->state == FLUSH)
         return 0;
+    if (request->state == CONTENT_RUN)
+        return request->content_length;
     return request->fs->block_size;
+}
+
+/* The bytes of an indirect block this request has already read, or null. */
+static const uint8_t *indirect_cache_get(struct blockfs_request *request,
+                                         uint32_t block) {
+    for (unsigned int slot = 0; slot < 4; ++slot)
+        if (request->indirect_cache_block[slot] == block)
+            return request->indirect_cache[slot];
+    return NULL;
+}
+
+/* Keep an indirect block this request has just read. A block already kept is
+   left where it is: two tables of one walk alternate, and moving either would
+   make every other block of a run read it again. */
+static void indirect_cache_put(struct blockfs_request *request, uint32_t block,
+                               const uint8_t *bytes) {
+    struct blockfs *fs = request->fs;
+    if (block == 0 || fs->block_size > BLOCKFS_BLOCK_MAX)
+        return;
+    unsigned int slot = 0;
+    for (; slot < 4; ++slot)
+        if (request->indirect_cache_block[slot] == block)
+            return;
+    for (slot = 0; slot < 4; ++slot)
+        if (request->indirect_cache_block[slot] == 0)
+            break;
+    if (slot == 4)
+        slot = block & 3U;
+    request->indirect_cache_block[slot] = block;
+    memcpy(request->indirect_cache[slot], bytes, fs->block_size);
 }
 
 /* Every asynchronous completion lands here; request->state selects how the
@@ -195,12 +236,20 @@ static void received(void *context, int result, void *data, uint32_t length) {
         parse_inode(request, bytes + request->inode_offset);
         break;
     case INDIRECT: {
+        indirect_cache_put(request, request->reading_block, bytes);
         uint32_t index = request->indirect[--request->depth];
         follow(request, le32(bytes + index * 4));
         break;
     }
     case CONTENT:
         content(request, bytes);
+        break;
+    case CONTENT_RUN:
+        memcpy((uint8_t *)request->output + request->transferred, bytes,
+               request->content_length);
+        request->transferred += request->content_length;
+        request->position += request->content_length;
+        next_content(request);
         break;
     case STEP:
     case FLUSH:
@@ -224,6 +273,7 @@ static void read_block(struct blockfs_request *request, uint32_t block,
         return;
     }
     request->state = (uint32_t)state;
+    request->reading_block = block;
     int result = fs->read(fs->disk, (uint64_t)block * (fs->block_size / 512),
                           fs->block_size, request, received);
     if (result != AETHER_OK)
@@ -301,10 +351,21 @@ static void flushed(struct blockfs_request *request, int result) {
     mutated(request, result);
 }
 
+static void counts_committed(struct blockfs_request *request, int result) {
+    complete_mutation(request, result == AETHER_OK ? request->completion_result
+                                                   : result);
+}
+
 /* A mutating operation is not reported complete until everything it staged
    has reached the device. */
 static void complete_mutation(struct blockfs_request *request, int result) {
     struct blockfs *fs = request->fs;
+    if (request->counts_dirty) {
+        request->counts_dirty = false;
+        request->completion_result = result;
+        write_counts_now(request, counts_committed);
+        return;
+    }
     if (result != AETHER_OK || !request->mutating) {
         finish(request, result);
         return;
@@ -645,6 +706,102 @@ static void parse_inode(struct blockfs_request *request, const uint8_t *bytes) {
 
 /* ------------------------------------------------------------- read path */
 
+/* The table whose entries name the data blocks of `logical`, the entry inside
+   it, and how many entries follow. The inode's own pointers are the table for
+   the first twelve blocks. A table that is not kept yet is not walked here:
+   the one-block path reads it, and the next block of the run finds it. */
+static const uint8_t *content_table(struct blockfs_request *request,
+                                    uint64_t logical, uint32_t *index,
+                                    uint32_t *span) {
+    struct blockfs *fs = request->fs;
+    uint32_t per_block = fs->block_size / 4;
+    if (logical < 12) {
+        *index = (uint32_t)logical;
+        *span = 12U - *index;
+        return (const uint8_t *)request->pointers;
+    }
+    uint64_t left = logical - 12;
+    uint32_t at[3] = {0, 0, 0};
+    uint64_t range = per_block;
+    unsigned int depth = 1;
+    while (depth <= 3 && left >= range) {
+        left -= range;
+        range *= per_block;
+        ++depth;
+    }
+    if (depth > 3 || request->pointers[11 + depth] == 0)
+        return NULL;
+    for (unsigned int level = 0; level < depth; ++level) {
+        at[level] = (uint32_t)(left % per_block);
+        left /= per_block;
+    }
+    uint32_t block = request->pointers[11 + depth];
+    for (unsigned int level = depth; level > 1; --level) {
+        const uint8_t *bytes = indirect_cache_get(request, block);
+        if (bytes == NULL)
+            return NULL;
+        block = le32(bytes + at[level - 1] * 4);
+        if (block == 0)
+            return NULL;
+    }
+    const uint8_t *table = indirect_cache_get(request, block);
+    if (table == NULL)
+        return NULL;
+    *index = at[0];
+    *span = per_block - at[0];
+    return table;
+}
+
+/* Read a run of adjacent data blocks in one transfer when the request is
+   aligned and the blocks are adjacent on disk. Returns true when it has taken
+   the request over, whether that left a transfer in flight or finished it. */
+static bool try_content_run(struct blockfs_request *request) {
+    struct blockfs *fs = request->fs;
+    if (request->operation != AETHER_FS_READ ||
+        request->position % fs->block_size != 0)
+        return false;
+    uint32_t run_limit = AETHER_FS_MAX_TRANSFER / fs->block_size;
+    if (run_limit < 2)
+        return false;
+    uint32_t blocks =
+        (request->capacity - request->transferred) / fs->block_size;
+    if (blocks > run_limit)
+        blocks = run_limit;
+    uint64_t remaining =
+        (request->stat.size - request->position) / fs->block_size;
+    if (remaining < blocks)
+        blocks = (uint32_t)remaining;
+    if (blocks < 2)
+        return false;
+    uint32_t index = 0;
+    uint32_t span = 0;
+    const uint8_t *table = content_table(
+        request, request->position / fs->block_size, &index, &span);
+    if (table == NULL)
+        return false;
+    if (blocks > span)
+        blocks = span;
+    uint32_t first = le32(table + index * 4);
+    if (first == 0)
+        return false;
+    uint32_t run = 1;
+    for (; run < blocks; ++run)
+        if (le32(table + (index + run) * 4) != first + run)
+            break;
+    if (run < 2)
+        return false;
+    request->content_run = run;
+    request->content_length = run * fs->block_size;
+    request->state = CONTENT_RUN;
+    int result = fs->read(fs->disk, (uint64_t)first * (fs->block_size / 512),
+                          request->content_length, request, received);
+    if (result != AETHER_OK) {
+        finish(request, result);
+        return true;
+    }
+    return true;
+}
+
 static void next_content(struct blockfs_request *request) {
     struct blockfs *fs = request->fs;
     if (request->position >= request->stat.size ||
@@ -658,6 +815,8 @@ static void next_content(struct blockfs_request *request) {
                             : AETHER_OK);
         return;
     }
+    if (try_content_run(request))
+        return;
     uint64_t logical = request->position / fs->block_size;
     uint32_t per_block = fs->block_size / 4;
     request->depth = 0;
@@ -687,6 +846,14 @@ static void follow(struct blockfs_request *request, uint32_t block) {
     if (block == 0) {
         content(request, NULL);
         return;
+    }
+    if (request->depth != 0) {
+        const uint8_t *bytes = indirect_cache_get(request, block);
+        if (bytes != NULL) {
+            uint32_t index = request->indirect[--request->depth];
+            follow(request, le32(bytes + index * 4));
+            return;
+        }
     }
     read_block(request, block, request->depth != 0 ? INDIRECT : CONTENT);
 }
@@ -905,8 +1072,8 @@ static void counts_run(struct blockfs_request *request, int result) {
     counts_run(request, AETHER_OK);
 }
 
-static void write_counts(struct blockfs_request *request,
-                         blockfs_resume resume) {
+static void write_counts_now(struct blockfs_request *request,
+                             blockfs_resume resume) {
     struct blockfs *fs = request->fs;
     put_counter(fs->superblock, SUPERBLOCK_FREE_BLOCKS, fs->free_blocks);
     put_counter(fs->superblock, SUPERBLOCK_FREE_INODES, fs->free_inodes);
@@ -915,6 +1082,13 @@ static void write_counts(struct blockfs_request *request,
     request->meta_copy = next_copy(fs, 0);
     request->meta_block = 0;
     counts_run(request, AETHER_OK);
+}
+
+/* Persist the final counters once, before completing the enclosing request. */
+static void write_counts(struct blockfs_request *request,
+                         blockfs_resume resume) {
+    request->counts_dirty = true;
+    resume(request, AETHER_OK);
 }
 
 static void allocated(struct blockfs_request *request, int result) {
@@ -977,6 +1151,9 @@ static void alloc_searched(struct blockfs_request *request, int result) {
         allocated(request, result);
         return;
     }
+    while (request->alloc_group < fs->groups &&
+           fs->group[request->alloc_group].free_blocks == 0)
+        ++request->alloc_group;
     if (request->alloc_group >= fs->groups) {
         allocated(request, AETHER_NO_SPACE);
         return;
@@ -985,8 +1162,7 @@ static void alloc_searched(struct blockfs_request *request, int result) {
               request->spare, alloc_scanned);
 }
 
-/* Allocate a block; the number lands in request->allocated and the free
-   counts are already on disk when the continuation runs. */
+/* Allocate a block; counters reach disk before the enclosing request ends. */
 static void alloc_block(struct blockfs_request *request,
                         blockfs_resume resume) {
     request->alloc_resume = resume;
@@ -1040,6 +1216,9 @@ static void inode_searched(struct blockfs_request *request, int result) {
         allocated(request, result);
         return;
     }
+    while (request->alloc_group < fs->groups &&
+           fs->group[request->alloc_group].free_inodes == 0)
+        ++request->alloc_group;
     if (request->alloc_group >= fs->groups) {
         allocated(request, AETHER_NO_SPACE);
         return;
@@ -3080,19 +3259,23 @@ int blockfs_start(struct blockfs *fs, struct blockfs_request *request,
     if (operation != AETHER_FS_FLUSH && operation != AETHER_FS_STATS &&
         (inode == 0 || inode > fs->inodes))
         return AETHER_INVALID;
-    *request = (struct blockfs_request){.fs = fs,
-                                        .done = done,
-                                        .context = context,
-                                        .busy = true,
-                                        .mutating = mutating,
-                                        .operation = operation,
-                                        .inode = (uint32_t)inode,
-                                        .position = offset,
-                                        .output = buffer,
-                                        .capacity = length,
-                                        .create_mode = mode,
-                                        .create_uid = uid,
-                                        .create_gid = gid};
+    /* Everything a request is made of is cleared; the indirect blocks the last
+       request kept are not, because their numbers are cleared with the rest
+       and a slot is one this request has filled only once its number is set. */
+    memset(request, 0, offsetof(struct blockfs_request, indirect_cache));
+    request->fs = fs;
+    request->done = done;
+    request->context = context;
+    request->busy = true;
+    request->mutating = mutating;
+    request->operation = operation;
+    request->inode = (uint32_t)inode;
+    request->position = offset;
+    request->output = buffer;
+    request->capacity = length;
+    request->create_mode = mode;
+    request->create_uid = uid;
+    request->create_gid = gid;
     if (operation == AETHER_FS_UTIMENS)
         memcpy(&request->times, buffer, sizeof(request->times));
     if (operation == AETHER_FS_RENAME) {

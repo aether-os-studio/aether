@@ -11,6 +11,10 @@ static bool sync_failure;
 static unsigned int sync_calls, fail_sync;
 static size_t requested_pool;
 static uint64_t device_features = VIRTIO_F_VERSION_1;
+static uint32_t device_status =
+    VIRTIO_STATUS_DRIVER_OK | VIRTIO_STATUS_FEATURES_OK;
+static uint32_t interrupt_status;
+static unsigned int status_reads, acknowledgements;
 
 int64_t aether_dma_create(aether_handle_t device, size_t size) {
     (void)device;
@@ -80,9 +84,16 @@ void virtio_transport_close(struct virtio_transport *transport) {
 }
 static uint32_t status(struct virtio_transport *transport) {
     (void)transport;
-    return VIRTIO_STATUS_DRIVER_OK | VIRTIO_STATUS_FEATURES_OK;
+    ++status_reads;
+    return device_status;
 }
-static void acknowledge(struct virtio_transport *transport) { (void)transport; }
+static uint32_t acknowledge(struct virtio_transport *transport) {
+    (void)transport;
+    ++acknowledgements;
+    uint32_t pending = interrupt_status;
+    interrupt_status = 0;
+    return pending;
+}
 static void notify(struct virtio_transport *transport, uint16_t queue) {
     (void)transport;
     assert(queue == 0);
@@ -156,6 +167,7 @@ int main(void) {
     gpu.available = gpu.used = UINT16_MAX - 1U;
     struct used_ring *used = (void *)(gpu.mapping + USED_OFFSET);
     used->index = gpu.used;
+    unsigned int previous_status = status_reads;
     for (unsigned int pass = 0; pass < 3; ++pass) {
         for (unsigned int slot = 0; slot < VIRTIO_GPU_SLOTS; ++slot) {
             assert(virtio_gpu_submit_memory(
@@ -183,6 +195,7 @@ int main(void) {
         for (unsigned int slot = VIRTIO_GPU_SLOTS; slot != 0; --slot)
             finish(&gpu, slot - 1U);
         assert(virtio_gpu_poll(&gpu) == AETHER_OK);
+        assert(status_reads == previous_status);
         assert(pins == 0 && completed == (pass + 1U) * VIRTIO_GPU_SLOTS);
     }
     assert(virtio_gpu_submit_memory(&gpu, complete, NULL, &command,
@@ -253,6 +266,21 @@ int main(void) {
     for (unsigned int slot = 0; slot < VIRTIO_GPU_SLOTS; ++slot)
         finish(&gpu, slot);
     assert(virtio_gpu_poll(&gpu) == AETHER_OK);
+    previous_status = status_reads;
+    unsigned int previous_acknowledgements = acknowledgements;
+    interrupt_status = VIRTIO_INTERRUPT_CONFIG;
+    assert(virtio_gpu_poll(&gpu) == AETHER_OK);
+    assert(status_reads == previous_status + 1 && interrupt_status == 0);
+    assert(acknowledgements == previous_acknowledgements + 1);
+    assert(virtio_gpu_submit(&gpu, complete, NULL, backing, sizeof(backing),
+                             VIRTIO_GPU_RESP_OK_NODATA) == AETHER_OK);
+    device_status |= VIRTIO_STATUS_NEEDS_RESET;
+    interrupt_status = VIRTIO_INTERRUPT_CONFIG;
+    expected = AETHER_FAULT;
+    before = completed;
+    assert(virtio_gpu_poll(&gpu) == AETHER_FAULT);
+    assert(gpu.failed && completed == before + 1 &&
+           status_reads == previous_status + 2 && interrupt_status == 0);
     free((void *)gpu.mapping);
     puts("gpu queue: fragmented DMA, backpressure, wrap, fallback and reset "
          "passed");

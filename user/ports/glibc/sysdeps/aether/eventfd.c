@@ -55,7 +55,7 @@ int eventfd(unsigned int count, int flags) {
     struct aether_eventfd *counter = &aether_local_eventfds[index];
     counter->used = true;
     counter->references = 1;
-    counter->count = count;
+    atomic_init(&counter->count, count);
     counter->flags = flags;
     if ((flags & EFD_CLOEXEC) != 0) {
         int value = 1;

@@ -290,9 +290,13 @@ static void publish_descriptor(struct posix_descriptor *descriptor) {
                           memory_order_relaxed);
     atomic_store_explicit(&view->descriptor_flags, descriptor->flags,
                           memory_order_relaxed);
-    atomic_store_explicit(&view->status_flags,
-                          description != NULL ? description->status : 0,
-                          memory_order_relaxed);
+    atomic_store_explicit(
+        &view->status_flags,
+        description != NULL
+            ? description->status |
+                  (description->pipe != NULL ? AETHER_POSIX_SHARED_RING : 0)
+            : 0,
+        memory_order_relaxed);
     view_end(process);
 }
 

@@ -33,13 +33,16 @@ enum stage {
     STAGE_TRANSFER,
     STAGE_FLUSH,
     STAGE_SCANOUT,
-    STAGE_RENDER
+    STAGE_RENDER,
+    STAGE_RESOURCE
 };
 
 /* A buffer is one 2D resource and the memory behind it. */
 struct buffer {
     struct buffer *next;
     struct buffer *previous;
+    struct buffer *retired_next;
+    bool creating;
     bool used;
     uint32_t resource;
     /* The 3D resource made over this buffer's memory, and the extent it was
@@ -98,6 +101,9 @@ struct connection {
     /* The buffer a parked scanout is about to point the screen at, and NULL
      * when the request being parked is a present. */
     const struct buffer *scanout;
+    struct buffer *pending_buffer;
+    uint32_t pending_resource;
+    struct aether_display_resource pending_settings;
     int64_t deadline;
 };
 
@@ -143,6 +149,7 @@ struct display {
 
 static struct display display;
 static struct buffer *boot_buffer;
+static struct buffer *retired_buffers;
 static uint64_t frame_budget;
 
 /* --- Saying what happened ------------------------------------------------ */
@@ -305,6 +312,16 @@ static int retain_buffer(struct connection *connection, struct buffer *buffer) {
     return AETHER_OK;
 }
 
+/* Completion callbacks only retire buffers; the service loop destroys them. */
+static void put_buffer(struct buffer *buffer) {
+    if (--buffer->references != 0)
+        return;
+    (void)uhashmap_remove(&display.identifiers, buffer->resource);
+    (void)uhashmap_remove(&display.addresses, buffer->address);
+    buffer->retired_next = retired_buffers;
+    retired_buffers = buffer;
+}
+
 static void release_buffer(struct connection *connection,
                            struct buffer_reference *reference) {
     struct buffer *buffer = reference->buffer;
@@ -316,8 +333,7 @@ static void release_buffer(struct connection *connection,
     if (reference->next != NULL)
         reference->next->previous = reference->previous;
     ufree(reference);
-    if (--buffer->references == 0)
-        destroy_buffer(buffer);
+    put_buffer(buffer);
 }
 
 /* Drop this connection's buffer references before releasing its renderer
@@ -481,30 +497,57 @@ static int create_buffer(uint32_t width, uint32_t height, uint32_t format,
     return AETHER_OK;
 }
 
-/* Make a buffer's memory into a resource a renderer can draw into. */
-static int create_resource_3d(const struct buffer *buffer, uint32_t context,
-                              const struct aether_display_resource *settings,
-                              uint32_t *out) {
+static void answer(struct connection *connection, int result,
+                   const uint64_t *arguments);
+
+static void resource_created(void *opaque, int result) {
+    struct connection *connection = opaque;
+    struct buffer *buffer = connection->pending_buffer;
+    uint64_t out[AETHER_DISPLAY_SLOTS] = {connection->pending_resource};
+    if (result == AETHER_OK) {
+        buffer->resource3d = connection->pending_resource;
+        buffer->width3d = connection->pending_settings.width;
+        buffer->height3d = connection->pending_settings.height;
+        buffer->depth3d = connection->pending_settings.depth;
+    }
+    buffer->creating = false;
+    connection->pending_buffer = NULL;
+    connection->stage = STAGE_IDLE;
+    answer(connection, result, result == AETHER_OK ? out : NULL);
+    put_buffer(buffer);
+}
+
+/* Keep the buffer alive while the device creates and attaches its resource. */
+static int create_resource_3d(struct connection *connection,
+                              struct buffer *buffer, uint32_t context,
+                              const struct aether_display_resource *settings) {
     if (buffer->memory == 0 || buffer->size == 0 || settings->width == 0 ||
         settings->height == 0)
         return AETHER_INVALID;
     if (context == 0)
         return AETHER_NOT_SUPPORTED;
-    uint32_t resource = next_resource++;
-    int result =
-        display_device_create_3d(&display.device, context, resource, settings);
-    if (result != AETHER_OK)
-        return result;
-    result = attach_backing(resource, context, buffer->memory, buffer->size);
-    if (result == AETHER_OK)
-        result =
-            display_device_context_attach(&display.device, context, resource);
+    if (buffer->creating)
+        return AETHER_BUSY;
+    if (buffer->resource3d != 0)
+        return AETHER_INVALID;
+    if (buffer->references == SIZE_MAX)
+        return AETHER_LIMIT;
+    buffer->creating = true;
+    connection->pending_resource = next_resource++;
+    connection->pending_settings = *settings;
+    connection->pending_buffer = buffer;
+    connection->stage = STAGE_RESOURCE;
+    ++buffer->references;
+    int result = display_device_create_3d(
+        &display.device, context, connection->pending_resource, settings,
+        buffer->memory, buffer->size, resource_created, connection);
     if (result != AETHER_OK) {
-        unref_resource(resource);
-        return result;
+        --buffer->references;
+        buffer->creating = false;
+        connection->pending_buffer = NULL;
+        connection->stage = STAGE_IDLE;
     }
-    *out = resource;
-    return AETHER_OK;
+    return result;
 }
 
 static void answer(struct connection *connection, int result,
@@ -514,6 +557,26 @@ static void render_done(void *context, int result) {
     struct connection *connection = context;
     connection->stage = STAGE_IDLE;
     answer(connection, result, NULL);
+}
+
+static void resource_imported(void *opaque, int result) {
+    struct connection *connection = opaque;
+    struct buffer *buffer = connection->pending_buffer;
+    uint64_t out[AETHER_DISPLAY_SLOTS] = {0};
+    if (result == AETHER_OK) {
+        out[AETHER_DISPLAY_IMPORT_SLOT_IDENTIFIER] = buffer->resource;
+        out[AETHER_DISPLAY_IMPORT_SLOT_RESOURCE] = buffer->resource3d;
+        out[AETHER_DISPLAY_IMPORT_SLOT_SIZE] = buffer->size;
+        out[AETHER_DISPLAY_IMPORT_SLOT_STRIDE] = buffer->stride;
+        out[AETHER_DISPLAY_IMPORT_SLOT_WIDTH] = buffer->width;
+        out[AETHER_DISPLAY_IMPORT_SLOT_HEIGHT] = buffer->height;
+    } else {
+        release_buffer(connection,
+                       uhashmap_get(&connection->buffers, buffer->resource));
+    }
+    connection->pending_buffer = NULL;
+    connection->stage = STAGE_IDLE;
+    answer(connection, result, result == AETHER_OK ? out : NULL);
 }
 
 /* A box of a resource copied between the renderer and the memory under it. */
@@ -615,6 +678,14 @@ static void destroy_buffer(struct buffer *buffer) {
     if (buffer->next != NULL)
         buffer->next->previous = buffer->previous;
     ufree(buffer);
+}
+
+static void collect_buffers(void) {
+    while (retired_buffers != NULL) {
+        struct buffer *buffer = retired_buffers;
+        retired_buffers = buffer->retired_next;
+        destroy_buffer(buffer);
+    }
 }
 
 /* Hands the device everything written into a buffer and asks it to show it. */
@@ -1056,24 +1127,18 @@ static void serve(struct connection *connection,
          * whose static assertion is what keeps the two the same size. */
         struct aether_display_resource settings;
         memcpy(&settings, control.arguments, sizeof(settings));
-        struct buffer *buffer = find_buffer(settings.buffer);
+        struct buffer_reference *reference =
+            uhashmap_get(&connection->buffers, settings.buffer);
+        struct buffer *buffer = reference != NULL ? reference->buffer : NULL;
         if (buffer == NULL) {
             answer(connection, AETHER_NOT_FOUND, NULL);
             return;
         }
-        uint32_t resource = 0;
-        int result = create_resource_3d(buffer, ensure_context(connection),
-                                        &settings, &resource);
+        int result = create_resource_3d(connection, buffer,
+                                        ensure_context(connection), &settings);
         if (result != AETHER_OK) {
             answer(connection, result, NULL);
-            return;
         }
-        buffer->resource3d = resource;
-        buffer->width3d = settings.width;
-        buffer->height3d = settings.height;
-        buffer->depth3d = settings.depth;
-        out[0] = resource;
-        answer(connection, AETHER_OK, out);
         return;
     }
     case AETHER_DISPLAY_TRANSFER: {
@@ -1161,27 +1226,22 @@ static void serve(struct connection *connection,
         /* Attachment belongs to this live connection/context, not to a
          * resource's last context number: context numbers can be reused while
          * an exported file keeps the resource alive. */
-        if (importing &&
-            uhashmap_get(&connection->buffers, buffer->resource) == NULL) {
-            int result = display_device_context_attach(&display.device, context,
-                                                       buffer->resource3d);
-            if (result != AETHER_OK) {
-                answer(connection, result, NULL);
-                return;
-            }
-        }
+        bool attaching = importing && uhashmap_get(&connection->buffers,
+                                                   buffer->resource) == NULL;
         int retained = retain_buffer(connection, buffer);
         if (retained != AETHER_OK) {
             answer(connection, retained, NULL);
             return;
         }
-        out[AETHER_DISPLAY_IMPORT_SLOT_IDENTIFIER] = buffer->resource;
-        out[AETHER_DISPLAY_IMPORT_SLOT_RESOURCE] = buffer->resource3d;
-        out[AETHER_DISPLAY_IMPORT_SLOT_SIZE] = buffer->size;
-        out[AETHER_DISPLAY_IMPORT_SLOT_STRIDE] = buffer->stride;
-        out[AETHER_DISPLAY_IMPORT_SLOT_WIDTH] = buffer->width;
-        out[AETHER_DISPLAY_IMPORT_SLOT_HEIGHT] = buffer->height;
-        answer(connection, AETHER_OK, out);
+        connection->pending_buffer = buffer;
+        connection->stage = STAGE_RESOURCE;
+        int result = attaching
+                         ? display_device_context_attach(
+                               &display.device, context, buffer->resource3d,
+                               resource_imported, connection)
+                         : AETHER_OK;
+        if (!attaching || result != AETHER_OK)
+            resource_imported(connection, result);
         return;
     }
     case AETHER_DISPLAY_DESTROY: {
@@ -1455,25 +1515,17 @@ static void poll_connection(struct connection *connection) {
         (void)aether_destroy_handle(message.capability);
 }
 
-/* Observe consumed sequences so already queued requests prevent sleep. */
-static struct aether_queue_wait observe(aether_handle_t queue,
-                                        uintptr_t mapping) {
-    const struct aether_queue_header *header = (void *)mapping;
-    const struct aether_queue_consumer *consumer =
-        (const void *)(mapping + header->consumer_offset);
-    return (struct aether_queue_wait){
-        queue, atomic_load_explicit(&consumer->head, memory_order_acquire)};
-}
-
 static int build_wait_set(struct aether_queue_wait *waits) {
     size_t count = 0;
-    waits[count++] = observe(display.queue, display.mapping);
+    waits[count++] =
+        (struct aether_queue_wait){display.queue, AETHER_QUEUE_WAIT_NEXT};
     for (unsigned int index = 0; index < CONNECTION_LIMIT; ++index) {
         const struct connection *connection = &display.connections[index];
         if (!connection->active || connection->mapping == 0 ||
             connection->stage != STAGE_IDLE || connection->responding)
             continue;
-        waits[count++] = observe(connection->queue, connection->mapping);
+        waits[count++] = (struct aether_queue_wait){connection->queue,
+                                                    AETHER_QUEUE_WAIT_NEXT};
     }
     return (int)count;
 }
@@ -1581,6 +1633,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             parked |= connection->stage != STAGE_IDLE;
             owed |= connection->responding;
         }
+        collect_buffers();
         int count = build_wait_set(waits);
         uint64_t deadline =
             parked || owed ? (uint64_t)(aether_clock(AETHER_CLOCK_MONOTONIC) +

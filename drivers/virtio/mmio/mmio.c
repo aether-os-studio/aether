@@ -72,10 +72,11 @@ static uint32_t generation(struct virtio_transport *transport) {
     return read_register(transport, 0xfc);
 }
 
-static void acknowledge(struct virtio_transport *transport) {
+static uint32_t acknowledge(struct virtio_transport *transport) {
     uint32_t pending = read_register(transport, 0x60);
     if (pending != 0)
         write_register(transport, 0x64, pending);
+    return pending;
 }
 
 static const struct virtio_transport_ops mmio_ops = {

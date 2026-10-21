@@ -58,6 +58,7 @@ static void queue_remove(struct run_queue *queue, struct thread *thread) {
         queue->tail = thread->queue_previous;
     thread->queue_next = NULL;
     thread->queue_previous = NULL;
+    thread->front_queued = false;
 }
 
 /* Where a thread starts before it has done anything to be measured on. */
@@ -65,6 +66,8 @@ static void queue_remove(struct run_queue *queue, struct thread *thread) {
 
 void scheduler_thread_init(struct thread *thread) {
     thread->wait_poll = false;
+    thread->front_queued = false;
+    thread->queued_ns = 0;
     thread->demand_ns = 0;
     thread->ipc_rate = (uint64_t)SCHED_INITIAL_IPC_RATE << 8;
     thread->ipc_turn = 0;
@@ -113,6 +116,8 @@ static bool queue_insert(struct run_queue *queue, struct thread *thread,
         front = false;
     else if (front)
         ++queue->wake_streak;
+    thread->front_queued = front;
+    thread->queued_ns = arch_time_ns();
     if (front)
         queue_prepend(queue, thread);
     else
@@ -890,6 +895,24 @@ static struct thread *pick_thread(struct cpu *cpu, uint64_t now) {
     struct thread *thread = runnable_head(queue);
     if (thread == NULL)
         return NULL;
+    if (queue->front_picks >= SCHED_FRONT_RUN_LIMIT) {
+        /* Wakes have had their run of turns; hand the processor to the thread
+         * that has been ready the longest, so that a stream of wakes cannot
+         * keep it waiting. */
+        struct thread *candidate = queue->head;
+        struct thread *oldest = NULL;
+        uint32_t scanned = 0;
+        while (candidate != NULL && scanned < SCHED_FRONT_SCAN_LIMIT) {
+            if (!program_paused(candidate) && candidate->queued_ns != 0 &&
+                (oldest == NULL || candidate->queued_ns < oldest->queued_ns))
+                oldest = candidate;
+            candidate = candidate->queue_next;
+            ++scanned;
+        }
+        if (oldest != NULL)
+            thread = oldest;
+    }
+    bool was_front = thread->front_queued;
     queue_remove(queue, thread);
     queue->current = thread;
     queue->current_slice_ns = SCHED_SLICE_NS;
@@ -897,6 +920,10 @@ static struct thread *pick_thread(struct cpu *cpu, uint64_t now) {
     thread->wait_poll = false;
     if (ordinary)
         queue->wake_streak = 0;
+    if (was_front)
+        ++queue->front_picks;
+    else
+        queue->front_picks = 0;
     thread->started_ns = now;
     thread->ipc_turn = 0;
     ++thread->switches;

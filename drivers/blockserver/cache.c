@@ -74,13 +74,24 @@ static void remember(struct block_device *device, uint64_t block,
     if (uhashmap_get(&cache->entries, block) != NULL ||
         device->cache_limit < sizeof(struct cache_entry))
         return;
+    struct cache_entry *entry = NULL;
     while (cache->bytes > device->cache_limit - sizeof(struct cache_entry)) {
         struct cache_entry *oldest = cache->oldest;
-        if (oldest == NULL)
+        if (oldest == NULL) {
+            ufree(entry);
             return;
-        invalidate(cache, oldest->block);
+        }
+        /* Reuse an unpinned victim without searching the allocator's heap. */
+        if (entry == NULL && oldest->references == 0) {
+            entry = uhashmap_remove(&cache->entries, oldest->block);
+            unlink_entry(cache, entry);
+            cache->bytes -= sizeof(*entry);
+        } else {
+            invalidate(cache, oldest->block);
+        }
     }
-    struct cache_entry *entry = umalloc(sizeof(*entry));
+    if (entry == NULL)
+        entry = umalloc(sizeof(*entry));
     if (entry == NULL)
         return;
     *entry = (struct cache_entry){.block = block, .resident = true};

@@ -100,6 +100,8 @@ enum aether_posix_vt_operation {
 /* The descriptor's bytes move as messages rather than as a file's: it is one
  * end of a pipe or of a socket. */
 #define AETHER_POSIX_MESSAGE 32U
+/* The mapped descriptor view has a shared byte ring available. */
+#define AETHER_POSIX_SHARED_RING 64U
 #define AETHER_POSIX_WNOHANG 1U
 #define AETHER_POSIX_WUNTRACED 2U
 #define AETHER_POSIX_WCONTINUED 4U

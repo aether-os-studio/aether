@@ -20,13 +20,15 @@ int __aether_stream_read(int descriptor, void *buffer, size_t size,
 int __aether_stream_write(int descriptor, const void *buffer, size_t size,
                           ssize_t *actual) attribute_hidden;
 
-/* Whether a call on this stream would return now, asked of the ring rather
-   than of the server. `direction` is `AETHER_POSIX_STREAM_RING_READ` or
-   `_WRITE`, and the answer is the server's own: 0 with `ready` filled in when
-   the ring could be asked, -1 when it could not -- which is a descriptor whose
-   ring this program does not hold, and therefore a question for the server. */
+/* Readiness from a shared ring, mapped on first use; -1 requests a server
+   probe. direction is AETHER_POSIX_STREAM_RING_READ or
+   AETHER_POSIX_STREAM_RING_WRITE. */
 int __aether_stream_readiness(int descriptor, uint32_t direction,
                               int *ready) attribute_hidden;
+
+/* Read and write notification generations, or -1 for a server probe. */
+int __aether_stream_stamp(int descriptor, uint64_t *stamp,
+                          uint64_t *write_stamp) attribute_hidden;
 
 /* Unread bytes in a stream's receive ring, without consuming its payload or
    ancillary data.  Returns -1 when this descriptor has no shared stream ring.

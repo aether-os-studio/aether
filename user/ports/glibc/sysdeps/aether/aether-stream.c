@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/types.h>
 
+#include <aether/lock.h>
 #include <aether/posix.h>
 #include <aether/ring.h>
 #include <aether/syscall.h>
@@ -28,10 +29,9 @@
 #include "aether-stream.h"
 #include "signal-session.h"
 
-/* How many streams one program keeps a ring mapped for at once. A program
-   reads and writes a handful of descriptors; one with more open than this pays
-   a request to fetch a ring again rather than a mapping that is never used. */
-#define STREAM_SLOTS 8U
+/* Bound mappings while retaining the read and write rings of a desktop's
+   idle sockets across readiness scans. */
+#define STREAM_SLOTS 64U
 
 /* The ring's question has been asked and the answer was no. */
 #define RING_ABSENT ((struct aether_ring *)1)
@@ -58,19 +58,18 @@ struct stream_slot {
 };
 
 static struct stream_slot slots[STREAM_SLOTS];
-static _Atomic bool slots_lock;
+static struct ulock slots_lock = ULOCK_INITIALIZER;
 
 /* A handler runs on the frame it interrupted, so one that reads or writes --
    and so asks for this lock -- would wait for a frame that cannot run until
    the handler returns. See the gate's declaration for the pair used here. */
 static void lock(void) {
     __aether_signal_hold();
-    while (atomic_exchange_explicit(&slots_lock, true, memory_order_acquire))
-        (void)aether_yield();
+    ulock_lock(&slots_lock);
 }
 
 static void unlock(void) {
-    atomic_store_explicit(&slots_lock, false, memory_order_release);
+    ulock_unlock(&slots_lock);
     __aether_signal_release();
 }
 
@@ -158,28 +157,8 @@ static void release(struct stream_slot *slot, bool temporary) {
     unlock();
 }
 
-/* The ring already mapped here for this stream, or null. Nothing is asked for
-   and nothing is mapped: what this finds is what an earlier read or write of
-   the same stream left behind, which is what makes it free. */
-static struct aether_ring *ring_peek(uint64_t stream, uint64_t object,
-                                     uint32_t direction) {
-    struct aether_ring *ring = NULL;
-    lock();
-    for (size_t index = 0; index < STREAM_SLOTS; ++index) {
-        struct stream_slot *slot = &slots[index];
-        if (slot->busy || slot->stream != stream || slot->object != object ||
-            slot->direction != direction)
-            continue;
-        if (slot->ring != RING_ABSENT)
-            ring = slot->ring;
-        break;
-    }
-    unlock();
-    return ring;
-}
-
 void __aether_stream_fork(void) {
-    atomic_store_explicit(&slots_lock, false, memory_order_relaxed);
+    ulock_init(&slots_lock);
     for (size_t index = 0; index < STREAM_SLOTS; ++index)
         slots[index] = (struct stream_slot){0};
 }
@@ -452,33 +431,23 @@ int __aether_stream_pending(int descriptor, int *pending) {
     return 0;
 }
 
-/* The two questions a poll asks, answered out of the ring.
- *
- * The predicates are the server's own -- `posix_pipe_poll_fd` and the two
- * things it asks, `writes_ended`/`reads_ended` and the message count -- read
- * out of the same header the server reads them from, so an answer here is the
- * answer a request would bring rather than a guess at one. The one difference
- * is deliberate and is what `ring_publish` says: the server counts a write in
- * flight as "the writers are not gone yet", and a program cannot see that
- * count. What it costs is a poll that comes back "not ready" once more before
- * such a write lands, which is the resolution a poll already has -- a poll
- * answers for an instant, and the caller asks again about the one after it.
- *
- * A ring this program has not mapped is not asked for: fetching one is a
- * request, and a poll that makes a request to avoid making a request has paid
- * for its answer twice. So the first poll of a descriptor is the server's, and
- * every poll after that descriptor has been read or written is the ring's. */
+/* Map on the first readiness probe so an idle stream's later polls stay local.
+   These predicates match posix_pipe_poll_fd. */
 int __aether_stream_readiness(int descriptor, uint32_t direction, int *ready) {
     struct aether_posix_snapshot snapshot;
     if (__aether_posix_state((uint32_t)descriptor, &snapshot) != 0)
         return -1;
-    if ((snapshot.status_flags & AETHER_POSIX_MESSAGE) == 0 ||
+    if ((snapshot.status_flags & AETHER_POSIX_SHARED_RING) == 0 ||
         snapshot.object == 0)
         return -1;
-    struct aether_ring *ring =
-        ring_peek(snapshot.inode, snapshot.object, direction);
-    if (ring == NULL)
+    struct stream_slot temporary;
+    struct stream_slot *slot =
+        acquire(snapshot.inode, snapshot.object, direction, &temporary);
+    struct aether_ring *ring = ring_acquire(slot, descriptor, direction);
+    if (ring == NULL) {
+        release(slot, slot == &temporary);
         return -1;
+    }
     uint32_t used = atomic_load_explicit(&ring->used, memory_order_relaxed);
     uint32_t ended = atomic_load_explicit(&ring->ended, memory_order_relaxed);
     if (direction == AETHER_POSIX_STREAM_RING_WRITE) {
@@ -488,5 +457,42 @@ int __aether_stream_readiness(int descriptor, uint32_t direction, int *ready) {
             used != 0 || (ended & AETHER_RING_WRITERS) != 0 ||
             atomic_load_explicit(&ring->messages, memory_order_relaxed) != 0;
     }
+    release(slot, slot == &temporary);
+    return 0;
+}
+
+/* Use the same notification generations as posix_pipe_stamp. */
+int __aether_stream_stamp(int descriptor, uint64_t *stamp,
+                          uint64_t *write_stamp) {
+    struct aether_posix_snapshot snapshot;
+    if (__aether_posix_state((uint32_t)descriptor, &snapshot) != 0 ||
+        snapshot.object == 0 ||
+        (snapshot.status_flags & AETHER_POSIX_SHARED_RING) == 0)
+        return -1;
+    uint64_t stamps[2] = {0};
+    for (uint32_t direction = 0; direction < 2; ++direction) {
+        uint32_t access = direction == AETHER_POSIX_STREAM_RING_READ
+                              ? AETHER_POSIX_READ
+                              : AETHER_POSIX_WRITE;
+        if ((snapshot.status_flags & access) == 0)
+            continue;
+        struct stream_slot temporary;
+        struct stream_slot *slot =
+            acquire(snapshot.inode, snapshot.object, direction, &temporary);
+        struct aether_ring *ring = ring_acquire(slot, descriptor, direction);
+        if (ring == NULL) {
+            release(slot, slot == &temporary);
+            return -1;
+        }
+        stamps[direction] =
+            (uint64_t)atomic_load_explicit(
+                direction == AETHER_POSIX_STREAM_RING_READ ? &ring->waiting
+                                                           : &ring->space,
+                memory_order_acquire) +
+            1;
+        release(slot, slot == &temporary);
+    }
+    *stamp = stamps[0];
+    *write_stamp = stamps[1];
     return 0;
 }

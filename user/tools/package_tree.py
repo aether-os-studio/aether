@@ -9,6 +9,8 @@ import shutil
 import stat
 
 OWNERSHIP_FILE = '.distro-ownership.json'
+PACKAGE_FILES = '.distro-files.json'
+METADATA_FILES = {OWNERSHIP_FILE, PACKAGE_FILES, '.distro-packages'}
 
 
 def read_ownership(root):
@@ -92,7 +94,7 @@ def merge_tree(source, root, destination=Path('.'), ownership=None,
     target.mkdir(parents=True, exist_ok=True)
     record(source, target)
     for entry in sorted(source.iterdir()):
-        if entry == source_root / OWNERSHIP_FILE:
+        if entry.parent == source_root and entry.name in METADATA_FILES:
             continue
         name = destination / entry.name
         mode = entry.lstat().st_mode

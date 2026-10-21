@@ -55,9 +55,12 @@ struct display_device_ops {
                  void *context);
     int (*context_create)(void *state, uint32_t context);
     int (*context_destroy)(void *state, uint32_t context);
-    int (*context_attach)(void *state, uint32_t context, uint32_t resource);
+    int (*context_attach)(void *state, uint32_t context, uint32_t resource,
+                          display_complete complete, void *argument);
     int (*create_3d)(void *state, uint32_t context, uint32_t resource,
-                     const struct aether_display_resource *settings);
+                     const struct aether_display_resource *settings,
+                     aether_handle_t memory, size_t size,
+                     display_complete complete, void *argument);
     int (*transfer)(void *state, uint32_t resource,
                     const struct aether_display_transfer *settings,
                     uint32_t stride, uint32_t layer_stride,
@@ -106,10 +109,13 @@ int display_device_context_create(struct display_device *device,
 int display_device_context_destroy(struct display_device *device,
                                    uint32_t context);
 int display_device_context_attach(struct display_device *device,
-                                  uint32_t context, uint32_t resource);
+                                  uint32_t context, uint32_t resource,
+                                  display_complete complete, void *argument);
 int display_device_create_3d(struct display_device *device, uint32_t context,
                              uint32_t resource,
-                             const struct aether_display_resource *settings);
+                             const struct aether_display_resource *settings,
+                             aether_handle_t memory, size_t size,
+                             display_complete complete, void *argument);
 int display_device_transfer(struct display_device *device, uint32_t resource,
                             const struct aether_display_transfer *settings,
                             uint32_t stride, uint32_t layer_stride,

@@ -7,7 +7,8 @@ void posix_signal_connect(struct posix_process *process,
                           const struct aether_posix_control *control,
                           const struct aether_completion *completion,
                           aether_handle_t reply);
-void posix_signal_request(const struct aether_posix_control *control,
+void posix_signal_request(struct posix_process *process,
+                          const struct aether_posix_control *control,
                           const struct aether_completion *completion);
 /* `now` is the loop's monotonic read for the turn, passed in rather than taken
  * again: the named timers are counted on that same clock, and asking for it

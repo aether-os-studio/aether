@@ -186,7 +186,7 @@ static bool device_format(uint32_t format, uint32_t *out) {
         *out = VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM;
         return true;
     case AETHER_DISPLAY_FORMAT_XBGR8888:
-        *out = VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM;
+        *out = VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM;
         return true;
     default:
         return false;
@@ -196,9 +196,9 @@ static bool device_format(uint32_t format, uint32_t *out) {
 /* Tell the device where a resource's bytes are: one entry for every run the
  * memory is made of, which is one entry for an object the machine could find in
  * one piece and more than one for a screenful it could not. */
-static int attach_backing(struct virtio_display *state, uint32_t resource,
-                          uint32_t context, aether_handle_t memory,
-                          size_t size) {
+static int prepare_backing(struct virtio_display *state, uint32_t resource,
+                           uint32_t context, aether_handle_t memory,
+                           size_t size, uint32_t *command_length) {
     uint64_t left = size;
     uint32_t entries = 0;
     for (uint32_t index = 0; left != 0; ++index) {
@@ -223,11 +223,21 @@ static int attach_backing(struct virtio_display *state, uint32_t resource,
                    .context = context},
         .resource = resource,
         .entries = entries};
-    return run_now(
-        state, &state->backing,
+    *command_length =
         (uint32_t)(sizeof(struct virtio_gpu_resource_attach_backing) +
-                   (size_t)entries * sizeof(struct virtio_gpu_memory_entry)),
-        VIRTIO_GPU_RESP_OK_NODATA);
+                   (size_t)entries * sizeof(struct virtio_gpu_memory_entry));
+    return AETHER_OK;
+}
+
+static int attach_backing(struct virtio_display *state, uint32_t resource,
+                          uint32_t context, aether_handle_t memory,
+                          size_t size) {
+    uint32_t length;
+    int result =
+        prepare_backing(state, resource, context, memory, size, &length);
+    return result == AETHER_OK ? run_now(state, &state->backing, length,
+                                         VIRTIO_GPU_RESP_OK_NODATA)
+                               : result;
 }
 
 static uint32_t make_context(struct virtio_display *state, uint32_t number) {
@@ -619,18 +629,90 @@ static int device_context_destroy(void *opaque, uint32_t context) {
 }
 
 static int device_context_attach(void *opaque, uint32_t context,
-                                 uint32_t resource) {
+                                 uint32_t resource, display_complete complete,
+                                 void *argument) {
     struct virtio_gpu_context_resource command = {
         .header = {.type = VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
                    .context = context},
         .resource = resource};
-    return run_now(opaque, &command, sizeof(command),
-                   VIRTIO_GPU_RESP_OK_NODATA);
+    return submit_async(opaque, &command, sizeof(command), 0, 0, 0, complete,
+                        argument);
+}
+
+enum creation_stage {
+    CREATE_RESOURCE,
+    ATTACH_BACKING,
+    ATTACH_CONTEXT,
+    CLEANUP
+};
+
+struct creation {
+    struct virtio_display *state;
+    uint32_t context, resource;
+    aether_handle_t memory;
+    size_t size;
+    enum creation_stage stage;
+    int failure;
+    display_complete complete;
+    void *argument;
+};
+
+static void creation_finish(struct creation *creation, int result) {
+    display_complete complete = creation->complete;
+    void *argument = creation->argument;
+    ufree(creation);
+    complete(argument, result);
+}
+
+static void creation_done(void *opaque, int result) {
+    struct creation *creation = opaque;
+    if (creation->stage == CLEANUP) {
+        creation_finish(creation, creation->failure);
+        return;
+    }
+    if (result != AETHER_OK) {
+        if (creation->stage == CREATE_RESOURCE) {
+            creation_finish(creation, result);
+            return;
+        }
+        creation->failure = result;
+        creation->stage = CLEANUP;
+        struct virtio_gpu_resource_unref command = {
+            .header = {.type = VIRTIO_GPU_CMD_RESOURCE_UNREF},
+            .resource = creation->resource};
+        if (submit_async(creation->state, &command, sizeof(command), 0, 0, 0,
+                         creation_done, creation) != AETHER_OK)
+            creation_finish(creation, result);
+        return;
+    }
+    if (creation->stage == ATTACH_CONTEXT) {
+        creation_finish(creation, AETHER_OK);
+        return;
+    }
+    if (creation->stage == CREATE_RESOURCE) {
+        uint32_t length;
+        creation->stage = ATTACH_BACKING;
+        result = prepare_backing(creation->state, creation->resource,
+                                 creation->context, creation->memory,
+                                 creation->size, &length);
+        if (result == AETHER_OK)
+            result = submit_async(creation->state, &creation->state->backing,
+                                  length, 0, 0, 0, creation_done, creation);
+    } else {
+        creation->stage = ATTACH_CONTEXT;
+        result =
+            device_context_attach(creation->state, creation->context,
+                                  creation->resource, creation_done, creation);
+    }
+    if (result != AETHER_OK)
+        creation_done(creation, result);
 }
 
 static int device_create_3d(void *opaque, uint32_t context, uint32_t resource,
-                            const struct aether_display_resource *settings) {
-    if (settings == NULL)
+                            const struct aether_display_resource *settings,
+                            aether_handle_t memory, size_t size,
+                            display_complete complete, void *argument) {
+    if (settings == NULL || memory == 0 || size == 0 || complete == NULL)
         return AETHER_INVALID;
     struct virtio_gpu_resource_create_3d command = {
         .header = {.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_3D,
@@ -646,8 +728,21 @@ static int device_create_3d(void *opaque, uint32_t context, uint32_t resource,
         .last_level = settings->last_level,
         .samples = settings->nr_samples,
         .flags = settings->flags};
-    return run_now(opaque, &command, sizeof(command),
-                   VIRTIO_GPU_RESP_OK_NODATA);
+    struct creation *creation = ucalloc(1, sizeof(*creation));
+    if (creation == NULL)
+        return AETHER_NO_MEMORY;
+    *creation = (struct creation){.state = opaque,
+                                  .context = context,
+                                  .resource = resource,
+                                  .memory = memory,
+                                  .size = size,
+                                  .complete = complete,
+                                  .argument = argument};
+    int result = submit_async(opaque, &command, sizeof(command), 0, 0, 0,
+                              creation_done, creation);
+    if (result != AETHER_OK)
+        ufree(creation);
+    return result;
 }
 
 static int device_transfer(void *opaque, uint32_t resource,

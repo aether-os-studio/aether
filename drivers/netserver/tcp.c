@@ -437,6 +437,9 @@ static int receive_bytes(struct net_socket *socket,
         if (socket->shut_read || socket->eof)
             return AETHER_OK;
         int result = socket->error != 0 ? socket->error : AETHER_BUSY;
+        if (result == AETHER_BUSY && socket->protocol == AETHER_NET_TCP &&
+            !socket->connected && !socket->connecting)
+            result = AETHER_POSIX_NOT_CONNECTED;
         if (socket->protocol != AETHER_NET_TCP && socket->error != 0) {
             socket->error = 0;
             net_socket_changed(net_active_service(), socket);

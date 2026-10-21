@@ -30,9 +30,29 @@
 
 /* The conditions the four kinds are waited on with. Each is a function of the
    object alone, which is what `__aether_local_wait` asks over and over. */
-static int eventfd_ready(void *context) {
-    return ((struct aether_eventfd *)context)->count > 0;
+static uint64_t eventfd_count(struct aether_eventfd *counter) {
+    if (ATOMIC_LLONG_LOCK_FREE != 2)
+        __aether_signal_hold();
+    uint64_t count =
+        atomic_load_explicit(&counter->count, memory_order_acquire);
+    if (ATOMIC_LLONG_LOCK_FREE != 2)
+        __aether_signal_release();
+    return count;
 }
+
+static bool eventfd_update(struct aether_eventfd *counter, uint64_t *expected,
+                           uint64_t value) {
+    if (ATOMIC_LLONG_LOCK_FREE != 2)
+        __aether_signal_hold();
+    bool updated = atomic_compare_exchange_weak_explicit(
+        &counter->count, expected, value, memory_order_acq_rel,
+        memory_order_relaxed);
+    if (ATOMIC_LLONG_LOCK_FREE != 2)
+        __aether_signal_release();
+    return updated;
+}
+
+static int eventfd_ready(void *context) { return eventfd_count(context) > 0; }
 
 static int timerfd_ready(void *context) {
     return __aether_timerfd_expirations((struct aether_timerfd *)context) != 0;
@@ -284,7 +304,7 @@ int __aether_local_poll(int descriptor, int writing, int *ready) {
     }
     struct aether_eventfd *counter = __aether_eventfd_for(descriptor);
     if (counter != NULL) {
-        const uint64_t count = counter->count;
+        const uint64_t count = eventfd_count(counter);
         *ready = writing ? count < UINT64_MAX - 1 : count > 0;
         return 1;
     }
@@ -338,23 +358,23 @@ int __aether_local_read(int descriptor, void *buffer, size_t size,
             *error = EINVAL;
             return 1;
         }
-        int taken = __aether_local_wait((counter->flags & EFD_NONBLOCK) != 0,
-                                        eventfd_ready, counter);
-        if (taken != 0) {
-            *error = taken;
-            return 1;
-        }
-        /* In semaphore mode a read takes one off the counter and says so,
-           however much is on it; otherwise it takes everything and returns
-           what it took. The two are the whole of the difference, and a caller
-           that chose the first is counting wakeups rather than events. */
         uint64_t value;
-        if ((counter->flags & EFD_SEMAPHORE) != 0) {
-            value = 1;
-            --counter->count;
-        } else {
-            value = counter->count;
-            counter->count = 0;
+        for (;;) {
+            int taken = __aether_local_wait(
+                (counter->flags & EFD_NONBLOCK) != 0, eventfd_ready, counter);
+            if (taken != 0) {
+                *error = taken;
+                return 1;
+            }
+            uint64_t count = eventfd_count(counter);
+            if (count == 0)
+                continue;
+            bool semaphore = (counter->flags & EFD_SEMAPHORE) != 0;
+            uint64_t remaining = semaphore ? count - 1 : 0;
+            if (eventfd_update(counter, &count, remaining)) {
+                value = semaphore ? 1 : count;
+                break;
+            }
         }
         memcpy(buffer, &value, sizeof(value));
         *actual = (ssize_t)sizeof(value);
@@ -466,21 +486,20 @@ int __aether_local_write(int descriptor, const void *buffer, size_t size,
     }
     uint64_t added;
     memcpy(&added, buffer, sizeof(added));
-    /* The counter may not wrap, and the largest value is not one it can be
-       written to -- which is Linux's rule, and the same rule the readiness
-       above is written against: a counter at the largest value it can hold is
-       the one state that is not writable. A write that would take it past that
-       is refused without waiting, because a caller that filled the counter is
-       not going to find room by being asked again. */
+    /* Reserve UINT64_MAX and retain concurrent writes across a read. */
     if (added == UINT64_MAX) {
         *error = EINVAL;
         return 1;
     }
-    if (UINT64_MAX - counter->count < added) {
-        *error = EAGAIN;
-        return 1;
+    uint64_t count = eventfd_count(counter);
+    for (;;) {
+        if (UINT64_MAX - 1 - count < added) {
+            *error = EAGAIN;
+            return 1;
+        }
+        if (eventfd_update(counter, &count, count + added))
+            break;
     }
-    counter->count += added;
     *actual = (ssize_t)sizeof(added);
     return 1;
 }

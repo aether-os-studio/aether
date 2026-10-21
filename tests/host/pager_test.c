@@ -10,7 +10,18 @@ static size_t reads, read_bytes, file_end = sizeof(file);
 static int io_result = AETHER_OK;
 static unsigned int starts, closes;
 static int fail_start;
-static struct aether_queue_header test_queue = {.mapping_size = 4096};
+static struct {
+    struct aether_queue_header header;
+    struct aether_queue_consumer consumer;
+    struct aether_queue_control control;
+} test_queue = {
+    .header = {.tail = 7,
+               .mapping_size = 4096,
+               .consumer_offset = offsetof(__typeof__(test_queue), consumer),
+               .control_offset = offsetof(__typeof__(test_queue), control)},
+    .consumer = {.head = 7},
+    .control = {.generation = 19},
+};
 
 void *umalloc(size_t size) { return malloc(size); }
 void *ucalloc(size_t count, size_t size) { return calloc(count, size); }
@@ -140,6 +151,9 @@ int64_t posix_vfs_image_view(const void *data, size_t file_size, size_t total,
 int main(void) {
     assert(posix_pager_init(4096) == AETHER_OK && starts == 0);
     assert(!posix_pager_serve());
+    struct aether_queue_wait wait;
+    posix_pager_observe(&wait);
+    assert(wait.queue == 0);
     for (fail_start = 1; fail_start <= 5; ++fail_start) {
         assert(pager_start() == AETHER_NO_MEMORY);
         assert(queue == 0 && scratch_address == 0 && queue_mapping == 0);
@@ -148,6 +162,8 @@ int main(void) {
     fail_start = 0;
     assert(pager_start() == AETHER_OK);
     assert(pager_start() == AETHER_OK && starts == 6);
+    posix_pager_observe(&wait);
+    assert(wait.queue == 3 && wait.sequence == 19);
     uint8_t filled[8] = {0};
     struct pager_entry entry = {.filled = filled,
                                 .size = sizeof(supplied),
@@ -155,14 +171,14 @@ int main(void) {
                                 .memory = 2};
     for (size_t at = 0; at < sizeof(file); ++at)
         file[at] = (unsigned char)(at / 4096 + 1);
-    assert(fill_chunk(&entry, 0) == AETHER_OK && read_bytes == 4096);
-    assert(fill_chunk(&entry, 1) == AETHER_OK && read_bytes == 3 * 4096);
-    assert(fill_chunk(&entry, 3) == AETHER_OK && read_bytes == 7 * 4096);
-    assert(fill_chunk(&entry, 7) == AETHER_OK && read_bytes == 15 * 4096);
-    assert(fill_chunk(&entry, 15) == AETHER_OK && read_bytes == 31 * 4096);
+    assert(fill_chunk(&entry, 0) == AETHER_OK && read_bytes == 4 * 4096);
+    size_t initial_reads = reads;
+    assert(fill_chunk(&entry, 1) == AETHER_OK && reads == initial_reads);
+    assert(fill_chunk(&entry, 4) == AETHER_OK && read_bytes == 12 * 4096);
+    assert(fill_chunk(&entry, 12) == AETHER_OK && read_bytes == 28 * 4096);
     memset(supplied + 40 * 4096, 0xa5, 4096);
     filled[40 / 8] |= 1U << (40 % 8);
-    assert(fill_chunk(&entry, 31) == AETHER_OK && page_filled(&entry, 39));
+    assert(fill_chunk(&entry, 28) == AETHER_OK && page_filled(&entry, 39));
     assert(!page_filled(&entry, 41));
     for (size_t at = 40 * 4096; at < 41 * 4096; ++at)
         assert(supplied[at] == 0xa5);
@@ -178,6 +194,7 @@ int main(void) {
     assert(supplied[50 * 4096 + 12] == 51 && supplied[50 * 4096 + 13] == 0);
     entry.next_page = 48;
     entry.read_ahead = 4;
+    file_end = sizeof(file);
     io_result = AETHER_BUSY;
     size_t ahead = entry.read_ahead;
     uint64_t next = entry.next_page;
@@ -188,6 +205,7 @@ int main(void) {
     io_result = AETHER_OK;
     assert(fill_chunk(&entry, 48) == AETHER_OK);
     assert(entry.pending_pages == 0 && page_filled(&entry, 48));
+    file_end = 50 * 4096 + 13;
     assert(fill_chunk(&entry, 55) == AETHER_OK);
     for (size_t at = 55 * 4096; at < 56 * 4096; ++at)
         assert(supplied[at] == 0);

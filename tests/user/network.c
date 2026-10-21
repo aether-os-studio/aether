@@ -173,6 +173,8 @@ static void ping_datagram(int family) {
 static void tcp(void) {
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     REQUIRE(listener >= 0);
+    char byte;
+    REQUIRE(recv(listener, &byte, 1, MSG_DONTWAIT) == -1 && errno == ENOTCONN);
     int one = 1;
     REQUIRE(setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) ==
             0);
@@ -182,6 +184,7 @@ static void tcp(void) {
     socklen_t size = sizeof(address);
     REQUIRE(getsockname(listener, (void *)&address, &size) == 0);
     REQUIRE(listen(listener, 8) == 0);
+    REQUIRE(recv(listener, &byte, 1, MSG_DONTWAIT) == -1 && errno == ENOTCONN);
     struct pollfd listening = {listener, POLLIN, 0};
     REQUIRE(poll(&listening, 1, 0) == 0 && listening.revents == 0);
     int client = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
@@ -197,6 +200,7 @@ static void tcp(void) {
     REQUIRE(fcntl(client, F_SETFL, 0) == 0);
     int server = accept(listener, NULL, NULL);
     REQUIRE(server >= 0);
+    REQUIRE(recv(server, &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
     REQUIRE(setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) ==
             0);
     unsigned char *data = malloc(100000), *received = malloc(100000);

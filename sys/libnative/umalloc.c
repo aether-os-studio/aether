@@ -20,6 +20,14 @@ struct ublock {
     struct ublock *next;
 };
 
+struct free_links {
+    struct ublock *previous;
+    struct ublock *next;
+};
+
+_Static_assert(sizeof(struct free_links) <= UMALLOC_ALIGN,
+               "a free payload must hold its list links");
+
 /* The head of a chunk. It is aligned like a payload so that the block after
  * it is too, on an ABI whose handles are wider than its pointers. */
 struct uchunk {
@@ -39,6 +47,7 @@ _Static_assert(
 /* The first block there is: the sentinel at the head of the newest chunk.
  * Every other block is reached from it. */
 static struct ublock *heap;
+static struct ublock *available;
 static size_t mapped;
 static size_t page;
 
@@ -72,17 +81,44 @@ static size_t wanted_for(size_t size) {
     return round_up(size, UMALLOC_ALIGN);
 }
 
+static struct free_links *links(struct ublock *block) {
+    return (void *)((uint8_t *)block + sizeof(*block));
+}
+
+static void free_insert(struct ublock *block) {
+    *links(block) = (struct free_links){.previous = NULL, .next = available};
+    if (available != NULL)
+        links(available)->previous = block;
+    available = block;
+    block->free = true;
+}
+
+static void free_remove(struct ublock *block) {
+    struct free_links entry = *links(block);
+    if (entry.previous != NULL)
+        links(entry.previous)->next = entry.next;
+    else
+        available = entry.next;
+    if (entry.next != NULL)
+        links(entry.next)->previous = entry.previous;
+    block->free = false;
+}
+
 /* Ask the kernel for a chunk with room for one block of `needed` bytes, and
  * chain it in front of the chunks already there. */
 static bool grow(size_t needed) {
     size_t unit = page_size();
     if (unit == 0)
         return false;
+    if (needed > SIZE_MAX - sizeof(struct uchunk) - 2 * sizeof(struct ublock))
+        return false;
     /* Room for the chunk header, the block this call is making, and the
      * sentinel that closes the chunk -- three objects, not two. */
     size_t wanted = sizeof(struct uchunk) + needed + 2 * sizeof(struct ublock);
     if (wanted < UMALLOC_CHUNK)
         wanted = UMALLOC_CHUNK;
+    if (wanted > SIZE_MAX - (unit - 1))
+        return false;
     size_t size = round_up(wanted, unit);
     int64_t memory =
         aether_memory_create(size, AETHER_PROT_READ | AETHER_PROT_WRITE);
@@ -112,7 +148,7 @@ static bool grow(size_t needed) {
      * chunk less the header, less the two headers. */
     *first = (struct ublock){.size = size - sizeof(*chunk) -
                                      2 * sizeof(struct ublock),
-                             .free = true,
+                             .free = false,
                              .previous = &chunk->block,
                              .next = last};
     *last = (struct ublock){
@@ -121,7 +157,19 @@ static bool grow(size_t needed) {
         heap->previous = last;
     heap = &chunk->block;
     mapped += size;
+    free_insert(first);
     return true;
+}
+
+/* Join a block with its physical successor, unlinking free storage first. */
+static void absorb(struct ublock *block) {
+    struct ublock *next = block->next;
+    if (next->free)
+        free_remove(next);
+    block->size += sizeof(struct ublock) + next->size;
+    block->next = next->next;
+    if (block->next != NULL)
+        block->next->previous = block;
 }
 
 /* Cut a block down to `size`, leaving what is left over as a block of its own.
@@ -133,22 +181,16 @@ static void split(struct ublock *block, size_t size) {
     struct ublock *rest =
         (struct ublock *)((uint8_t *)block + sizeof(struct ublock) + size);
     rest->size = excess - sizeof(struct ublock);
-    rest->free = true;
+    rest->free = false;
     rest->previous = block;
     rest->next = block->next;
     if (rest->next != NULL)
         rest->next->previous = rest;
     block->next = rest;
     block->size = size;
-}
-
-/* Join a block with the one after it, which the caller has checked is free. */
-static void absorb(struct ublock *block) {
-    struct ublock *next = block->next;
-    block->size += sizeof(struct ublock) + next->size;
-    block->next = next->next;
-    if (block->next != NULL)
-        block->next->previous = block;
+    if (rest->next != NULL && rest->next->free)
+        absorb(rest);
+    free_insert(rest);
 }
 
 /* The lock is taken by the four public calls and by nothing else, so the three
@@ -160,11 +202,12 @@ static void *take(size_t size) {
     size_t wanted = wanted_for(size);
     if (wanted == 0)
         return NULL;
-    for (struct ublock *block = heap; block != NULL; block = block->next) {
-        if (!block->free || block->size < wanted)
+    for (struct ublock *block = available; block != NULL;
+         block = links(block)->next) {
+        if (block->size < wanted)
             continue;
+        free_remove(block);
         split(block, wanted);
-        block->free = false;
         return (uint8_t *)block + sizeof(struct ublock);
     }
     /* Nothing that is already mapped is big enough, so the next block comes
@@ -180,7 +223,6 @@ static void give(void *pointer) {
         return;
     struct ublock *block =
         (struct ublock *)((uint8_t *)pointer - sizeof(struct ublock));
-    block->free = true;
     /* The block after first and then the one before: each join is only correct
      * while the two blocks are neighbours, and joining forward before joining
      * back is what keeps them so. */
@@ -188,6 +230,7 @@ static void give(void *pointer) {
         absorb(block);
     if (block->previous != NULL && block->previous->free) {
         block = block->previous;
+        free_remove(block);
         absorb(block);
     }
     /* A coalesced chunk can return its resident pages to the kernel. Keep one
@@ -211,8 +254,10 @@ static void give(void *pointer) {
             mapped -= size;
             (void)aether_unmap(0, mapping, size);
             (void)aether_destroy_handle(memory);
+            return;
         }
     }
+    free_insert(block);
 }
 
 void *umalloc(size_t size) {

@@ -257,6 +257,21 @@ static int transaction(aether_handle_t channel,
 
 static int change_mask(unsigned int operation, uint64_t mask,
                        uint64_t *previous) {
+    mask &= ~(UINT64_C(1) << (SIGKILL - 1)) & ~(UINT64_C(1) << (SIGSTOP - 1));
+    uint64_t selected = state.mask;
+    if (operation == AETHER_SIGNAL_MASK_SET)
+        selected = mask;
+    else if (operation == AETHER_SIGNAL_MASK_BLOCK)
+        selected |= mask;
+    else if (operation == AETHER_SIGNAL_MASK_UNBLOCK)
+        selected &= ~mask;
+    /* Connect, mask changes and delivery maintain this thread's cached mask.
+       A query or an unchanged mask needs no server transaction. */
+    if (selected == state.mask && state.broken == 0) {
+        if (previous != NULL)
+            *previous = state.mask;
+        return 0;
+    }
     struct aether_posix_control control;
     memset(&control, 0, sizeof(control));
     control.version = AETHER_POSIX_VERSION;

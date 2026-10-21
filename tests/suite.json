@@ -88,6 +88,26 @@
         "sys/include"
       ]
     },
+    "libsys_ipc": {
+      "sources": [
+        "tests/host/libsys_ipc_test.c"
+      ],
+      "includes": [
+        "sys/include"
+      ]
+    },
+    "drmdrv_card": {
+      "sources": [
+        "tests/host/drmdrv_card_test.c",
+        "sys/libnative/hashmap.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libdriver/include",
+        "sys/libnative/include",
+        "drivers/libdrmdrv/include"
+      ]
+    },
     "gpu_queue": {
       "sources": [
         "tests/host/gpu_queue_test.c"
@@ -104,6 +124,16 @@
       "includes": [
         "sys/include",
         "drivers"
+      ]
+    },
+    "blockfs": {
+      "sources": [
+        "tests/host/blockfs_test.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libdriver/include",
+        "drivers/libblockfs/include"
       ]
     },
     "block_cache": {
@@ -216,6 +246,31 @@
         "sys/libnative/include",
         "sys/libdriver/include",
         "posix"
+      ]
+    },
+    "gpu_device": {
+      "sources": [
+        "tests/host/gpu_device_test.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "drivers",
+        "drivers/display",
+        "sys/libdriver/include"
+      ]
+    },
+    "display": {
+      "sources": [
+        "tests/host/display_test.c",
+        "drivers/display/device.c",
+        "sys/libnative/hashmap.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include",
+        "drivers"
       ]
     }
   },
@@ -582,7 +637,7 @@
     "libc-stages": {
       "mode": "poweroff",
       "expect": "libc: every libc stage passed",
-      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'libc: creation rejects missing parents and preserves paths passed' --marker 'libc: record lock conflicts, ranges, fork and close passed' --marker 'libc: GS access, scheduling, signals and fork passed' --marker 'libc: JIT execution, permission transitions and fork isolation passed' --marker 'libc: alternate signal stack, nesting and inheritance passed' --marker 'libc: child supervision and credentials passed' --marker 'libc: initial, pthread and custom stacks across fork passed' --marker 'libc: partial SCM_RIGHTS and anonymous inode namespaces passed'",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'libc: creation rejects missing parents and preserves paths passed' --marker 'libc: record lock conflicts, ranges, fork and close passed' --marker 'libc: GS access, scheduling, signals and fork passed' --marker 'libc: JIT execution, permission transitions and fork isolation passed' --marker 'libc: alternate signal stack, nesting and inheritance passed' --marker 'libc: child supervision and credentials passed' --marker 'libc: initial, pthread and custom stacks across fork passed' --marker 'libc: partial SCM_RIGHTS and anonymous inode namespaces passed' --marker 'libc: concurrent poll ring cache eviction passed'",
       "artifact": "$(BUILD)/$(CHECK).log",
       "image_spec": {
         "files": [

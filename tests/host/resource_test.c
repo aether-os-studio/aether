@@ -24,6 +24,7 @@
 
 unsigned char *test_memory;
 extern atomic_uint_fast64_t test_invalidations;
+extern void (*test_invalidate_observer)(uint16_t, uint64_t, uint64_t);
 static atomic_uint destroyed;
 static atomic_uint last_capability;
 
@@ -1595,6 +1596,71 @@ static void sparse_records(void) {
     assert(page_available() == baseline);
 }
 
+static struct address_space *retiring_space;
+static struct memory *retiring_memory;
+static uint64_t retiring_address, retiring_sentinel;
+static size_t retiring_flushes, retiring_pages;
+
+static void retirement_shootdown(uint16_t asid, uint64_t start,
+                                 uint64_t length) {
+    if (start != 0 || length != USER_LIMIT)
+        return;
+    assert(asid == address_space_asid(retiring_space));
+    struct page_mapping mapping;
+    assert(address_space_lookup_page(retiring_space, retiring_address,
+                                     &mapping) == AETHER_NOT_FOUND);
+    assert(address_space_lookup_page(retiring_space, retiring_sentinel,
+                                     &mapping) == AETHER_OK);
+    assert(mapping.memory == retiring_memory);
+    resource_put(&mapping.memory->resource);
+    ++retiring_flushes;
+    retiring_pages = page_available();
+}
+
+static void table_retirement(void) {
+    size_t baseline = page_available();
+    size_t span = arch_pt_span(ARCH_PT_LEVELS - 2);
+    retiring_address = 8 * span;
+    retiring_sentinel = retiring_address + 4 * span;
+    retiring_space = address_space_create();
+    retiring_memory = memory_create(3 * span, READ_WRITE);
+    assert(retiring_space != NULL && retiring_memory != NULL);
+    assert(address_space_map(retiring_space, retiring_address, retiring_memory,
+                             0, 3 * span, READ_WRITE) == AETHER_OK);
+    assert(address_space_map(retiring_space, retiring_sentinel, retiring_memory,
+                             0, PAGE_SIZE, READ_WRITE) == AETHER_OK);
+    test_invalidate_observer = retirement_shootdown;
+    uint64_t invalidations = atomic_load(&test_invalidations);
+    assert(address_space_unmap(retiring_space, retiring_address, 3 * span) ==
+           AETHER_OK);
+    assert(retiring_flushes == 1 && page_available() > retiring_pages);
+    assert(atomic_load(&test_invalidations) == invalidations + 1);
+    assert(address_space_map(retiring_space, retiring_address, retiring_memory,
+                             0, PAGE_SIZE, READ_WRITE) == AETHER_OK);
+    uint8_t value = 0x5a, observed = 0;
+    assert(address_space_write(retiring_space, retiring_address, &value, 1) ==
+           AETHER_OK);
+    assert(address_space_read(retiring_space, &observed, retiring_address, 1) ==
+               AETHER_OK &&
+           observed == value);
+    struct page_cursor held;
+    struct page_mapping mapping;
+    assert(page_cursor_open(&held, retiring_space, retiring_address + PAGE_SIZE,
+                            PAGE_SIZE) == AETHER_OK);
+    assert(page_cursor_query(&held, retiring_address + PAGE_SIZE, &mapping) ==
+           AETHER_NOT_FOUND);
+    assert(address_space_unmap(retiring_space, retiring_address, PAGE_SIZE) ==
+           AETHER_OK);
+    assert(retiring_flushes == 1);
+    page_cursor_close(&held);
+    assert(retiring_flushes == 2 && page_available() > retiring_pages);
+    test_invalidate_observer = NULL;
+    resource_put(address_space_resource(retiring_space));
+    resource_put(&retiring_memory->resource);
+    drain();
+    assert(page_available() == baseline);
+}
+
 int main(void) {
     test_memory = aligned_alloc((size_t)PAGE_SIZE, POOL_SIZE);
     assert(test_memory != NULL);
@@ -1619,6 +1685,8 @@ int main(void) {
     mappings();
     assert(page_available() == baseline);
     range_locks();
+    assert(page_available() == baseline);
+    table_retirement();
     assert(page_available() == baseline);
     concurrency();
     assert(page_available() == baseline);

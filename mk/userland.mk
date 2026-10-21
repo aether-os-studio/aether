@@ -65,14 +65,14 @@ endif
 
 # xbstrap leaves empty marker files in every source directory it touches; they
 # are bookkeeping, not inputs, so they stay out of the hash.
-hash_inputs = $(shell find $(1) -type f ! -name '*.xbstrap' -print0 2>/dev/null | \
+hash_inputs = $(shell find $(1) -type f ! -name '*.xbstrap' $(2) -print0 2>/dev/null | \
 	LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -c1-32)
 # The same hash over a set of paths with one subtree left out. The exclusion
 # goes to `find` rather than being filtered out of what it prints, because the
 hash_inputs_without = $(shell find $(2) -type f ! -name '*.xbstrap' \
 	! -path '$(1)/*' -print0 2>/dev/null | LC_ALL=C sort -z | \
 	xargs -0 -r sha256sum | sha256sum | cut -c1-32)
-IN_TREE_HASH := $(call hash_inputs,$(IN_TREE_INPUTS))
+IN_TREE_HASH := $(call hash_inputs,$(IN_TREE_INPUTS),! -name distro.list)
 PATCH_HASH := $(call hash_inputs,$(PORT_INPUTS))
 OVERLAY_SHARED_HASH := $(call hash_inputs_without,$(LIBC_INPUTS),$(OVERLAY_INPUTS))
 LIBC_HASH := $(call hash_inputs,$(LIBC_INPUTS))
@@ -168,8 +168,8 @@ user-packages: $(USER_SITE) $(IN_TREE_STAMP) $(PATCH_STAMP) $(OVERLAY_STAMP) \
 	@cmp -s $(USER_NATIVE_LIST).tmp $(USER_NATIVE_LIST) || cp $(USER_NATIVE_LIST).tmp $(USER_NATIVE_LIST)
 	@$(RM) $(USER_NATIVE_LIST).tmp
 
-# Distribution packages populate the SDK and a fresh runtime tree. Only the
-# latter enters rootfs, so removing software cannot leave SDK leftovers in
+# Distribution packages populate the SDK and a transactional runtime tree.
+# Only the latter enters rootfs, so SDK leftovers never enter the image.
 DISTRO_SYSROOT_LIST := user/arch/$(ARCH)/distro.list
 DISTRO_SYSROOT_STAMP := $(USER_BUILD)/distro-packages.stamp
 
@@ -187,7 +187,8 @@ endif
 
 $(DISTRO_SYSROOT_STAMP): FORCE user-packages
 	@mkdir -p $(USER_BUILD)
-	@sha256sum $(DISTRO_SYSROOT_LIST) user/tools/fetch-distro.py \
+	@sed -e 's/#.*//' $(DISTRO_SYSROOT_LIST) | awk '{ for (i = 1; i <= NF; i++) print $$i }' | LC_ALL=C sort -u > $@.list.tmp
+	@sha256sum $@.list.tmp user/tools/fetch-distro.py \
 		user/tools/package_tree.py $(USER_NATIVE_LIST) | sha256sum | cut -c1-32 > $@.tmp
 	@if ! cmp -s $@.tmp $@ || test ! -d $(USER_RUNTIME_ROOT); then \
 		echo 'user: the distribution package list changed, unpacking it'; \
@@ -195,10 +196,10 @@ $(DISTRO_SYSROOT_STAMP): FORCE user-packages
 			--sysroot $(USER_SYSROOT) --cache $(USER_DISTRO_CACHE) \
 			--runtime-root $(USER_RUNTIME_ROOT) \
 			--packages-root $(USER_BUILD)/packages --package-list $(USER_NATIVE_LIST) \
-			$$(sed -e 's/\#.*//' $(DISTRO_SYSROOT_LIST)) || exit 1; \
+			$$(cat $@.list.tmp) || exit 1; \
 		cp $@.tmp $@; \
 	fi
-	@$(RM) $@.tmp
+	@$(RM) $@.tmp $@.list.tmp
 
 $(USER_INITRAMFS): user-packages $(DISTRO_DEPENDENCIES)
 	$(XBSTRAP) -S $(USER_SOURCE) -C $(USER_BUILD_ABS) run initramfs

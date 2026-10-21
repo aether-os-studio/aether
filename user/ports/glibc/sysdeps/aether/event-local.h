@@ -44,6 +44,7 @@
 #define _AETHER_EVENT_LOCAL_H 1
 
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <signal.h>
@@ -132,7 +133,7 @@ struct aether_epoll_set {
 struct aether_eventfd {
     bool used;
     size_t references;
-    uint64_t count;
+    _Atomic uint64_t count;
     /* `EFD_SEMAPHORE` and `EFD_NONBLOCK`: what the caller asked the counter to
        be, kept because the two decide what a read of it means and whether an
        empty one waits or fails. */

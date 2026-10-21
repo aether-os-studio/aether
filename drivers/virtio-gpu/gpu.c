@@ -360,7 +360,13 @@ static int classify(const struct virtio_gpu_ctrl_hdr *header,
 }
 
 int virtio_gpu_poll(struct virtio_gpu *gpu) {
-    if (gpu->failed ||
+    if (gpu->failed)
+        return fail_requests(gpu), AETHER_FAULT;
+    uint32_t pending = gpu->transport.ops->acknowledge(&gpu->transport);
+    /* VirtIO 1.2 2.1.2 requires a config notification for NEEDS_RESET.
+     * Check even without used-ring progress so failed commands wake promptly.
+     */
+    if ((pending & VIRTIO_INTERRUPT_CONFIG) != 0 &&
         (gpu->transport.ops->status(&gpu->transport) &
          (VIRTIO_STATUS_NEEDS_RESET | VIRTIO_STATUS_FAILED)) != 0)
         return fail_requests(gpu), AETHER_FAULT;
@@ -404,7 +410,6 @@ int virtio_gpu_poll(struct virtio_gpu *gpu) {
         if (request.memory != 0)
             (void)aether_destroy_handle(request.memory);
     }
-    gpu->transport.ops->acknowledge(&gpu->transport);
     int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
     for (unsigned int slot = 0; slot < VIRTIO_GPU_SLOTS; ++slot) {
         if (gpu->requests[slot].active && now >= gpu->requests[slot].deadline)

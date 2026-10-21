@@ -10,6 +10,8 @@ static uint32_t expected_length;
 static uint8_t expected_byte;
 static bool synchronization_fails, allocation_fails;
 static unsigned int allocations;
+static unsigned int status_reads, acknowledgements, synchronizations;
+static uint32_t device_status = VIRTIO_STATUS_DRIVER_OK, interrupt_status;
 
 int64_t aether_dma_create(aether_handle_t device, size_t size) {
     (void)device;
@@ -35,6 +37,7 @@ int64_t aether_map_any(aether_handle_t space, aether_handle_t memory,
 }
 int aether_dma_sync(aether_handle_t memory, size_t offset, size_t size,
                     uint32_t direction) {
+    ++synchronizations;
     (void)memory;
     (void)offset;
     (void)size;
@@ -68,13 +71,20 @@ void virtio_transport_close(struct virtio_transport *transport) {
 }
 static uint32_t status(struct virtio_transport *transport) {
     (void)transport;
-    return VIRTIO_STATUS_DRIVER_OK;
+    ++status_reads;
+    return device_status;
 }
 static void notify(struct virtio_transport *transport, uint16_t queue) {
     (void)transport;
     assert(queue == 0);
 }
-static void acknowledge(struct virtio_transport *transport) { (void)transport; }
+static uint32_t acknowledge(struct virtio_transport *transport) {
+    (void)transport;
+    ++acknowledgements;
+    uint32_t pending = interrupt_status;
+    interrupt_status = 0;
+    return pending;
+}
 static const struct virtio_transport_ops transport_ops = {
     .status = status, .notify = notify, .acknowledge = acknowledge};
 static struct virtio_blk make_block(void) {
@@ -100,6 +110,8 @@ static void completed(void *context, int result, void *data, uint32_t length) {
 }
 int main(void) {
     struct virtio_blk block = make_block();
+    assert(virtio_blk_poll(&block) == AETHER_OK);
+    assert(status_reads == 0 && acknowledgements == 0 && synchronizations == 0);
     uint8_t bytes[512];
     memset(bytes, 0x5a, sizeof(bytes));
     assert(virtio_blk_submit(&block, VIRTIO_BLK_WRITE, 1, bytes, sizeof(bytes),
@@ -124,6 +136,9 @@ int main(void) {
     expected_byte = 0xa5;
     assert(virtio_blk_submit(&block, VIRTIO_BLK_READ, 0, NULL, 512, &callbacks,
                              completed) == AETHER_OK);
+    assert(virtio_blk_poll(&block) == AETHER_OK);
+    assert(callbacks == 1 && acknowledgements == 0 && virtio_blk_busy(&block));
+    assert(status_reads == 0);
     memset((void *)(block.buffers[0].mapping + 8192), expected_byte, 512);
     *(uint8_t *)(block.buffers[0].mapping + 4096) = 0;
     struct used_ring *used = (void *)(block.mapping + USED_OFFSET);
@@ -131,6 +146,12 @@ int main(void) {
     used->index = 1;
     assert(virtio_blk_poll(&block) == AETHER_OK);
     assert(callbacks == 2 && !virtio_blk_busy(&block));
+    assert(acknowledgements == 1 && status_reads == 0);
+    unsigned int previous_status = status_reads,
+                 previous_sync = synchronizations;
+    assert(virtio_blk_poll(&block) == AETHER_OK);
+    assert(status_reads == previous_status &&
+           synchronizations == previous_sync && acknowledgements == 1);
     assert(virtio_blk_submit(&block, VIRTIO_BLK_READ, 1024, NULL, 512,
                              &callbacks, completed) == AETHER_INVALID);
     assert(callbacks == 2);
@@ -172,6 +193,29 @@ int main(void) {
     expected_length = 512;
     assert(virtio_blk_poll(&block) == AETHER_OK && !virtio_blk_busy(&block));
     assert(callbacks == 3 + VIRTIO_BLK_SLOTS);
+    virtio_blk_stop(&block);
+
+    block = make_block();
+    for (unsigned int at = 0; at < 2; ++at) {
+        assert(virtio_blk_submit(&block, VIRTIO_BLK_READ, 0, NULL, 512,
+                                 &callbacks, completed) == AETHER_OK);
+        memset((void *)(block.buffers[0].mapping + 8192), expected_byte, 512);
+        *(uint8_t *)(block.buffers[0].mapping + 4096) = 0;
+        used = (void *)(block.mapping + USED_OFFSET);
+        used->entries[at] = (struct used_element){.id = 0, .length = 513};
+        used->index = (uint16_t)(at + 1);
+        interrupt_status = VIRTIO_INTERRUPT_CONFIG;
+        previous_status = status_reads;
+        if (at != 0) {
+            device_status |= VIRTIO_STATUS_NEEDS_RESET;
+            expected_result = AETHER_FAULT;
+            expected_length = 0;
+        }
+        assert(virtio_blk_poll(&block) == (at == 0 ? AETHER_OK : AETHER_FAULT));
+        assert(status_reads == previous_status + 1 && interrupt_status == 0);
+        assert(!virtio_blk_busy(&block));
+    }
+    assert(callbacks == 5 + VIRTIO_BLK_SLOTS);
     virtio_blk_stop(&block);
     puts("virtio-blk: lazy buffers, full queue, OOM, completion and stop "
          "passed");

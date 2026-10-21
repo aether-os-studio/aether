@@ -156,6 +156,11 @@ static int write_target(void) {
         }
         written += (uint64_t)moved;
     }
+    if (fsync(descriptor) != 0) {
+        (void)close(descriptor);
+        complain("diskfs: syncing the target file failed");
+        return 1;
+    }
     if (close(descriptor) != 0) {
         complain("diskfs: closing the target file failed");
         return 1;

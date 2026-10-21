@@ -37,13 +37,17 @@ usage: fetch-distro.py --root DIR package [package ...]
 """
 
 import argparse
+import errno
+import fcntl
 import hashlib
 import http.client
 import io
+import json
 import os
 import re
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -56,7 +60,8 @@ from pathlib import Path
 # beside it rather than a package.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import elf  # noqa: E402
-from package_tree import OWNERSHIP_FILE, image_path, write_ownership
+from package_tree import (METADATA_FILES, PACKAGE_FILES, image_path,
+                          read_ownership, write_ownership)
 
 DEFAULT_MIRROR = "https://geo.mirror.pkgbuild.com"
 DEFAULT_REPOS = ("core", "extra")
@@ -94,6 +99,7 @@ UNPACKED_ELSEWHERE = {"glibc"}
 # A package's own bookkeeping, which belongs to the package manager that
 # installed it and not to the system root.
 SKIPPED_FILES = re.compile(r"^\.(PKGINFO|BUILDINFO|MTREE|INSTALL)$|^\.INSTALL/")
+FILES_FILE = PACKAGE_FILES
 
 
 
@@ -213,9 +219,9 @@ def read_repo(path, repo):
     the same shape `pacman` reads.
     """
     entries = []
-    with tarfile.open(path, "r:gz") as archive:
-        for member in archive.getmembers():
-            if not member.name.endswith("/desc"):
+    with tarfile.open(path, "r|gz") as archive:
+        for member in archive:
+            if not member.isfile() or not member.name.endswith("/desc"):
                 continue
             text = archive.extractfile(member).read().decode()
             fields, current = {}, None
@@ -263,20 +269,24 @@ def file_providers(path, by_name):
     """
     providers = {}
     scores = {}
-    with tarfile.open(path, 'r:gz') as archive:
-        members = {member.name: member for member in archive.getmembers()}
-        for name, member in members.items():
-            if not name.endswith('/desc'):
+    pending = {}
+    with tarfile.open(path, 'r|gz') as archive:
+        for member in archive:
+            directory, separator, kind = member.name.rpartition('/')
+            if not member.isfile() or not separator or kind not in ('desc', 'files'):
                 continue
-            description = archive.extractfile(member).read().decode()
-            match = re.search(r'^%NAME%\n([^\n]+)', description, re.MULTILINE)
-            files = members.get(name.rsplit('/', 1)[0] + '/files')
-            if match is None or files is None:
+            record = pending.setdefault(directory, {})
+            record[kind] = archive.extractfile(member).read().decode()
+            if 'desc' not in record or 'files' not in record:
+                continue
+            del pending[directory]
+            match = re.search(r'^%NAME%\n([^\n]+)', record['desc'], re.MULTILINE)
+            if match is None:
                 continue
             entry = by_name.get(match[1])
             if entry is None:
                 continue
-            for filename in archive.extractfile(files).read().decode().splitlines():
+            for filename in record['files'].splitlines():
                 basename = filename.rsplit('/', 1)[-1]
                 if '.so' in basename:
                     # Prefer the system library over copies bundled under
@@ -512,7 +522,8 @@ def leaves(root, member):
     return path != root and not path.startswith(root + os.sep)
 
 
-def unpack(path, root, written, ownership=None, directory_modes=None):
+def unpack(path, root, written, ownership=None, directory_modes=None,
+           package_files=None):
     """One package into the root, minus the paths it must not overwrite.
 
     Skips are by *file* as well as by package, because a package that depends
@@ -534,7 +545,7 @@ def unpack(path, root, written, ownership=None, directory_modes=None):
     with archive:
         members = []
         for member in safe_members(archive):
-            if Path(member.name).as_posix() == OWNERSHIP_FILE:
+            if Path(member.name).as_posix() in METADATA_FILES:
                 raise ValueError(f'package uses reserved metadata path: {member.name}')
             # The C library itself: `usr/lib/libc.so.6` and the symlink that
             # points at it, whatever either is called.
@@ -567,11 +578,83 @@ def unpack(path, root, written, ownership=None, directory_modes=None):
                 ownership[name] = [member.uid, member.gid]
             else:
                 ownership.pop(name, None)
+    if package_files is not None:
+        package_files.update(Path(member.name).as_posix()
+                             for member in members + links if Path(member.name).parts)
     if directory_modes is not None:
         for member in members:
             if member.isdir():
                 directory_modes[Path(member.name).as_posix()] = member.mode & 0o7777
     return skipped
+
+
+def read_package_files(root):
+    """Read package file ownership, or report that the tree is legacy."""
+    path = root / FILES_FILE
+    if not path.exists():
+        return None
+    records = json.loads(path.read_text())
+    if not isinstance(records, dict):
+        raise ValueError(f'invalid package file metadata: {path}')
+    for name, record in records.items():
+        if (not name or not isinstance(record, dict) or
+                not isinstance(record.get('version'), str) or
+                not isinstance(record.get('files'), list) or
+                any(not isinstance(item, str) or not item or
+                    Path(item).is_absolute() or item in METADATA_FILES or
+                    '..' in Path(item).parts for item in record['files'])):
+            raise ValueError(f'invalid package file metadata: {name!r}')
+    return records
+
+
+def write_package_files(root, records):
+    (root / FILES_FILE).write_text(json.dumps(records, sort_keys=True) + '\n')
+
+
+def remove_package_files(root, records, removed, active):
+    """Remove paths no remaining package owns, preserving shared files."""
+    paths = {
+        path for name in removed for path in records.get(name, {}).get('files', [])
+        if Path(path).parts
+    }
+    active_targets = {image_path(root, path) for path in active}
+    targets = sorted(((image_path(root, path), path) for path in paths),
+                     key=lambda item: len(item[0].parts), reverse=True)
+    for target, _ in targets:
+        if target in active_targets:
+            continue
+        for parent in reversed(target.parents):
+            if parent != root and root in parent.parents and parent.is_dir():
+                parent.chmod(parent.stat().st_mode | 0o700)
+        try:
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+            elif target.is_dir():
+                target.rmdir()
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ENOTEMPTY):
+                raise
+
+
+def copy_file(source, destination, *, follow_symlinks=True):
+    """Reflink transaction files when supported, including execute-only helpers."""
+    mode = stat.S_IMODE(os.stat(source, follow_symlinks=follow_symlinks).st_mode)
+    try:
+        if not mode & stat.S_IRUSR:
+            os.chmod(source, mode | stat.S_IRUSR)
+        try:
+            with open(source, 'rb') as original, open(destination, 'wb') as copied:
+                fcntl.ioctl(copied.fileno(), 0x40049409, original.fileno())
+        except OSError as error:
+            if error.errno not in (errno.EXDEV, errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL):
+                raise
+            shutil.copyfile(source, destination)
+        shutil.copystat(source, destination)
+        os.chmod(destination, mode)
+        return destination
+    finally:
+        if not mode & stat.S_IRUSR:
+            os.chmod(source, mode)
 
 
 def main():
@@ -606,7 +689,14 @@ def main():
     with tempfile.TemporaryDirectory(dir=destination.parent,
                                      prefix='.distro-runtime-') as temporary:
         runtime = Path(temporary) / 'root'
-        runtime.mkdir()
+        records = read_package_files(destination)
+        if records is not None and all(
+                all(isinstance(record.get(key), dict)
+                    for key in ('needed', 'ownership', 'modes'))
+                for record in records.values()):
+            shutil.copytree(destination, runtime, symlinks=True, copy_function=copy_file)
+        else:
+            runtime.mkdir()
         result = install(options, runtime)
         if result != 0:
             return result
@@ -673,30 +763,79 @@ def install(options, runtime=None):
         providers = [options.sysroot] if options.sysroot else []
     answered = {path.name for tree in providers for path in tree.rglob('*.so*')}
     scan_root = runtime if runtime is not None else root
-    ownership = {}
+    old_records = (read_package_files(runtime) or {}) if runtime is not None else {}
+    ownership = read_ownership(runtime) if old_records else {}
     directory_modes = {}
+    records = {}
+    unpacked = {}
+    wanted, written = [], set()
 
-    def install_archive(path):
-        skipped = unpack(path, root, written)
+    actual_owners = {}
+    for name, record in sorted(old_records.items(), key=lambda item: item[1].get('order', 0)):
+        for filename in record['files']:
+            if filename not in record.get('modes', {}):
+                actual_owners[image_path(runtime, filename)] = name
+
+    def install_entry(entry, force=False):
+        name = entry['name']
+        if name in excluded or (name in unpacked and not force):
+            return True
+        old = old_records.get(name, {})
+        identity = {key: entry.get(key) for key in ('version', 'filename', 'sha256')}
+        unpacked[name] = entry
+        if not force and old and all(old.get(key) == value for key, value in identity.items()):
+            records[name] = old
+            written.update(old['files'])
+            directory_modes.update(old.get('modes', {}))
+            return True
+        url = entry.get('url') or repository_url(options, entry['repo'], entry['filename'])
+        path = fetch(url, cache, entry['filename'], options.timeout)
+        if entry['sha256'] and hashlib.sha256(path.read_bytes()).hexdigest() != entry['sha256']:
+            print(f"fetch-distro: {entry['filename']} is not the file named", file=sys.stderr)
+            return False
+        files = set()
+        skipped = unpack(path, root, written, package_files=files)
         if runtime is not None:
-            unpack(path, runtime, set(), ownership, directory_modes)
-        return skipped
+            modes = {}
+            ids = {}
+            unpack(path, runtime, set(), ids, modes,
+                   package_files=files)
+            needed = {}
+            for filename in sorted(files):
+                target = image_path(runtime, filename)
+                if target.is_file() and not target.is_symlink():
+                    mode = target.stat().st_mode
+                    try:
+                        if not mode & stat.S_IRUSR:
+                            target.chmod(mode | stat.S_IRUSR)
+                        for soname in elf_needed(target):
+                            needed.setdefault(soname, filename)
+                    finally:
+                        if not mode & stat.S_IRUSR:
+                            target.chmod(mode)
+            records[name] = dict(identity, files=sorted(files), needed=needed,
+                                 modes=modes, ownership=ids)
+            directory_modes.update(modes)
+            for filename in files - modes.keys():
+                actual_owners[image_path(runtime, filename)] = name
+        wanted.append((entry, skipped))
+        progress(f"unpacked {name} {entry['version']}")
+        return True
 
-    unpacked, wanted, written = {}, [], set()
+    def absent_libraries():
+        if runtime is None:
+            return missing_sonames(scan_root, answered | sonames_in(scan_root))
+        available = answered | {
+            Path(filename).name for record in records.values()
+            for filename in record['files'] if '.so' in Path(filename).name
+        }
+        return ({soname: runtime / filename for record in records.values()
+                 for soname, filename in record['needed'].items()
+                 if soname not in available}, [])
+
     for entry in ordered:
-        if entry["name"] in excluded:
-            continue
-        url = entry.get("url") or repository_url(options, entry['repo'], entry['filename'])
-        path = fetch(url, cache, entry["filename"], options.timeout)
-        if entry["sha256"]:
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            if digest != entry["sha256"]:
-                print(f"fetch-distro: {entry['filename']} is not the file named", file=sys.stderr)
-                return 1
-        skipped = install_archive(path)
-        progress(f"unpacked {entry['name']} {entry['version']}")
-        unpacked[entry["name"]] = entry
-        wanted += [(entry, skipped)]
+        if not install_entry(entry):
+            return 1
 
     # Then the objects are asked what they need. A package pulled in here is
     # one nothing declared, which is the case the first pass cannot see.
@@ -704,7 +843,7 @@ def install(options, runtime=None):
     unreadable = []
     by_file = None
     for _ in range(len(by_name)):
-        absent, unreadable = missing_sonames(scan_root, answered | sonames_in(scan_root))
+        absent, unreadable = absent_libraries()
         if not absent:
             break
         if by_file is None and any(
@@ -727,29 +866,41 @@ def install(options, runtime=None):
         if not following:
             break
         for entry in following:
-            if entry["name"] in unpacked or entry["name"] in excluded:
-                continue
-            url = entry.get("url") or repository_url(options, entry['repo'], entry['filename'])
-            path = fetch(url, cache, entry["filename"], options.timeout)
-            if entry["sha256"]:
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                if digest != entry["sha256"]:
-                    print(f"fetch-distro: {entry['filename']} is not the file named", file=sys.stderr)
+            if not install_entry(entry):
+                return 1
+
+    if runtime is not None:
+        owners = {image_path(runtime, filename): name for name in unpacked for filename in records[name]['files']
+                  if filename not in records[name]['modes']}
+        final_files = {name: [] for name in unpacked}
+        for filename, name in owners.items():
+            final_files[name].append(filename)
+        for name in unpacked:
+            if any(actual_owners.get(path) != name for path in final_files[name]):
+                if not install_entry(unpacked[name], force=True):
                     return 1
-            unpacked[entry["name"]] = entry
-            wanted += [(entry, install_archive(path))]
-            progress(f"unpacked {entry['name']} {entry['version']}")
+        active = {filename for record in records.values() for filename in record['files']}
+        remove_package_files(runtime, old_records, set(old_records), active)
+        ownership = {}
+        directory_modes = {}
+        for name in unpacked:
+            record = records[name]
+            directory_modes.update(record['modes'])
+            for path in record['files']:
+                if path in record['ownership']:
+                    ownership[path] = record['ownership'][path]
+                else:
+                    ownership.pop(path, None)
 
     for entry, skipped in wanted:
         note = f", {len(skipped)} path(s) not unpacked" if skipped else ""
         print(f"fetch-distro: {entry['name']} {entry['version']}{note}")
-    for path in drop_dangling_links(root):
+    for path in (drop_dangling_links(root) if runtime is None else []):
         print(f"fetch-distro: {path.relative_to(root)} points at nothing in"
               " this root; removed", file=sys.stderr)
     # A dependency installed in a later round can answer an earlier gap.
     # Only report what is still absent from the completed installation.
-    unresolved, unreadable = missing_sonames(
-        scan_root, answered | sonames_in(scan_root))
+    unresolved, unreadable = absent_libraries()
     # A root filled by an earlier fetch carries objects this list does not
     # name, and one of those may ask for a library nothing here provides. That
     missing_here, left_over = {}, {}
@@ -773,6 +924,8 @@ def install(options, runtime=None):
         "".join(f"{e['name']} {e['version']}\n" for e in sorted(unpacked.values(), key=lambda e: e["name"]))
     )
     if runtime is not None:
+        for order, name in enumerate(unpacked):
+            records[name]['order'] = order
         # Later archives make existing parents writable during extraction.
         # Restore the final package directory modes once installation ends.
         for name, mode in sorted(directory_modes.items(), reverse=True):
@@ -780,6 +933,7 @@ def install(options, runtime=None):
             if path.is_dir() and not path.is_symlink():
                 path.chmod(mode)
         shutil.copyfile(root / '.distro-packages', runtime / '.distro-packages')
+        write_package_files(runtime, records)
         write_ownership(runtime, ownership)
     return 1 if missing_here else 0
 

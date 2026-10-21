@@ -12,6 +12,7 @@ struct page_cursor {
     struct address_space *space;
     struct page_cursor *next;
     struct page_table_node *path[ARCH_PT_MAX_LEVELS];
+    struct page_table_node *retired;
     uint64_t start;
     uint64_t end;
     uint64_t position;

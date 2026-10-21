@@ -347,6 +347,75 @@ spec.loader.exec_module(fetch_distro)
 
 
 class PackageImages(unittest.TestCase):
+    def test_incremental_packages_dependencies_upgrade_and_rollback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            sdk, runtime, cache = (base / name for name in ('sdk', 'runtime', 'cache'))
+            cache.mkdir()
+            entries = {}
+
+            def package(name, files, version='1', depends=(), provides=()):
+                filename = f'{name}-{version}.pkg.tar.zst'
+                with tarfile.open(cache / filename, 'w:zst') as archive:
+                    for path, data in files.items():
+                        info = tarfile.TarInfo(path)
+                        if isinstance(data, str):
+                            info.type, info.linkname = tarfile.SYMTYPE, data
+                            archive.addfile(info)
+                        else:
+                            info.size = len(data)
+                            archive.addfile(info, io.BytesIO(data))
+                entries[name] = dict(name=name, version=version, filename=filename,
+                                     sha256=None, repo='core', depends=list(depends),
+                                     provides=list(provides))
+
+            def install(*names):
+                with (
+                    patch.object(sys, 'argv', ['fetch-distro', '--root', str(sdk),
+                                 '--runtime-root', str(runtime), '--cache', str(cache),
+                                 '--repo', 'core', *names]),
+                    patch.object(fetch_distro, 'fetch',
+                                 side_effect=lambda url, cache, name, timeout: cache / name),
+                    patch.object(fetch_distro, 'read_repo', return_value=list(entries.values())),
+                ):
+                    return fetch_distro.main()
+
+            package('base', {'lib': 'usr/lib', 'usr/lib/shared': b'base'})
+            package('helper', {'usr/lib/libhelper.so.1': b'helper'}, provides=['libhelper.so'])
+            package('app', {'usr/bin/app': b'app', 'lib/shared': b'app'}, depends=['base'])
+            package('other', {'usr/bin/other': b'other'}, depends=['base'])
+            needed = lambda path: ['libhelper.so.1'] if path.name == 'app' else []
+            with patch.object(fetch_distro, 'elf_needed', side_effect=needed):
+                self.assertEqual(install('app'), 0)
+            self.assertTrue((runtime / 'usr/lib/libhelper.so.1').exists())
+            with (
+                patch.object(fetch_distro, 'unpack', side_effect=AssertionError('unchanged archive')),
+                patch.object(fetch_distro, 'elf_needed', side_effect=AssertionError('unchanged ELF')),
+            ):
+                self.assertEqual(install('app'), 0)
+            with patch.object(fetch_distro, 'elf_needed', side_effect=needed):
+                self.assertEqual(install('app', 'other'), 0)
+            package('app', {'usr/bin/new-app': b'upgraded', 'lib/shared': b'new'}, version='2', depends=['base'])
+            self.assertEqual(install('app', 'other'), 0)
+            self.assertFalse((runtime / 'usr/bin/app').exists())
+            self.assertFalse((runtime / 'usr/lib/libhelper.so.1').exists())
+            self.assertEqual((runtime / 'usr/bin/new-app').read_bytes(), b'upgraded')
+            self.assertEqual(install('other'), 0)
+            self.assertEqual((runtime / 'usr/lib/shared').read_bytes(), b'base')
+            before = (runtime / fetch_distro.FILES_FILE).read_bytes()
+            package('broken', {'usr/bin/broken': b'broken'})
+            entries['broken']['sha256'] = '0' * 64
+            self.assertEqual(install('other', 'broken'), 1)
+            self.assertEqual((runtime / fetch_distro.FILES_FILE).read_bytes(), before)
+            self.assertFalse((runtime / 'usr/bin/broken').exists())
+            with patch.object(fetch_distro, 'unpack', side_effect=RuntimeError('extraction failed')):
+                with self.assertRaises(RuntimeError):
+                    install('other', 'app')
+            self.assertEqual((runtime / fetch_distro.FILES_FILE).read_bytes(), before)
+            image = base / 'image'
+            merge_tree(runtime, image)
+            self.assertFalse((image / fetch_distro.FILES_FILE).exists())
+
     def test_aligned_archive_path_limits(self):
         import stat
         for position in range(0, 4096, 4):
@@ -467,6 +536,42 @@ class PackageImages(unittest.TestCase):
                 fetch_distro.repository_url(options, "core", "core.db"),
                 "https://fixture.invalid/" + expected,
             )
+
+    def test_distribution_file_providers_accept_either_metadata_order(self):
+        packages = {
+            "bundle": ["opt/tool/lib/libdemo.so.1", "usr/lib/libbundle.so"],
+            "libz": ["usr/lib/libdemo.so.1"],
+            "liba": ["lib/libdemo.so.1", "usr/lib/private/libbundle.so"],
+            "unknown": ["usr/lib/libmissing.so"],
+        }
+        entries = {name: {"name": name} for name in packages if name != "unknown"}
+        records = []
+        for name, filenames in packages.items():
+            records.extend([
+                (f"{name}-1/desc", f"%NAME%\n{name}\n\n%FILENAME%\n{name}.pkg.tar.zst\n"),
+                (f"{name}-1/files", "%FILES%\n" + "\n".join(filenames)),
+            ])
+        records.extend([("orphan/files", "usr/lib/liborphan.so"),
+                        ("invalid/desc", "%VERSION%\n1\n"),
+                        ("invalid/files", "usr/lib/libinvalid.so")])
+        for order in (records, list(reversed(records)),
+                      sorted(records, key=lambda item: item[0].rsplit('/', 1)[-1])):
+            with self.subTest(order=order), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / "repository.files"
+                with tarfile.open(path, "w:gz") as archive:
+                    for name, text in order:
+                        data = text.encode()
+                        member = tarfile.TarInfo(name)
+                        member.size = len(data)
+                        archive.addfile(member, io.BytesIO(data))
+                descriptions = fetch_distro.read_repo(path, "fixture")
+                self.assertEqual({entry["name"] for entry in descriptions}, set(packages))
+                self.assertTrue(all(entry["filename"] == entry["name"] + ".pkg.tar.zst"
+                                    for entry in descriptions))
+                self.assertEqual(fetch_distro.file_providers(path, entries), {
+                    "libdemo.so.1": entries["liba"],
+                    "libbundle.so": entries["bundle"],
+                })
 
     @unittest.skipUnless(shutil.which("llvm-ar"), "host archive tool is unavailable")
     def test_busybox_repository_package(self):

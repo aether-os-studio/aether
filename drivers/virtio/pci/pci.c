@@ -179,11 +179,12 @@ static uint32_t generation(struct virtio_transport *transport) {
     return common_read8(transport, COMMON_CONFIG_GENERATION);
 }
 
-static void acknowledge(struct virtio_transport *transport) {
+static uint32_t acknowledge(struct virtio_transport *transport) {
     if (transport->isr == NULL)
-        return;
-    (void)*(volatile uint8_t *)transport->isr;
+        return 0;
+    uint32_t pending = *(volatile uint8_t *)transport->isr;
     aether_io_barrier();
+    return pending;
 }
 
 static const struct virtio_transport_ops pci_ops = {

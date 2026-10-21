@@ -1646,6 +1646,35 @@ static int check_signals(void) {
         kill(getpid(), SIGUSR1) != 0 || kill(getpid(), SIGUSR1) != 0 ||
         sigpending(&pending) != 0 || sigismember(&pending, SIGUSR1) != 1)
         return 83;
+    sigset_t blocked = {0}, unmaskable;
+    if (pthread_sigmask(SIG_SETMASK, NULL, &blocked) != 0)
+        return 8301;
+    sigemptyset(&unmaskable);
+    sigaddset(&unmaskable, SIGKILL);
+    sigaddset(&unmaskable, SIGSTOP);
+    struct aether_thread_info before, after;
+    if (aether_thread_info(0, &before) != AETHER_OK)
+        return 8302;
+    uint64_t begin = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
+    for (unsigned int round = 0; round < 512; ++round) {
+        sigset_t observed_mask = {0};
+        if (sigprocmask(-1, NULL, &observed_mask) != 0 ||
+            memcmp(&observed_mask, &blocked, sizeof(blocked)) != 0 ||
+            pthread_sigmask(SIG_BLOCK, &mask, &observed_mask) != 0 ||
+            memcmp(&observed_mask, &blocked, sizeof(blocked)) != 0 ||
+            pthread_sigmask(SIG_UNBLOCK, &empty, NULL) != 0 ||
+            pthread_sigmask(SIG_BLOCK, &unmaskable, NULL) != 0 ||
+            pthread_sigmask(SIG_SETMASK, &blocked, NULL) != 0)
+            return 8303;
+    }
+    uint64_t elapsed = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) - begin;
+    if (aether_thread_info(0, &after) != AETHER_OK ||
+        sigpending(&pending) != 0 || sigismember(&pending, SIGUSR1) != 1 ||
+        atomic_load_explicit(&io_interrupts, memory_order_relaxed) != 0)
+        return 8304;
+    printf("libc: unchanged signal masks passed (%llu us, %llu switches)\n",
+           (unsigned long long)(elapsed / 1000),
+           (unsigned long long)(after.switches - before.switches));
     pthread_t thread;
     void *outcome = (void *)1;
     if (pthread_create(&thread, NULL, signal_mask_worker, NULL) != 0 ||
@@ -1713,15 +1742,27 @@ static int check_signals(void) {
     action.sa_flags = 0;
     if (sigaction(SIGCHLD, &action, NULL) != 0)
         return 8605;
-    child = fork();
-    if (child < 0)
-        return 8606;
-    if (child == 0)
-        _exit(12);
-    if (waitpid(child, &status, 0) != -1 || errno != ECHILD ||
-        sigaction(SIGCHLD, &previous, NULL) != 0 || kill(INT32_MAX, 0) != -1 ||
-        errno != ESRCH)
-        return 8607;
+    for (unsigned int attempt = 0; attempt < 32; ++attempt) {
+        child = fork();
+        if (child < 0)
+            return 8606;
+        if (child == 0)
+            _exit(12);
+        pid_t waited = waitpid(child, &status, 0);
+        if (waited != -1 || errno != ECHILD) {
+            fprintf(
+                stderr,
+                "SIGCHLD ignored: attempt=%u waited=%d status=%d errno=%d\n",
+                attempt, (int)waited, status, errno);
+            return 8607;
+        }
+    }
+    if (sigaction(SIGCHLD, &previous, NULL) != 0)
+        return 8611;
+    if (kill(INT32_MAX, 0) != -1 || errno != ESRCH) {
+        fprintf(stderr, "kill missing: errno=%d\n", errno);
+        return 8612;
+    }
     if (check_stop_continue() != 0)
         return 8608;
     int stopped = check_nocldstop();
@@ -1743,14 +1784,21 @@ static int check_nocldstop(void) {
     if (sigaction(SIGCHLD, &action, &previous) != 0)
         return 403;
     atomic_store_explicit(&io_interrupts, 0, memory_order_relaxed);
+    int gate[2];
+    if (pipe(gate) != 0)
+        return 403;
     pid_t child = fork();
     if (child < 0)
         return 403;
     if (child == 0) {
-        if (kill(getpid(), SIGSTOP) != 0)
+        char byte;
+        if (close(gate[1]) != 0 || kill(getpid(), SIGSTOP) != 0 ||
+            read(gate[0], &byte, 1) != 1)
             _exit(404);
         _exit(0);
     }
+    if (close(gate[0]) != 0)
+        return 403;
     int status;
     if (waitpid(child, &status, WUNTRACED) != child || !WIFSTOPPED(status) ||
         WSTOPSIG(status) != SIGSTOP)
@@ -1764,7 +1812,8 @@ static int check_nocldstop(void) {
      * other half of what the flag covers. */
     if (atomic_load_explicit(&io_interrupts, memory_order_relaxed) != 0)
         return 407;
-    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+    if (write(gate[1], "x", 1) != 1 || close(gate[1]) != 0 ||
+        waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
         WEXITSTATUS(status) != 0)
         return 408;
     /* The end of the child is announced to the same handler the stop was not
@@ -2069,6 +2118,65 @@ static int pipe_copy(void) {
     }
 }
 
+#define POLL_CACHE_PAIRS 24
+
+static void *poll_cache_worker(void *pointer) {
+    int (*pairs)[2] = pointer;
+    for (size_t pass = 0; pass < 64; ++pass) {
+        for (size_t index = 0; index < POLL_CACHE_PAIRS; ++index) {
+            int pending = 0;
+            struct pollfd entry = {.fd = pairs[index][0], .events = POLLIN};
+            if (ioctl(entry.fd, FIONREAD, &pending) != 0 || pending != 1 ||
+                poll(&entry, 1, 0) != 1 || entry.revents != POLLIN)
+                return (void *)1;
+        }
+    }
+    return NULL;
+}
+
+static int check_poll_cache(void) {
+    int pairs[4][POLL_CACHE_PAIRS][2];
+    pthread_t workers[4];
+    size_t opened = 0;
+    size_t started = 0;
+    int error = 0;
+    /* More live rings than cache slots force eviction during readiness reads.
+     */
+    for (size_t worker = 0; worker < 4 && error == 0; ++worker) {
+        for (size_t index = 0; index < POLL_CACHE_PAIRS; ++index) {
+            if (pipe(pairs[worker][index]) != 0) {
+                error = 1;
+                break;
+            }
+            ++opened;
+            if (write(pairs[worker][index][1], "x", 1) != 1) {
+                error = 1;
+                break;
+            }
+        }
+    }
+    while (started < 4 && error == 0) {
+        if (pthread_create(&workers[started], NULL, poll_cache_worker,
+                           pairs[started]) != 0)
+            error = 1;
+        else
+            ++started;
+    }
+    for (size_t index = 0; index < started; ++index) {
+        void *result = NULL;
+        if (pthread_join(workers[index], &result) != 0 || result != NULL)
+            error = 1;
+    }
+    for (size_t index = 0; index < opened; ++index) {
+        int *pair = pairs[index / POLL_CACHE_PAIRS][index % POLL_CACHE_PAIRS];
+        if (close(pair[0]) != 0 || close(pair[1]) != 0)
+            error = 1;
+    }
+    if (error == 0)
+        puts("libc: concurrent poll ring cache eviction passed");
+    return error;
+}
+
 /* poll(2), which is the readiness call a program falls back to when it has no
  * epoll. */
 static int check_poll(void) {
@@ -2244,6 +2352,73 @@ static void *eventfd_waker(void *argument) {
     return NULL;
 }
 
+struct eventfd_race {
+    int descriptor;
+    atomic_bool start;
+    atomic_uint done;
+};
+
+static void *eventfd_writer(void *argument) {
+    struct eventfd_race *race = argument;
+    while (!atomic_load_explicit(&race->start, memory_order_acquire))
+        sched_yield();
+    void *result = NULL;
+    for (unsigned int index = 0; index < 10000; ++index) {
+        if (eventfd_write(race->descriptor, 1) != 0) {
+            result = (void *)1;
+            break;
+        }
+    }
+    atomic_fetch_add_explicit(&race->done, 1, memory_order_release);
+    return result;
+}
+
+static bool eventfd_concurrent(int flags) {
+    struct eventfd_race race = {.descriptor = eventfd(0, EFD_NONBLOCK | flags)};
+    if (race.descriptor < 0)
+        return false;
+    pthread_t writers[4];
+    size_t started = 0;
+    for (; started < 4; ++started)
+        if (pthread_create(&writers[started], NULL, eventfd_writer, &race) != 0)
+            break;
+    atomic_store_explicit(&race.start, true, memory_order_release);
+    bool success = started == 4;
+    uint64_t total = 0;
+    int64_t deadline =
+        aether_clock(AETHER_CLOCK_MONOTONIC) + INT64_C(5000000000);
+    for (;;) {
+        bool finished =
+            atomic_load_explicit(&race.done, memory_order_acquire) == started;
+        uint64_t value;
+        if (eventfd_read(race.descriptor, &value) == 0) {
+            total += value;
+        } else if (errno != EAGAIN) {
+            success = false;
+            break;
+        } else if (finished) {
+            break;
+        } else {
+            sched_yield();
+        }
+        if (aether_clock(AETHER_CLOCK_MONOTONIC) >= deadline) {
+            success = false;
+            break;
+        }
+    }
+    for (size_t index = 0; index < started; ++index) {
+        void *result;
+        if (pthread_join(writers[index], &result) != 0 || result != NULL)
+            success = false;
+    }
+    if (close(race.descriptor) != 0)
+        success = false;
+    if (total != started * 10000)
+        fprintf(stderr, "libc: eventfd concurrent count=%llu expected=%zu\n",
+                (unsigned long long)total, started * 10000);
+    return success && total == started * 10000;
+}
+
 static int check_eventfd(void) {
     int counter = eventfd(0, EFD_NONBLOCK);
     if (counter < 0)
@@ -2308,7 +2483,14 @@ static int check_eventfd(void) {
     void *result = NULL;
     if (pthread_join(waker, &result) != 0 || result != NULL)
         return 328;
+    if (eventfd_write(counter, UINT64_MAX - 1) != 0 ||
+        eventfd_write(counter, 1) != -1 || errno != EAGAIN ||
+        eventfd_read(counter, &value) != 0 || value != UINT64_MAX - 1 ||
+        eventfd_write(counter, UINT64_MAX) != -1 || errno != EINVAL)
+        return 329;
     if (close(waiting) != 0 || close(counter) != 0)
+        return 329;
+    if (!eventfd_concurrent(0) || !eventfd_concurrent(EFD_SEMAPHORE))
         return 329;
     const char passed[] =
         "libc: eventfd counts, polls and wakes a waiting thread";
@@ -3317,6 +3499,85 @@ static void *concurrent_receiver(void *argument) {
     return NULL;
 }
 
+struct idle_receiver {
+    int descriptor;
+    atomic_uint ready;
+    atomic_uint done;
+    uint64_t runtime, switches;
+};
+
+static void *idle_receive(void *opaque) {
+    struct idle_receiver *receiver = opaque;
+    struct aether_thread_info before, after;
+    if (aether_thread_info(0, &before) != AETHER_OK)
+        return (void *)1;
+    atomic_store_explicit(&receiver->ready, 1, memory_order_release);
+    char byte;
+    struct iovec vector = {.iov_base = &byte, .iov_len = 1};
+    struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1};
+    if (recvmsg(receiver->descriptor, &message, 0) != 1 || byte != 'r' ||
+        aether_thread_info(0, &after) != AETHER_OK)
+        return (void *)2;
+    receiver->runtime = after.runtime_ns - before.runtime_ns;
+    receiver->switches = after.switches - before.switches;
+    atomic_store_explicit(&receiver->done, 1, memory_order_release);
+    return NULL;
+}
+
+static int check_idle_receivers(void) {
+    enum { COUNT = 8 };
+    int pair[2];
+    pthread_t threads[COUNT];
+    struct idle_receiver receivers[COUNT] = {0};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0)
+        return 2691;
+    for (unsigned int index = 0; index < COUNT; ++index) {
+        receivers[index].descriptor = pair[1];
+        if (pthread_create(&threads[index], NULL, idle_receive,
+                           &receivers[index]) != 0)
+            return 2692;
+    }
+    for (unsigned int index = 0; index < COUNT; ++index)
+        while (!atomic_load_explicit(&receivers[index].ready,
+                                     memory_order_acquire))
+            aether_yield();
+    struct stat information;
+    for (unsigned int round = 0; round < 64; ++round)
+        if (fstat(pair[0], &information) != 0 || !S_ISSOCK(information.st_mode))
+            return 2693;
+    const struct timespec idle = {.tv_nsec = 300000000};
+    if (nanosleep(&idle, NULL) != 0)
+        return 2694;
+    for (unsigned int index = 0; index < COUNT; ++index)
+        if (atomic_load_explicit(&receivers[index].done, memory_order_acquire))
+            return 2695;
+    char bytes[COUNT];
+    memset(bytes, 'r', sizeof(bytes));
+    struct iovec vector = {.iov_base = bytes, .iov_len = sizeof(bytes)};
+    struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1};
+    if (sendmsg(pair[0], &message, 0) != sizeof(bytes))
+        return 2696;
+    uint64_t runtime = 0, switches = 0;
+    for (unsigned int index = 0; index < COUNT; ++index) {
+        void *result;
+        if (pthread_join(threads[index], &result) != 0 || result != NULL ||
+            !atomic_load_explicit(&receivers[index].done, memory_order_acquire))
+            return 2697;
+        runtime += receivers[index].runtime;
+        switches += receivers[index].switches;
+    }
+    char report[112];
+    int length = snprintf(
+        report, sizeof(report),
+        "libc: 8 blocked readers used %llu us CPU, %llu switches",
+        (unsigned long long)(runtime / 1000), (unsigned long long)switches);
+    if (length > 0)
+        (void)aether_log_print(AETHER_LOG_INFO, report, (size_t)length);
+    if (close(pair[0]) != 0 || close(pair[1]) != 0)
+        return 2698;
+    return 0;
+}
+
 static int check_concurrent_calls(void) {
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, concurrent_receiver_descriptors) !=
         0)
@@ -3339,15 +3600,14 @@ static int check_concurrent_calls(void) {
     if (atomic_load_explicit(&concurrent_receiver_done, memory_order_acquire) !=
         0)
         return 262;
-    mode_t previous = umask(0);
+    struct stat information;
     uint64_t begin = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
+    /* Exercise server replies even when umask is satisfied locally. */
     for (unsigned int index = 0; index < 64; ++index)
-        if (umask(0) == (mode_t)-1) {
-            (void)umask(previous);
+        if (fstat(concurrent_receiver_descriptors[0], &information) != 0 ||
+            !S_ISSOCK(information.st_mode))
             return 263;
-        }
     concurrent_elapsed = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) - begin;
-    (void)umask(previous);
     if (atomic_load_explicit(&concurrent_receiver_done, memory_order_acquire) !=
         0)
         return 264;
@@ -3376,7 +3636,7 @@ static int check_concurrent_calls(void) {
                  (unsigned long long)(concurrent_elapsed / 1000));
     if (length > 0)
         (void)aether_log_print(AETHER_LOG_INFO, passed, (size_t)length);
-    return 0;
+    return check_idle_receivers();
 }
 
 /* A socket that is given a name, and a connection made to that name. */
@@ -4945,7 +5205,7 @@ static int stage_unix_messages(void) {
 static int (*const stage_table[])(void) = {
     stage_file_paths,    stage_record_locks,  stage_segment_bases,
     stage_jit_memory,    stage_signal_stack,  stage_supervision,
-    stage_thread_stacks, stage_unix_messages,
+    stage_thread_stacks, stage_unix_messages, check_poll_cache,
 };
 
 int main(int count, char **arguments) {

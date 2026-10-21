@@ -1,12 +1,9 @@
 #include "work.h"
 #include "state.h"
 
-#include <aether/cpu.h>
 #include <aether/syscall.h>
 
 #define POSIX_WORK_STACK (512U * 1024U)
-/* Keep a busy service worker hot without spinning through an idle period. */
-#define WORKER_SPIN 256U
 
 enum worker_state { WORKER_IDLE, WORKER_POSTED, WORKER_RUNNING, WORKER_STOP };
 
@@ -44,13 +41,6 @@ static void worker_main(uint64_t argument) {
                                   memory_order_release);
             work_done((size_t)(worker - workers));
             continue;
-        }
-        unsigned int spins = aether_online_cpus() > 1 ? WORKER_SPIN : 0;
-        for (unsigned int spin = 0; spin < spins; ++spin) {
-            aether_cpu_relax();
-            state = atomic_load_explicit(&worker->state, memory_order_acquire);
-            if (state != WORKER_IDLE)
-                break;
         }
         if (state == WORKER_IDLE) {
             /* Order both sides of the sleep handshake so posting and parking

@@ -79,6 +79,7 @@ xkeyboard-config
 hwdata
 gsettings-desktop-schemas
 # Some useful apps
+firefox
 binutils
 gcc
 vim

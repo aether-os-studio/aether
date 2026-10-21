@@ -26,6 +26,7 @@ static aether_handle_t memory_anchor;
 static struct cpu *coordinator;
 static atomic_uint ready;
 static atomic_uint invalidated;
+static atomic_uint retirement_ready;
 static atomic_uint phase;
 
 static bool asid_isolation(void) {
@@ -106,8 +107,105 @@ static bool asid_isolation(void) {
     return heap_free(spaces);
 }
 
+static bool cow_refresh_aliases(void) {
+    const uint64_t addresses[] = {PAGE_SIZE, USER_LIMIT / 4,
+                                  USER_LIMIT - UINT64_C(0x200000)};
+    struct address_space *aliases[2] = {address_space_create(),
+                                        address_space_create()};
+    struct memory *memory = memory_create(3 * PAGE_SIZE, READ_WRITE);
+    if (aliases[0] == NULL || aliases[1] == NULL || memory == NULL)
+        return false;
+    for (size_t index = 0; index < ARRAY_SIZE(addresses); ++index) {
+        *(uint8_t *)memory_page(memory, index) = (uint8_t)(0x30 + index);
+        for (size_t space = 0; space < ARRAY_SIZE(aliases); ++space)
+            if (address_space_map(aliases[space], addresses[index], memory,
+                                  index * PAGE_SIZE, PAGE_SIZE,
+                                  READ_WRITE) != AETHER_OK)
+                return false;
+    }
+    for (size_t space = 0; space < ARRAY_SIZE(aliases); ++space) {
+        if (!address_space_activate(aliases[space]))
+            return false;
+        for (size_t index = 0; index < ARRAY_SIZE(addresses); ++index)
+            if (arch_probe_write8((void *)addresses[index],
+                                  (uint8_t)(0x30 + index)) != 0)
+                return false;
+    }
+    struct memory *copy = memory_snapshot(memory);
+    if (copy == NULL)
+        return false;
+    for (size_t space = 0; space < ARRAY_SIZE(aliases); ++space) {
+        if (!address_space_activate(aliases[space]))
+            return false;
+        for (size_t index = 0; index < ARRAY_SIZE(addresses); ++index) {
+            uint8_t value;
+            if (arch_probe_read8((void *)addresses[index], &value) != 0 ||
+                value != 0x30 + index ||
+                arch_probe_write8((void *)addresses[index], 0xff) == 0)
+                return false;
+        }
+    }
+    for (size_t index = 0; index < ARRAY_SIZE(addresses); ++index) {
+        uint8_t value = (uint8_t)(0x70 + index);
+        if (address_space_write(aliases[0], addresses[index], &value, 1) !=
+                AETHER_OK ||
+            arch_probe_read8((void *)addresses[index], &value) != 0 ||
+            value != 0x70 + index ||
+            *(uint8_t *)memory_page_read(copy, index) != 0x30 + index)
+            return false;
+    }
+    if (!address_space_activate(NULL))
+        return false;
+    for (size_t space = 0; space < ARRAY_SIZE(aliases); ++space)
+        resource_put(address_space_resource(aliases[space]));
+    resource_put(&memory->resource);
+    resource_put(&copy->resource);
+    while (resource_reap(64) != 0) {
+    }
+    return true;
+}
+
+static bool free_range_search(void) {
+    size_t span = (size_t)arch_pt_span(ARCH_PT_LEVELS - 2);
+    uint64_t base = ALIGN_DOWN(USER_LIMIT / 4, span);
+    struct address_space *space = address_space_create();
+    struct memory *memory = memory_create(2 * span, READ_WRITE);
+    if (space == NULL || memory == NULL)
+        return false;
+    uint64_t address;
+    uint64_t hole = base + span - PAGE_SIZE;
+    bool success =
+        address_space_map(space, base, memory, 0, 2 * span, READ_WRITE) ==
+            AETHER_OK &&
+        address_space_protect(space, base, span + (size_t)PAGE_SIZE, 0) ==
+            AETHER_OK &&
+        address_space_replace(space, base + PAGE_SIZE, memory, 0, PAGE_SIZE,
+                              READ_WRITE) == AETHER_OK &&
+        address_space_map_any(space, base, memory, 0, PAGE_SIZE, READ_WRITE,
+                              &address) == AETHER_OK &&
+        address == base + 2 * span &&
+        address_space_unmap(space, hole, PAGE_SIZE) == AETHER_OK &&
+        address_space_map_any(space, base, memory, 0, 2 * PAGE_SIZE, READ_WRITE,
+                              &address) == AETHER_OK &&
+        address == base + 2 * span + PAGE_SIZE &&
+        address_space_map_any(space, hole - PAGE_SIZE, memory, 0, PAGE_SIZE,
+                              READ_WRITE, &address) == AETHER_OK &&
+        address == hole &&
+        address_space_unmap(space, hole, PAGE_SIZE) == AETHER_OK &&
+        address_space_replace(space, hole, memory, 0, PAGE_SIZE, READ_WRITE) ==
+            AETHER_OK &&
+        address_space_map_any(space, base, memory, 0, PAGE_SIZE, READ_WRITE,
+                              &address) == AETHER_OK &&
+        address == base + 2 * span + 3 * PAGE_SIZE;
+    resource_put(address_space_resource(space));
+    resource_put(&memory->resource);
+    while (resource_reap(64) != 0) {
+    }
+    return success;
+}
+
 bool selftest_resources_prepare(void) {
-    if (!asid_isolation())
+    if (!asid_isolation() || !cow_refresh_aliases() || !free_range_search())
         return false;
     coordinator = arch_cpu_current();
     shared_space = address_space_create();
@@ -179,6 +277,38 @@ static bool handle_stress(void) {
     return true;
 }
 
+static bool table_retirement_cpu(void) {
+    struct memory *memory = memory_create(2 * PAGE_SIZE, READ_WRITE);
+    if (memory == NULL || memory_materialise(memory) != AETHER_OK)
+        return false;
+    uint64_t span = arch_pt_span(ARCH_PT_LEVELS - 2);
+    uint64_t address = ALIGN_DOWN(USER_LIMIT / 8, span) +
+                       (arch_cpu_current()->index * 4 + 1) * span - PAGE_SIZE;
+    atomic_fetch_add_explicit(&retirement_ready, 1, memory_order_release);
+    bool success = wait_value(&retirement_ready, (unsigned int)cpu_count());
+    for (unsigned int round = 0; success && round < 64; ++round) {
+        uint8_t value;
+        struct page_mapping mapping;
+        success =
+            address_space_map(shared_space, address, memory, 0, 2 * PAGE_SIZE,
+                              READ_WRITE) == AETHER_OK &&
+            arch_probe_write8((void *)address, 0x5a) == 0 &&
+            arch_probe_write8((void *)(address + PAGE_SIZE), 0xa5) == 0 &&
+            address_space_unmap(shared_space, address, 2 * PAGE_SIZE) ==
+                AETHER_OK &&
+            arch_probe_read8((void *)address, &value) != 0 &&
+            arch_probe_read8((void *)(address + PAGE_SIZE), &value) != 0 &&
+            address_space_lookup_page(shared_space, SHARED_ADDRESS, &mapping) ==
+                AETHER_OK;
+        if (success)
+            resource_put(&mapping.memory->resource);
+    }
+    resource_put(&memory->resource);
+    if (!success)
+        atomic_store_explicit(&phase, PHASE_ABORT, memory_order_release);
+    return success;
+}
+
 bool selftest_resources_cpu(void) {
     if (!handle_stress() || !address_space_activate(shared_space)) {
         atomic_store_explicit(&phase, PHASE_ABORT, memory_order_release);
@@ -231,6 +361,7 @@ bool selftest_resources_cpu(void) {
     }
     success &=
         arch_probe_read8((void *)REPLACE_ADDRESS, &value) == 0 && value == 0x72;
+    success &= table_retirement_cpu();
     success &= address_space_activate(NULL);
     success &= arch_probe_read8((void *)REPLACE_ADDRESS, &value) != 0;
     return success;

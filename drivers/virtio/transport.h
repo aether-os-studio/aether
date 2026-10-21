@@ -12,6 +12,7 @@
 #define VIRTIO_STATUS_FEATURES_OK 8U
 #define VIRTIO_STATUS_NEEDS_RESET 64U
 #define VIRTIO_STATUS_FAILED 128U
+#define VIRTIO_INTERRUPT_CONFIG 2U
 
 struct virtio_transport;
 
@@ -26,7 +27,7 @@ struct virtio_transport_ops {
     void (*notify)(struct virtio_transport *transport, uint16_t index);
     uint32_t (*config)(struct virtio_transport *transport, uint32_t offset);
     uint32_t (*generation)(struct virtio_transport *transport);
-    void (*acknowledge)(struct virtio_transport *transport);
+    uint32_t (*acknowledge)(struct virtio_transport *transport);
 };
 
 /* A transport's registers do not always live in one place. */

@@ -5,10 +5,12 @@
 #include <string.h>
 
 static size_t allocations;
+static size_t large_allocations;
 static bool fail_allocation;
 void *umalloc(size_t size) {
     void *pointer = fail_allocation ? NULL : malloc(size);
     allocations += pointer != NULL;
+    large_allocations += pointer != NULL && size >= BLOCK_CACHE_BLOCK_SIZE;
     return pointer;
 }
 void *ucalloc(size_t count, size_t size) {
@@ -150,9 +152,11 @@ int main(void) {
     /* One-entry budget evicts the old block without a fixed entry array. */
     read_block(&device, 1, &first);
     assert(block_device_poll(&device) == AETHER_OK);
+    size_t before = large_allocations;
     read_block(&device, 0, &first);
     assert(disk.reads == 4);
     assert(block_device_poll(&device) == AETHER_OK);
+    assert(large_allocations == before);
     /* An in-flight old read cannot repopulate a block invalidated by write. */
     read_block(&device, 2, &first);
     assert(block_device_submit(&device, BLOCK_DEVICE_WRITE, 16, data, 4096,
@@ -181,6 +185,22 @@ int main(void) {
     block_device_stop(&device);
     assert(first.calls == 1 && first.status == AETHER_CLOSED);
     assert(second.calls == 1 && second.status == AETHER_CLOSED);
+    assert(allocations == 0);
+    device =
+        (struct block_device){.ops = &operations,
+                              .state = &disk,
+                              .info = {.sectors = 32, .max_transfer = 4096},
+                              .cache_limit = 4200};
+    memset(disk.bytes, 0x33, 4096);
+    memset(disk.bytes + 4096, 0x44, 4096);
+    read_block(&device, 0, &first);
+    assert(block_device_poll(&device) == AETHER_OK);
+    read_block(&device, 0, &second);
+    read_block(&device, 1, &third);
+    assert(block_device_poll(&device) == AETHER_OK);
+    assert(second.calls == 1 && second.bytes[0] == 0x33);
+    assert(third.calls == 1 && third.bytes[0] == 0x44);
+    block_device_stop(&device);
     assert(allocations == 0);
     puts("block cache: hits, partial writes, LRU, stale reads, OOM and stop "
          "passed");

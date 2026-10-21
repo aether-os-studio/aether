@@ -138,22 +138,27 @@ int display_device_context_destroy(struct display_device *device,
 }
 
 int display_device_context_attach(struct display_device *device,
-                                  uint32_t context, uint32_t resource) {
+                                  uint32_t context, uint32_t resource,
+                                  display_complete complete, void *argument) {
     if (device == NULL || device->ops == NULL)
         return AETHER_CLOSED;
     if (device->ops->context_attach == NULL)
         return AETHER_NOT_SUPPORTED;
-    return device->ops->context_attach(device->state, context, resource);
+    return device->ops->context_attach(device->state, context, resource,
+                                       complete, argument);
 }
 
 int display_device_create_3d(struct display_device *device, uint32_t context,
                              uint32_t resource,
-                             const struct aether_display_resource *settings) {
+                             const struct aether_display_resource *settings,
+                             aether_handle_t memory, size_t size,
+                             display_complete complete, void *argument) {
     if (device == NULL || device->ops == NULL)
         return AETHER_CLOSED;
     if (device->ops->create_3d == NULL)
         return AETHER_NOT_SUPPORTED;
-    return device->ops->create_3d(device->state, context, resource, settings);
+    return device->ops->create_3d(device->state, context, resource, settings,
+                                  memory, size, complete, argument);
 }
 
 int display_device_transfer(struct display_device *device, uint32_t resource,
