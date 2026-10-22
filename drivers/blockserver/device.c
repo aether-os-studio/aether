@@ -9,6 +9,13 @@ int block_device_open(struct block_device *device, aether_handle_t authority,
         return AETHER_INVALID;
     memset(device, 0, sizeof(*device));
     device->cache_limit = BLOCK_CACHE_DEFAULT_BYTES;
+    struct aether_kernel_info memory;
+    if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &memory, sizeof(memory)) ==
+        sizeof(memory)) {
+        uint64_t budget = memory.total_pages * memory.page_size / 32;
+        if (budget < device->cache_limit)
+            device->cache_limit = (size_t)budget;
+    }
     typedef int (*backend_open)(struct block_device *, aether_handle_t,
                                 const struct aether_device_info *);
     static const backend_open backends[] = {virtio_block_open};

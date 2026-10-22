@@ -41,8 +41,10 @@ int posix_file_request(struct posix_process *process,
  * that has. */
 bool posix_file_request_is_local(struct posix_process *process,
                                  struct aether_posix_control *control);
-/* The device a request is a read of, or zero for a request that is not a read
- * of a device at all. */
+/* Requests sharing an inode preserve their positions and append sequences. */
+uint64_t posix_file_request_order(struct posix_process *process,
+                                  const struct aether_posix_control *control);
+/* The device read by this request, or zero for other operations. */
 uint64_t posix_file_request_device(struct posix_process *process,
                                    struct aether_posix_control *control);
 

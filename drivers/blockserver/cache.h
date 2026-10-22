@@ -5,7 +5,7 @@
 
 /* A memory budget, not a limit on disk size or number of filesystem nodes.
  * Entries and pending completions are allocated only when needed. */
-#define BLOCK_CACHE_DEFAULT_BYTES (64U * 1024U * 1024U)
+#define BLOCK_CACHE_DEFAULT_BYTES (256U * 1024U * 1024U)
 #define BLOCK_CACHE_BLOCK_SIZE 4096U
 
 int block_cache_submit(struct block_device *device,

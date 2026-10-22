@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -107,6 +108,47 @@ static bool answered(void) {
     return false;
 }
 
+static bool independent_requests(void) {
+    pid_t child = fork();
+    if (child < 0)
+        return false;
+    if (child == 0) {
+        struct stat status;
+        uint64_t start = now_microseconds();
+        int result = stat(STORE "/slow", &status);
+        _exit(result == -1 && errno == ENOENT &&
+                      now_microseconds() - start >= 900000
+                  ? 0
+                  : 1);
+    }
+    struct stat status;
+    bool pending = false;
+    for (unsigned int attempt = 0; attempt < WAIT_ATTEMPTS; ++attempt) {
+        char path[64];
+        snprintf(path, sizeof(path), STORE "/pending-%u", attempt);
+        if (stat(path, &status) == 0) {
+            pending = true;
+            break;
+        }
+        rest();
+    }
+    uint64_t start = now_microseconds();
+    int result = stat(STORE "/fast", &status);
+    uint64_t elapsed = now_microseconds() - start;
+    bool fast = result == -1 && errno == ENOENT && elapsed < 500000;
+    say_number("fs-freeze: independent request microseconds ", (int)elapsed);
+    int finished = 0;
+    bool slow = waitpid(child, &finished, 0) == child && WIFEXITED(finished) &&
+                WEXITSTATUS(finished) == 0;
+    if (!pending || !fast || !slow) {
+        say("fs-freeze: independent I/O blocked behind a slow request");
+        return false;
+    }
+    say("fs-freeze: independent filesystem requests completed while a slow "
+        "request waited");
+    return true;
+}
+
 int main(void) {
     if (!device_is_there()) {
         say("fs-freeze: the store's device node never appeared");
@@ -120,6 +162,8 @@ int main(void) {
         say("fs-freeze: the store did not answer for what it has not got");
         return 1;
     }
+    if (!independent_requests())
+        return 1;
     /* What happens while the store is away has to happen in another program:
      * this one is the one that waits. */
     pid_t child = fork();

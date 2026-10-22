@@ -34,18 +34,21 @@
 #define XWAYLAND_DISPLAY_NAME ":0"
 #define SHELL "/bin/bash"
 
-/* Which renderer the compositor composites with, and the one command-line word that decides whether this machine's GPU is used for anything. */
+/* Which renderer the compositor composites with, and the one command-line word
+ * that decides whether this machine's GPU is used for anything. */
 #define COMPOSITOR_RENDERER "gl"
 
 /* What the compositor is by default, and what runs in it. */
 #define DEFAULT_SHELL "desktop"
-#define DEFAULT_CLIENT "/usr/bin/alacritty"
 
 /* How long a step waits for the one under it, in tenths of a second. */
 #define UDEV_BOUND_TENTHS 100
 #define COMPOSITOR_BOUND_TENTHS 1200
 
-/* Every step below announces itself, and the announcements are not decoration: this is a machine with one console and no other way to ask what happened, and a session that stops between two of these lines has said which step it stopped in. */
+/* Every step below announces itself, and the announcements are not decoration:
+ * this is a machine with one console and no other way to ask what happened, and
+ * a session that stops between two of these lines has said which step it
+ * stopped in. */
 static void say(const char *text) {
     (void)fprintf(stdout, "session: %s\n", text);
     (void)fflush(stdout);
@@ -56,7 +59,8 @@ static void say_number(const char *text, long number) {
     (void)fflush(stdout);
 }
 
-/* The same, to the console's error side, for the things that are going wrong. */
+/* The same, to the console's error side, for the things that are going wrong.
+ */
 static void complain(const char *text) {
     (void)fprintf(stderr, "session: %s: %s\n", text, strerror(errno));
     (void)fflush(stderr);
@@ -79,10 +83,12 @@ static void stop_child(pid_t child) {
         (void)nanosleep(&pause, NULL);
     }
     (void)kill(child, SIGKILL);
-    while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+    while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {
+    }
 }
 
-/* Whether `path` is there and is a socket -- the shape both waits below are about. */
+/* Whether `path` is there and is a socket -- the shape both waits below are
+ * about. */
 static bool socket_is_there(const char *path) {
     struct stat status;
     if (stat(path, &status) != 0)
@@ -100,7 +106,9 @@ static bool wait_for_socket(const char *path, int tenths) {
     return false;
 }
 
-/* The same wait for the compositor, ended early by the compositor itself: a child that has exited has no socket to bind and nothing to wait for, and the bound above is only there for one that is alive and stuck. */
+/* The same wait for the compositor, ended early by the compositor itself: a
+ * child that has exited has no socket to bind and nothing to wait for, and the
+ * bound above is only there for one that is alive and stuck. */
 static bool wait_for_compositor(const char *path, pid_t compositor,
                                 int tenths) {
     for (int waited = 0; waited < tenths; ++waited) {
@@ -120,7 +128,9 @@ static pid_t start(char *const argv[]) {
     if (child != 0)
         return child;
     execvp(argv[0], argv);
-    /* Nothing below runs in a session whose compositor cannot be started, so this says so where the console is and stops: the parent finds out by the child being gone. */
+    /* Nothing below runs in a session whose compositor cannot be started, so
+     * this says so where the console is and stops: the parent finds out by the
+     * child being gone. */
     complain(argv[0]);
     _exit(127);
 }
@@ -140,34 +150,14 @@ static bool run(char *const argv[]) {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-/* The session is over, and a person is left in front of a machine that is not the one they expected. */
+/* The session is over, and a person is left in front of a machine that is not
+ * the one they expected. */
 static void hand_over_to_a_shell(void) {
     say("here is a shell");
     char *const argv[] = {(char *)SHELL, (char *)"--noprofile",
                           (char *)"--norc", (char *)"-i", NULL};
     execv(argv[0], argv);
     _exit(1);
-}
-
-/* A command line split where the shell splits an unquoted expansion, which is what `AETHER_CLIENT` is: a program and the arguments it is to be given, in the caller's words rather than in a form this has to parse. */
-#define CLIENT_WORDS 32
-static size_t split(char *line, char *words[CLIENT_WORDS]) {
-    size_t count = 0;
-    char *at = line;
-    /* One fewer than the array holds, because the caller puts the NULL that
-     * ends the argument list in the slot after the last word. */
-    while (*at != 0 && count + 1 < CLIENT_WORDS) {
-        while (*at == ' ' || *at == '\t')
-            ++at;
-        if (*at == 0)
-            break;
-        words[count++] = at;
-        while (*at != 0 && *at != ' ' && *at != '\t')
-            ++at;
-        if (*at != 0)
-            *at++ = 0;
-    }
-    return count;
 }
 
 int main(int argc, char **argv) {
@@ -189,7 +179,8 @@ int main(int argc, char **argv) {
         say("AETHER_COMPOSITOR must be umbriel, weston or greeter");
         return 1;
     }
-    /* The programs that search, and the ones the compositor starts for itself. */
+    /* The programs that search, and the ones the compositor starts for itself.
+     */
     (void)setenv("PATH", "/bin:/usr/bin:/sbin:/usr/sbin", 1);
     (void)setenv("HOME", "/root", 1);
     (void)setenv("TERM", "vt100", 1);
@@ -205,9 +196,10 @@ int main(int argc, char **argv) {
     }
     /* POSIX shm objects are shared tmpfs files used for Wayland format
      * tables and client buffers. Keep them independent of the root disk. */
-    if (system_services && ((mkdir("/dev/shm", 01777) != 0 && errno != EEXIST) ||
-        mount("tmpfs", "/dev/shm", "tmpfs", 0, "") != 0 ||
-        chmod("/dev/shm", 01777) != 0)) {
+    if (system_services &&
+        ((mkdir("/dev/shm", 01777) != 0 && errno != EEXIST) ||
+         mount("tmpfs", "/dev/shm", "tmpfs", 0, "") != 0 ||
+         chmod("/dev/shm", 01777) != 0)) {
         complain("cannot prepare /dev/shm");
         return 1;
     }
@@ -253,45 +245,56 @@ int main(int argc, char **argv) {
     (void)unsetenv("WAYLAND_DISPLAY");
     (void)unsetenv("WAYLAND_SOCKET");
 
-    /* System services use the stock D-Bus configuration, including its capability and identity transition. */
+    /* System services use the stock D-Bus configuration, including its
+     * capability and identity transition. */
     pid_t system_bus = -1;
     pid_t network_manager = -1;
     pid_t login_manager = -1;
     if (system_services) {
         if (mkdir("/run/dbus", 0755) == 0 || errno == EEXIST) {
-            char *const system_bus_argv[] = {"/usr/bin/dbus-daemon", "--system",
-                                             "--nofork", "--nopidfile", "--nosyslog", NULL};
+            char *const system_bus_argv[] = {
+                "/usr/bin/dbus-daemon", "--system",   "--nofork",
+                "--nopidfile",          "--nosyslog", NULL};
             system_bus = start(system_bus_argv);
             if (system_bus > 0 &&
-                wait_for_compositor(SYSTEM_BUS_SOCKET, system_bus, UDEV_BOUND_TENTHS)) {
+                wait_for_compositor(SYSTEM_BUS_SOCKET, system_bus,
+                                    UDEV_BOUND_TENTHS)) {
                 say("the system bus is up");
                 const char *login = getenv("AETHER_LOGIND");
                 if (login == NULL || strcmp(login, "none") != 0) {
                     const char *directories[] = {
-                        "/run/systemd", "/run/systemd/sessions", "/run/systemd/seats",
-                        "/run/systemd/users", "/run/systemd/inhibit", "/run/systemd/shutdown",
-                        "/var/lib/systemd", "/var/lib/systemd/linger"};
+                        "/run/systemd",         "/run/systemd/sessions",
+                        "/run/systemd/seats",   "/run/systemd/users",
+                        "/run/systemd/inhibit", "/run/systemd/shutdown",
+                        "/var/lib/systemd",     "/var/lib/systemd/linger"};
                     bool prepared = true;
-                    for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]); ++i) {
-                        if (mkdir(directories[i], 0755) != 0 && errno != EEXIST) {
+                    for (size_t i = 0;
+                         i < sizeof(directories) / sizeof(directories[0]);
+                         ++i) {
+                        if (mkdir(directories[i], 0755) != 0 &&
+                            errno != EEXIST) {
                             complain(directories[i]);
                             prepared = false;
                             break;
                         }
                     }
                     if (prepared) {
-                        char *const logind[] = {"/usr/lib/systemd/systemd-logind", NULL};
+                        char *const logind[] = {
+                            "/usr/lib/systemd/systemd-logind", NULL};
                         login_manager = start(logind);
                         if (login_manager > 0)
-                            say_number("started systemd-logind as pid", (long)login_manager);
+                            say_number("started systemd-logind as pid",
+                                       (long)login_manager);
                     }
                 }
                 const char *networking = getenv("AETHER_NETWORK_MANAGER");
                 if (networking == NULL || strcmp(networking, "none") != 0) {
-                    char *const manager[] = {"/usr/bin/NetworkManager", "--no-daemon", NULL};
+                    char *const manager[] = {"/usr/bin/NetworkManager",
+                                             "--no-daemon", NULL};
                     network_manager = start(manager);
                     if (network_manager > 0)
-                        say_number("started NetworkManager as pid", (long)network_manager);
+                        say_number("started NetworkManager as pid",
+                                   (long)network_manager);
                 }
             } else {
                 say("the system bus did not start; continuing the desktop");
@@ -302,12 +305,14 @@ int main(int argc, char **argv) {
     }
 
     /* The shell's notifications, tray and service clients share a real
-     * session bus. The daemon stays in the foreground so we can supervise it. */
+     * session bus. The daemon stays in the foreground so we can supervise it.
+     */
     pid_t bus_daemon = -1;
     if (!greeter) {
         (void)setenv("DBUS_SESSION_BUS_ADDRESS", BUS_ADDRESS, 1);
-        char *const bus[] = {"/usr/bin/dbus-daemon", "--session", "--nofork",
-                             "--nopidfile", "--address=" BUS_ADDRESS, NULL};
+        char *const bus[] = {
+            "/usr/bin/dbus-daemon",   "--session", "--nofork", "--nopidfile",
+            "--address=" BUS_ADDRESS, NULL};
         bus_daemon = start(bus);
         if (bus_daemon < 0 ||
             !wait_for_compositor(BUS_SOCKET, bus_daemon, UDEV_BOUND_TENTHS)) {
@@ -315,7 +320,8 @@ int main(int argc, char **argv) {
             hand_over_to_a_shell();
         }
     }
-    /* The compositor's configuration, named for the compositor on its command line below and for its clients through the environment. */
+    /* The compositor's configuration, named for the compositor on its command
+     * line below and for its clients through the environment. */
     (void)setenv("WESTON_CONFIG_FILE", CONFIG_FILE, 1);
 
     /* Which shell the compositor loads. See `DEFAULT_SHELL`. */
@@ -331,13 +337,16 @@ int main(int argc, char **argv) {
     (void)snprintf(shell_option, sizeof(shell_option), "--shell=%s", shell);
 
     say("starting the compositor");
-    char *const weston[] = {(char *)COMPOSITOR, (char *)"--backend=drm",
+    char *const weston[] = {(char *)COMPOSITOR,
+                            (char *)"--backend=drm",
                             shell_option,
                             (char *)"--renderer=" COMPOSITOR_RENDERER,
                             (char *)"--socket=" WAYLAND_DISPLAY_NAME,
-                            (char *)"--config=" CONFIG_FILE, NULL};
+                            (char *)"--config=" CONFIG_FILE,
+                            NULL};
     char *const umbriel_argv[] = {(char *)UMBRIEL, NULL};
-    char *const greeter_argv[] = {(char *)GREETD, "--config", "/etc/greetd/config.toml", NULL};
+    char *const greeter_argv[] = {(char *)GREETD, "--config",
+                                  "/etc/greetd/config.toml", NULL};
     const char *wayland_socket = WAYLAND_SOCKET;
     if (greeter) {
         struct passwd *account = getpwnam("greeter");
@@ -370,18 +379,22 @@ int main(int argc, char **argv) {
     } else {
         say("selected Weston");
     }
-    pid_t compositor = start(umbriel ? umbriel_argv : greeter ? greeter_argv : weston);
+    pid_t compositor = start(umbriel   ? umbriel_argv
+                             : greeter ? greeter_argv
+                                       : weston);
     if (compositor < 0) {
         complain("cannot fork");
         hand_over_to_a_shell();
     }
 
-    /* The compositor is up when it has bound its socket: the backend is loaded, the shell is loaded, and the display is being serviced. */
+    /* The compositor is up when it has bound its socket: the backend is loaded,
+     * the shell is loaded, and the display is being serviced. */
     if (!wait_for_compositor(wayland_socket, compositor,
                              COMPOSITOR_BOUND_TENTHS)) {
         say("the compositor never bound its socket");
         if (greeter) {
-            char *const log[] = {"/usr/bin/cat", GREETER_RUNTIME_DIR "/session.log", NULL};
+            char *const log[] = {"/usr/bin/cat",
+                                 GREETER_RUNTIME_DIR "/session.log", NULL};
             (void)run(log);
         }
         hand_over_to_a_shell();
@@ -409,29 +422,6 @@ int main(int argc, char **argv) {
         }
         say_number("started Noctalia as pid", (long)desktop_shell);
     }
-    /* The client, which is what there is to type at. */
-    const char *client = getenv("AETHER_CLIENT");
-    if (client == NULL || *client == 0)
-        client = greeter ? "none" : DEFAULT_CLIENT;
-    char client_line[256];
-    (void)snprintf(client_line, sizeof(client_line), "%s", client);
-    char *words[CLIENT_WORDS];
-    size_t count = split(client_line, words);
-    if (count == 0) {
-        say("the client is not a program");
-        hand_over_to_a_shell();
-    }
-    words[count] = NULL;
-    char announcement[320];
-    (void)snprintf(announcement, sizeof(announcement), "starting the client: %s",
-                   client_line);
-    say(announcement);
-
-    pid_t running = strcmp(client, "none") == 0 ? -1 : start(words);
-    if (running < 0 && strcmp(client, "none") != 0) {
-        complain("cannot fork");
-        hand_over_to_a_shell();
-    }
 
     /* And here the session stays. */
     for (;;) {
@@ -443,14 +433,19 @@ int main(int argc, char **argv) {
             complain("cannot wait");
             break;
         }
-        /* The udev daemon is not waited on -- it runs for the life of the machine and nothing it does ends the session -- but a wait that returns for any other child is a wait that was interrupted, and going round again is the answer to both. */
-        if (ended != compositor && ended != running && ended != desktop_shell &&
-            ended != bus_daemon && ended != system_bus && ended != network_manager &&
-            ended != login_manager)
+        /* The udev daemon is not waited on -- it runs for the life of the
+         * machine and nothing it does ends the session -- but a wait that
+         * returns for any other child is a wait that was interrupted, and going
+         * round again is the answer to both. */
+        if (ended != compositor && ended != desktop_shell &&
+            ended != bus_daemon && ended != system_bus &&
+            ended != network_manager && ended != login_manager)
             continue;
-        if (ended == system_bus || ended == network_manager || ended == login_manager) {
-            say(ended == system_bus ? "the system bus exited" :
-                ended == login_manager ? "systemd-logind exited" : "NetworkManager exited");
+        if (ended == system_bus || ended == network_manager ||
+            ended == login_manager) {
+            say(ended == system_bus      ? "the system bus exited"
+                : ended == login_manager ? "systemd-logind exited"
+                                         : "NetworkManager exited");
             if (WIFSIGNALED(status))
                 say_number("killed by signal", (long)WTERMSIG(status));
             else
@@ -464,7 +459,7 @@ int main(int argc, char **argv) {
         else if (ended == bus_daemon)
             say("the session bus exited");
         else
-            say("the client exited");
+            say("other process exited");
         if (WIFSIGNALED(status))
             say_number("killed by signal", (long)WTERMSIG(status));
         else
@@ -474,11 +469,11 @@ int main(int argc, char **argv) {
     if (desktop || managed) {
         /* Returning to greetd logs out. Release the compositor and bus so
          * the next greeter can acquire the display and bind its sockets. */
-        stop_child(running);
         stop_child(desktop_shell);
         stop_child(compositor);
         stop_child(bus_daemon);
-        while (waitpid(-1, NULL, 0) > 0 || errno == EINTR) {}
+        while (waitpid(-1, NULL, 0) > 0 || errno == EINTR) {
+        }
         return managed ? 1 : 0;
     }
     hand_over_to_a_shell();

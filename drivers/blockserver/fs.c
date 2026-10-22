@@ -38,6 +38,7 @@ struct fs_session {
     bool closing;
     bool waiting;
     int64_t deadline;
+    int64_t probe_at;
     struct aether_fs_control control;
     struct aether_message response;
 };
@@ -256,7 +257,7 @@ static int poll_filesystem(struct filesystem *filesystem) {
     return AETHER_OK;
 }
 
-static void poll_session(struct fs_session *session) {
+static void poll_session(struct fs_session *session, int64_t now) {
     if (session->request.busy)
         return;
     if (session->responding) {
@@ -285,9 +286,13 @@ static void poll_session(struct fs_session *session) {
             /* A session with nothing to do is a session whose client is there:
              * an idle machine asks its filesystem nothing, and a server that
              * gave up on it would be taking a live client's filesystem away. */
-            if (result != AETHER_BUSY ||
-                aether_channel_status(session->reply) != AETHER_OK)
+            if (result != AETHER_BUSY) {
                 close_session(session);
+            } else if (now >= session->probe_at) {
+                session->probe_at = now + INT64_C(1000000000);
+                if (aether_channel_status(session->reply) != AETHER_OK)
+                    close_session(session);
+            }
             return;
         }
         session->memory = memory;
@@ -400,6 +405,7 @@ bool blockserver_fs_listens(aether_handle_t queue) {
 }
 
 int blockserver_fs_poll(void) {
+    int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
     for (unsigned int index = 0; index < FILESYSTEM_LIMIT; ++index) {
         int result = poll_filesystem(&filesystems[index]);
         if (result != AETHER_OK)
@@ -407,7 +413,7 @@ int blockserver_fs_poll(void) {
     }
     for (unsigned int index = 0; index < SESSION_LIMIT; ++index) {
         if (sessions[index].filesystem != NULL)
-            poll_session(&sessions[index]);
+            poll_session(&sessions[index], now);
     }
     return AETHER_OK;
 }

@@ -1,5 +1,7 @@
 /* The disk filesystem check. */
 
+#define _GNU_SOURCE
+
 #include <aether/syscall.h>
 #include <errno.h>
 #include <dirent.h>
@@ -7,9 +9,11 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -113,6 +117,12 @@ static int read_source(void) {
     if (descriptor < 0) {
         complain_number("diskfs: /disk/etc/os-release never appeared; errno",
                         errno);
+        return 1;
+    }
+    if (readahead(descriptor, 0, 1024 * 1024) != 0 ||
+        lseek(descriptor, 0, SEEK_CUR) != 0) {
+        (void)close(descriptor);
+        complain("diskfs: advisory readahead changed the file position");
         return 1;
     }
     char bytes[256];
@@ -310,6 +320,98 @@ static int check_directory(void) {
     return 0;
 }
 
+static int concurrent_positions(void) {
+    enum { CHILDREN = 4, RECORDS = 128 };
+    const char *path = DISK "/var/tmp/positions";
+    uint32_t values[RECORDS];
+    for (uint32_t index = 0; index < RECORDS; ++index)
+        values[index] = index;
+    int file = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    if (file < 0 || write(file, values, sizeof(values)) != sizeof(values) ||
+        lseek(file, 0, SEEK_SET) != 0)
+        return 1;
+    int results[2];
+    if (pipe(results) != 0)
+        return 1;
+    pid_t children[CHILDREN];
+    for (size_t index = 0; index < CHILDREN; ++index) {
+        children[index] = fork();
+        if (children[index] < 0)
+            return 1;
+        if (children[index] == 0) {
+            close(results[0]);
+            for (size_t record = 0; record < RECORDS / CHILDREN; ++record) {
+                uint32_t value;
+                if (read(file, &value, sizeof(value)) != sizeof(value) ||
+                    write(results[1], &value, sizeof(value)) != sizeof(value))
+                    _exit(1);
+            }
+            _exit(0);
+        }
+    }
+    close(results[1]);
+    bool seen[RECORDS] = {0};
+    for (size_t index = 0; index < RECORDS; ++index) {
+        uint32_t value;
+        if (read(results[0], &value, sizeof(value)) != sizeof(value) ||
+            value >= RECORDS || seen[value])
+            return 1;
+        seen[value] = true;
+    }
+    close(results[0]);
+    for (size_t index = 0; index < CHILDREN; ++index) {
+        int status;
+        if (waitpid(children[index], &status, 0) != children[index] ||
+            !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            return 1;
+    }
+    close(file);
+    file = open(path, O_TRUNC | O_WRONLY);
+    if (file < 0)
+        return 1;
+    close(file);
+    for (size_t index = 0; index < CHILDREN; ++index) {
+        children[index] = fork();
+        if (children[index] < 0)
+            return 1;
+        if (children[index] == 0) {
+            int append = open(path, O_WRONLY | O_APPEND);
+            if (append < 0)
+                _exit(1);
+            for (size_t record = 0; record < RECORDS / CHILDREN; ++record) {
+                uint32_t value = index * (RECORDS / CHILDREN) + record;
+                if (write(append, &value, sizeof(value)) != sizeof(value))
+                    _exit(1);
+            }
+            _exit(close(append) == 0 ? 0 : 1);
+        }
+    }
+    for (size_t index = 0; index < CHILDREN; ++index) {
+        int status;
+        if (waitpid(children[index], &status, 0) != children[index] ||
+            !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            return 1;
+    }
+    memset(seen, 0, sizeof(seen));
+    file = open(path, O_RDONLY);
+    if (file < 0 || read(file, values, sizeof(values)) != sizeof(values))
+        return 1;
+    uint32_t extra;
+    if (read(file, &extra, sizeof(extra)) != 0)
+        return 1;
+    close(file);
+    for (size_t index = 0; index < RECORDS; ++index) {
+        if (values[index] >= RECORDS || seen[values[index]])
+            return 1;
+        seen[values[index]] = true;
+    }
+    if (unlink(path) != 0)
+        return 1;
+    complain("diskfs: concurrent shared positions and independent append "
+             "writers passed");
+    return 0;
+}
+
 int main(void) {
     if (mount_disk() != 0)
         return 1;
@@ -317,6 +419,10 @@ int main(void) {
         return 1;
     if (check_directory() != 0) {
         complain_number("diskfs: directory check failed; errno", errno);
+        return 1;
+    }
+    if (concurrent_positions() != 0) {
+        complain_number("diskfs: concurrent positions failed; errno", errno);
         return 1;
     }
     const char success[] =

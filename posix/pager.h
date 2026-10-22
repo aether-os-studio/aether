@@ -21,6 +21,10 @@ void posix_pager_observe(struct aether_queue_wait *wait);
 int posix_map_file(struct posix_process *process,
                    struct aether_posix_control *control);
 
+/* Queue bounded advisory I/O without holding the requesting process. */
+int posix_pager_readahead(struct posix_description *description,
+                          uint64_t offset, uint64_t length);
+
 /* Write a shared file mapping back to its filesystem. */
 int posix_pager_sync(struct posix_process *process, uint32_t descriptor,
                      uint64_t offset, uint64_t length);

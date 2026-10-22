@@ -83,7 +83,8 @@ void arch_user_invalidate_cpu(void) {
     __asm__ volatile("sfence.vma" ::: "memory");
 }
 
-void arch_user_invalidate(uint16_t asid, uint64_t start, uint64_t length) {
+void arch_user_invalidate_local(uint16_t asid, uint64_t start,
+                                uint64_t length) {
     if (length == 0)
         return;
 
@@ -103,7 +104,14 @@ void arch_user_invalidate(uint16_t asid, uint64_t start, uint64_t length) {
                              "r"((uint32_t)asid)
                              : "memory");
     }
+}
 
+void arch_user_invalidate(uint16_t asid, uint64_t start, uint64_t length) {
+    if (length == 0)
+        return;
+    arch_user_invalidate_local(asid, start, length);
+    bool tagged = asid != 0 &&
+                  atomic_load_explicit(&asid_mask, memory_order_relaxed) != 0;
     for (size_t index = 0; index < cpu_count(); ++index) {
         struct cpu *cpu = cpu_get(index);
         if (cpu == arch_cpu_current() ||

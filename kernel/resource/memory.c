@@ -252,6 +252,16 @@ struct memory *memory_create(size_t size, uint32_t protections) {
     return memory;
 }
 
+struct memory *memory_create_anonymous(size_t size) {
+    struct memory *memory =
+        memory_create(size, AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (memory != NULL) {
+        memory->private_anonymous = true;
+        memory->protections |= AETHER_PROT_EXECUTE;
+    }
+    return memory;
+}
+
 struct memory *memory_private(struct memory *source) {
     if (source == NULL || source->kind != MEMORY_PAGED ||
         (source->pager == NULL && !source->cow &&
@@ -275,7 +285,10 @@ struct memory *memory_private(struct memory *source) {
 struct memory *memory_snapshot(struct memory *source) {
     if (source == NULL || source->kind != MEMORY_PAGED || source->pager != NULL)
         return NULL;
-    struct memory *copy = memory_create(source->size, source->protections);
+    struct memory *copy =
+        source->private_anonymous
+            ? memory_create_anonymous(source->size)
+            : memory_create(source->size, source->protections);
     if (copy == NULL)
         return NULL;
     copy->private_anonymous = source->private_anonymous;
@@ -302,10 +315,19 @@ struct memory *memory_snapshot(struct memory *source) {
         }
     }
     source->cow = true;
+    bool refresh = source->writable_translations || source->cow_refreshes != 0;
+    source->writable_translations = false;
+    if (refresh)
+        ++source->cow_refreshes;
     spin_unlock_irqrestore(&source->lock, flags);
     /* Revoke writable translations before the child can run. Retained pages
      * remain live even if constructing a later mapping fails. */
-    address_space_memory_refresh(source, 0, 0);
+    if (refresh) {
+        address_space_memory_refresh(source, 0, 0);
+        flags = spin_lock_irqsave(&source->lock);
+        --source->cow_refreshes;
+        spin_unlock_irqrestore(&source->lock, flags);
+    }
     if (!valid) {
         resource_put(&copy->resource);
         return NULL;

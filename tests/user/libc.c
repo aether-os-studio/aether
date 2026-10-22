@@ -4776,17 +4776,17 @@ static int check_jit_memory(void) {
     if (mprotect(code, 2 * page, rx) != 0 || ((int (*)(void))code)() != 29 ||
         code[page] != 0)
         return 5;
-    if (mprotect(code, page, rw | PROT_EXEC) != -1 ||
+    if (mprotect(code, page, rw | PROT_EXEC) != 0 ||
         ((int (*)(void))code)() != 29)
         return 6;
     pid_t child = fork();
     if (child < 0)
         return 7;
     if (child == 0) {
-        if (((int (*)(void))code)() != 29 || mprotect(code, page, rw) != 0)
+        if (((int (*)(void))code)() != 29)
             _exit(1);
         write_test_code(code, 41);
-        if (mprotect(code, page, rx) != 0 || ((int (*)(void))code)() != 41)
+        if (((int (*)(void))code)() != 41)
             _exit(2);
         _exit(0);
     }
@@ -4797,11 +4797,13 @@ static int check_jit_memory(void) {
     if (munmap(code + page, page) != 0 || mprotect(code, 2 * page, rw) != -1 ||
         ((int (*)(void))code)() != 29)
         return 9;
-    if (mmap(code + page, page, rw, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1,
-             0) != code + page ||
+    if (mmap(code + page, page, rw | PROT_EXEC,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != code + page ||
         code[page] != 0)
         return 10;
     write_test_code(code + page, 53);
+    if (((int (*)(void))(code + page))() != 53)
+        return 13;
     if (mprotect(code, 2 * page, rx) != 0 || ((int (*)(void))code)() != 29 ||
         ((int (*)(void))(code + page))() != 53)
         return 11;

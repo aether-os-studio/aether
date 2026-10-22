@@ -113,11 +113,35 @@ void fs_metadata_put(struct fs_metadata_cache *cache, uint32_t operation,
     memcpy(entry->name, name, strlen(name) + 1);
 }
 
+static void forget_stat(struct fs_metadata_cache *cache, uint64_t inode) {
+    void *stat = uhashmap_remove(&cache->stats, inode);
+    if (stat != NULL) {
+        cache->bytes -= sizeof(struct aether_fs_stat);
+        ufree(stat);
+    }
+}
+
 void fs_metadata_invalidate(struct fs_metadata_cache *cache, uint32_t operation,
                             uint64_t inode) {
     switch (operation) {
     case AETHER_FS_CREATE:
-    case AETHER_FS_MKDIR:
+    case AETHER_FS_MKDIR: {
+        forget_stat(cache, inode);
+        /* Creation changes this directory and its possible existing target.
+         * Keep unrelated directories and library metadata resident. */
+        for (size_t index = 0; index < cache->names.capacity;) {
+            struct uhashmap_entry *slot = &cache->names.entries[index];
+            struct cached_name *entry = slot->value;
+            if (entry == NULL || entry->parent != inode) {
+                ++index;
+                continue;
+            }
+            forget_stat(cache, entry->inode);
+            ufree(uhashmap_remove(&cache->names, slot->key));
+            cache->bytes -= sizeof(*entry);
+        }
+        break;
+    }
     case AETHER_FS_UNLINK:
     case AETHER_FS_RENAME:
         /* Directory entries, parent timestamps, links and reused inodes all
@@ -129,11 +153,7 @@ void fs_metadata_invalidate(struct fs_metadata_cache *cache, uint32_t operation,
     case AETHER_FS_CHMOD:
     case AETHER_FS_CHOWN:
     case AETHER_FS_UTIMENS: {
-        void *stat = uhashmap_remove(&cache->stats, inode);
-        if (stat != NULL) {
-            cache->bytes -= sizeof(struct aether_fs_stat);
-            ufree(stat);
-        }
+        forget_stat(cache, inode);
         break;
     }
     default:

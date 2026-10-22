@@ -135,6 +135,14 @@ static bool processor_in_space(const struct cpu *cpu, uint16_t asid) {
     return space != NULL && address_space_asid(space) == asid;
 }
 
+void arch_user_invalidate_local(uint16_t asid, uint64_t start,
+                                uint64_t length) {
+    uint64_t flags = arch_irq_save();
+    arch_barrier();
+    invalidate_local(asid, start, length);
+    arch_irq_restore(flags);
+}
+
 void arch_user_invalidate(uint16_t asid, uint64_t start, uint64_t length) {
     if (length == 0)
         return;

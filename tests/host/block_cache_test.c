@@ -7,6 +7,14 @@
 static size_t allocations;
 static size_t large_allocations;
 static bool fail_allocation;
+int64_t aether_get_kernel_info(uint64_t selector, uint64_t offset, void *data,
+                               size_t size) {
+    (void)selector;
+    (void)offset;
+    (void)data;
+    (void)size;
+    return AETHER_NOT_SUPPORTED;
+}
 void *umalloc(size_t size) {
     void *pointer = fail_allocation ? NULL : malloc(size);
     allocations += pointer != NULL;
@@ -33,7 +41,7 @@ struct io {
     uint32_t length;
     void *context;
     block_device_complete complete;
-    unsigned char data[4096];
+    unsigned char data[16384];
 };
 struct disk {
     unsigned char bytes[16384];
@@ -108,7 +116,7 @@ struct result {
     unsigned int calls;
     int status;
     uint32_t length;
-    unsigned char bytes[4096];
+    unsigned char bytes[16384];
 };
 static void completed(void *context, int status, void *data, uint32_t length) {
     struct result *result = context;
@@ -139,7 +147,7 @@ int main(void) {
     assert(first.calls == 1 && first.status == AETHER_OK && disk.reads == 1);
     read_block(&device, 0, &second);
     assert(second.calls == 0 && disk.reads == 1 && block_device_busy(&device));
-    unsigned char data[4096];
+    unsigned char data[16384];
     memset(data, 0x22, sizeof(data));
     write = (struct result){0};
     assert(block_device_submit(&device, BLOCK_DEVICE_WRITE, 1, data, 512,
@@ -200,6 +208,38 @@ int main(void) {
     assert(block_device_poll(&device) == AETHER_OK);
     assert(second.calls == 1 && second.bytes[0] == 0x33);
     assert(third.calls == 1 && third.bytes[0] == 0x44);
+    block_device_stop(&device);
+    assert(allocations == 0);
+    device =
+        (struct block_device){.ops = &operations,
+                              .state = &disk,
+                              .info = {.sectors = 32, .max_transfer = 16384},
+                              .cache_limit = 20000};
+    unsigned int reads = disk.reads;
+    first = (struct result){0};
+    assert(block_device_submit(&device, BLOCK_DEVICE_READ, 0, NULL, 16384,
+                               &first, completed) == AETHER_OK);
+    assert(first.calls == 0);
+    assert(block_device_poll(&device) == AETHER_OK);
+    assert(first.length == 16384 && disk.reads == reads + 1);
+    read_block(&device, 2, &second);
+    third = (struct result){0};
+    assert(block_device_submit(&device, BLOCK_DEVICE_READ, 0, NULL, 16384,
+                               &third, completed) == AETHER_OK);
+    assert(third.calls == 0 && disk.reads == reads + 1);
+    memset(data, 0x55, sizeof(data));
+    assert(block_device_submit(&device, BLOCK_DEVICE_WRITE, 17, data, 512,
+                               &write, completed) == AETHER_OK);
+    assert(block_device_poll(&device) == AETHER_OK);
+    assert(third.length == 16384 && third.bytes[17 * 512] == 0x22);
+    read_block(&device, 2, &second);
+    assert(disk.reads == reads + 2);
+    assert(block_device_poll(&device) == AETHER_OK);
+    assert(second.bytes[512] == 0x55);
+    /* A mixed hit/miss run reaches the device and refills the missing block. */
+    read_block(&device, 0, &second);
+    assert(block_device_poll(&device) == AETHER_OK);
+    assert(disk.reads == reads + 2);
     block_device_stop(&device);
     assert(allocations == 0);
     puts("block cache: hits, partial writes, LRU, stale reads, OOM and stop "

@@ -30,5 +30,8 @@ void posix_work_init(void (*run)(const struct posix_work *),
 bool posix_work_prepare(size_t slot);
 bool posix_work_try_post(size_t slot, uintptr_t argument, uint32_t kind);
 void posix_work_retire(size_t slot);
+/* The dispatcher uses the slot after the worker array. No native TLS required.
+ */
+size_t posix_work_current_slot(void);
 
 #endif

@@ -257,9 +257,10 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
 
     if ((prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0)
         return failed(EINVAL);
-    /* The same refusal `mprotect` makes, for the same reason: no object may be
-       writable and executable at once, so no mapping of one may be either. */
-    if ((prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC))
+    /* Private anonymous JIT memory has no transferable object capability. */
+    if ((prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) &&
+        (flags & (MAP_ANONYMOUS | MAP_PRIVATE)) !=
+            (MAP_ANONYMOUS | MAP_PRIVATE))
         return failed(ENOTSUP);
     if (!flags_understood(flags))
         return failed((flags & MAP_SHARED) != 0 ? ENOSYS : EINVAL);
@@ -285,10 +286,8 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
         return failed(ENOMEM);
     size_t length = (len + AETHER_PAGE_SIZE - 1) & ~(AETHER_PAGE_SIZE - 1);
 
-    /* Private anonymous mappings own their backing in the kernel. In
-       particular, JIT code can alternate RX and RW through mprotect without
-       making any sealed memory object writable or exposing a writable alias
-       of executable pages. */
+    /* Private anonymous mappings retain their backing across JIT permission
+       changes, including simultaneous write and execute access. */
     if (anonymous && (flags & MAP_PRIVATE) != 0) {
         const struct aether_map_options options = {
             .version = AETHER_MAP_OPTIONS_VERSION,

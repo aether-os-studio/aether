@@ -13,11 +13,18 @@
 #define AWAY_TIME INT64_C(6000000000)
 /* The store's own root, which every walk over it starts from. */
 #define ROOT_INODE UINT64_C(2)
+#define STORE_SESSIONS 16U
+#define SLOW_TIME INT64_C(1000000000)
 
 static aether_handle_t queue, mapping, channel;
 /* What each session answers on: the channel its client handed over with the
  * connect, which is where every answer but the connect itself goes. */
 static aether_handle_t block_reply, fs_reply;
+static aether_handle_t fs_replies[STORE_SESSIONS], fs_channels[STORE_SESSIONS];
+static int64_t slow_until;
+static struct aether_completion slow_completion;
+static struct aether_fs_control slow_control;
+static aether_handle_t slow_reply;
 /* Whether the message's endpoint was kept as one of the two above: a session's
  * channel outlives the call that brought it. */
 static bool keeping_reply;
@@ -42,12 +49,6 @@ static bool open_ends(void) {
     return true;
 }
 
-/* A session for one client: another way into the same queue, which is all a
- * client of either name needs to reach what answers for it. */
-static aether_handle_t session_channel(void) {
-    return (aether_handle_t)aether_channel_create(queue);
-}
-
 static void answer(const struct aether_completion *completion,
                    aether_handle_t endpoint, const void *control, size_t length,
                    aether_handle_t capability, uint32_t rights) {
@@ -61,14 +62,24 @@ static void answer(const struct aether_completion *completion,
 
 static void connect(const struct aether_completion *completion,
                     aether_handle_t endpoint, bool block) {
-    if (block) {
-        block_reply = endpoint;
-        keeping_reply = true;
-    } else {
-        fs_reply = endpoint;
+    size_t slot = 0;
+    if (!block) {
+        while (slot < STORE_SESSIONS && fs_replies[slot] != 0)
+            ++slot;
+        if (slot == STORE_SESSIONS)
+            return;
+    }
+    int64_t made = aether_channel_create_tagged(queue, block ? 0 : slot + 1);
+    aether_handle_t session = made < 0 ? 0 : (aether_handle_t)made;
+    if (session != 0) {
+        if (block)
+            block_reply = endpoint;
+        else {
+            fs_replies[slot] = endpoint;
+            fs_channels[slot] = session;
+        }
         keeping_reply = true;
     }
-    aether_handle_t session = session_channel();
     if (session == 0) {
         if (block) {
             struct aether_block_control error = {
@@ -125,6 +136,17 @@ static void answer_root(const struct aether_completion *completion,
         (void)aether_unmap(0, (uint64_t)mapped, size);
 }
 
+static bool named(aether_handle_t memory, const char *name) {
+    int64_t mapped = aether_map_any(0, memory, 0, 4096, AETHER_PROT_READ);
+    if (mapped < 0)
+        return false;
+    const char *bytes = (const void *)(uintptr_t)mapped;
+    size_t length = strlen(name);
+    bool matches = memcmp(bytes, name, length) == 0;
+    (void)aether_unmap(0, (uint64_t)mapped, 4096);
+    return matches;
+}
+
 int aether_main(const struct aether_bootstrap *bootstrap) {
     if (bootstrap->version != AETHER_BOOT_VERSION || bootstrap->endpoint == 0)
         return AETHER_INVALID;
@@ -138,6 +160,14 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     (void)aether_log_print(AETHER_LOG_INFO, up, sizeof(up) - 1);
     int64_t back_at = 0;
     for (;;) {
+        if (slow_until != 0 &&
+            aether_clock(AETHER_CLOCK_MONOTONIC) >= slow_until) {
+            slow_control.status = AETHER_NOT_FOUND;
+            slow_control.length = 0;
+            answer(&slow_completion, slow_reply, &slow_control,
+                   sizeof(slow_control), 0, 0);
+            slow_until = 0;
+        }
         if (back_at != 0) {
             int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
             if (now < back_at) {
@@ -179,11 +209,22 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             connect(&completion, capability, true);
         else if (fs_control && fs.operation == AETHER_FS_CONNECT)
             connect(&completion, capability, false);
-        else if (fs_control) {
+        else if (fs_control && completion.tag > 0 &&
+                 completion.tag <= STORE_SESSIONS) {
+            fs_reply = fs_replies[completion.tag - 1];
             /* No file to give, and an answer all the same, so a reader can
              * tell a service that is away from one with nothing. */
             leaving = fs.operation == AETHER_FS_CREATE;
-            if (fs.operation == AETHER_FS_STAT && fs.inode == ROOT_INODE)
+            if (fs.operation == AETHER_FS_LOOKUP && capability != 0 &&
+                named(capability, "slow")) {
+                slow_until = aether_clock(AETHER_CLOCK_MONOTONIC) + SLOW_TIME;
+                slow_completion = completion;
+                slow_control = fs;
+                slow_reply = fs_reply;
+            } else if ((fs.operation == AETHER_FS_STAT &&
+                        fs.inode == ROOT_INODE) ||
+                       (fs.operation == AETHER_FS_LOOKUP && slow_until != 0 &&
+                        capability != 0 && named(capability, "pending")))
                 answer_root(&completion, capability, &fs);
             else {
                 fs.status = AETHER_NOT_FOUND;
@@ -198,8 +239,13 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             (void)aether_destroy_handle(queue);
             if (block_reply != 0)
                 (void)aether_destroy_handle(block_reply);
-            if (fs_reply != 0)
-                (void)aether_destroy_handle(fs_reply);
+            for (size_t index = 0; index < STORE_SESSIONS; ++index) {
+                if (fs_replies[index] != 0)
+                    (void)aether_destroy_handle(fs_replies[index]);
+                if (fs_channels[index] != 0)
+                    (void)aether_destroy_handle(fs_channels[index]);
+                fs_replies[index] = fs_channels[index] = 0;
+            }
             block_reply = fs_reply = 0;
             back_at = aether_clock(AETHER_CLOCK_MONOTONIC) + AWAY_TIME;
             const char gone[] = "fakestore: the store is gone";

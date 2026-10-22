@@ -120,9 +120,9 @@ enum aether_log_level {
 /* Place the mapping at exactly `hint`, or fail. */
 #define AETHER_MAP_FIXED (1U << 0)
 /* Allocate private zero-filled memory; memory and offset must be zero.
- * Protections may be changed between writable and executable (never both).
- * Such transitions preserve bytes in private backing; they do not unseal a
- * memory object or grant access through any other mapping. */
+ * Mapping protections may include both write and execute for JIT runtimes.
+ * Permission changes preserve private backing and fork isolation; they do not
+ * unseal transferable memory objects. */
 #define AETHER_MAP_ANONYMOUS (1U << 1)
 /* Private pages backed by a pager object. Unfaulted pages retain their pager
  * across a clone; writes affect only the mapping's private copy. */

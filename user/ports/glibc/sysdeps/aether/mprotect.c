@@ -1,13 +1,7 @@
 /* Changing what a range of memory may be used for.
 
-   The three protections do not travel as the caller wrote them. The kernel has
-   a protection word of its own, and -- more to the point -- it can express two
-   things this one cannot: a mapping that may be written and not read, and a
-   mapping that may be written and executed at once.
-
-   Write access includes read access. Simultaneous write and execute access
-   is refused. Private anonymous mappings can alternate between RW and RX;
-   the kernel preserves their bytes using private backing copies as needed. */
+   Write access includes read access. Private anonymous mappings support RWX
+   for JIT runtimes; shared objects retain their capability protections. */
 
 #include <errno.h>
 #include <stdint.h>
@@ -29,9 +23,6 @@ int __mprotect(void *addr, size_t len, int prot) {
         return __aether_finish(EINVAL);
     if ((prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0)
         return __aether_finish(EINVAL);
-    if ((prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC))
-        return __aether_finish(ENOTSUP);
-
     uint32_t access =
         prot == PROT_NONE
             ? 0

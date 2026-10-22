@@ -104,7 +104,7 @@ static void worker_done(size_t slot) {
 }
 
 /* Driver completions are handled independently of request dispatch. */
-#define POSIX_SERVICE_QUEUES 10U
+#define POSIX_SERVICE_QUEUES (10U + POSIX_FSCLIENT_SESSIONS - 1U)
 #define POSIX_SERVICE_INTERVAL UINT64_C(1000000)
 
 static struct aether_archive archive;
@@ -294,8 +294,7 @@ static bool waiting_request(const struct posix_request *request,
     return request->process == context && request->waiting;
 }
 
-/* A read, write or mount that was deferred behind the one client every file
- * request shares, and that can run again now. */
+/* A parked request whose own I/O or session allocation can now progress. */
 static bool deferred_file_request(const struct posix_request *request,
                                   const void *context) {
     (void)context;
@@ -312,8 +311,10 @@ static bool deferred_file_request(const struct posix_request *request,
     bool terminal_waiting =
         request->file_terminal &&
         request->file_terminal_generation == posix_pty_generation();
-    return !posix_fsclient_pending() &&
-           !posix_fsclient_owned_by(request->identifier) &&
+    return (!request->file_filesystem ||
+            (!posix_fsclient_pending(request->identifier) &&
+             !posix_fsclient_owned_by(request->identifier,
+                                      request->file_order))) &&
            !posix_blockclient_pending() &&
            !posix_inputclient_pending(request->file_device) &&
            !terminal_waiting;
@@ -375,9 +376,10 @@ static bool waiting_mount_request(const struct posix_request *request,
     (void)context;
     if (!request_available(request) || !request->mount_waiting)
         return false;
-    if (posix_fsclient_pending() || posix_blockclient_pending())
+    if (posix_fsclient_pending(request->identifier) ||
+        posix_blockclient_pending())
         return false;
-    if (posix_fsclient_owned_by(request->identifier))
+    if (posix_fsclient_owned_by(request->identifier, 0))
         return false;
     return !request->mount_service || posix_fsclient_ready();
 }
@@ -560,6 +562,7 @@ void posix_cancel_wait(struct posix_process *process, uint64_t cookie) {
 /* The operations that can have to reach the filesystem service. */
 static bool file_operation(uint32_t operation) {
     switch (operation) {
+    case AETHER_POSIX_FD_SEEK:
     case AETHER_POSIX_MAP_FILE_SYNC:
     case AETHER_POSIX_RECORD_LOCK:
     case AETHER_POSIX_OPEN:
@@ -568,6 +571,7 @@ static bool file_operation(uint32_t operation) {
     case AETHER_POSIX_FD_PATH:
     case AETHER_POSIX_FD_DATA:
     case AETHER_POSIX_FD_READ:
+    case AETHER_POSIX_FD_READAHEAD:
     case AETHER_POSIX_FD_READ_DATA:
     case AETHER_POSIX_FD_WRITE_DATA:
     case AETHER_POSIX_FD_IOCTL:
@@ -654,7 +658,9 @@ static int dispatch_file(struct posix_process *process,
     /* Kept for the pass that runs parked requests again: a request that
      * reaches the filesystem waits for the service that serves it. */
     request->file_filesystem = !local;
-    if (!local && posix_fsclient_owned_by(request->identifier)) {
+    request->file_order = posix_file_request_order(process, control);
+    if (!local &&
+        posix_fsclient_owned_by(request->identifier, request->file_order)) {
         request->file_deferred = true;
         request->file_completion = *completion;
         return AETHER_OK;
@@ -666,8 +672,10 @@ static int dispatch_file(struct posix_process *process,
                    /* And a refusal that is the client's is a wait for every
                       operation that can be refused by it, including the ones
                       whose AETHER_BUSY is otherwise an answer. */
-                   (!local && posix_fsclient_owned_by(request->identifier)) ||
-                   posix_fsclient_pending() || posix_blockclient_busy() ||
+                   (!local && posix_fsclient_owned_by(request->identifier,
+                                                      request->file_order)) ||
+                   posix_fsclient_pending(request->identifier) ||
+                   posix_blockclient_busy() ||
                    posix_inputclient_pending(request->file_device) ||
                    posix_pty_pending());
     if (queued) {
@@ -678,12 +686,8 @@ static int dispatch_file(struct posix_process *process,
         }
         request->file_waiting = true;
         request->file_completion = *completion;
-        /* A request that stopped without asking the filesystem anything is not
-         * holding the client for a request that is part-way through a path: it
-         * is holding it for nothing, and holding it is machine-wide -- every
-         * other request that has to reach the filesystem is deferred behind
-         * this one. */
-        if (posix_fsclient_idle())
+        /* Do not occupy a session while waiting for a local device. */
+        if (posix_fsclient_idle(request->identifier))
             posix_fsclient_release(request->identifier);
         return AETHER_OK;
     }
@@ -1118,6 +1122,7 @@ static void dispatch(struct posix_request *request,
     case AETHER_POSIX_FD_READ:
         used = 3;
         break;
+    case AETHER_POSIX_FD_READAHEAD:
     case AETHER_POSIX_FD_READ_DATA:
     case AETHER_POSIX_FD_WRITE_DATA:
         used = 4;
@@ -1647,15 +1652,6 @@ static void dispatch(struct posix_request *request,
         if (arguments[1] <= UINT32_MAX)
             result = posix_set_status(process, (uint32_t)arguments[0],
                                       (uint32_t)arguments[1]);
-        break;
-    case AETHER_POSIX_FD_SEEK:
-        if (arguments[0] <= UINT32_MAX && arguments[2] <= UINT32_MAX) {
-            int64_t offset =
-                posix_seek(process, (uint32_t)arguments[0],
-                           (int64_t)arguments[1], (uint32_t)arguments[2]);
-            result = offset < 0 ? (int)offset : AETHER_OK;
-            arguments[0] = offset < 0 ? 0 : (uint64_t)offset;
-        }
         break;
     case AETHER_POSIX_SETPGID:
         if (arguments[0] <= INT32_MAX && arguments[1] <= INT32_MAX)
@@ -2317,8 +2313,7 @@ static void service_main(void) {
             if (observed[count].queue != 0)
                 ++count;
         }
-        if (posix_fsclient_watching())
-            posix_fsclient_observe(&observed[count++]);
+        count += posix_fsclient_observe(&observed[count]);
         if (posix_blockclient_watching())
             posix_blockclient_observe(&observed[count++]);
         if (posix_drmclient_watching())

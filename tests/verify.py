@@ -1004,9 +1004,6 @@ def cmdline_main(argv):
     return 0
 
 
-df_NODE_BLOCKS = 64
-df_NODE_BLOCK_SIZE = 524288
-df_TMPFS_KILOBYTES = df_NODE_BLOCKS * df_NODE_BLOCK_SIZE // 1024
 df_LINE = re.compile(
     "^df: \\[(\\S+)\\s+(\\d+)\\s+(\\d+)\\s+(\\d+)\\s+(\\d+)%\\s+(\\S+)\\]$"
 )
@@ -1154,11 +1151,10 @@ def df_main(argv):
             )
         return 1
     print(f"df on {options.tmpfs_mount} says {tmpfs['total']} blocks of 1024 bytes")
-    if tmpfs["total"] != df_TMPFS_KILOBYTES:
-        print(
-            f"{options.tmpfs_mount} reports {tmpfs['total']} blocks, and the tmpfs arena is {df_TMPFS_KILOBYTES}",
-            file=sys.stderr,
-        )
+    # tmpfs grows with available memory rather than a fixed arena.
+    if (tmpfs["source"] != "tmpfs" or tmpfs["total"] <= 0 or
+            tmpfs["used"] + tmpfs["avail"] != tmpfs["total"]):
+        print(f"inconsistent tmpfs space accounting: {tmpfs}", file=sys.stderr)
         return 1
     if tmpfs["total"] == disk["total"]:
         print("the tmpfs reports what the disk does", file=sys.stderr)

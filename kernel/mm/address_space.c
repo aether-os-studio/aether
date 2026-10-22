@@ -9,7 +9,7 @@
 _Static_assert(AETHER_PAGE_SIZE == PAGE_SIZE, "the ABI's page size is the "
                                               "one this architecture maps in");
 
-#define MAP_BATCH 32
+#define MAP_BATCH ARCH_PT_ENTRIES
 #define UNMAP_BATCH 32
 #define COPY_LOCKED_LIMIT 256
 
@@ -34,7 +34,8 @@ struct page_table_node {
     uint16_t populated;
     uint16_t parent_index;
     unsigned int level;
-    uint64_t memories;
+    uint64_t memories[4];
+    uint64_t page_groups[4];
 };
 
 struct address_space {
@@ -43,6 +44,7 @@ struct address_space {
     struct spinlock range_lock;
     struct page_cursor *ranges;
     struct page_table_node *root;
+    uint64_t map_hint;
     uint16_t asid;
     struct address_space *next;
 };
@@ -52,13 +54,31 @@ struct address_space {
 static struct address_space *spaces;
 static struct spinlock spaces_lock;
 
-static arch_pte_t memory_entry(struct memory *memory, size_t index,
+static uint64_t pointer_hash(const void *pointer) {
+    uint64_t value = (uint64_t)(uintptr_t)pointer >> 4;
+    value ^= value >> 17;
+    return value * UINT64_C(0x9e3779b97f4a7c15);
+}
+
+static arch_pte_t memory_entry(struct address_space *space,
+                               struct memory *memory, size_t index,
                                uint32_t protections) {
     uint64_t flags = spin_lock_irqsave(&memory->lock);
     void *page = memory_page_peek(memory, index);
     protections = memory_page_protections(memory, index, protections);
     arch_pte_t entry = 0;
     if (page != NULL && protections != 0) {
+        uint64_t hash = pointer_hash(space);
+        for (size_t word = 0; word < 4; ++word) {
+            uint32_t bit = UINT32_C(1) << ((hash >> (word * 5)) & 31);
+            uint32_t bits = atomic_load_explicit(&memory->resident_spaces[word],
+                                                 memory_order_relaxed);
+            if ((bits & bit) == 0)
+                atomic_store_explicit(&memory->resident_spaces[word],
+                                      bits | bit, memory_order_release);
+        }
+        if ((protections & AETHER_PROT_WRITE) != 0)
+            memory->writable_translations = true;
         if ((protections & AETHER_PROT_EXECUTE) != 0)
             arch_user_sync_code(page);
         entry = memory->kind == MEMORY_DEVICE
@@ -69,24 +89,46 @@ static arch_pte_t memory_entry(struct memory *memory, size_t index,
     return entry;
 }
 
-/* A conservative subtree filter avoids walking unrelated mappings on each
- * COW write. Bits are never cleared: stale bits cost a scan, never an alias. */
-static uint64_t memory_filter(const struct memory *memory) {
-    uintptr_t value = (uintptr_t)memory >> 4;
-    value ^= value >> 17;
-    value *= (uintptr_t)UINT64_C(0x9e3779b97f4a7c15);
-    /* The filter has 64 bits on every width, so index it with the hash's top
-     * bits rather than the ones a 64-bit pointer happens to have. */
-    return UINT64_C(1) << (value >> (sizeof(value) * 8 - 6));
+/* Track resident translations, excluding untouched reservations from COW
+ * scans. Bits stay set: stale bits cost a scan, never an alias. */
+static uint64_t page_group_hash(const struct memory *memory, size_t page) {
+    return pointer_hash(memory) ^
+           ((page / 64 + 1) * UINT64_C(0xd6e8feb86659fd93));
+}
+
+static bool filter_contains(const uint64_t *filter, uint64_t hash) {
+    for (size_t word = 0; word < 4; ++word)
+        if ((filter[word] & (UINT64_C(1) << ((hash >> (word * 6)) & 63))) == 0)
+            return false;
+    return true;
 }
 
 static void node_remember(struct page_table_node *node,
-                          const struct memory *memory) {
-    uint64_t filter = memory_filter(memory);
+                          const struct memory *memory, size_t page) {
+    uint64_t hash = pointer_hash(memory);
+    uint64_t group_hash = page_group_hash(memory, page);
     while (node != NULL) {
-        node->memories |= filter;
+        bool changed = false;
+        for (size_t word = 0; word < 4; ++word) {
+            uint64_t bit = UINT64_C(1) << ((hash >> (word * 6)) & 63);
+            changed |= (node->memories[word] & bit) == 0;
+            node->memories[word] |= bit;
+            bit = UINT64_C(1) << ((group_hash >> (word * 6)) & 63);
+            changed |= (node->page_groups[word] & bit) == 0;
+            node->page_groups[word] |= bit;
+        }
+        if (!changed)
+            break;
         node = node->parent;
     }
+}
+
+static void node_store_page(struct page_table_node *node, size_t index,
+                            struct memory *memory, arch_pte_t entry) {
+    if (entry != 0)
+        node_remember(node, memory,
+                      (size_t)(node->owners[index].offset / PAGE_SIZE));
+    arch_pt_store(&node->table[index], entry);
 }
 
 struct refresh_range {
@@ -96,11 +138,14 @@ struct refresh_range {
 
 /* Visit one leaf per hold, so a COW snapshot cannot monopolize the tree lock.
  */
-static bool refresh_subtree(struct page_table_node *node, uint64_t base,
+static bool refresh_subtree(struct address_space *space,
+                            struct page_table_node *node, uint64_t base,
                             uint64_t start, struct memory *memory, size_t first,
                             size_t count, struct refresh_range *changed,
                             uint64_t *resume) {
-    if ((node->memories & memory_filter(memory)) == 0)
+    if (!filter_contains(node->memories, pointer_hash(memory)) ||
+        (count == 1 &&
+         !filter_contains(node->page_groups, page_group_hash(memory, first))))
         return false;
     uint64_t span = arch_pt_span(node->level);
     size_t begin = start > base ? (size_t)((start - base) / span) : 0;
@@ -108,8 +153,8 @@ static bool refresh_subtree(struct page_table_node *node, uint64_t base,
         uint64_t address = base + index * span;
         if (node->level + 1 != ARCH_PT_LEVELS) {
             if (node->children[index] != NULL &&
-                refresh_subtree(node->children[index], address, start, memory,
-                                first, count, changed, resume))
+                refresh_subtree(space, node->children[index], address, start,
+                                memory, first, count, changed, resume))
                 return true;
             continue;
         }
@@ -118,12 +163,14 @@ static bool refresh_subtree(struct page_table_node *node, uint64_t base,
         if (owner.memory != memory || node->table[index] == 0 || page < first ||
             page - first >= count)
             continue;
-        arch_pte_t entry = memory_entry(memory, page, owner.protections);
+        arch_pte_t entry = memory_entry(space, memory, page, owner.protections);
         if (node->table[index] != entry) {
-            arch_pt_store(&node->table[index], entry);
-            changed->first = MIN(changed->first, address);
-            changed->end = MAX(changed->end, address + PAGE_SIZE);
+            node_store_page(node, index, memory, entry);
         }
+        /* Another refresh may have replaced the PTE but still owe its TLB
+         * shootdown. Complete our own barrier before exposing a snapshot. */
+        changed->first = MIN(changed->first, address);
+        changed->end = MAX(changed->end, address + PAGE_SIZE);
     }
     if (node->level + 1 != ARCH_PT_LEVELS)
         return false;
@@ -134,11 +181,22 @@ static bool refresh_subtree(struct page_table_node *node, uint64_t base,
 /* Retain one registry member at a time. Remote TLB shootdowns must run with
  * neither registry nor tree lock held: another CPU may be waiting for either
  * lock with interrupts disabled, and must be free to acknowledge the IPI. */
-static struct address_space *next_space(struct address_space *previous) {
+static struct address_space *next_space(struct address_space *previous,
+                                        const struct memory *memory) {
     uint64_t flags = spin_lock_irqsave(&spaces_lock);
     struct address_space *space = previous != NULL ? previous->next : spaces;
-    while (space != NULL && !resource_get(&space->resource))
+    while (space != NULL) {
+        uint64_t hash = pointer_hash(space);
+        bool resident = true;
+        for (size_t word = 0; word < 4; ++word)
+            if ((atomic_load_explicit(&memory->resident_spaces[word],
+                                      memory_order_acquire) &
+                 (UINT32_C(1) << ((hash >> (word * 5)) & 31))) == 0)
+                resident = false;
+        if (resident && resource_get(&space->resource))
+            break;
         space = space->next;
+    }
     spin_unlock_irqrestore(&spaces_lock, flags);
     return space;
 }
@@ -147,21 +205,21 @@ void address_space_memory_refresh(struct memory *memory, size_t first,
                                   size_t count) {
     if (count == 0)
         count = memory->size / PAGE_SIZE;
-    struct address_space *space = next_space(NULL);
+    struct address_space *space = next_space(NULL, memory);
     while (space != NULL) {
         struct refresh_range changed = {.first = USER_LIMIT};
         uint64_t resume = 0;
         bool visited;
         do {
             uint64_t flags = spin_lock_irqsave(&space->tree_lock);
-            visited = refresh_subtree(space->root, 0, resume, memory, first,
-                                      count, &changed, &resume);
+            visited = refresh_subtree(space, space->root, 0, resume, memory,
+                                      first, count, &changed, &resume);
             spin_unlock_irqrestore(&space->tree_lock, flags);
         } while (visited && resume < USER_LIMIT);
         if (changed.end != 0)
             arch_user_invalidate(space->asid, changed.first,
                                  changed.end - changed.first);
-        struct address_space *next = next_space(space);
+        struct address_space *next = next_space(space, memory);
         resource_put(&space->resource);
         space = next;
     }
@@ -465,31 +523,28 @@ static int clone_pages(struct address_space *destination,
         memory_mapping_acquire(memory, (unsigned int)count, owner.protections);
     size_t mapped = 0;
     if (result == AETHER_OK) {
+        uint64_t flags = spin_lock_irqsave(&destination->tree_lock);
         for (; mapped < count; ++mapped) {
             uint64_t position = address + mapped * PAGE_SIZE;
-            uint64_t flags = spin_lock_irqsave(&destination->tree_lock);
             struct page_table_node *node = cursor_seek(&cursor, position, true);
             if (node == NULL) {
                 result = AETHER_NO_MEMORY;
-                spin_unlock_irqrestore(&destination->tree_lock, flags);
                 break;
             }
             size_t index = arch_pt_index(position, ARCH_PT_LEVELS - 1);
             struct mapping_owner copied = owner;
             copied.memory = memory;
             copied.offset += mapped * PAGE_SIZE;
-            node_remember(node, memory);
             node->owners[index] = copied;
             ++node->populated;
-            /* A page the parent has not touched is a page the child has not
-             * touched either: the child's copy is hole for hole, and the first
-             * write on either side makes its own page. */
-            arch_pt_store(&node->table[index],
-                          memory_entry(memory,
-                                       (size_t)(copied.offset / PAGE_SIZE),
-                                       copied.protections));
-            spin_unlock_irqrestore(&destination->tree_lock, flags);
+            if (owner.protections != 0)
+                node_store_page(
+                    node, index, memory,
+                    memory_entry(destination, memory,
+                                 (size_t)(copied.offset / PAGE_SIZE),
+                                 copied.protections));
         }
+        spin_unlock_irqrestore(&destination->tree_lock, flags);
         if (mapped != count)
             memory_mapping_release(memory, (unsigned int)(count - mapped),
                                    owner.protections);
@@ -632,6 +687,13 @@ static bool next_used(const struct page_table_node *node, uint64_t base,
     return false;
 }
 
+static bool mapping_protections_valid(uint32_t protections) {
+    const uint32_t valid =
+        AETHER_PROT_READ | AETHER_PROT_WRITE | AETHER_PROT_EXECUTE;
+    return protections == 0 || ((protections & ~valid) == 0 &&
+                                (protections & AETHER_PROT_READ) != 0);
+}
+
 static int segments_length(const struct memory_segment *segments, size_t count,
                            size_t *length) {
     if (segments == NULL || length == NULL || count == 0 || count > 16)
@@ -643,9 +705,9 @@ static int segments_length(const struct memory_segment *segments, size_t count,
             (segment->offset & (PAGE_SIZE - 1)) != 0 ||
             !range_valid(segment->offset, segment->length,
                          segment->memory->size) ||
-            (!memory_protections_valid(segment->protections) &&
-             !(segment->protections == 0 &&
-               segment->memory->private_anonymous)) ||
+            !(segment->memory->private_anonymous
+                  ? mapping_protections_valid(segment->protections)
+                  : memory_protections_valid(segment->protections)) ||
             segment->length > USER_LIMIT - PAGE_SIZE - total)
             return AETHER_INVALID;
         total += segment->length;
@@ -673,19 +735,11 @@ int address_space_map_anonymous(struct address_space *space, uint64_t hint,
                                 bool replace, uint64_t *address) {
     if (length == 0 || length > USER_LIMIT - PAGE_SIZE ||
         (length & (PAGE_SIZE - 1)) != 0 ||
-        (protections != 0 && !memory_protections_valid(protections)) ||
-        (replace && !fixed))
+        !mapping_protections_valid(protections) || (replace && !fixed))
         return AETHER_INVALID;
-    uint32_t backing =
-        AETHER_PROT_READ |
-        ((protections & AETHER_PROT_EXECUTE) != 0 ? AETHER_PROT_EXECUTE
-                                                  : AETHER_PROT_WRITE);
-    struct memory *memory = memory_create(length, backing);
+    struct memory *memory = memory_create_anonymous(length);
     if (memory == NULL)
         return AETHER_NO_MEMORY;
-    /* No handle to this backing escapes. Changes of execution permission
-     * replace it with a private copy, preserving immutable executable pages. */
-    memory->private_anonymous = true;
     int result;
     if (fixed) {
         result = replace ? address_space_replace(space, hint, memory, 0, length,
@@ -746,16 +800,16 @@ int address_space_map_segments(struct address_space *space, uint64_t address,
             }
             /* The record first, and the entry only if there is a page to point
              * at. */
-            node_remember(node, memory);
             node->owners[index] = (struct mapping_owner){
                 memory, offset, protections,
                 memory->private_anonymous
                     ? AETHER_PROT_READ | AETHER_PROT_WRITE | AETHER_PROT_EXECUTE
                     : protections};
             ++node->populated;
-            arch_pt_store(
-                &node->table[index],
-                memory_entry(memory, offset / PAGE_SIZE, protections));
+            if (protections != 0)
+                node_store_page(node, index, memory,
+                                memory_entry(space, memory, offset / PAGE_SIZE,
+                                             protections));
             mapped += PAGE_SIZE;
             ++batch;
             segment_offset += PAGE_SIZE;
@@ -840,7 +894,12 @@ int address_space_map_segments_any(struct address_space *space, uint64_t hint,
     if (result != AETHER_OK || address == NULL ||
         (hint != 0 && (hint & (PAGE_SIZE - 1)) != 0))
         return AETHER_INVALID;
-    uint64_t start = hint != 0 ? hint : ALIGN_DOWN(USER_LIMIT / 2, PAGE_SIZE);
+    uint64_t flags = spin_lock_irqsave(&space->tree_lock);
+    uint64_t start = hint != 0 ? hint
+                     : space->map_hint != 0
+                         ? space->map_hint
+                         : ALIGN_DOWN(USER_LIMIT / 2, PAGE_SIZE);
+    spin_unlock_irqrestore(&space->tree_lock, flags);
     if (start < PAGE_SIZE)
         start = PAGE_SIZE;
     result = map_in_range(space, start, USER_LIMIT, segments, count, length,
@@ -848,6 +907,13 @@ int address_space_map_segments_any(struct address_space *space, uint64_t hint,
     if (result == AETHER_NO_MEMORY && start != PAGE_SIZE)
         result = map_in_range(space, PAGE_SIZE, start, segments, count, length,
                               address);
+    if (result == AETHER_OK && hint == 0) {
+        flags = spin_lock_irqsave(&space->tree_lock);
+        space->map_hint = *address + length;
+        if (space->map_hint >= USER_LIMIT)
+            space->map_hint = PAGE_SIZE;
+        spin_unlock_irqrestore(&space->tree_lock, flags);
+    }
     return result;
 }
 
@@ -890,8 +956,7 @@ int address_space_demand(struct address_space *space, uint64_t address,
      * lookup that faulted on one is one whose translation is older than the
      * entry, so that translation is dropped here and the access runs again. */
     if (installed && (access & needed) == needed) {
-        if (!missing)
-            arch_user_invalidate(space->asid, address, PAGE_SIZE);
+        arch_user_invalidate_local(space->asid, address, PAGE_SIZE);
         page_cursor_close(&cursor);
         return AETHER_OK;
     }
@@ -950,12 +1015,14 @@ int address_space_demand(struct address_space *space, uint64_t address,
     if (node != NULL && node->owners[index].memory != NULL &&
         node->owners[index].memory == owner.memory &&
         node->owners[index].offset == owner.offset)
-        arch_pt_store(&node->table[index],
-                      memory_entry(owner.memory,
-                                   (size_t)(owner.offset / PAGE_SIZE),
-                                   owner.protections));
+        node_store_page(node, index, owner.memory,
+                        memory_entry(space, owner.memory,
+                                     (size_t)(owner.offset / PAGE_SIZE),
+                                     owner.protections));
     spin_unlock_irqrestore(&space->tree_lock, flags);
-    arch_user_invalidate(space->asid, address, PAGE_SIZE);
+    /* COW replacement already revoked old aliases. Other CPUs can resolve a
+     * stale missing/read-only translation through their own local fault. */
+    arch_user_invalidate_local(space->asid, address, PAGE_SIZE);
     page_cursor_close(&cursor);
     return AETHER_OK;
 }
@@ -1067,7 +1134,6 @@ static int replace_mapping(struct address_space *space, uint64_t address,
                 cursor_seek(&cursor, address + position, false);
             size_t index =
                 arch_pt_index(address + position, ARCH_PT_LEVELS - 1);
-            node_remember(node, memory);
             node->owners[index] = (struct mapping_owner){
                 memory, offset + position, protections,
                 memory->private_anonymous
@@ -1078,9 +1144,10 @@ static int replace_mapping(struct address_space *space, uint64_t address,
             /* Whether there is an entry to write is the same question as
              * everywhere else: a page that is not there yet is mapped by its
              * record, and the entry arrives with the page. */
-            arch_pt_store(&node->table[index],
-                          memory_entry(memory, (offset + position) / PAGE_SIZE,
-                                       protections));
+            node_store_page(node, index, memory,
+                            memory_entry(space, memory,
+                                         (offset + position) / PAGE_SIZE,
+                                         protections));
             spin_unlock_irqrestore(&space->tree_lock, flags);
         }
         arch_user_invalidate(space->asid, address + start, replaced - start);
@@ -1114,12 +1181,6 @@ int address_space_replace(struct address_space *space, uint64_t address,
                            false);
 }
 
-static bool private_copy_needed(struct mapping_owner owner,
-                                uint32_t protections) {
-    return owner.memory->private_anonymous &&
-           (protections & owner.memory->protections) != protections;
-}
-
 static struct mapping_owner protect_owner(struct page_cursor *cursor,
                                           uint64_t address) {
     struct address_space *space = cursor->space;
@@ -1135,16 +1196,14 @@ static struct mapping_owner protect_owner(struct page_cursor *cursor,
 int address_space_protect(struct address_space *space, uint64_t address,
                           size_t length, uint32_t protections) {
     if (!mapping_range_valid(address, length) ||
-        (protections != 0 && !memory_protections_valid(protections)))
+        !mapping_protections_valid(protections))
         return AETHER_INVALID;
     struct page_cursor cursor;
     int result = page_cursor_open(&cursor, space, address, length);
     if (result != AETHER_OK)
         return result;
-    /* Prepare private copies before changing any mapping. A failed allocation
-     * or an invalid page later in the range must leave the original range
-     * untouched. Only instantiated anonymous pages need copying. */
-    struct memory *replacement = NULL;
+    /* Validate the whole range before changing any permissions. Anonymous
+     * backing stays private; changing access never copies or unseals pages. */
     for (size_t offset = 0; offset < length; offset += PAGE_SIZE) {
         struct mapping_owner owner = protect_owner(&cursor, address + offset);
         if (owner.memory == NULL) {
@@ -1155,36 +1214,12 @@ int address_space_protect(struct address_space *space, uint64_t address,
             result = AETHER_DENIED;
             break;
         }
-        if (!private_copy_needed(owner, protections))
-            continue;
-        if (replacement == NULL) {
-            replacement =
-                memory_create(length, AETHER_PROT_READ | AETHER_PROT_WRITE);
-            if (replacement == NULL) {
-                result = AETHER_NO_MEMORY;
-                break;
-            }
-            replacement->private_anonymous = true;
-        }
-        if (memory_page_present(owner.memory,
-                                (size_t)(owner.offset / PAGE_SIZE))) {
-            result = memory_copy(owner.memory, owner.offset, replacement,
-                                 offset, PAGE_SIZE);
-            if (result != AETHER_OK)
-                break;
-        }
     }
-    if (result == AETHER_OK && replacement != NULL &&
-        (protections & AETHER_PROT_EXECUTE) != 0)
-        result = memory_seal(replacement);
 
     size_t acquired = 0;
     for (; result == AETHER_OK && acquired < length; acquired += PAGE_SIZE) {
         struct mapping_owner owner = protect_owner(&cursor, address + acquired);
-        struct memory *memory = private_copy_needed(owner, protections)
-                                    ? replacement
-                                    : owner.memory;
-        result = memory_mapping_acquire(memory, 1, protections);
+        result = memory_mapping_acquire(owner.memory, 1, protections);
         if (result != AETHER_OK)
             break;
     }
@@ -1192,13 +1227,8 @@ int address_space_protect(struct address_space *space, uint64_t address,
         for (size_t offset = 0; offset < acquired; offset += PAGE_SIZE) {
             struct mapping_owner owner =
                 protect_owner(&cursor, address + offset);
-            struct memory *memory = private_copy_needed(owner, protections)
-                                        ? replacement
-                                        : owner.memory;
-            memory_mapping_release(memory, 1, protections);
+            memory_mapping_release(owner.memory, 1, protections);
         }
-        if (replacement != NULL)
-            resource_put(&replacement->resource);
         page_cursor_close(&cursor);
         return result;
     }
@@ -1213,19 +1243,14 @@ int address_space_protect(struct address_space *space, uint64_t address,
             size_t index = arch_pt_index(address + offset, ARCH_PT_LEVELS - 1);
             struct mapping_owner owner = node->owners[index];
             struct mapping_owner updated = owner;
-            if (private_copy_needed(owner, protections)) {
-                updated.memory = replacement;
-                updated.offset = offset;
-            }
             updated.protections = protections;
             struct memory *memory = updated.memory;
             retired[count++] = owner;
-            node_remember(node, memory);
             node->owners[index] = updated;
-            arch_pt_store(&node->table[index],
-                          memory_entry(memory,
-                                       (size_t)(updated.offset / PAGE_SIZE),
-                                       protections));
+            node_store_page(node, index, memory,
+                            memory_entry(space, memory,
+                                         (size_t)(updated.offset / PAGE_SIZE),
+                                         protections));
             spin_unlock_irqrestore(&space->tree_lock, flags);
             offset += PAGE_SIZE;
         }
@@ -1234,8 +1259,6 @@ int address_space_protect(struct address_space *space, uint64_t address,
             memory_mapping_release(retired[index].memory, 1,
                                    retired[index].protections);
     }
-    if (replacement != NULL)
-        resource_put(&replacement->resource);
     page_cursor_close(&cursor);
     return AETHER_OK;
 }

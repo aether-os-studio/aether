@@ -230,6 +230,7 @@ enum aether_posix_operation {
     AETHER_POSIX_FD_WRITE_DATA,
     AETHER_POSIX_MOUNT,
     AETHER_POSIX_FD_IOCTL,
+    AETHER_POSIX_FD_READAHEAD,
     AETHER_POSIX_PATH_STATFS = 80,
     AETHER_POSIX_READLINK,
     AETHER_POSIX_TRUNCATE = 82,
@@ -596,6 +597,7 @@ struct aether_posix_clone_args {
  * cwd), 4 mode out: 0 descriptor, 1 device number, 2 size, 3 mode and links, 4
  * uid and gid, 5 modified FD_DATA    in: 0 descriptor, 1 object out: 0 device
  * number, 1 object, 2 size, 3 mode and links, 4 uid and gid, 5 modified
+ * FD_READAHEAD in: 0 descriptor, 1 object, 2 count, 3 position.
  * FD_READ_DATA / FD_WRITE_DATA in: 0 descriptor, 1 object, 2 count, 3 position
  * out: 0 count transferred FD_PATH    in: 0 descriptor, and the room as content
  * out: 0 length written MKDIR      in: 0 mode, 1 directory handle + 1, and the

@@ -9,8 +9,9 @@
 #include <aether/string.h>
 #include <aether/syscall.h>
 
-/* What the pager's own hold on the filesystem client is called. */
-#define PAGER_COOKIE UINT64_C(1)
+/* Leave half the filesystem sessions available to ordinary requests. */
+#define PAGER_READS (POSIX_FSCLIENT_SESSIONS / 2U)
+#define PAGER_COOKIE(slot) (UINT64_MAX - (slot))
 
 /* The demands that may be in flight. */
 #define PAGER_QUEUE 128U
@@ -19,6 +20,9 @@
 /* How many demands one turn answers, so that a machine loading a library does
  * not keep the server from answering the program that is loading it. */
 #define PAGER_TURN 32U
+#define PREFETCH_QUEUE 8U
+#define PREFETCH_LIMIT (256U * 1024U * 1024U)
+#define PREFETCH_COOKIE PAGER_COOKIE(PAGER_READS)
 
 struct pager_owner {
     struct pager_owner *next;
@@ -49,6 +53,13 @@ struct pager_entry {
 struct pager_demand {
     uint64_t cookie;
     uint64_t page;
+    size_t slot;
+};
+
+struct pager_buffer {
+    aether_handle_t memory;
+    uint64_t address;
+    bool busy;
 };
 
 static struct session_pool entries = {
@@ -62,8 +73,10 @@ static size_t waiting_count;
 static aether_handle_t queue;
 static uint64_t queue_mapping;
 static aether_handle_t channel;
-static aether_handle_t scratch;
-static uint64_t scratch_address;
+static struct pager_buffer buffers[PAGER_READS];
+static struct ulock start_lock;
+static aether_handle_t sync_scratch;
+static uint64_t sync_address;
 static uint32_t page;
 
 static void map_note(const char *message) {
@@ -127,8 +140,8 @@ static int pager_start(void) {
     queue = pending_queue;
     queue_mapping = pending_mapping;
     channel = pending_channel;
-    scratch = pending_scratch;
-    scratch_address = pending_address;
+    buffers[0].memory = pending_scratch;
+    buffers[0].address = pending_address;
     return AETHER_OK;
 failed:
     if (pending_scratch != 0)
@@ -169,7 +182,8 @@ static size_t read_ahead(struct pager_entry *entry, uint64_t index) {
 
 /* Fill a consecutive run of missing pages. Never reread an already supplied
  * page: it may contain writes made through a shared mapping. */
-static int fill_chunk(struct pager_entry *entry, uint64_t index) {
+static int fill_chunk(struct pager_entry *entry, uint64_t index,
+                      const struct pager_buffer *buffer) {
     if (index >= entry->size / page)
         return AETHER_INVALID;
     if (page_filled(entry, index))
@@ -206,7 +220,7 @@ static int fill_chunk(struct pager_entry *entry, uint64_t index) {
         size_t received = 0;
         int result =
             posix_file_bytes(entry->description, position + actual,
-                             (uint8_t *)(uintptr_t)scratch_address + actual,
+                             (uint8_t *)(uintptr_t)buffer->address + actual,
                              wanted - actual, &received);
         if (result != AETHER_OK) {
             if (result != AETHER_BUSY)
@@ -222,10 +236,10 @@ static int fill_chunk(struct pager_entry *entry, uint64_t index) {
         actual += received;
     }
     /* A short read must not expose scratch bytes left by a previous file. */
-    memset((uint8_t *)(uintptr_t)scratch_address + actual, 0,
+    memset((uint8_t *)(uintptr_t)buffer->address + actual, 0,
            pages * page - actual);
-    int result =
-        aether_memory_copy(scratch, 0, entry->memory, within, pages * page);
+    int result = aether_memory_copy(buffer->memory, 0, entry->memory, within,
+                                    pages * page);
     if (result != AETHER_OK)
         return result;
     for (size_t at = 0; at < pages; ++at)
@@ -234,6 +248,25 @@ static int fill_chunk(struct pager_entry *entry, uint64_t index) {
     entry->read_ahead = pages;
     entry->next_page = index + pages;
     return aether_memory_ready(entry->memory, index, pages);
+}
+
+/* Writeback must not overwrite the destination of an outstanding page read. */
+static int sync_buffer(void) {
+    if (sync_scratch != 0)
+        return AETHER_OK;
+    int64_t memory =
+        aether_memory_create(PAGER_CHUNK, AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (memory < 0)
+        return (int)memory;
+    int64_t address = aether_map_any(0, (aether_handle_t)memory, 0, PAGER_CHUNK,
+                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (address < 0) {
+        (void)aether_destroy_handle((aether_handle_t)memory);
+        return (int)address;
+    }
+    sync_scratch = (aether_handle_t)memory;
+    sync_address = (uint64_t)address;
+    return AETHER_OK;
 }
 
 /* Flush a range of a shared file mapping.  The memory object is the pager's
@@ -293,14 +326,17 @@ int posix_pager_sync(struct posix_process *process, uint32_t descriptor,
                     more = PAGER_CHUNK - count;
                 count += more;
             }
+            result = sync_buffer();
+            if (result != AETHER_OK)
+                break;
             result = aether_memory_copy(entry->memory, position - entry->base,
-                                        scratch, 0, (size_t)count);
+                                        sync_scratch, 0, (size_t)count);
             if (result != AETHER_OK)
                 break;
             size_t actual = 0;
             result = description->filesystem->write(
                 description->filesystem_context, description->entry.identifier,
-                position, (const uint8_t *)(uintptr_t)scratch_address,
+                position, (const uint8_t *)(uintptr_t)sync_address,
                 (size_t)count, &actual);
             if (result != AETHER_OK || actual != (size_t)count) {
                 if (result == AETHER_OK)
@@ -333,9 +369,8 @@ static struct pager_entry *find_entry(uint64_t cookie) {
 }
 
 static void remember(uint64_t cookie, uint64_t index) {
-    if (waiting_count == PAGER_QUEUE)
-        return;
-    waiting[waiting_count++] = (struct pager_demand){cookie, index};
+    waiting[waiting_count++] = (struct pager_demand){
+        .cookie = cookie, .page = index, .slot = PAGER_READS};
 }
 
 /* Name the demand queue in the wait the server sleeps on. */
@@ -349,20 +384,114 @@ void posix_pager_observe(struct aether_queue_wait *wait) {
     *wait = (struct aether_queue_wait){queue, aether_queue_sequence(header)};
 }
 
-/* Take the demand at the front out of the queue, keeping the order of the ones
- * behind it: the client's calls are answered in the order they were made, and a
- * demand that moved would be answered the call that asked for another page. */
-static void forget_first(void) {
-    for (size_t at = 1; at < waiting_count; ++at)
+static int read_buffer(struct pager_buffer *buffer) {
+    if (buffer->memory != 0)
+        return AETHER_OK;
+    int64_t memory =
+        aether_memory_create(PAGER_CHUNK, AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (memory < 0)
+        return (int)memory;
+    int64_t address = aether_map_any(0, (aether_handle_t)memory, 0, PAGER_CHUNK,
+                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (address < 0) {
+        (void)aether_destroy_handle((aether_handle_t)memory);
+        return (int)address;
+    }
+    buffer->memory = (aether_handle_t)memory;
+    buffer->address = (uint64_t)address;
+    return AETHER_OK;
+}
+
+struct prefetch_request {
+    struct posix_description *description;
+    uint64_t offset, remaining;
+};
+
+static struct prefetch_request prefetches[PREFETCH_QUEUE];
+static size_t prefetch_count;
+static struct pager_buffer prefetch_buffer;
+static struct ulock prefetch_lock;
+
+int posix_pager_readahead(struct posix_description *description,
+                          uint64_t offset, uint64_t length) {
+    if (length == 0 || offset >= description->entry.size ||
+        description->filesystem != &posix_fsclient_filesystem)
+        return AETHER_OK;
+    if (length > description->entry.size - offset)
+        length = description->entry.size - offset;
+    if (length > PREFETCH_LIMIT)
+        length = PREFETCH_LIMIT;
+    ulock_lock(&prefetch_lock);
+    /* Advice is best effort. A full queue must never delay a foreground call.
+     */
+    if (prefetch_count < PREFETCH_QUEUE) {
+        posix_description_hold(description);
+        prefetches[prefetch_count++] = (struct prefetch_request){
+            .description = description, .offset = offset, .remaining = length};
+    }
+    ulock_unlock(&prefetch_lock);
+    return AETHER_OK;
+}
+
+static bool prefetch_serve(void) {
+    ulock_lock(&prefetch_lock);
+    if (prefetch_count == 0) {
+        ulock_unlock(&prefetch_lock);
+        return false;
+    }
+    struct prefetch_request *request = &prefetches[0];
+    int result = AETHER_CLOSED;
+    size_t actual = 0;
+    size_t length = request->remaining < PAGER_CHUNK
+                        ? (size_t)request->remaining
+                        : PAGER_CHUNK;
+    if (!posix_fsclient_frozen()) {
+        result = read_buffer(&prefetch_buffer);
+        if (result == AETHER_OK)
+            result = posix_fsclient_begin(PREFETCH_COOKIE);
+        if (result == AETHER_OK)
+            result = posix_file_bytes(
+                request->description, request->offset,
+                (uint8_t *)(uintptr_t)prefetch_buffer.address, length, &actual);
+    }
+    if (result == AETHER_BUSY) {
+        ulock_unlock(&prefetch_lock);
+        return false;
+    }
+    posix_fsclient_release(PREFETCH_COOKIE);
+    if (result == AETHER_OK && actual != 0 && actual <= length) {
+        request->offset += actual;
+        request->remaining -= actual;
+    } else {
+        request->remaining = 0;
+    }
+    if (request->remaining == 0) {
+        posix_description_put(request->description);
+        for (size_t index = 1; index < prefetch_count; ++index)
+            prefetches[index - 1] = prefetches[index];
+        --prefetch_count;
+    }
+    ulock_unlock(&prefetch_lock);
+    return true;
+}
+
+static void forget(size_t index) {
+    size_t slot = waiting[index].slot;
+    if (slot < PAGER_READS) {
+        posix_fsclient_release(PAGER_COOKIE(slot));
+        buffers[slot].busy = false;
+    }
+    for (size_t at = index + 1; at < waiting_count; ++at)
         waiting[at - 1] = waiting[at];
     --waiting_count;
 }
 
 bool posix_pager_serve(void) {
     if (queue_mapping == 0)
-        return false;
+        return prefetch_serve();
     bool work = false;
-    for (size_t served = 0; served < PAGER_TURN; ++served) {
+    for (size_t served = 0; served < PAGER_TURN && waiting_count < PAGER_QUEUE;
+         ++served) {
         struct aether_completion completion;
         aether_handle_t capability = 0;
         int result = aether_queue_receive(
@@ -374,38 +503,52 @@ bool posix_pager_serve(void) {
         ulock_lock(&entries.lock);
         bool valid = find_entry(completion.cookie) != NULL;
         ulock_unlock(&entries.lock);
-        if (!valid)
-            continue;
-        remember(completion.cookie, completion.offset);
+        if (valid)
+            remember(completion.cookie, completion.offset);
     }
-    if (waiting_count == 0) {
-        /* Nothing of the client's is owed and nothing is left to hold it for:
-         * a hold kept with no demand behind it is every request refused. */
-        posix_fsclient_release(PAGER_COOKIE);
-        return work;
-    }
-    /* One demand per hold, and the hold kept across the turns its read takes.
-     */
-    while (waiting_count != 0) {
-        if (posix_fsclient_begin(PAGER_COOKIE) != AETHER_OK)
-            break;
-        ulock_lock(&entries.lock);
-        struct pager_entry *entry = find_entry(waiting[0].cookie);
-        if (entry == NULL) {
-            ulock_unlock(&entries.lock);
-            forget_first();
-            posix_fsclient_release(PAGER_COOKIE);
+    size_t served = 0;
+    for (size_t index = 0; index < waiting_count && served < PAGER_TURN;) {
+        struct pager_demand *demand = &waiting[index];
+        bool ordered = true;
+        for (size_t before = 0; before < index; ++before)
+            if (waiting[before].cookie == demand->cookie)
+                ordered = false;
+        if (!ordered) {
+            ++index;
             continue;
         }
-        int result = fill_chunk(entry, waiting[0].page);
+        ulock_lock(&entries.lock);
+        struct pager_entry *entry = find_entry(demand->cookie);
+        if (entry == NULL) {
+            ulock_unlock(&entries.lock);
+            forget(index);
+            work = true;
+            continue;
+        }
+        if (demand->slot == PAGER_READS) {
+            for (size_t slot = 0; slot < PAGER_READS; ++slot) {
+                if (buffers[slot].busy ||
+                    read_buffer(&buffers[slot]) != AETHER_OK)
+                    continue;
+                buffers[slot].busy = true;
+                demand->slot = slot;
+                break;
+            }
+        }
+        int result = AETHER_BUSY;
+        if (demand->slot < PAGER_READS &&
+            posix_fsclient_begin(PAGER_COOKIE(demand->slot)) == AETHER_OK)
+            result = fill_chunk(entry, demand->page, &buffers[demand->slot]);
         ulock_unlock(&entries.lock);
-        if (result == AETHER_BUSY)
-            break;
-        forget_first();
-        posix_fsclient_release(PAGER_COOKIE);
+        if (result == AETHER_BUSY) {
+            ++index;
+            continue;
+        }
+        forget(index);
+        ++served;
         work = true;
     }
-    return work;
+    return prefetch_serve() || work;
 }
 
 static void map_response(struct posix_process *process,
@@ -498,7 +641,9 @@ int posix_map_file(struct posix_process *process,
         }
         ulock_unlock(&entries.lock);
     }
+    ulock_lock(&start_lock);
     int started = pager_start();
+    ulock_unlock(&start_lock);
     if (started != AETHER_OK)
         return started;
     int64_t object = aether_memory_create(size, protections);

@@ -24,6 +24,7 @@
 
 unsigned char *test_memory;
 extern atomic_uint_fast64_t test_invalidations;
+extern atomic_uint_fast64_t test_local_invalidations;
 extern void (*test_invalidate_observer)(uint16_t, uint64_t, uint64_t);
 static atomic_uint destroyed;
 static atomic_uint last_capability;
@@ -867,10 +868,12 @@ static void mappings(void) {
                                 &parked) == AETHER_OK);
     /* A write fault on a writable entry is the CPU holding a translation from
      * before the page was installed: dropping it lets the access run again. */
-    uint64_t stale = atomic_load(&test_invalidations);
+    uint64_t stale = atomic_load(&test_local_invalidations);
+    uint64_t remote = atomic_load(&test_invalidations);
     assert(address_space_demand(first, TEST_VA + PAGE_SIZE, false, READ_WRITE,
                                 &parked) == AETHER_OK);
-    assert(atomic_load(&test_invalidations) > stale);
+    assert(atomic_load(&test_local_invalidations) > stale);
+    assert(atomic_load(&test_invalidations) == remote);
     assert(address_space_demand(first, TEST_VA + PAGE_SIZE, true,
                                 AETHER_PROT_EXECUTE, &parked) != AETHER_OK);
     assert(address_space_unmap(first, TEST_VA + PAGE_SIZE, PAGE_SIZE) ==
@@ -1034,6 +1037,9 @@ static void sealed_memory(void) {
     assert(address_space_map(first, TEST_VA, memory, 0, PAGE_SIZE,
                              AETHER_PROT_READ | AETHER_PROT_EXECUTE) ==
            AETHER_OK);
+    assert(address_space_protect(first, TEST_VA, PAGE_SIZE,
+                                 READ_WRITE | AETHER_PROT_EXECUTE) ==
+           AETHER_DENIED);
     resource_put(address_space_resource(first));
     resource_put(&memory->resource);
     resource_put(&readonly->resource);
@@ -1113,7 +1119,10 @@ static void anonymous_code(void) {
     assert(address_space_write(space, address + PAGE_SIZE, &value, 1) ==
            AETHER_DENIED);
     assert(address_space_protect(space, address, PAGE_SIZE,
-                                 rx | AETHER_PROT_WRITE) == AETHER_INVALID);
+                                 rx | AETHER_PROT_WRITE) == AETHER_OK);
+    assert(address_space_protect(space, address, PAGE_SIZE,
+                                 AETHER_PROT_WRITE | AETHER_PROT_EXECUTE) ==
+           AETHER_INVALID);
     assert(address_space_protect(space, address, 4 * PAGE_SIZE, rx) ==
            AETHER_NOT_FOUND);
     assert(address_space_write(space, address, &value, 1) == AETHER_OK);
@@ -1131,7 +1140,8 @@ static void anonymous_code(void) {
     struct address_space *child = address_space_clone(space, &clone, &error);
     assert(child != NULL && error == AETHER_OK);
     resource_clone_dispose(&clone);
-    assert(address_space_protect(child, address, PAGE_SIZE, READ_WRITE) ==
+    assert(address_space_protect(child, address, PAGE_SIZE,
+                                 READ_WRITE | AETHER_PROT_EXECUTE) ==
            AETHER_OK);
     value = 29;
     assert(address_space_write(child, address, &value, 1) == AETHER_OK);
@@ -1140,8 +1150,8 @@ static void anonymous_code(void) {
     assert(address_space_protect(child, address, PAGE_SIZE, rx) == AETHER_OK);
     assert(address_space_protect(space, address, PAGE_SIZE, READ_WRITE) ==
            AETHER_OK);
-    /* Exhaust physical pages so copying the instantiated page fails. The
-     * original mapping must retain both its contents and write access. */
+    /* Permission changes need no new physical pages, even for resident JIT
+     * code. Fork isolation is still enforced by COW on later writes. */
     size_t available = page_available();
     void **pages = calloc(available, sizeof(*pages));
     assert(pages != NULL);
@@ -1149,12 +1159,24 @@ static void anonymous_code(void) {
         pages[i] = page_alloc(0);
         assert(pages[i] != NULL);
     }
-    assert(address_space_protect(space, address, PAGE_SIZE, rx) ==
-           AETHER_NO_MEMORY);
+    assert(address_space_protect(space, address, PAGE_SIZE, rx) == AETHER_OK);
+    assert(address_space_read(space, &observed, address, 1) == AETHER_OK &&
+           observed == 17);
+    assert(address_space_write(space, address, &value, 1) == AETHER_DENIED);
+    assert(address_space_protect(space, address, PAGE_SIZE,
+                                 READ_WRITE | AETHER_PROT_EXECUTE) ==
+           AETHER_OK);
     assert(address_space_write(space, address, &value, 1) == AETHER_OK);
     for (size_t i = 0; i < available; ++i)
         assert(page_free(pages[i]));
     free(pages);
+    assert(address_space_map_anonymous(space, TEST_VA + 4 * PAGE_SIZE,
+                                       PAGE_SIZE,
+                                       READ_WRITE | AETHER_PROT_EXECUTE, true,
+                                       false, &address) == AETHER_OK);
+    assert(address_space_write(space, address, &value, 1) == AETHER_OK);
+    assert(address_space_read(space, &observed, address, 1) == AETHER_OK &&
+           observed == value);
     resource_put(address_space_resource(child));
     resource_put(address_space_resource(space));
     drain();
@@ -1360,6 +1382,69 @@ static void resident_views(void) {
     drain();
 }
 
+static void faulted_snapshot(void) {
+    struct memory *memory = memory_create(PAGE_SIZE, READ_WRITE);
+    struct address_space *space = address_space_create();
+    assert(memory != NULL && space != NULL);
+    assert(address_space_map(space, TEST_VA, memory, 0, PAGE_SIZE,
+                             READ_WRITE) == AETHER_OK);
+    bool parked = true;
+    assert(address_space_demand(space, TEST_VA, true, AETHER_PROT_WRITE,
+                                &parked) == AETHER_OK &&
+           !parked);
+    *(unsigned char *)memory_page(memory, 0) = 41;
+    uint64_t invalidations = atomic_load(&test_invalidations);
+    struct memory *snapshot = memory_snapshot(memory);
+    assert(snapshot != NULL);
+    /* A translation installed by a fault must lose write access on snapshot. */
+    assert(atomic_load(&test_invalidations) > invalidations);
+    assert(address_space_demand(space, TEST_VA, false, AETHER_PROT_WRITE,
+                                &parked) == AETHER_OK &&
+           !parked);
+    *(unsigned char *)memory_page(memory, 0) = 42;
+    assert(*(unsigned char *)memory_page_read(snapshot, 0) == 41);
+    resource_put(&snapshot->resource);
+    resource_put(address_space_resource(space));
+    resource_put(&memory->resource);
+    drain();
+}
+
+static struct memory *snapshot_source, *nested_snapshot;
+static size_t snapshot_barriers;
+
+static void snapshot_shootdown(uint16_t asid, uint64_t start, size_t length) {
+    (void)asid;
+    assert(start == TEST_VA && length == PAGE_SIZE);
+    if (++snapshot_barriers != 1)
+        return;
+    /* The outer snapshot installed read-only PTEs but its IPI is pending. */
+    nested_snapshot = memory_snapshot(snapshot_source);
+    assert(nested_snapshot != NULL && snapshot_barriers == 2);
+}
+
+static void concurrent_snapshot_barriers(void) {
+    struct address_space *space = address_space_create();
+    snapshot_source = memory_create(PAGE_SIZE, READ_WRITE);
+    assert(space != NULL && snapshot_source != NULL);
+    *(unsigned char *)memory_page(snapshot_source, 0) = 41;
+    assert(address_space_map(space, TEST_VA, snapshot_source, 0, PAGE_SIZE,
+                             READ_WRITE) == AETHER_OK);
+    snapshot_barriers = 0;
+    test_invalidate_observer = snapshot_shootdown;
+    struct memory *outer = memory_snapshot(snapshot_source);
+    test_invalidate_observer = NULL;
+    assert(outer != NULL && snapshot_barriers == 2);
+    unsigned char value = 42;
+    assert(address_space_write(space, TEST_VA, &value, 1) == AETHER_OK);
+    assert(*(unsigned char *)memory_page_read(outer, 0) == 41);
+    assert(*(unsigned char *)memory_page_read(nested_snapshot, 0) == 41);
+    resource_put(&outer->resource);
+    resource_put(&nested_snapshot->resource);
+    resource_put(address_space_resource(space));
+    resource_put(&snapshot_source->resource);
+    drain();
+}
+
 static void cow_aliases(void) {
     struct memory *parent = memory_create(64 * PAGE_SIZE, READ_WRITE);
     struct address_space *space = address_space_create();
@@ -1556,6 +1641,40 @@ static void exhausted_fault(void) {
     drain();
 }
 
+static void sparse_cow_aliases(void) {
+    const size_t indices[] = {0, 63, 64, 511, 512, 1024};
+    struct memory *memory = memory_create(1025 * PAGE_SIZE, READ_WRITE);
+    struct address_space *writer = address_space_create();
+    struct address_space *reader = address_space_create();
+    assert(memory != NULL && writer != NULL && reader != NULL);
+    for (size_t i = 0; i < ARRAY_SIZE(indices); ++i) {
+        *(unsigned char *)memory_page(memory, indices[i]) = 41;
+        uint64_t address = TEST_VA + i * 4 * 1024 * 1024;
+        assert(address_space_map(writer, address, memory,
+                                 indices[i] * PAGE_SIZE, PAGE_SIZE,
+                                 READ_WRITE) == AETHER_OK);
+        assert(address_space_map(reader, address + PAGE_SIZE, memory,
+                                 indices[i] * PAGE_SIZE, PAGE_SIZE,
+                                 AETHER_PROT_READ) == AETHER_OK);
+    }
+    struct memory *snapshot = memory_snapshot(memory);
+    assert(snapshot != NULL);
+    for (size_t i = 0; i < ARRAY_SIZE(indices); ++i) {
+        unsigned char value = (unsigned char)(i + 50), actual = 0;
+        uint64_t address = TEST_VA + i * 4 * 1024 * 1024;
+        assert(address_space_write(writer, address, &value, 1) == AETHER_OK);
+        assert(address_space_read(reader, &actual, address + PAGE_SIZE, 1) ==
+                   AETHER_OK &&
+               actual == value);
+        assert(*(unsigned char *)memory_page_read(snapshot, indices[i]) == 41);
+    }
+    resource_put(address_space_resource(writer));
+    resource_put(address_space_resource(reader));
+    resource_put(&snapshot->resource);
+    resource_put(&memory->resource);
+    drain();
+}
+
 static void sparse_records(void) {
     const size_t count = 128 * 1024 * 1024 / PAGE_SIZE;
     size_t baseline = page_available();
@@ -1592,6 +1711,40 @@ static void sparse_records(void) {
     assert(*(unsigned char *)memory_page_read(parent, count / 2) == 17);
     resource_put(&child->resource);
     resource_put(&parent->resource);
+    drain();
+    assert(page_available() == baseline);
+}
+
+static void large_reservation_clone(void) {
+    const size_t length = 64 * 1024 * 1024;
+    const size_t baseline = page_available();
+    struct address_space *parent = address_space_create();
+    assert(parent != NULL);
+    uint64_t address;
+    assert(address_space_map_anonymous(parent, TEST_VA, length, 0, true, false,
+                                       &address) == AETHER_OK);
+    assert(address == TEST_VA && page_available() < baseline);
+
+    struct resource_clone clone = {0};
+    int error;
+    struct address_space *child = address_space_clone(parent, &clone, &error);
+    assert(child != NULL && error == AETHER_OK);
+    resource_clone_dispose(&clone);
+    assert(address_space_protect(child, address + length / 2, PAGE_SIZE,
+                                 READ_WRITE) == AETHER_OK);
+    const unsigned char value = 0x5a;
+    unsigned char observed = 0xff;
+    assert(address_space_write(child, address + length / 2, &value, 1) ==
+           AETHER_OK);
+    assert(address_space_read(child, &observed, address + length / 2, 1) ==
+               AETHER_OK &&
+           observed == value);
+    assert(address_space_read(parent, &observed, address + length / 2, 1) ==
+           AETHER_DENIED);
+    assert(address_space_unmap(parent, address, length) == AETHER_OK);
+    assert(address_space_unmap(child, address, length) == AETHER_OK);
+    resource_put(address_space_resource(child));
+    resource_put(address_space_resource(parent));
     drain();
     assert(page_available() == baseline);
 }
@@ -1697,9 +1850,13 @@ int main(void) {
     anonymous_code();
     assert(page_available() == baseline);
     cloning();
+    faulted_snapshot();
+    concurrent_snapshot_barriers();
     cow_aliases();
     cow_snapshot_writes();
+    sparse_cow_aliases();
     sparse_records();
+    large_reservation_clone();
     resident_views();
     assert(page_available() == baseline);
     exhausted_clone();

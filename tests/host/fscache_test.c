@@ -43,10 +43,17 @@ int main(void) {
     assert(fs_metadata_get(&cache, AETHER_FS_LOOKUP, 2, "missing", &status,
                            &observed));
     assert(status == AETHER_NOT_FOUND);
+    struct aether_fs_stat library = {.inode = 19, .size = 1024};
+    fs_metadata_put(&cache, AETHER_FS_LOOKUP, 4, "library", AETHER_OK,
+                    &library);
     fs_metadata_invalidate(&cache, AETHER_FS_CREATE, 2);
     assert(!fs_metadata_get(&cache, AETHER_FS_LOOKUP, 2, "missing", &status,
                             &observed));
-    assert(cache.bytes == 0);
+    assert(fs_metadata_get(&cache, AETHER_FS_LOOKUP, 4, "library", &status,
+                           &observed) &&
+           observed.size == 1024);
+    assert(!fs_metadata_get(&cache, AETHER_FS_LOOKUP, 3, "alias", &status,
+                            &observed));
     fail_allocation = true;
     fs_metadata_put(&cache, AETHER_FS_LOOKUP, 2, "file", AETHER_OK, &first);
     assert(!fs_metadata_get(&cache, AETHER_FS_LOOKUP, 2, "file", &status,

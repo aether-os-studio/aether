@@ -1,7 +1,6 @@
-/* Warm the filesystem's cache with bounded positioned reads.  The server's
-   FD_READ_DATA request accepts an explicit offset, so this never changes the
-   open file description's position, even when another thread is reading it.
-   No buffer proportional to COUNT is allocated. */
+/* Regular files queue bounded advisory I/O. Block-node reads retain their
+   explicit offsets; neither path changes the open file description's position.
+ */
 
 #include <errno.h>
 #include <fcntl.h>
@@ -33,6 +32,16 @@ ssize_t __readahead(int fd, off64_t offset, size_t count) {
     uint64_t remaining = (uint64_t)(info.st_size - offset);
     if (remaining > count)
         remaining = count;
+
+    if (S_ISREG(info.st_mode)) {
+        struct aether_posix_control control = {
+            .version = AETHER_POSIX_VERSION,
+            .operation = AETHER_POSIX_FD_READAHEAD,
+            .arguments = {(uint64_t)(uint32_t)fd, snapshot.object, remaining,
+                          (uint64_t)offset}};
+        error = __aether_posix_request(&control, 0, 0, NULL, NULL);
+        return error == 0 ? 0 : __aether_finish(error);
+    }
 
     void *address;
     size_t capacity;

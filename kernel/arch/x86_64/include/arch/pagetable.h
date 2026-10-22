@@ -59,6 +59,7 @@ uint16_t arch_asid_alloc(void);
 uint32_t arch_asid_capacity(void);
 void arch_asid_release(uint16_t asid);
 void arch_user_invalidate(uint16_t asid, uint64_t start, uint64_t length);
+void arch_user_invalidate_local(uint16_t asid, uint64_t start, uint64_t length);
 void arch_user_invalidate_cpu(void);
 void arch_user_switch(const void *root, uint16_t asid);
 void arch_user_sync_code(const void *page);

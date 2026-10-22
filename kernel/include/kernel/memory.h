@@ -42,6 +42,11 @@ struct memory {
     bool clone_shared;
     bool private_anonymous;
     bool cow;
+    /* Snapshot revocation is needed only after installing writable PTEs. */
+    bool writable_translations;
+    unsigned int cow_refreshes;
+    /* Conservative resident-space filter; stale bits only add refresh work. */
+    _Atomic uint32_t resident_spaces[4];
     /* Large objects allocate page records only in touched chunks. The format
      * stays fixed across resize so readers of retired directories stay valid.
      */
@@ -84,6 +89,8 @@ static inline void *memory_page_owned(const struct memory *memory,
 bool memory_take_initramfs(struct memory *memory, uint64_t base, size_t size);
 
 struct memory *memory_create(size_t size, uint32_t protections);
+/* Private address-space backing has no transferable memory capability. */
+struct memory *memory_create_anonymous(size_t size);
 struct memory *memory_private(struct memory *source);
 struct memory *memory_snapshot(struct memory *source);
 struct memory *memory_view(struct memory *source, size_t source_offset,

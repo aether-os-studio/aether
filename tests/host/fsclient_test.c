@@ -1,0 +1,392 @@
+#include <assert.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../../posix/fsclient.c"
+
+static _Thread_local size_t worker;
+static uint8_t buffers[POSIX_FSCLIENT_SESSIONS][AETHER_FS_MAX_TRANSFER];
+static struct aether_queue_header headers[POSIX_FSCLIENT_SESSIONS];
+static struct aether_completion replies[POSIX_FSCLIENT_SESSIONS];
+static bool queued[POSIX_FSCLIENT_SESSIONS], closed[POSIX_FSCLIENT_SESSIONS];
+static struct aether_message requests[POSIX_FSCLIENT_SESSIONS];
+static atomic_uint sends[POSIX_FSCLIENT_SESSIONS];
+static unsigned int unmaps;
+
+size_t posix_work_current_slot(void) { return worker; }
+void *umalloc(size_t size) { return malloc(size); }
+void *ucalloc(size_t n, size_t size) { return calloc(n, size); }
+void ufree(void *pointer) { free(pointer); }
+void ulock_lock(struct ulock *guard) {
+    while (atomic_exchange_explicit(&guard->word, 1, memory_order_acquire))
+        sched_yield();
+}
+void ulock_unlock(struct ulock *guard) {
+    atomic_store_explicit(&guard->word, 0, memory_order_release);
+}
+int64_t aether_get_kernel_info(uint64_t selector, uint64_t offset, void *data,
+                               size_t size) {
+    (void)selector;
+    (void)offset;
+    assert(size == sizeof(struct aether_kernel_info));
+    *(struct aether_kernel_info *)data =
+        (struct aether_kernel_info){.total_pages = 4096, .page_size = 4096};
+    return (int64_t)size;
+}
+int64_t aether_clock(enum aether_clock clock) {
+    (void)clock;
+    return 0;
+}
+int aether_futex_wait(const uint32_t *word, uint32_t expected,
+                      uint64_t deadline) {
+    (void)deadline;
+    while (atomic_load_explicit((const _Atomic uint32_t *)word,
+                                memory_order_acquire) == expected)
+        sched_yield();
+    return AETHER_OK;
+}
+int64_t aether_futex_wake(const uint32_t *word, uint32_t count) {
+    (void)word;
+    (void)count;
+    return 0;
+}
+int aether_destroy_handle(aether_handle_t handle) {
+    assert(handle != 0);
+    return AETHER_OK;
+}
+int aether_unmap(aether_handle_t space, uint64_t address, size_t size) {
+    (void)space;
+    assert(address != 0 && size != 0);
+    ++unmaps;
+    return AETHER_OK;
+}
+int64_t aether_queue_create(uint32_t capacity) {
+    (void)capacity;
+    return AETHER_NO_MEMORY;
+}
+int64_t aether_queue_map(aether_handle_t queue, aether_handle_t space,
+                         uint64_t hint) {
+    (void)queue;
+    (void)space;
+    (void)hint;
+    return AETHER_NO_MEMORY;
+}
+int64_t aether_channel_create(aether_handle_t queue) {
+    (void)queue;
+    return AETHER_NO_MEMORY;
+}
+int64_t aether_memory_create(size_t size, uint32_t protections) {
+    (void)size;
+    (void)protections;
+    return AETHER_NO_MEMORY;
+}
+int64_t aether_map_any(aether_handle_t space, aether_handle_t memory,
+                       uint64_t offset, size_t size, uint32_t protections) {
+    (void)space;
+    (void)memory;
+    (void)offset;
+    (void)size;
+    (void)protections;
+    return AETHER_NO_MEMORY;
+}
+int aether_channel_send(aether_handle_t session,
+                        const struct aether_message *message) {
+    assert(session >= 100 && session < 100 + POSIX_FSCLIENT_SESSIONS);
+    size_t index = session - 100;
+    requests[index] = *message;
+    atomic_fetch_add_explicit(&sends[index], 1, memory_order_release);
+    return AETHER_OK;
+}
+int aether_queue_receive(aether_handle_t queue,
+                         const struct aether_queue_header *mapping,
+                         struct aether_completion *completion,
+                         aether_handle_t *capability) {
+    (void)mapping;
+    size_t index = queue - 300;
+    assert(index < POSIX_FSCLIENT_SESSIONS);
+    *capability = 0;
+    if (closed[index])
+        return AETHER_CLOSED;
+    if (!queued[index])
+        return AETHER_BUSY;
+    queued[index] = false;
+    *completion = replies[index];
+    return AETHER_OK;
+}
+int posix_vfs_mount(const char *path, const struct posix_filesystem *filesystem,
+                    void *context, const struct posix_mount_origin *origin) {
+    (void)path;
+    (void)filesystem;
+    (void)context;
+    (void)origin;
+    return AETHER_OK;
+}
+int posix_vfs_bind_mount(const char *from, const char *to) {
+    (void)from;
+    (void)to;
+    return AETHER_OK;
+}
+int posix_vfs_name_add(struct posix_mount_names *names, const char *path) {
+    (void)names;
+    (void)path;
+    return AETHER_OK;
+}
+int posix_vfs_name_remove(struct posix_mount_names *names, const char *path) {
+    (void)names;
+    (void)path;
+    return AETHER_OK;
+}
+const char *posix_vfs_name_relative(const struct posix_mount_names *names,
+                                    const char *path) {
+    (void)names;
+    return path;
+}
+
+static size_t client_index(uint64_t cookie) {
+    struct fsclient *client = find_client(cookie);
+    assert(client != NULL);
+    return (size_t)(client - clients);
+}
+static void respond(size_t index, int status, const void *data,
+                    uint32_t length) {
+    struct aether_fs_control control;
+    memcpy(&control, requests[index].control, sizeof(control));
+    control.status = status;
+    control.length = length;
+    if (data != NULL)
+        memcpy(clients[index].scratch, data, length);
+    replies[index] = (struct aether_completion){
+        .cookie = requests[index].cookie, .control_length = sizeof(control)};
+    memcpy(replies[index].control, &control, sizeof(control));
+    queued[index] = true;
+    assert(posix_fsclient_poll());
+}
+static void initialize(void) {
+    fs_metadata_clear(&metadata_cache);
+    memset(clients, 0, sizeof(clients));
+    memset(bindings, 0, sizeof(bindings));
+    memset(queued, 0, sizeof(queued));
+    memset(closed, 0, sizeof(closed));
+    mutations = 0;
+    for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index) {
+        clients[index] =
+            (struct fsclient){.state = FSCLIENT_READY,
+                              .session = 100 + index,
+                              .memory = 200 + index,
+                              .queue = 300 + index,
+                              .queue_mapping = (uintptr_t)&headers[index],
+                              .scratch = buffers[index],
+                              .scratch_size = sizeof(buffers[index])};
+        atomic_store(&sends[index], 0);
+    }
+    mounted = true;
+    wanted = true;
+}
+static void *load_program(void *unused) {
+    (void)unused;
+    worker = 1;
+    assert(posix_fsclient_begin_serial(1000) == AETHER_OK);
+    uint8_t bytes[4];
+    size_t actual;
+    assert(fsclient_read(NULL, FSCLIENT_TAG | 99, 0, bytes, sizeof(bytes),
+                         &actual) == AETHER_OK);
+    assert(actual == 4 && memcmp(bytes, "exec", 4) == 0);
+    posix_fsclient_finish();
+    return NULL;
+}
+static void parallel_and_backpressure(void) {
+    initialize();
+    pthread_t loader;
+    assert(pthread_create(&loader, NULL, load_program, NULL) == 0);
+    while (!atomic_load_explicit(&sends[0], memory_order_acquire))
+        sched_yield();
+    worker = 2;
+    uint8_t bytes[4];
+    size_t actual;
+    assert(posix_fsclient_begin(1001) == AETHER_OK);
+    assert(fsclient_read(NULL, FSCLIENT_TAG | 100, 0, bytes, 4, &actual) ==
+           AETHER_BUSY);
+    assert(posix_fsclient_pending(1000));
+    assert(posix_fsclient_pending(1001));
+    respond(1, AETHER_OK, "read", 4);
+    assert(posix_fsclient_pending(1000));
+    assert(!posix_fsclient_pending(1001));
+    assert(posix_fsclient_begin(1001) == AETHER_OK);
+    assert(fsclient_read(NULL, FSCLIENT_TAG | 100, 0, bytes, 4, &actual) ==
+           AETHER_OK);
+    assert(actual == 4 && memcmp(bytes, "read", 4) == 0);
+    for (size_t index = 2; index < POSIX_FSCLIENT_SESSIONS; ++index)
+        assert(posix_fsclient_begin(1000 + index) == AETHER_OK);
+    assert(posix_fsclient_owned_by(2000, 0));
+    assert(posix_fsclient_begin(2000) == AETHER_BUSY);
+    assert(!posix_fsclient_pending(2000));
+    posix_fsclient_release(1001);
+    assert(!posix_fsclient_owned_by(2000, 0));
+    assert(posix_fsclient_begin(2000) == AETHER_OK);
+    posix_fsclient_release(2000);
+    for (size_t index = 2; index < POSIX_FSCLIENT_SESSIONS; ++index)
+        posix_fsclient_release(1000 + index);
+    respond(0, AETHER_OK, "exec", 4);
+    assert(pthread_join(loader, NULL) == 0);
+    assert(posix_fsclient_begin_file(3000, 99, false) == AETHER_OK);
+    assert(posix_fsclient_owned_by(3001, 99));
+    assert(posix_fsclient_begin_file(3001, 99, false) == AETHER_BUSY);
+    assert(posix_fsclient_begin_file(3002, 100, false) == AETHER_OK);
+    posix_fsclient_release(3000);
+    assert(!posix_fsclient_owned_by(3001, 99));
+    posix_fsclient_release(3002);
+    puts("fsclient: a blocked exec permits independent I/O; bounded sessions "
+         "and file ordering passed");
+}
+static void out_of_order_reads(void) {
+    initialize();
+    uint8_t data[POSIX_FSCLIENT_SESSIONS][4];
+    size_t actual;
+    worker = 2;
+    for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index) {
+        assert(posix_fsclient_begin(4000 + index) == AETHER_OK);
+        assert(fsclient_read(NULL, FSCLIENT_TAG | (200 + index), 0, data[index],
+                             4, &actual) == AETHER_BUSY);
+    }
+    for (size_t index = POSIX_FSCLIENT_SESSIONS; index-- > 0;) {
+        uint8_t bytes[4] = {(uint8_t)index, 42, 71, 99};
+        respond(index, AETHER_OK, bytes, 4);
+    }
+    for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index) {
+        assert(posix_fsclient_begin(4000 + index) == AETHER_OK);
+        assert(fsclient_read(NULL, FSCLIENT_TAG | (200 + index), 0, data[index],
+                             4, &actual) == AETHER_OK);
+        assert(actual == 4 && data[index][0] == index && data[index][3] == 99);
+        posix_fsclient_release(4000 + index);
+    }
+    puts("fsclient: eight outstanding reads completed in reverse order without "
+         "mixing buffers");
+}
+
+static void cached_reads_during_write(void) {
+    initialize();
+    worker = 2;
+    struct aether_fs_stat library = {.inode = 18, .size = 1024};
+    struct aether_fs_stat profile = {.inode = 99, .size = 1};
+    fs_metadata_put(&metadata_cache, AETHER_FS_LOOKUP, 2, "library", AETHER_OK,
+                    &library);
+    fs_metadata_put(&metadata_cache, AETHER_FS_STAT, 99, NULL, AETHER_OK,
+                    &profile);
+    assert(posix_fsclient_begin(10) == AETHER_OK);
+    uint8_t data[4] = {1, 2, 3, 4};
+    size_t actual;
+    assert(fsclient_write(NULL, FSCLIENT_TAG | 99, 0, data, 4, &actual) ==
+           AETHER_BUSY);
+    size_t writer = client_index(10);
+    assert(posix_fsclient_begin(11) == AETHER_OK);
+    const struct fsclient_answer *answer;
+    assert(submit(current_client(), AETHER_FS_LOOKUP, 2, 0, "library",
+                  sizeof(library), NULL, NULL, &answer) == AETHER_OK);
+    assert(answer->reply.stat.inode == 18 && answer->reply.stat.size == 1024);
+    assert(atomic_load(&sends[client_index(11)]) == 0);
+    /* The inode being written must still go to the provider. */
+    assert(submit(current_client(), AETHER_FS_STAT, 99, 0, NULL,
+                  sizeof(profile), NULL, NULL, &answer) == AETHER_BUSY);
+    assert(atomic_load(&sends[client_index(11)]) == 1);
+    profile.size = 4;
+    respond(writer, AETHER_OK, NULL, 4);
+    respond(client_index(11), AETHER_OK, &profile, sizeof(profile));
+    posix_fsclient_release(10);
+    posix_fsclient_release(11);
+    puts("fsclient: unrelated cached lookups progress during write; changed "
+         "inode stays uncached");
+}
+
+static void metadata_and_disconnect(void) {
+    initialize();
+    worker = 2;
+    struct aether_fs_stat old = {.inode = 99, .size = 1};
+    const struct fsclient_answer *answer;
+    assert(posix_fsclient_begin(1) == AETHER_OK);
+    assert(submit(current_client(), AETHER_FS_STAT, 99, 0, NULL, sizeof(old),
+                  NULL, NULL, &answer) == AETHER_BUSY);
+    size_t reader = client_index(1);
+    assert(posix_fsclient_begin(2) == AETHER_OK);
+    uint8_t bytes[4] = {1, 2, 3, 4};
+    size_t actual;
+    assert(fsclient_write(NULL, FSCLIENT_TAG | 99, 0, bytes, 4, &actual) ==
+           AETHER_BUSY);
+    respond(client_index(2), AETHER_OK, NULL, 4);
+    respond(reader, AETHER_OK, &old, sizeof(old));
+    int status;
+    struct aether_fs_stat observed;
+    assert(!fs_metadata_get(&metadata_cache, AETHER_FS_STAT, 99, NULL, &status,
+                            &observed));
+    posix_fsclient_release(1);
+    posix_fsclient_release(2);
+    assert(posix_fsclient_begin(3) == AETHER_OK);
+    assert(fsclient_read(NULL, FSCLIENT_TAG | 99, 0, bytes, 4, &actual) ==
+           AETHER_BUSY);
+    size_t index = client_index(3);
+    unsigned int before = unmaps;
+    closed[index] = true;
+    (void)posix_fsclient_poll();
+    assert(unmaps == before + 1 && clients[index].scratch == NULL);
+    assert(clients[index].transcript_count == 0);
+    assert(posix_fsclient_pending(3));
+    assert(!posix_fsclient_pending(4));
+    struct aether_completion late = {.cookie = requests[index].cookie,
+                                     .control_length =
+                                         sizeof(struct aether_fs_control)};
+    struct aether_fs_control old_reply = {.version = AETHER_FS_VERSION,
+                                          .operation = AETHER_FS_READ,
+                                          .status = AETHER_OK,
+                                          .length = 4};
+    memcpy(late.control, &old_reply, sizeof(old_reply));
+    static uint8_t fresh_buffer[AETHER_FS_MAX_TRANSFER];
+    clients[index].scratch = fresh_buffer;
+    clients[index].scratch_size = sizeof(fresh_buffer);
+    clients[index].memory = 500 + index;
+    clients[index].session = 100 + index;
+    clients[index].state = FSCLIENT_READY;
+    closed[index] = false;
+    assert(posix_fsclient_begin(3) == AETHER_OK);
+    assert(fsclient_read(NULL, FSCLIENT_TAG | 99, 0, bytes, 4, &actual) ==
+           AETHER_BUSY);
+    replies[index] = late;
+    queued[index] = true;
+    assert(posix_fsclient_poll());
+    assert(posix_fsclient_pending(3));
+    respond(index, AETHER_OK, "new!", 4);
+    assert(posix_fsclient_begin(3) == AETHER_OK);
+    assert(fsclient_read(NULL, FSCLIENT_TAG | 99, 0, bytes, 4, &actual) ==
+           AETHER_OK);
+    assert(memcmp(bytes, "new!", 4) == 0);
+    posix_fsclient_release(3);
+    // An abandoned mutation must release cache accounting as well.
+    assert(posix_fsclient_begin(4) == AETHER_OK);
+    assert(fsclient_write(NULL, FSCLIENT_TAG | 100, 0, bytes, 4, &actual) ==
+           AETHER_BUSY);
+    assert(mutations == 1);
+    posix_fsclient_release(4);
+    assert(mutations == 0);
+    puts("fsclient: stale metadata replies, disconnect replay, and "
+         "cancellation passed");
+}
+static void initramfs_does_not_wait_for_disk(void) {
+    initialize();
+    mounted = false;
+    for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index)
+        clients[index].state = FSCLIENT_IDLE;
+    worker = 1;
+    assert(posix_fsclient_begin_serial(5000) == AETHER_OK);
+    assert(!posix_fsclient_pending(5000));
+    posix_fsclient_finish();
+}
+
+int main(void) {
+    initramfs_does_not_wait_for_disk();
+    parallel_and_backpressure();
+    out_of_order_reads();
+    cached_reads_during_write();
+    metadata_and_disconnect();
+    fs_metadata_clear(&metadata_cache);
+    return 0;
+}

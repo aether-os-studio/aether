@@ -18,6 +18,7 @@ struct posix_worker {
 
 /* The extra slot accepts connections before they have a process record. */
 static struct posix_worker workers[POSIX_PROCESS_LIMIT + 2];
+static _Atomic uintptr_t worker_stacks[POSIX_PROCESS_LIMIT + 2];
 static void (*run_work)(const struct posix_work *);
 static void (*work_done)(size_t);
 
@@ -64,6 +65,8 @@ void posix_work_init(void (*run)(const struct posix_work *),
 }
 
 static void worker_release(struct posix_worker *worker) {
+    atomic_store_explicit(&worker_stacks[worker - workers], 0,
+                          memory_order_relaxed);
     if (worker->thread != 0)
         (void)aether_destroy_handle(worker->thread);
     if (worker->stack != 0)
@@ -100,6 +103,8 @@ bool posix_work_prepare(size_t slot) {
         return false;
     }
     worker->stack = (uintptr_t)mapping;
+    atomic_store_explicit(&worker_stacks[slot], worker->stack,
+                          memory_order_relaxed);
     struct aether_thread_options options = {
         .address_space = AETHER_CURRENT_SPACE,
         .handle_space = AETHER_CURRENT_SPACE,
@@ -156,4 +161,15 @@ void posix_work_retire(size_t slot) {
     if (aether_thread_info(worker->thread, &info) == AETHER_OK &&
         info.state == AETHER_THREAD_DEAD)
         worker_release(worker);
+}
+
+size_t posix_work_current_slot(void) {
+    uintptr_t here = (uintptr_t)&here;
+    for (size_t index = 0; index < POSIX_PROCESS_LIMIT + 2; ++index) {
+        uintptr_t stack =
+            atomic_load_explicit(&worker_stacks[index], memory_order_relaxed);
+        if (stack != 0 && here >= stack && here - stack < POSIX_WORK_STACK)
+            return index;
+    }
+    return POSIX_PROCESS_LIMIT + 2;
 }

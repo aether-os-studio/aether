@@ -48,6 +48,21 @@
         "sys/include"
       ]
     },
+    "fsclient": {
+      "sources": [
+        "tests/host/fsclient_test.c",
+        "posix/fscache.c",
+        "sys/libnative/hashmap.c",
+        "sys/libdriver/fs.c",
+        "sys/libdriver/ambus.c"
+      ],
+      "includes": [
+        "posix",
+        "sys/include",
+        "sys/libdriver/include",
+        "sys/libnative/include"
+      ]
+    },
     "fscache": {
       "sources": [
         "tests/host/fscache_test.c",
@@ -1784,7 +1799,7 @@
       "mode": "poweroff",
       "timeout": "120",
       "expect": "posix: the filesystem froze while its service was away",
-      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'fs-freeze: the machine answered while the filesystem was frozen' --marker 'posix: the filesystem froze while its service was away'",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'fs-freeze: independent filesystem requests completed while a slow request waited' --marker 'fs-freeze: the machine answered while the filesystem was frozen' --marker 'posix: the filesystem froze while its service was away'",
       "artifact": "$(BUILD)/$(CHECK).log",
       "image_spec": {
         "files": [

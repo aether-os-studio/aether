@@ -16,6 +16,8 @@ struct cached_read {
     struct block_device *device;
     struct cache_entry *entry;
     uint64_t block, generation;
+    uint32_t length;
+    uint8_t *bytes;
     void *context;
     block_device_complete complete;
 };
@@ -109,9 +111,13 @@ static void read_completed(void *context, int result, void *data,
     struct cached_read *read = context;
     struct block_device *device = read->device;
     if (!device->failed && result == AETHER_OK && data != NULL &&
-        length == BLOCK_CACHE_BLOCK_SIZE &&
-        read->generation == device->cache->generation)
-        remember(device, read->block, data);
+        length == read->length &&
+        read->generation == device->cache->generation) {
+        for (uint32_t offset = 0; offset < length;
+             offset += BLOCK_CACHE_BLOCK_SIZE)
+            remember(device, read->block + offset / BLOCK_CACHE_BLOCK_SIZE,
+                     (const uint8_t *)data + offset);
+    }
     block_device_complete complete = read->complete;
     void *caller = read->context;
     ufree(read);
@@ -131,7 +137,8 @@ int block_cache_submit(struct block_device *device,
         for (uint64_t block = first; block <= last; ++block)
             invalidate(cache, block);
     }
-    if (operation != BLOCK_DEVICE_READ || length != BLOCK_CACHE_BLOCK_SIZE ||
+    if (operation != BLOCK_DEVICE_READ ||
+        length % BLOCK_CACHE_BLOCK_SIZE != 0 ||
         sector % (BLOCK_CACHE_BLOCK_SIZE / 512U) != 0 ||
         device->cache_limit == 0)
         return device->ops->submit(device->state, operation, sector, data,
@@ -149,13 +156,44 @@ int block_cache_submit(struct block_device *device,
     *read = (struct cached_read){.device = device,
                                  .entry = entry,
                                  .block = block,
+                                 .length = length,
                                  .generation = cache->generation,
                                  .context = context,
                                  .complete = complete};
+    if (entry != NULL && length > BLOCK_CACHE_BLOCK_SIZE) {
+        /* Copy a complete hit before writes can invalidate any of its blocks.
+         */
+        for (uint32_t offset = BLOCK_CACHE_BLOCK_SIZE; offset < length;
+             offset += BLOCK_CACHE_BLOCK_SIZE)
+            if (uhashmap_get(&cache->entries,
+                             block + offset / BLOCK_CACHE_BLOCK_SIZE) == NULL) {
+                entry = NULL;
+                break;
+            }
+        if (entry != NULL) {
+            read->bytes = umalloc(length);
+            if (read->bytes == NULL)
+                entry = NULL;
+            else
+                for (uint32_t offset = 0; offset < length;
+                     offset += BLOCK_CACHE_BLOCK_SIZE) {
+                    struct cache_entry *part =
+                        uhashmap_get(&cache->entries,
+                                     block + offset / BLOCK_CACHE_BLOCK_SIZE);
+                    memcpy(read->bytes + offset, part->bytes,
+                           BLOCK_CACHE_BLOCK_SIZE);
+                    unlink_entry(cache, part);
+                    make_newest(cache, part);
+                }
+        }
+        read->entry = NULL;
+    }
     if (entry != NULL) {
-        ++entry->references;
-        unlink_entry(cache, entry);
-        make_newest(cache, entry);
+        if (read->entry != NULL) {
+            ++entry->references;
+            unlink_entry(cache, entry);
+            make_newest(cache, entry);
+        }
         if (cache->tail != NULL)
             cache->tail->next = read;
         else
@@ -183,10 +221,13 @@ void block_cache_poll(struct block_device *device) {
         struct cache_entry *entry = read->entry;
         read->complete(read->context,
                        device->failed ? AETHER_CLOSED : AETHER_OK,
-                       device->failed ? NULL : entry->bytes,
-                       device->failed ? 0 : BLOCK_CACHE_BLOCK_SIZE);
-        if (--entry->references == 0 && !entry->resident)
+                       device->failed        ? NULL
+                       : read->bytes != NULL ? read->bytes
+                                             : entry->bytes,
+                       device->failed ? 0 : read->length);
+        if (entry != NULL && --entry->references == 0 && !entry->resident)
             free_entry(cache, entry);
+        ufree(read->bytes);
         ufree(read);
         read = next;
     }

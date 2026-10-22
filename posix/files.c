@@ -783,6 +783,8 @@ uint64_t posix_file_request_device(struct posix_process *process,
 
 bool posix_file_request_is_local(struct posix_process *process,
                                  struct aether_posix_control *control) {
+    if (control->operation == AETHER_POSIX_FD_READAHEAD)
+        return true;
     if (control->operation == AETHER_POSIX_RECORD_LOCK)
         return control->arguments[3] != 2;
     /* A device is not in a filesystem: a read of one is a driver's to answer
@@ -1649,11 +1651,52 @@ static int pair_request(struct posix_process *process,
     return unmapped != AETHER_OK ? unmapped : result;
 }
 
+uint64_t posix_file_request_order(struct posix_process *process,
+                                  const struct aether_posix_control *control) {
+    switch (control->operation) {
+    case AETHER_POSIX_FD_READ:
+    case AETHER_POSIX_FD_READ_DATA:
+    case AETHER_POSIX_FD_WRITE_DATA:
+    case AETHER_POSIX_FD_DATA:
+    case AETHER_POSIX_FD_SEEK:
+    case AETHER_POSIX_MAP_FILE_SYNC:
+    case AETHER_POSIX_READ_DIRECTORY:
+    case AETHER_POSIX_FTRUNCATE:
+    case AETHER_POSIX_FSYNC:
+        break;
+    default:
+        return 0;
+    }
+    uint64_t descriptor = control->arguments[0];
+    if (descriptor >= AETHER_POSIX_FD_LIMIT)
+        return 0;
+    struct posix_description *description =
+        process->descriptors[descriptor].description;
+    return description != NULL &&
+                   description->filesystem == &posix_fsclient_filesystem
+               ? description->entry.identifier
+               : 0;
+}
+
 int posix_file_request(struct posix_process *process,
                        struct aether_posix_control *control,
                        aether_handle_t memory,
                        const struct aether_completion *completion) {
     uint64_t *arguments = control->arguments;
+    if (control->operation == AETHER_POSIX_FD_READAHEAD) {
+        if (arguments[0] >= AETHER_POSIX_FD_LIMIT)
+            return AETHER_BAD_HANDLE;
+        struct posix_description *description =
+            process->descriptors[arguments[0]].description;
+        if (description == NULL || description->identifier != arguments[1] ||
+            (description->status & AETHER_POSIX_READ) == 0)
+            return AETHER_BAD_HANDLE;
+        if (!description->file ||
+            (description->entry.mode & 0170000U) != 0100000U)
+            return AETHER_INVALID;
+        return posix_pager_readahead(description, arguments[3], arguments[2]);
+    }
+
     /* Most of what is below may have to wait on the filesystem, and what waits
      * is the request as a whole: the answers it has collected so far are tied
      * to this one, so that running it again after a wait picks up rather than
@@ -1662,12 +1705,22 @@ int posix_file_request(struct posix_process *process,
     bool loading = control->operation == AETHER_POSIX_EXEC ||
                    control->operation == AETHER_POSIX_SPAWN ||
                    control->operation == AETHER_POSIX_SPAWN_IMAGE;
-    int begun = posix_file_request_is_local(process, control) ? AETHER_OK
-                : loading
-                    ? posix_fsclient_begin_serial(process->request->identifier)
-                    : posix_fsclient_begin(process->request->identifier);
+    int begun = posix_file_request_is_local(process, control)
+                    ? AETHER_OK
+                    : posix_fsclient_begin_file(
+                          process->request->identifier,
+                          posix_file_request_order(process, control), loading);
     if (begun != AETHER_OK)
         return begun;
+    if (control->operation == AETHER_POSIX_FD_SEEK) {
+        if (arguments[0] > UINT32_MAX || arguments[2] > UINT32_MAX)
+            return AETHER_INVALID;
+        int64_t offset =
+            posix_seek(process, (uint32_t)arguments[0], (int64_t)arguments[1],
+                       (uint32_t)arguments[2]);
+        arguments[0] = offset < 0 ? 0 : (uint64_t)offset;
+        return offset < 0 ? (int)offset : AETHER_OK;
+    }
     if (control->operation == AETHER_POSIX_MAP_FILE_SYNC)
         return posix_pager_sync(
             process, (uint32_t)arguments[AETHER_POSIX_MAP_FILE_SYNC_DESCRIPTOR],

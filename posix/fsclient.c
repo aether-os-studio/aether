@@ -1,5 +1,7 @@
 #include "fsclient.h"
 #include "fscache.h"
+#include "work.h"
+#include "state.h"
 
 #include <aether/ambus.h>
 #include <aether/fs.h>
@@ -9,8 +11,7 @@
 #include <aether/umalloc.h>
 #include <stdatomic.h>
 
-/* The service answers one call per session at a time, so a call that has to
- * wait makes the whole sequence it belongs to wait. */
+/* Each session preserves its request sequence while other sessions progress. */
 #define FSCLIENT_TRANSCRIPT_LIMIT 1024
 #define FSCLIENT_DIRECTORY_BATCH                                               \
     (AETHER_FS_MAX_TRANSFER / sizeof(struct aether_fs_dirent))
@@ -92,22 +93,9 @@ struct fsclient_name {
     char name[AETHER_POSIX_NAME_MAX];
 };
 
-static int state = FSCLIENT_IDLE;
-static aether_handle_t service;
-static aether_handle_t session;
-static aether_handle_t queue;
-static aether_handle_t reply;
-static uintptr_t queue_mapping;
-static aether_handle_t memory;
-static uint8_t *scratch;
-static size_t scratch_size;
-static uint64_t lookup_cookie = FSCLIENT_CONNECT_COOKIE;
-static uint64_t retry_at;
-static bool watching;
-
 /* Where this filesystem answers for. */
 static struct posix_mount_names mount_names;
-static bool mounted;
+static _Atomic bool mounted;
 
 /* What a mount request asked for: which service to resolve, and where the
  * program that asked for it said the filesystem goes. */
@@ -121,7 +109,7 @@ static char wanted_source[POSIX_MOUNT_PATH_MAX];
 static uint32_t wanted_device;
 /* What the mount was asked to be. */
 static uint32_t wanted_flags;
-static bool wanted;
+static _Atomic bool wanted;
 
 /* The byte functions this build of the C library carries, and nothing else: two
  * strings are the same when they are as long as each other and the bytes agree.
@@ -131,111 +119,137 @@ static bool same(const char *text, const char *other) {
     return strlen(text) == length && memcmp(text, other, length) == 0;
 }
 
-static struct fsclient_answer transcript[FSCLIENT_TRANSCRIPT_LIMIT];
+struct fsclient {
+    int state;
+    aether_handle_t service, session, queue, reply, memory;
+    uintptr_t queue_mapping;
+    uint8_t *scratch;
+    size_t scratch_size;
+    uint64_t lookup_cookie, retry_at;
+    bool watching;
+    struct fsclient_answer transcript[FSCLIENT_TRANSCRIPT_LIMIT];
+    _Atomic size_t transcript_count;
+    size_t replay;
+    const struct fsclient_answer *directory_batch;
+    size_t directory_index;
+    uint64_t directory_cursor, directory_inode;
+    char directory_path[AETHER_POSIX_PATH_MAX];
+    _Atomic bool inflight;
+    uint64_t inflight_cookie, next_cookie;
+    _Atomic uint64_t active_cookie;
+    _Atomic bool holding;
+    uint64_t order;
+    bool serial;
+    struct fsclient_answer serial_answer;
+    bool serial_ready;
+    _Atomic uint32_t serial_word;
+    uint32_t serial_generation;
+    uint64_t cache_generation;
+};
+
+static struct fsclient clients[POSIX_FSCLIENT_SESSIONS];
+/* A worker keeps its binding across a replay. The last slot is the dispatcher.
+ */
+static struct fsclient *bindings[POSIX_PROCESS_LIMIT + 3];
 static struct fs_metadata_cache metadata_cache;
-static _Atomic size_t transcript_count;
-static size_t replay;
-/* Valid only within one hold; replay rebuilds the cursor from its answers. */
-static const struct fsclient_answer *directory_batch;
-static size_t directory_index;
-static uint64_t directory_cursor;
-static uint64_t directory_inode;
-static char directory_path[AETHER_POSIX_PATH_MAX];
-static _Atomic bool inflight;
-static uint64_t inflight_cookie;
-static uint64_t next_cookie = FSCLIENT_COOKIE_BASE;
+static uint64_t cache_generation;
+static size_t mutations;
 
-static _Atomic uint64_t active_cookie;
-static _Atomic bool holding;
-
-/* A hold whose calls block instead of being replayed. */
-static bool serial;
-static struct fsclient_answer serial_answer;
-static bool serial_ready;
-static _Atomic uint32_t serial_word;
-static uint32_t serial_generation;
+static struct fsclient *current_client(void) {
+    return bindings[posix_work_current_slot()];
+}
 
 static struct fsclient_name names[FSCLIENT_NAME_LIMIT];
 static size_t name_count;
 static uint64_t name_clock;
 
-/* The client is one object shared by every process on the machine, and it was
- * reached by one thread at a time for as long as the server was one thread. */
+/* Protect session transitions and the shared metadata cache, never an I/O wait.
+ */
 static struct ulock lock;
+static struct ulock mount_lock;
+
+static int start_mount(aether_handle_t bus);
 
 /* ------------------------------------------------------------ the session */
 
-static void release(void) {
-    if (scratch != NULL)
-        (void)aether_unmap(0, (uintptr_t)scratch, scratch_size);
-    if (memory != 0)
-        (void)aether_destroy_handle(memory);
-    if (queue_mapping != 0) {
+static void release(struct fsclient *client) {
+    if (client->scratch != NULL)
+        (void)aether_unmap(0, (uintptr_t)client->scratch, client->scratch_size);
+    if (client->memory != 0)
+        (void)aether_destroy_handle(client->memory);
+    if (client->queue_mapping != 0) {
         const struct aether_queue_header *header =
-            (const struct aether_queue_header *)queue_mapping;
-        (void)aether_unmap(0, queue_mapping, header->mapping_size);
+            (const struct aether_queue_header *)client->queue_mapping;
+        (void)aether_unmap(0, client->queue_mapping, header->mapping_size);
     }
-    if (queue != 0)
-        (void)aether_destroy_handle(queue);
-    if (session != 0)
-        (void)aether_destroy_handle(session);
-    if (service != 0)
-        (void)aether_destroy_handle(service);
-    service = 0;
-    session = 0;
-    queue = 0;
-    reply = 0;
-    queue_mapping = 0;
-    memory = 0;
-    scratch = NULL;
-    scratch_size = 0;
+    if (client->reply != 0)
+        (void)aether_destroy_handle(client->reply);
+    if (client->queue != 0)
+        (void)aether_destroy_handle(client->queue);
+    if (client->session != 0)
+        (void)aether_destroy_handle(client->session);
+    if (client->service != 0)
+        (void)aether_destroy_handle(client->service);
+    client->service = 0;
+    client->session = 0;
+    client->queue = 0;
+    client->reply = 0;
+    client->queue_mapping = 0;
+    client->memory = 0;
+    client->scratch = NULL;
+    client->scratch_size = 0;
+    client->watching = false;
 }
 
 /* The queue, the scratch memory and the channel the service answers on. */
-static bool open_ends(void) {
+static bool open_ends(struct fsclient *client) {
     int64_t handle = aether_queue_create(16);
     if (handle < 0)
         return false;
-    queue = (aether_handle_t)handle;
-    handle = aether_queue_map(queue, 0, 0);
+    client->queue = (aether_handle_t)handle;
+    handle = aether_queue_map(client->queue, 0, 0);
     if (handle < 0) {
-        release();
+        release(client);
         return false;
     }
-    queue_mapping = (uintptr_t)handle;
-    handle = aether_memory_create(AETHER_FS_MAX_TRANSFER,
-                                  AETHER_PROT_READ | AETHER_PROT_WRITE);
-    if (handle < 0) {
-        release();
-        return false;
-    }
-    memory = (aether_handle_t)handle;
-    handle = aether_map_any(0, memory, 0, AETHER_FS_MAX_TRANSFER,
-                            AETHER_PROT_READ | AETHER_PROT_WRITE);
-    if (handle < 0) {
-        release();
-        return false;
-    }
-    scratch = (uint8_t *)handle;
-    scratch_size = AETHER_FS_MAX_TRANSFER;
+    client->queue_mapping = (uintptr_t)handle;
     /* Everything the bus and the service say comes back here: the request for
      * the service goes out with this as its reply, and the session it names
      * carries on the same queue. */
-    handle = aether_channel_create(queue);
+    handle = aether_channel_create(client->queue);
     if (handle < 0) {
-        release();
+        release(client);
         return false;
     }
-    reply = (aether_handle_t)handle;
+    client->reply = (aether_handle_t)handle;
     return true;
 }
 
-int posix_fsclient_request(aether_handle_t bus, const char *bus_name,
-                           const char *path, const char *source,
-                           uint32_t device, uint32_t flags) {
+static bool open_buffer(struct fsclient *client) {
+    int64_t handle = aether_memory_create(AETHER_FS_MAX_TRANSFER,
+                                          AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (handle < 0) {
+        release(client);
+        return false;
+    }
+    client->memory = (aether_handle_t)handle;
+    handle = aether_map_any(0, client->memory, 0, AETHER_FS_MAX_TRANSFER,
+                            AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (handle < 0) {
+        release(client);
+        return false;
+    }
+    client->scratch = (uint8_t *)handle;
+    client->scratch_size = AETHER_FS_MAX_TRANSFER;
+    return true;
+}
+
+static int request_mount(aether_handle_t bus, const char *bus_name,
+                         const char *path, const char *source, uint32_t device,
+                         uint32_t flags) {
     if (wanted) {
         if (same(wanted_path, path))
-            return posix_fsclient_start(bus);
+            return start_mount(bus);
         /* One disk filesystem is reached at a time. */
         if (!mounted)
             return AETHER_BUSY;
@@ -262,96 +276,141 @@ int posix_fsclient_request(aether_handle_t bus, const char *bus_name,
     if (result != AETHER_OK)
         return result;
     wanted = true;
-    return posix_fsclient_start(bus);
+    return start_mount(bus);
 }
 
-int posix_fsclient_start(aether_handle_t bus) {
+static int start_client(struct fsclient *client, aether_handle_t bus) {
     if (!wanted)
         return AETHER_BUSY;
-    if (state == FSCLIENT_READY) {
-        if (mounted)
-            return AETHER_EXISTS;
-        int result = posix_vfs_mount(
-            wanted_path, &posix_fsclient_filesystem, NULL,
-            &(struct posix_mount_origin){.source = wanted_source,
-                                         .device = wanted_device,
-                                         .flags = wanted_flags});
-        if (result == AETHER_OK || result == AETHER_EXISTS)
-            mounted = true;
-        return result;
-    }
     /* Asking is decided under the lock and the state the asking leaves behind
      * is written before the question goes out. */
     ulock_lock(&lock);
-    if (state != FSCLIENT_IDLE) {
+    if (client->state == FSCLIENT_READY) {
+        ulock_unlock(&lock);
+        return AETHER_OK;
+    }
+    if (client->state != FSCLIENT_IDLE) {
         ulock_unlock(&lock);
         return AETHER_BUSY;
     }
-    if (queue_mapping == 0 && !open_ends()) {
+    if ((client->queue_mapping == 0 && !open_ends(client)) ||
+        (client->scratch == NULL && !open_buffer(client))) {
         ulock_unlock(&lock);
         return AETHER_LIMIT;
     }
     /* Left with the bus so that the service registering later wakes this wait
      * rather than being asked about on a timer. */
-    if (!watching && wanted_service[0] != 0 &&
-        ambus_watch(bus, reply, wanted_service, 0) == AETHER_OK)
-        watching = true;
+    if (!client->watching && wanted_service[0] != 0 &&
+        ambus_watch(bus, client->reply, wanted_service, 0) == AETHER_OK)
+        client->watching = true;
     uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
-    if (now < retry_at) {
+    if (now < client->retry_at) {
         ulock_unlock(&lock);
         return AETHER_BUSY;
     }
-    retry_at = now + FSCLIENT_RETRY_INTERVAL;
-    ++lookup_cookie;
-    if (lookup_cookie == FSCLIENT_CONNECT_COOKIE ||
-        lookup_cookie >= FSCLIENT_COOKIE_BASE)
-        lookup_cookie = FSCLIENT_CONNECT_COOKIE + 1;
-    uint64_t cookie = lookup_cookie;
-    state = FSCLIENT_RESOLVING;
+    client->retry_at = now + FSCLIENT_RETRY_INTERVAL;
+    ++client->lookup_cookie;
+    if (client->lookup_cookie == FSCLIENT_CONNECT_COOKIE ||
+        client->lookup_cookie >= FSCLIENT_COOKIE_BASE)
+        client->lookup_cookie = FSCLIENT_CONNECT_COOKIE + 1;
+    uint64_t cookie = client->lookup_cookie;
+    client->state = FSCLIENT_RESOLVING;
     ulock_unlock(&lock);
-    int result = ambus_lookup(bus, reply, wanted_service, cookie);
+    int result = ambus_lookup(bus, client->reply, wanted_service, cookie);
     if (result != AETHER_OK) {
         /* Nothing was asked, so the state that said it had been is taken
          * back and the next turn asks again. */
         ulock_lock(&lock);
-        if (state == FSCLIENT_RESOLVING && lookup_cookie == cookie)
-            state = FSCLIENT_IDLE;
+        if (client->state == FSCLIENT_RESOLVING &&
+            client->lookup_cookie == cookie)
+            client->state = FSCLIENT_IDLE;
         ulock_unlock(&lock);
         return result;
     }
     return AETHER_BUSY;
 }
 
+static int start_mount(aether_handle_t bus) {
+    for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index)
+        (void)start_client(&clients[index], bus);
+    if (!wanted || mounted)
+        return mounted ? AETHER_EXISTS : AETHER_BUSY;
+    bool ready = false;
+    ulock_lock(&lock);
+    for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index)
+        ready |= clients[index].state == FSCLIENT_READY;
+    ulock_unlock(&lock);
+    if (!ready)
+        return AETHER_BUSY;
+    int result =
+        posix_vfs_mount(wanted_path, &posix_fsclient_filesystem, NULL,
+                        &(struct posix_mount_origin){.source = wanted_source,
+                                                     .device = wanted_device,
+                                                     .flags = wanted_flags});
+    if (result == AETHER_OK || result == AETHER_EXISTS)
+        mounted = true;
+    return result;
+}
+
+int posix_fsclient_start(aether_handle_t bus) {
+    ulock_lock(&mount_lock);
+    int result = start_mount(bus);
+    ulock_unlock(&mount_lock);
+    return result;
+}
+
+int posix_fsclient_request(aether_handle_t bus, const char *bus_name,
+                           const char *path, const char *source,
+                           uint32_t device, uint32_t flags) {
+    ulock_lock(&mount_lock);
+    int result = request_mount(bus, bus_name, path, source, device, flags);
+    ulock_unlock(&mount_lock);
+    return result;
+}
+
 bool posix_fsclient_ready(void) { return mounted; }
 
-/* Whether a request that reaches the filesystem has no one to ask: it was
- * mounted, and the service that answered for it has gone. */
-bool posix_fsclient_frozen(void) { return mounted && state != FSCLIENT_READY; }
+bool posix_fsclient_frozen(void) {
+    ulock_lock(&lock);
+    bool frozen = mounted;
+    for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index)
+        if (clients[index].state == FSCLIENT_READY)
+            frozen = false;
+    ulock_unlock(&lock);
+    return frozen;
+}
 
-void posix_fsclient_observe(struct aether_queue_wait *wait) {
-    if (queue_mapping == 0) {
-        *wait = (struct aether_queue_wait){0, 0};
-        return;
+size_t posix_fsclient_observe(struct aether_queue_wait *wait) {
+    size_t count = 0;
+    ulock_lock(&lock);
+    for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index) {
+        struct fsclient *client = &clients[index];
+        if (client->queue_mapping == 0)
+            continue;
+        const struct aether_queue_header *header =
+            (void *)client->queue_mapping;
+        wait[count++] = (struct aether_queue_wait){
+            client->queue, aether_queue_sequence(header)};
     }
-    const struct aether_queue_header *header =
-        (const struct aether_queue_header *)queue_mapping;
-    *wait = (struct aether_queue_wait){queue, aether_queue_sequence(header)};
+    ulock_unlock(&lock);
+    return count;
 }
 
 /* ----------------------------------------------------------- the answers */
 
 /* The bus has answered with a channel to the service. Ask it for a session on
  * the same queue, which is what everything afterwards goes through. */
-static void resolved(aether_handle_t capability) {
-    service = capability;
-    int result = aether_fs_connect(service, reply, FSCLIENT_CONNECT_COOKIE);
+static void resolved(struct fsclient *client, aether_handle_t capability) {
+    client->service = capability;
+    int result = aether_fs_connect(client->service, client->reply,
+                                   FSCLIENT_CONNECT_COOKIE);
     if (result != AETHER_OK) {
-        (void)aether_destroy_handle(service);
-        service = 0;
-        state = FSCLIENT_IDLE;
+        (void)aether_destroy_handle(client->service);
+        client->service = 0;
+        client->state = FSCLIENT_IDLE;
         return;
     }
-    state = FSCLIENT_CONNECTING;
+    client->state = FSCLIENT_CONNECTING;
 }
 
 static bool connects(const struct aether_completion *completion,
@@ -368,58 +427,100 @@ static bool connects(const struct aether_completion *completion,
  * another one. */
 /* Answer a serial caller that is asleep on a call which will never be answered
  * after all. */
-static bool fail_waiting(int32_t status) {
-    if (!serial || !inflight)
+static bool fail_waiting(struct fsclient *client, int32_t status) {
+    if (!client->serial || client->serial_ready)
         return false;
-    serial_answer.status = status;
-    serial_answer.received = 0;
-    serial_ready = true;
-    inflight = false;
-    atomic_store_explicit(&serial_word, ++serial_generation,
+    client->serial_answer.status = status;
+    client->serial_answer.received = 0;
+    client->serial_ready = true;
+    client->inflight = false;
+    atomic_store_explicit(&client->serial_word, ++client->serial_generation,
                           memory_order_release);
     return true;
 }
 
-static bool drop_session(void) {
+static bool mutating(uint32_t operation) {
+    return operation >= AETHER_FS_CREATE && operation <= AETHER_FS_FLUSH;
+}
+
+static void sent_call(struct fsclient *client, uint32_t operation) {
+    client->cache_generation = cache_generation;
+    client->inflight = true;
+    if (mutating(operation)) {
+        ++mutations;
+        ++cache_generation;
+    }
+}
+
+static void completed_call(struct fsclient *client) {
+    if (!client->inflight)
+        return;
+    const struct fsclient_answer *answer =
+        client->serial ? &client->serial_answer
+                       : &client->transcript[client->transcript_count - 1];
+    if (mutating(answer->operation)) {
+        --mutations;
+        ++cache_generation;
+        fs_metadata_invalidate(&metadata_cache, answer->operation,
+                               answer->inode);
+    }
+    client->inflight = false;
+}
+
+static bool drop_session(struct fsclient *client) {
     fs_metadata_clear(&metadata_cache);
-    bool waking = fail_waiting(AETHER_CLOSED);
+    bool waking = false;
     /* A call on the wire when the session went was never answered: it comes
      * out of the transcript to be run again, not read back as its answer. */
-    if (inflight && !serial && transcript_count != 0 &&
-        transcript[transcript_count - 1].status == AETHER_BUSY)
-        --transcript_count;
-    inflight = false;
-    if (session != 0)
-        (void)aether_destroy_handle(session);
-    session = 0;
-    if (service != 0)
-        (void)aether_destroy_handle(service);
-    service = 0;
-    state = FSCLIENT_IDLE;
+    bool pending = client->inflight;
+    completed_call(client);
+    if (pending && !client->serial && client->transcript_count != 0 &&
+        client->transcript[client->transcript_count - 1].status == AETHER_BUSY)
+        --client->transcript_count;
+    waking = fail_waiting(client, AETHER_CLOSED);
+    if (client->session != 0)
+        (void)aether_destroy_handle(client->session);
+    client->session = 0;
+    if (client->service != 0)
+        (void)aether_destroy_handle(client->service);
+    client->service = 0;
+    /* A disconnected provider may still own the old transfer memory. */
+    if (client->scratch != NULL)
+        (void)aether_unmap(0, (uintptr_t)client->scratch, client->scratch_size);
+    if (client->memory != 0)
+        (void)aether_destroy_handle(client->memory);
+    client->scratch = NULL;
+    client->scratch_size = 0;
+    client->memory = 0;
+    ++cache_generation;
+    client->state = FSCLIENT_IDLE;
     return waking;
 }
 
-bool posix_fsclient_poll(void) {
-    if (queue_mapping == 0)
-        return false;
+static bool poll_client(struct fsclient *client) {
     /* The answers collected here are appended to the transcript a turn is
      * replaying, so this is the same state `submit` writes and takes the same
      * lock. */
     ulock_lock(&lock);
+    if (client->queue_mapping == 0) {
+        ulock_unlock(&lock);
+        return false;
+    }
     bool work = false;
     bool waking = false;
     for (size_t count = 0; count < 8; ++count) {
         struct aether_completion completion;
         aether_handle_t capability;
         int result = aether_queue_receive(
-            queue, (const struct aether_queue_header *)queue_mapping,
+            client->queue,
+            (const struct aether_queue_header *)client->queue_mapping,
             &completion, &capability);
         if (result != AETHER_OK) {
             /* A queue that will not be read from again is a session that is
              * over, and saying so here is what turns the next call into a new
              * one rather than a refusal with no session behind it. */
-            if (result == AETHER_CLOSED && state == FSCLIENT_READY)
-                waking |= drop_session();
+            if (result == AETHER_CLOSED && client->state == FSCLIENT_READY)
+                waking |= drop_session(client);
             break;
         }
         work = true;
@@ -429,43 +530,43 @@ bool posix_fsclient_poll(void) {
             struct ambus_control notice;
             if (ambus_decode(&completion, &notice) == AETHER_OK &&
                 notice.operation == AMBUS_NOTICE)
-                retry_at = 0;
+                client->retry_at = 0;
             if (capability != 0)
                 (void)aether_destroy_handle(capability);
             continue;
         }
-        if (state == FSCLIENT_RESOLVING) {
+        if (client->state == FSCLIENT_RESOLVING) {
             struct ambus_control control = {0};
-            if (capability != 0 && completion.cookie == lookup_cookie &&
+            if (capability != 0 && completion.cookie == client->lookup_cookie &&
                 completion.flags == AETHER_COMPLETION_CHANNEL &&
                 ambus_decode(&completion, &control) == AETHER_OK &&
                 control.operation == AMBUS_LOOKUP &&
                 control.status == AETHER_OK) {
-                resolved(capability);
+                resolved(client, capability);
             } else {
                 /* No such service yet, or no answer worth having; the next
                    attempt asks again. */
                 if (capability != 0)
                     (void)aether_destroy_handle(capability);
-                state = FSCLIENT_IDLE;
+                client->state = FSCLIENT_IDLE;
             }
             continue;
         }
-        if (state == FSCLIENT_CONNECTING) {
+        if (client->state == FSCLIENT_CONNECTING) {
             if (connects(&completion, capability)) {
-                session = capability;
-                state = FSCLIENT_READY;
+                client->session = capability;
+                client->state = FSCLIENT_READY;
             } else {
                 if (capability != 0)
                     (void)aether_destroy_handle(capability);
-                if (service != 0)
-                    (void)aether_destroy_handle(service);
-                service = 0;
-                state = FSCLIENT_IDLE;
+                if (client->service != 0)
+                    (void)aether_destroy_handle(client->service);
+                client->service = 0;
+                client->state = FSCLIENT_IDLE;
             }
             continue;
         }
-        if (!inflight || completion.cookie != inflight_cookie ||
+        if (!client->inflight || completion.cookie != client->inflight_cookie ||
             completion.offset != 0) {
             if (capability != 0)
                 (void)aether_destroy_handle(capability);
@@ -477,7 +578,8 @@ bool posix_fsclient_poll(void) {
         }
         /* Where the answer goes depends on who asked for it. */
         struct fsclient_answer *answer =
-            serial ? &serial_answer : &transcript[transcript_count - 1];
+            client->serial ? &client->serial_answer
+                           : &client->transcript[client->transcript_count - 1];
         answer->status = control.status;
         answer->received = (uint32_t)control.length;
         if (control.status == 0) {
@@ -488,12 +590,12 @@ bool posix_fsclient_poll(void) {
             case AETHER_FS_MKDIR:
             case AETHER_FS_UNLINK:
                 if (control.length >= sizeof(struct aether_fs_stat))
-                    memcpy(&answer->reply.stat, scratch,
+                    memcpy(&answer->reply.stat, client->scratch,
                            sizeof(struct aether_fs_stat));
                 break;
             case AETHER_FS_STATS:
                 if (control.length >= sizeof(struct aether_fs_space))
-                    memcpy(&answer->reply.space, scratch,
+                    memcpy(&answer->reply.space, client->scratch,
                            sizeof(struct aether_fs_space));
                 break;
             case AETHER_FS_READDIR:
@@ -505,40 +607,43 @@ bool posix_fsclient_poll(void) {
                     if (answer->dirents == NULL)
                         answer->status = AETHER_NO_MEMORY;
                     else
-                        memcpy(answer->dirents, scratch,
+                        memcpy(answer->dirents, client->scratch,
                                (size_t)control.length);
                 }
                 break;
             case AETHER_FS_READ:
                 if (control.length > answer->length ||
-                    control.length > scratch_size) {
+                    control.length > client->scratch_size) {
                     answer->status = AETHER_INVALID;
                     break;
                 }
                 if (control.length != 0 && answer->destination != NULL)
-                    memcpy(answer->destination, scratch,
+                    memcpy(answer->destination, client->scratch,
                            (size_t)control.length);
                 if (control.length != 0 && control.length <= FSCLIENT_LINK_MAX)
-                    memcpy(answer->reply.link, scratch, (size_t)control.length);
+                    memcpy(answer->reply.link, client->scratch,
+                           (size_t)control.length);
                 break;
             default:
                 break;
             }
         }
-        inflight = false;
-        if ((answer->operation == AETHER_FS_STAT ||
+        completed_call(client);
+        if (mutations == 0 && client->cache_generation == cache_generation &&
+            (answer->operation == AETHER_FS_STAT ||
              answer->operation == AETHER_FS_LOOKUP) &&
             (answer->status != AETHER_OK ||
              answer->received == sizeof(struct aether_fs_stat)))
             fs_metadata_put(&metadata_cache, answer->operation, answer->inode,
                             answer->name_length != 0 ? answer->name : NULL,
                             answer->status, &answer->reply.stat);
-        if (serial) {
+        if (client->serial) {
             /* The answer is on the slot and the caller is asleep on the word;
              * the bump is inside the same critical section as the answer, so a
              * waiter that read the word cannot have missed what it is for. */
-            serial_ready = true;
-            atomic_store_explicit(&serial_word, ++serial_generation,
+            client->serial_ready = true;
+            atomic_store_explicit(&client->serial_word,
+                                  ++client->serial_generation,
                                   memory_order_release);
             waking = true;
         }
@@ -546,126 +651,156 @@ bool posix_fsclient_poll(void) {
          * anything on, and it is what the kernel's CLOSED means whichever end
          * closed it: the answer that arrives is the last one this session will
          * give. */
-        if (control.status == AETHER_CLOSED && state == FSCLIENT_READY) {
-            if (session != 0)
-                (void)aether_destroy_handle(session);
-            session = 0;
-            if (service != 0)
-                (void)aether_destroy_handle(service);
-            service = 0;
-            state = FSCLIENT_IDLE;
-        }
+        if (control.status == AETHER_CLOSED && client->state == FSCLIENT_READY)
+            waking |= drop_session(client);
     }
     ulock_unlock(&lock);
     /* Woken after the lock is given up, so that the caller whose answer this
      * is does not wake into a lock the loop is still holding. */
     if (waking)
-        (void)aether_futex_wake((const uint32_t *)&serial_word, 1);
+        (void)aether_futex_wake((const uint32_t *)&client->serial_word, 1);
     return work;
 }
 
+bool posix_fsclient_poll(void) {
+    bool work = false;
+    for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index)
+        work = poll_client(&clients[index]) || work;
+    return work;
+}
+
+static struct fsclient *find_client(uint64_t cookie) {
+    for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index)
+        if (clients[index].holding && clients[index].active_cookie == cookie)
+            return &clients[index];
+    return NULL;
+}
+
+static bool conflicts(const struct fsclient *client, uint64_t order) {
+    return client->holding && order != 0 && client->order == order;
+}
+
+int posix_fsclient_begin_file(uint64_t cookie, uint64_t order, bool serial) {
+    ulock_lock(&lock);
+    struct fsclient *client = find_client(cookie);
+    if (client != NULL && mounted && client->state != FSCLIENT_READY) {
+        ulock_unlock(&lock);
+        return AETHER_BUSY;
+    }
+    if (client == NULL) {
+        for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index)
+            if (conflicts(&clients[index], order)) {
+                ulock_unlock(&lock);
+                return AETHER_BUSY;
+            }
+        for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index)
+            if (!clients[index].holding &&
+                (clients[index].state == FSCLIENT_READY || !mounted)) {
+                client = &clients[index];
+                break;
+            }
+        if (client == NULL) {
+            ulock_unlock(&lock);
+            return AETHER_BUSY;
+        }
+        client->active_cookie = cookie;
+        client->order = order;
+        client->holding = true;
+        client->transcript_count = 0;
+        client->inflight = false;
+        client->serial = serial;
+        client->serial_ready = false;
+    }
+    bindings[posix_work_current_slot()] = client;
+    client->replay = 0;
+    client->directory_batch = NULL;
+    client->directory_inode = 0;
+    ulock_unlock(&lock);
+    return AETHER_OK;
+}
+
 int posix_fsclient_begin(uint64_t cookie) {
-    /* Taken and given back as one step, which is the whole of what makes the
-     * hold a hold: two turns that both found it free and both took it are two
-     * turns in the client, and the second one's transcript is the first one's
-     * answers read back as though they were its own. */
-    ulock_lock(&lock);
-    if (holding && active_cookie != cookie) {
-        ulock_unlock(&lock);
-        return AETHER_BUSY;
-    }
-    if (!holding) {
-        active_cookie = cookie;
-        holding = true;
-        transcript_count = 0;
-        inflight = false;
-        /* Whose hold this is decides how its calls end, and only the request
-         * that takes the hold says so: a request that finds it already holding
-         * for its own cookie is one that was parked and is running again, and
-         * what it is running again in is still the kind of hold it took. */
-        serial = false;
-        serial_ready = false;
-    }
-    replay = 0;
-    directory_batch = NULL;
-    directory_inode = 0;
-    ulock_unlock(&lock);
-    return AETHER_OK;
+    return posix_fsclient_begin_file(cookie, 0, false);
 }
-
-/* The hold for a request that will not be run again: the one that is starting a
- * program. */
 int posix_fsclient_begin_serial(uint64_t cookie) {
-    ulock_lock(&lock);
-    if (holding && active_cookie != cookie) {
-        ulock_unlock(&lock);
-        return AETHER_BUSY;
-    }
-    if (!holding) {
-        active_cookie = cookie;
-        holding = true;
-        transcript_count = 0;
-        inflight = false;
-        serial = true;
-        serial_ready = false;
-    }
-    replay = 0;
-    directory_batch = NULL;
-    directory_inode = 0;
-    ulock_unlock(&lock);
-    return AETHER_OK;
+    return posix_fsclient_begin_file(cookie, 0, true);
 }
 
-static bool finish_locked(void) {
+static bool finish_locked(struct fsclient *client) {
     /* A hold given back while its caller is asleep on a call is a caller that
      * would sleep for ever: nothing is left that could answer it. */
-    bool waking = fail_waiting(AETHER_CLOSED);
-    for (size_t index = 0; index < transcript_count; ++index)
-        ufree(transcript[index].dirents);
-    ufree(serial_answer.dirents);
-    serial_answer.dirents = NULL;
-    directory_batch = NULL;
-    directory_inode = 0;
-    holding = false;
-    active_cookie = 0;
-    transcript_count = 0;
-    inflight = false;
-    serial = false;
-    serial_ready = false;
+    bool waking = client->inflight ? drop_session(client) : false;
+    for (size_t index = 0; index < client->transcript_count; ++index)
+        ufree(client->transcript[index].dirents);
+    ufree(client->serial_answer.dirents);
+    client->serial_answer.dirents = NULL;
+    client->directory_batch = NULL;
+    client->directory_inode = 0;
+    client->holding = false;
+    client->active_cookie = 0;
+    client->transcript_count = 0;
+    client->inflight = false;
+    client->serial = false;
+    client->serial_ready = false;
     return waking;
 }
 
-void posix_fsclient_finish(void) {
-    ulock_lock(&lock);
-    bool waking = finish_locked();
-    ulock_unlock(&lock);
-    if (waking)
-        (void)aether_futex_wake((const uint32_t *)&serial_word, 1);
-}
-
 void posix_fsclient_release(uint64_t cookie) {
-    /* A cookie that is not the one being held is a process giving up something
-     * it does not have, which is most of them: only the request that took the
-     * client has anything to give back, and only one request at a time can
-     * have. */
     ulock_lock(&lock);
-    bool waking = holding && active_cookie == cookie && finish_locked();
+    struct fsclient *client = find_client(cookie);
+    bool waking = client != NULL && finish_locked(client);
     ulock_unlock(&lock);
     if (waking)
-        (void)aether_futex_wake((const uint32_t *)&serial_word, 1);
+        (void)aether_futex_wake((const uint32_t *)&client->serial_word, 1);
 }
 
-bool posix_fsclient_holding(void) { return holding; }
-
-bool posix_fsclient_owned_by(uint64_t cookie) {
-    return holding && active_cookie != cookie;
+void posix_fsclient_finish(void) {
+    struct fsclient *client = current_client();
+    if (client != NULL)
+        posix_fsclient_release(client->active_cookie);
 }
 
-bool posix_fsclient_pending(void) { return inflight; }
+bool posix_fsclient_owned_by(uint64_t cookie, uint64_t order) {
+    ulock_lock(&lock);
+    if (find_client(cookie) != NULL) {
+        ulock_unlock(&lock);
+        return false;
+    }
+    for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index)
+        if (conflicts(&clients[index], order)) {
+            ulock_unlock(&lock);
+            return true;
+        }
+    bool unavailable = true;
+    if (unavailable)
+        for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index)
+            if (!clients[index].holding &&
+                (clients[index].state == FSCLIENT_READY || !mounted)) {
+                unavailable = false;
+                break;
+            }
+    ulock_unlock(&lock);
+    return unavailable;
+}
 
-bool posix_fsclient_idle(void) { return !inflight && transcript_count == 0; }
+bool posix_fsclient_pending(uint64_t cookie) {
+    ulock_lock(&lock);
+    struct fsclient *client = find_client(cookie);
+    bool pending =
+        client != NULL &&
+        (client->inflight || (mounted && client->state != FSCLIENT_READY));
+    ulock_unlock(&lock);
+    return pending;
+}
 
-bool posix_fsclient_watching(void) { return queue_mapping != 0; }
+bool posix_fsclient_idle(uint64_t cookie) {
+    ulock_lock(&lock);
+    struct fsclient *client = find_client(cookie);
+    bool idle =
+        client == NULL || (!client->inflight && client->transcript_count == 0);
+    ulock_unlock(&lock);
+    return idle;
+}
 
 static bool same_key(const struct fsclient_answer *answer, uint32_t operation,
                      uint64_t inode, uint64_t offset, const char *name,
@@ -688,49 +823,50 @@ static bool same_key(const struct fsclient_answer *answer, uint32_t operation,
 
 /* Sleep until the loop deposits the answer to the call that was just issued,
  * and hand back its status. */
-static int serial_wait(const struct fsclient_answer **answer) {
+static int serial_wait(struct fsclient *client,
+                       const struct fsclient_answer **answer) {
     uint64_t deadline =
         (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + FSCLIENT_CALL_TIMEOUT;
     for (;;) {
         ulock_lock(&lock);
-        if (serial_ready) {
-            int status = serial_answer.status;
+        if (client->serial_ready) {
+            int status = client->serial_answer.status;
             if (answer != NULL)
-                *answer = &serial_answer;
+                *answer = &client->serial_answer;
             ulock_unlock(&lock);
             return status;
         }
         uint32_t seen =
-            atomic_load_explicit(&serial_word, memory_order_relaxed);
+            atomic_load_explicit(&client->serial_word, memory_order_relaxed);
         ulock_unlock(&lock);
         if ((uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) >= deadline)
             break;
-        (void)aether_futex_wait((const uint32_t *)&serial_word, seen, deadline);
+        (void)aether_futex_wait((const uint32_t *)&client->serial_word, seen,
+                                deadline);
     }
     ulock_lock(&lock);
     /* An answer that arrived as the deadline passed is still an answer. */
-    if (serial_ready) {
-        int status = serial_answer.status;
+    if (client->serial_ready) {
+        int status = client->serial_answer.status;
         if (answer != NULL)
-            *answer = &serial_answer;
+            *answer = &client->serial_answer;
         ulock_unlock(&lock);
         return status;
     }
-    if (inflight) {
+    if (client->inflight) {
         /* The call is abandoned and its session with it, so that a late answer
          * to it cannot be taken for an answer to the next one: the poll matches
          * by cookie and the cookies only go up, so an answer to a call this
          * client has stopped waiting for is discarded where it arrives. */
-        inflight = false;
-        (void)drop_session();
+        (void)drop_session(client);
     }
     ulock_unlock(&lock);
     return AETHER_TIMED_OUT;
 }
 
 /* Issue one call, or hand back the answer it already has. */
-static int submit(uint32_t operation, uint64_t inode, uint64_t offset,
-                  const char *name, uint32_t length,
+static int submit(struct fsclient *client, uint32_t operation, uint64_t inode,
+                  uint64_t offset, const char *name, uint32_t length,
                   const struct fsclient_fields *fields, uint8_t *destination,
                   const struct fsclient_answer **answer) {
     if (answer != NULL)
@@ -744,12 +880,13 @@ static int submit(uint32_t operation, uint64_t inode, uint64_t offset,
         if (length < (uint32_t)counted + 1)
             length = (uint32_t)counted + 1;
     }
-    if (replay < transcript_count) {
-        const struct fsclient_answer *known = &transcript[replay];
+    if (client->replay < client->transcript_count) {
+        const struct fsclient_answer *known =
+            &client->transcript[client->replay];
         if (!same_key(known, operation, inode, offset, name, length,
                       name_length, fields))
             return AETHER_INVALID;
-        ++replay;
+        ++client->replay;
         if (answer != NULL)
             *answer = known;
         return known->status;
@@ -758,24 +895,28 @@ static int submit(uint32_t operation, uint64_t inode, uint64_t offset,
      * flight, the cookie it is in flight under, the transcript the replay reads
      * and the scratch buffer a name is copied into. */
     ulock_lock(&lock);
-    if (inflight) {
+    if (client->inflight) {
         ulock_unlock(&lock);
         return AETHER_BUSY;
     }
     int cached_status;
     struct aether_fs_stat cached_stat = {0};
+    /* Mutations evict their affected entries before submission. Other cached
+     * inodes remain valid while a write or flush is on the wire. */
     if (fs_metadata_get(&metadata_cache, operation, inode, name, &cached_status,
                         &cached_stat)) {
-        if (!serial && transcript_count == FSCLIENT_TRANSCRIPT_LIMIT) {
+        if (!client->serial &&
+            client->transcript_count == FSCLIENT_TRANSCRIPT_LIMIT) {
             ulock_unlock(&lock);
             return AETHER_LIMIT;
         }
         struct fsclient_answer *known =
-            serial ? &serial_answer : &transcript[transcript_count++];
-        if (serial) {
-            ufree(serial_answer.dirents);
-            if (directory_batch == &serial_answer)
-                directory_batch = NULL;
+            client->serial ? &client->serial_answer
+                           : &client->transcript[client->transcript_count++];
+        if (client->serial) {
+            ufree(client->serial_answer.dirents);
+            if (client->directory_batch == &client->serial_answer)
+                client->directory_batch = NULL;
         }
         *known = (struct fsclient_answer){
             .operation = operation,
@@ -788,84 +929,91 @@ static int submit(uint32_t operation, uint64_t inode, uint64_t offset,
             .reply.stat = cached_stat};
         if (name_length != 0)
             memcpy(known->name, name, (size_t)name_length + 1);
-        if (!serial)
-            ++replay;
+        if (!client->serial)
+            ++client->replay;
         if (answer != NULL)
             *answer = known;
         ulock_unlock(&lock);
         return cached_status;
     }
     fs_metadata_invalidate(&metadata_cache, operation, inode);
-    if (session == 0 && mounted) {
+    if (client->session == 0 && mounted) {
         /* Mounted and its service not there: the call is frozen rather than
          * failed, and runs again once the service is. */
         ulock_unlock(&lock);
         return AETHER_BUSY;
     }
-    if (serial) {
+    if (client->serial) {
         /* A serial hold appends nothing, so its limit is not the transcript's
          * and it is not a size at all: what bounds this call is the service
          * answering, and what bounds the load is the memory the bytes are read
          * into. */
         if (name_length != 0)
-            memcpy(scratch, name, (size_t)name_length + 1);
-        uint64_t cookie = next_cookie++;
-        inflight_cookie = cookie;
-        ufree(serial_answer.dirents);
-        if (directory_batch == &serial_answer)
-            directory_batch = NULL;
-        serial_answer = (struct fsclient_answer){.operation = operation,
-                                                 .status = AETHER_BUSY,
-                                                 .inode = inode,
-                                                 .offset = offset,
-                                                 .length = length,
-                                                 .name_length = name_length,
-                                                 .destination = destination};
+            memcpy(client->scratch, name, (size_t)name_length + 1);
+        if (client->next_cookie < FSCLIENT_COOKIE_BASE)
+            client->next_cookie = FSCLIENT_COOKIE_BASE;
+        uint64_t cookie = client->next_cookie++;
+        client->inflight_cookie = cookie;
+        ufree(client->serial_answer.dirents);
+        if (client->directory_batch == &client->serial_answer)
+            client->directory_batch = NULL;
+        client->serial_answer =
+            (struct fsclient_answer){.operation = operation,
+                                     .status = AETHER_BUSY,
+                                     .inode = inode,
+                                     .offset = offset,
+                                     .length = length,
+                                     .name_length = name_length,
+                                     .destination = destination};
         if (name_length != 0)
-            memcpy(serial_answer.name, name, (size_t)name_length + 1);
-        serial_ready = false;
-        int sent =
-            fields == NULL
-                ? aether_fs_request(session, operation, inode, offset,
-                                    length == 0 ? 0 : memory, length, cookie)
-                : aether_fs_identity(
-                      session, operation, inode, length == 0 ? 0 : memory,
-                      length, fields->mode, fields->uid, fields->gid, cookie);
+            memcpy(client->serial_answer.name, name, (size_t)name_length + 1);
+        client->serial_ready = false;
+        int sent = fields == NULL
+                       ? aether_fs_request(
+                             client->session, operation, inode, offset,
+                             length == 0 ? 0 : client->memory, length, cookie)
+                       : aether_fs_identity(client->session, operation, inode,
+                                            length == 0 ? 0 : client->memory,
+                                            length, fields->mode, fields->uid,
+                                            fields->gid, cookie);
         if (sent != AETHER_OK) {
             /* Nothing was issued, so there is nothing to wait for: the caller
              * is handed the failure and the session is let go of if that is
              * what the failure says. */
-            if (sent == AETHER_CLOSED && state == FSCLIENT_READY)
-                (void)drop_session();
+            if (sent == AETHER_CLOSED && client->state == FSCLIENT_READY)
+                (void)drop_session(client);
             ulock_unlock(&lock);
             return sent;
         }
-        inflight = true;
+        sent_call(client, operation);
         ulock_unlock(&lock);
-        return serial_wait(answer);
+        return serial_wait(client, answer);
     }
-    if (transcript_count == FSCLIENT_TRANSCRIPT_LIMIT) {
+    if (client->transcript_count == FSCLIENT_TRANSCRIPT_LIMIT) {
         ulock_unlock(&lock);
         return AETHER_LIMIT;
     }
     if (name_length != 0)
-        memcpy(scratch, name, (size_t)name_length + 1);
-    uint64_t cookie = next_cookie++;
-    inflight_cookie = cookie;
-    int result =
-        fields == NULL
-            ? aether_fs_request(session, operation, inode, offset,
-                                length == 0 ? 0 : memory, length, cookie)
-            : aether_fs_identity(session, operation, inode,
-                                 length == 0 ? 0 : memory, length, fields->mode,
-                                 fields->uid, fields->gid, cookie);
+        memcpy(client->scratch, name, (size_t)name_length + 1);
+    if (client->next_cookie < FSCLIENT_COOKIE_BASE)
+        client->next_cookie = FSCLIENT_COOKIE_BASE;
+    uint64_t cookie = client->next_cookie++;
+    client->inflight_cookie = cookie;
+    int result = fields == NULL
+                     ? aether_fs_request(
+                           client->session, operation, inode, offset,
+                           length == 0 ? 0 : client->memory, length, cookie)
+                     : aether_fs_identity(client->session, operation, inode,
+                                          length == 0 ? 0 : client->memory,
+                                          length, fields->mode, fields->uid,
+                                          fields->gid, cookie);
     if (result != AETHER_OK) {
         /* A call that could not be sent at all is a session that is over, and
          * it has to be let go of here for the reason the poll lets go of one: a
          * session kept is every later call refused without ever reaching the
          * service, which is a filesystem gone for the rest of the boot. */
-        if (result == AETHER_CLOSED && state == FSCLIENT_READY)
-            drop_session();
+        if (result == AETHER_CLOSED && client->state == FSCLIENT_READY)
+            drop_session(client);
         /* A service that is not there is not an answer: a call made just as it
          * went away is frozen like any other. */
         if (result == AETHER_CLOSED && mounted)
@@ -873,7 +1021,8 @@ static int submit(uint32_t operation, uint64_t inode, uint64_t offset,
         ulock_unlock(&lock);
         return result;
     }
-    struct fsclient_answer *pending = &transcript[transcript_count++];
+    struct fsclient_answer *pending =
+        &client->transcript[client->transcript_count++];
     *pending = (struct fsclient_answer){.operation = operation,
                                         .status = AETHER_BUSY,
                                         .inode = inode,
@@ -885,7 +1034,7 @@ static int submit(uint32_t operation, uint64_t inode, uint64_t offset,
         pending->fields = *fields;
     if (name_length != 0)
         memcpy(pending->name, name, (size_t)name_length + 1);
-    inflight = true;
+    sent_call(client, operation);
     ulock_unlock(&lock);
     return AETHER_BUSY;
 }
@@ -927,6 +1076,7 @@ static void remember(uint64_t identifier, uint64_t parent, const char *name,
     if (identifier == parent ||
         (name[0] == '.' && (length == 1 || (length == 2 && name[1] == '.'))))
         return;
+    ulock_lock(&lock);
     size_t slot = FSCLIENT_NAME_LIMIT;
     size_t oldest = 0;
     for (size_t index = 0; index < name_count; ++index) {
@@ -945,6 +1095,7 @@ static void remember(uint64_t identifier, uint64_t parent, const char *name,
         .identifier = identifier, .parent = parent, .used = ++name_clock};
     memcpy(names[slot].name, name, length);
     names[slot].name[length] = 0;
+    ulock_unlock(&lock);
 }
 
 static const struct fsclient_name *named(uint64_t identifier) {
@@ -956,6 +1107,7 @@ static const struct fsclient_name *named(uint64_t identifier) {
 
 /* Drop what was remembered about one name in one directory. */
 static void forget(uint64_t parent, const char *name) {
+    ulock_lock(&lock);
     for (size_t index = 0; index < name_count; ++index) {
         if (names[index].parent != (FSCLIENT_TAG | parent) ||
             !same(names[index].name, name))
@@ -963,11 +1115,12 @@ static void forget(uint64_t parent, const char *name) {
         names[index] = names[--name_count];
         --index;
     }
+    ulock_unlock(&lock);
 }
 
 /* Resolve a single component under `inode`. */
-static int step(uint64_t inode, const char *component, size_t length,
-                uint64_t *found, struct aether_fs_stat *stat) {
+static int step(struct fsclient *client, uint64_t inode, const char *component,
+                size_t length, uint64_t *found, struct aether_fs_stat *stat) {
     char name[AETHER_POSIX_NAME_MAX];
     if (length == 0 || length >= sizeof(name))
         return AETHER_POSIX_NAME_TOO_LONG;
@@ -975,7 +1128,7 @@ static int step(uint64_t inode, const char *component, size_t length,
     name[length] = 0;
     const struct fsclient_answer *answer;
     int result =
-        submit(AETHER_FS_LOOKUP, inode, 0, name,
+        submit(client, AETHER_FS_LOOKUP, inode, 0, name,
                (uint32_t)sizeof(struct aether_fs_stat), NULL, NULL, &answer);
     if (result != AETHER_OK)
         return result;
@@ -990,13 +1143,13 @@ static int step(uint64_t inode, const char *component, size_t length,
 
 /* Walk the path between `from` and `end`, which is relative to the mount
  * point, starting at the mount's own root. */
-static int walk(const char *path, size_t from, size_t end, uint64_t *inode,
-                struct aether_fs_stat *stat) {
+static int walk(struct fsclient *client, const char *path, size_t from,
+                size_t end, uint64_t *inode, struct aether_fs_stat *stat) {
     uint64_t current = FSCLIENT_ROOT;
     struct aether_fs_stat current_stat;
     const struct fsclient_answer *answer;
     int result =
-        submit(AETHER_FS_STAT, current, 0, NULL,
+        submit(client, AETHER_FS_STAT, current, 0, NULL,
                (uint32_t)sizeof(struct aether_fs_stat), NULL, NULL, &answer);
     if (result != AETHER_OK)
         return result;
@@ -1010,8 +1163,8 @@ static int walk(const char *path, size_t from, size_t end, uint64_t *inode,
         size_t start = index;
         while (index < end && path[index] != '/')
             ++index;
-        result =
-            step(current, path + start, index - start, &current, &current_stat);
+        result = step(client, current, path + start, index - start, &current,
+                      &current_stat);
         if (result != AETHER_OK)
             return result;
     }
@@ -1035,16 +1188,26 @@ static int describe(const struct aether_fs_stat *stat,
     return AETHER_OK;
 }
 
+static const char *relative_path(const char *path) {
+    ulock_lock(&lock);
+    const char *relative = posix_vfs_name_relative(&mount_names, path);
+    ulock_unlock(&lock);
+    return relative;
+}
+
 static int fsclient_lookup(void *context, const char *path,
                            struct aether_archive_entry *entry) {
+    struct fsclient *client = current_client();
+    if (client == NULL || client->scratch == NULL)
+        return AETHER_BUSY;
     (void)context;
-    const char *relative = posix_vfs_name_relative(&mount_names, path);
+    const char *relative = relative_path(path);
     if (relative == NULL)
         return AETHER_NOT_FOUND;
     size_t length = strlen(relative);
     uint64_t inode;
     struct aether_fs_stat stat;
-    int result = walk(relative, 0, length, &inode, &stat);
+    int result = walk(client, relative, 0, length, &inode, &stat);
     if (result != AETHER_OK)
         return result;
     result = describe(&stat, entry);
@@ -1055,8 +1218,8 @@ static int fsclient_lookup(void *context, const char *path,
     if (stat.size == 0 || stat.size > FSCLIENT_LINK_MAX)
         return AETHER_POSIX_NAME_TOO_LONG;
     const struct fsclient_answer *answer;
-    result = submit(AETHER_FS_READ, inode, 0, NULL, (uint32_t)stat.size, NULL,
-                    NULL, &answer);
+    result = submit(client, AETHER_FS_READ, inode, 0, NULL, (uint32_t)stat.size,
+                    NULL, NULL, &answer);
     if (result != AETHER_OK)
         return result;
     if (answer->received != stat.size)
@@ -1069,42 +1232,50 @@ static int fsclient_lookup(void *context, const char *path,
 static int fsclient_next(void *context, const char *path, uint64_t *position,
                          struct aether_archive_entry *entry,
                          char name[AETHER_POSIX_NAME_MAX]) {
+    struct fsclient *client = current_client();
+    if (client == NULL || client->scratch == NULL)
+        return AETHER_BUSY;
     (void)context;
-    const char *relative = posix_vfs_name_relative(&mount_names, path);
+    const char *relative = relative_path(path);
     if (relative == NULL)
         return AETHER_NOT_FOUND;
-    uint64_t inode = directory_inode;
+    uint64_t inode = client->directory_inode;
     int result;
     /* Resolve once per hold; replay starts with an empty path cache. */
-    if (inode == 0 || !same(directory_path, relative)) {
+    if (inode == 0 || !same(client->directory_path, relative)) {
         struct aether_fs_stat stat;
         size_t length = strlen(relative);
-        if (length >= sizeof(directory_path))
+        if (length >= sizeof(client->directory_path))
             return AETHER_POSIX_NAME_TOO_LONG;
-        result = walk(relative, 0, length, &inode, &stat);
+        result = walk(client, relative, 0, length, &inode, &stat);
         if (result != AETHER_OK)
             return result;
         if ((stat.mode & 0170000U) != 0040000U)
             return AETHER_POSIX_NOT_DIRECTORY;
-        memcpy(directory_path, relative, length + 1);
-        directory_inode = inode;
+        memcpy(client->directory_path, relative, length + 1);
+        client->directory_inode = inode;
     }
     const struct aether_fs_dirent *dirent = NULL;
-    if (directory_batch != NULL && directory_batch->inode == inode) {
+    if (client->directory_batch != NULL &&
+        client->directory_batch->inode == inode) {
         size_t count =
-            directory_batch->received / sizeof(struct aether_fs_dirent);
-        if (*position < directory_cursor) {
-            directory_index = 0;
-            directory_cursor = directory_batch->offset;
+            client->directory_batch->received / sizeof(struct aether_fs_dirent);
+        if (*position < client->directory_cursor) {
+            client->directory_index = 0;
+            client->directory_cursor = client->directory_batch->offset;
         }
-        while (directory_index < count && directory_cursor < *position)
-            directory_cursor = directory_batch->dirents[directory_index++].next;
-        if (directory_index < count && directory_cursor == *position)
-            dirent = &directory_batch->dirents[directory_index];
+        while (client->directory_index < count &&
+               client->directory_cursor < *position)
+            client->directory_cursor =
+                client->directory_batch->dirents[client->directory_index++]
+                    .next;
+        if (client->directory_index < count &&
+            client->directory_cursor == *position)
+            dirent = &client->directory_batch->dirents[client->directory_index];
     }
     if (dirent == NULL) {
         const struct fsclient_answer *answer;
-        result = submit(AETHER_FS_READDIR, inode, *position, NULL,
+        result = submit(client, AETHER_FS_READDIR, inode, *position, NULL,
                         FSCLIENT_DIRECTORY_BATCH *
                             (uint32_t)sizeof(struct aether_fs_dirent),
                         NULL, NULL, &answer);
@@ -1112,9 +1283,9 @@ static int fsclient_next(void *context, const char *path, uint64_t *position,
             return result;
         if (answer->received == 0)
             return AETHER_NOT_FOUND;
-        directory_batch = answer;
-        directory_index = 0;
-        directory_cursor = answer->offset;
+        client->directory_batch = answer;
+        client->directory_index = 0;
+        client->directory_cursor = answer->offset;
         dirent = answer->dirents;
     }
     if (dirent->inode == 0 || dirent->name_length == 0 ||
@@ -1145,9 +1316,9 @@ static int fsclient_next(void *context, const char *path, uint64_t *position,
 
 /* The inode the parent directory of `path` has, and the last component of the
  * path, which is what the mutating calls take. */
-static int split(const char *path, uint64_t *parent, char *name,
-                 size_t capacity) {
-    const char *relative = posix_vfs_name_relative(&mount_names, path);
+static int split(struct fsclient *client, const char *path, uint64_t *parent,
+                 char *name, size_t capacity) {
+    const char *relative = relative_path(path);
     if (relative == NULL || relative[0] == 0)
         return AETHER_POSIX_READ_ONLY;
     size_t length = strlen(relative);
@@ -1166,7 +1337,7 @@ static int split(const char *path, uint64_t *parent, char *name,
         --prefix;
     uint64_t inode;
     struct aether_fs_stat stat;
-    int result = walk(relative, 0, prefix, &inode, &stat);
+    int result = walk(client, relative, 0, prefix, &inode, &stat);
     if (result != AETHER_OK)
         return result;
     *parent = inode;
@@ -1176,10 +1347,13 @@ static int split(const char *path, uint64_t *parent, char *name,
 static int fsclient_create(void *context, const char *path, uint32_t mode,
                            struct posix_owner owner,
                            struct aether_archive_entry *entry) {
+    struct fsclient *client = current_client();
+    if (client == NULL || client->scratch == NULL)
+        return AETHER_BUSY;
     (void)context;
     char name[AETHER_POSIX_NAME_MAX];
     uint64_t parent;
-    int result = split(path, &parent, name, sizeof(name));
+    int result = split(client, path, &parent, name, sizeof(name));
     if (result != AETHER_OK)
         return result;
     /* Which of the two calls this is comes from the mode, because the mode is
@@ -1192,7 +1366,7 @@ static int fsclient_create(void *context, const char *path, uint32_t mode,
         .mode = mode & 07777U, .uid = owner.uid, .gid = owner.gid};
     const struct fsclient_answer *answer;
     result =
-        submit(operation, parent, 0, name,
+        submit(client, operation, parent, 0, name,
                (uint32_t)sizeof(struct aether_fs_stat), &fields, NULL, &answer);
     if (result != AETHER_OK)
         return result;
@@ -1200,15 +1374,18 @@ static int fsclient_create(void *context, const char *path, uint32_t mode,
 }
 
 static int fsclient_unlink(void *context, const char *path, bool directory) {
+    struct fsclient *client = current_client();
+    if (client == NULL || client->scratch == NULL)
+        return AETHER_BUSY;
     (void)context;
     (void)directory;
     char name[AETHER_POSIX_NAME_MAX];
     uint64_t parent;
-    int result = split(path, &parent, name, sizeof(name));
+    int result = split(client, path, &parent, name, sizeof(name));
     if (result != AETHER_OK)
         return result;
     const struct fsclient_answer *answer;
-    return submit(AETHER_FS_UNLINK, parent, 0, name,
+    return submit(client, AETHER_FS_UNLINK, parent, 0, name,
                   (uint32_t)sizeof(struct aether_fs_stat), NULL, NULL, &answer);
 }
 
@@ -1220,23 +1397,29 @@ static bool fsclient_owns(void *context, uint64_t identifier) {
 /* Who a file belongs to. */
 static int fsclient_chown(void *context, uint64_t identifier, uint32_t uid,
                           uint32_t gid) {
+    struct fsclient *client = current_client();
+    if (client == NULL || client->scratch == NULL)
+        return AETHER_BUSY;
     (void)context;
     if (!fsclient_owns(NULL, identifier))
         return AETHER_NOT_FOUND;
     const struct fsclient_fields fields = {.uid = uid, .gid = gid};
     const struct fsclient_answer *answer;
-    return submit(AETHER_FS_CHOWN, inode_of(identifier), 0, NULL, 0, &fields,
-                  NULL, &answer);
+    return submit(client, AETHER_FS_CHOWN, inode_of(identifier), 0, NULL, 0,
+                  &fields, NULL, &answer);
 }
 
 static int fsclient_stat(void *context, uint64_t identifier,
                          struct aether_archive_entry *entry) {
+    struct fsclient *client = current_client();
+    if (client == NULL || client->scratch == NULL)
+        return AETHER_BUSY;
     (void)context;
     if (!fsclient_owns(NULL, identifier))
         return AETHER_NOT_FOUND;
     const struct fsclient_answer *answer;
     int result =
-        submit(AETHER_FS_STAT, inode_of(identifier), 0, NULL,
+        submit(client, AETHER_FS_STAT, inode_of(identifier), 0, NULL,
                (uint32_t)sizeof(struct aether_fs_stat), NULL, NULL, &answer);
     if (result != AETHER_OK)
         return result;
@@ -1245,10 +1428,13 @@ static int fsclient_stat(void *context, uint64_t identifier,
 
 /* How much room the filesystem has, as its driver counts it. */
 static int fsclient_stats(void *context, struct posix_filesystem_space *space) {
+    struct fsclient *client = current_client();
+    if (client == NULL || client->scratch == NULL)
+        return AETHER_BUSY;
     (void)context;
     const struct fsclient_answer *answer;
     int result =
-        submit(AETHER_FS_STATS, 0, 0, NULL,
+        submit(client, AETHER_FS_STATS, 0, 0, NULL,
                (uint32_t)sizeof(struct aether_fs_space), NULL, NULL, &answer);
     if (result != AETHER_OK)
         return result;
@@ -1270,14 +1456,17 @@ static int fsclient_stats(void *context, struct posix_filesystem_space *space) {
 
 static int fsclient_read(void *context, uint64_t identifier, uint64_t offset,
                          uint8_t *bytes, size_t length, size_t *actual) {
+    struct fsclient *client = current_client();
+    if (client == NULL || client->scratch == NULL)
+        return AETHER_BUSY;
     (void)context;
     if (length == 0)
         return AETHER_INVALID;
-    if (length > scratch_size)
-        length = scratch_size;
+    if (length > client->scratch_size)
+        length = client->scratch_size;
     const struct fsclient_answer *answer;
-    int result = submit(AETHER_FS_READ, inode_of(identifier), offset, NULL,
-                        (uint32_t)length, NULL, bytes, &answer);
+    int result = submit(client, AETHER_FS_READ, inode_of(identifier), offset,
+                        NULL, (uint32_t)length, NULL, bytes, &answer);
     if (result != AETHER_OK)
         return result;
     if (answer->received > length)
@@ -1290,15 +1479,18 @@ static int fsclient_read(void *context, uint64_t identifier, uint64_t offset,
 
 static int fsclient_write(void *context, uint64_t identifier, uint64_t offset,
                           const uint8_t *bytes, size_t length, size_t *actual) {
+    struct fsclient *client = current_client();
+    if (client == NULL || client->scratch == NULL)
+        return AETHER_BUSY;
     (void)context;
     if (length == 0)
         return AETHER_INVALID;
-    if (length > scratch_size)
-        length = scratch_size;
-    memcpy(scratch, bytes, length);
+    if (length > client->scratch_size)
+        length = client->scratch_size;
+    memcpy(client->scratch, bytes, length);
     const struct fsclient_answer *answer;
-    int result = submit(AETHER_FS_WRITE, inode_of(identifier), offset, NULL,
-                        (uint32_t)length, NULL, NULL, &answer);
+    int result = submit(client, AETHER_FS_WRITE, inode_of(identifier), offset,
+                        NULL, (uint32_t)length, NULL, NULL, &answer);
     if (result != AETHER_OK)
         return result;
     if (answer->received > length)
@@ -1309,34 +1501,43 @@ static int fsclient_write(void *context, uint64_t identifier, uint64_t offset,
 
 static int fsclient_truncate(void *context, uint64_t identifier,
                              uint64_t length) {
+    struct fsclient *client = current_client();
+    if (client == NULL || client->scratch == NULL)
+        return AETHER_BUSY;
     (void)context;
     const struct fsclient_answer *answer;
-    return submit(AETHER_FS_TRUNCATE, inode_of(identifier), length, NULL, 0,
-                  NULL, NULL, &answer);
+    return submit(client, AETHER_FS_TRUNCATE, inode_of(identifier), length,
+                  NULL, 0, NULL, NULL, &answer);
 }
 
 /* The mode travels where a truncate's length travels -- in the call's offset --
  * because it is the same kind of argument: a number the driver writes into the
  * inode rather than bytes it moves. */
 static int fsclient_chmod(void *context, uint64_t identifier, uint32_t mode) {
+    struct fsclient *client = current_client();
+    if (client == NULL || client->scratch == NULL)
+        return AETHER_BUSY;
     (void)context;
     const struct fsclient_answer *answer;
-    return submit(AETHER_FS_CHMOD, inode_of(identifier), mode, NULL, 0, NULL,
-                  NULL, &answer);
+    return submit(client, AETHER_FS_CHMOD, inode_of(identifier), mode, NULL, 0,
+                  NULL, NULL, &answer);
 }
 
 /* The two times, which do not fit in a number and so travel the way bytes do:
  * through the region. */
 static int fsclient_utimens(void *context, uint64_t identifier,
                             const int64_t times[4]) {
+    struct fsclient *client = current_client();
+    if (client == NULL || client->scratch == NULL)
+        return AETHER_BUSY;
     (void)context;
     struct aether_fs_times asked = {.atime_seconds = times[0],
                                     .atime_nanoseconds = times[1],
                                     .mtime_seconds = times[2],
                                     .mtime_nanoseconds = times[3]};
-    memcpy(scratch, &asked, sizeof(asked));
+    memcpy(client->scratch, &asked, sizeof(asked));
     const struct fsclient_answer *answer;
-    return submit(AETHER_FS_UTIMENS, inode_of(identifier), 0, NULL,
+    return submit(client, AETHER_FS_UTIMENS, inode_of(identifier), 0, NULL,
                   (uint32_t)sizeof(asked), NULL, NULL, &answer);
 }
 
@@ -1357,15 +1558,19 @@ static int rename_answer(int result) {
 
 /* Giving a path a different one. */
 static int fsclient_rename(void *context, const char *from, const char *to) {
+    struct fsclient *client = current_client();
+    if (client == NULL || client->scratch == NULL)
+        return AETHER_BUSY;
     (void)context;
     char from_name[AETHER_POSIX_NAME_MAX];
     char to_name[AETHER_POSIX_NAME_MAX];
     uint64_t from_parent;
     uint64_t to_parent;
-    int result = split(from, &from_parent, from_name, sizeof(from_name));
+    int result =
+        split(client, from, &from_parent, from_name, sizeof(from_name));
     if (result != AETHER_OK)
         return result;
-    result = split(to, &to_parent, to_name, sizeof(to_name));
+    result = split(client, to, &to_parent, to_name, sizeof(to_name));
     if (result != AETHER_OK)
         return result;
     /* Both names travel in the region, one after the other, each with its
@@ -1374,12 +1579,12 @@ static int fsclient_rename(void *context, const char *from, const char *to) {
     size_t from_length = strlen(from_name);
     size_t to_length = strlen(to_name);
     size_t total = from_length + 1 + to_length + 1;
-    if (total > scratch_size)
+    if (total > client->scratch_size)
         return AETHER_POSIX_NAME_TOO_LONG;
-    memcpy(scratch, from_name, from_length + 1);
-    memcpy(scratch + from_length + 1, to_name, to_length + 1);
+    memcpy(client->scratch, from_name, from_length + 1);
+    memcpy(client->scratch + from_length + 1, to_name, to_length + 1);
     const struct fsclient_answer *answer;
-    result = submit(AETHER_FS_RENAME, to_parent, from_parent, NULL,
+    result = submit(client, AETHER_FS_RENAME, to_parent, from_parent, NULL,
                     (uint32_t)total, NULL, NULL, &answer);
     if (result != AETHER_OK)
         return rename_answer(result);
@@ -1392,14 +1597,17 @@ static int fsclient_rename(void *context, const char *from, const char *to) {
 
 /* Write back what the device is still holding. */
 static int fsclient_flush(void *context, uint64_t identifier) {
+    struct fsclient *client = current_client();
+    if (client == NULL || client->scratch == NULL)
+        return AETHER_BUSY;
     (void)context;
     (void)identifier;
     const struct fsclient_answer *answer;
-    return submit(AETHER_FS_FLUSH, 0, 0, NULL, 0, NULL, NULL, &answer);
+    return submit(client, AETHER_FS_FLUSH, 0, 0, NULL, 0, NULL, NULL, &answer);
 }
 
-static int fsclient_path(void *context, uint64_t identifier, char *path,
-                         size_t capacity) {
+static int path_locked(void *context, uint64_t identifier, char *path,
+                       size_t capacity) {
     (void)context;
     if (!fsclient_owns(NULL, identifier))
         return AETHER_NOT_FOUND;
@@ -1431,17 +1639,31 @@ static int fsclient_path(void *context, uint64_t identifier, char *path,
     return AETHER_OK;
 }
 
+static int fsclient_path(void *context, uint64_t identifier, char *path,
+                         size_t capacity) {
+    ulock_lock(&lock);
+    int result = path_locked(context, identifier, path, capacity);
+    ulock_unlock(&lock);
+    return result;
+}
+
 /* Being told where this filesystem answers is being told how to read the paths
  * it will be given: the same bytes are under a second name, and the name it
  * started from stays until it is taken away again. */
 static int fsclient_attach(void *context, const char *path) {
     (void)context;
-    return posix_vfs_name_add(&mount_names, path);
+    ulock_lock(&lock);
+    int result = posix_vfs_name_add(&mount_names, path);
+    ulock_unlock(&lock);
+    return result;
 }
 
 static int fsclient_detach(void *context, const char *path) {
     (void)context;
-    return posix_vfs_name_remove(&mount_names, path);
+    ulock_lock(&lock);
+    int result = posix_vfs_name_remove(&mount_names, path);
+    ulock_unlock(&lock);
+    return result;
 }
 
 const struct posix_filesystem posix_fsclient_filesystem = {

@@ -40,6 +40,7 @@ struct connection {
     bool closing;
     uint32_t operation;
     int64_t deadline;
+    int64_t probe_at;
     struct aether_message response;
 };
 
@@ -199,7 +200,7 @@ static void poll_endpoint(struct block_service *service, uint64_t cookie) {
         (void)aether_destroy_handle(capability);
 }
 
-static void poll_connection(struct connection *connection) {
+static void poll_connection(struct connection *connection, int64_t now) {
     if (connection->inflight)
         return;
     if (connection->responding) {
@@ -223,9 +224,13 @@ static void poll_connection(struct connection *connection) {
                                       (void *)connection->queue_mapping,
                                       &completion, &memory);
     if (result != AETHER_OK) {
-        if (result != AETHER_BUSY ||
-            aether_channel_status(connection->reply) != AETHER_OK)
+        if (result != AETHER_BUSY) {
             close_connection(connection);
+        } else if (now >= connection->probe_at) {
+            connection->probe_at = now + INT64_C(1000000000);
+            if (aether_channel_status(connection->reply) != AETHER_OK)
+                close_connection(connection);
+        }
         return;
     }
     connection->memory = memory;
@@ -381,9 +386,10 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                 (void)block_device_poll(&services[index].block);
             poll_endpoint(&services[index], index + 1U);
         }
+        int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
         for (unsigned int index = 0; index < CONNECTION_LIMIT; ++index) {
             if (connections[index].service != NULL)
-                poll_connection(&connections[index]);
+                poll_connection(&connections[index], now);
         }
         int result = blockserver_fs_poll();
         if (result != AETHER_OK)

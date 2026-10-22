@@ -39,6 +39,16 @@ void arch_asid_release(uint16_t asid) {
     spin_unlock_irqrestore(&lock, flags);
 }
 
+atomic_uint_fast64_t test_local_invalidations;
+void arch_user_invalidate_local(uint16_t asid, uint64_t start,
+                                uint64_t length) {
+    (void)asid;
+    (void)start;
+    (void)length;
+    atomic_fetch_add_explicit(&test_local_invalidations, 1,
+                              memory_order_relaxed);
+}
+
 void arch_user_invalidate(uint16_t asid, uint64_t start, uint64_t length) {
     (void)asid;
     (void)start;

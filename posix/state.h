@@ -242,6 +242,7 @@ struct posix_request {
     /* And whether the request reaches the filesystem, which decides whether it
      * is frozen while no one serves the filesystem or run again regardless. */
     bool file_filesystem;
+    uint64_t file_order;
     struct aether_completion file_completion;
     /* Waiting for a mount: for the service that serves a filesystem, or for a
      * call it has out to one. `mount_service` is which of the two. */
