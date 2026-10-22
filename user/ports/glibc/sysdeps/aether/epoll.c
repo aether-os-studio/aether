@@ -1,12 +1,10 @@
 /* `epoll`: a set of descriptors, and a wait that reports the ready ones.
 
    Linux keeps this in the kernel, where a registered descriptor can push an
-   event into a ready list the moment it becomes ready. There is no such push
-   here -- nothing tells this library that a descriptor changed -- so a set is
-   what it is on the surface and nothing more: a list of descriptors with the
-   events each was registered for, scanned when someone waits. The readiness of
-   each one is the question `AETHER_POSIX_POLL_FD` answers, asked through
-   `__aether_fd_poll`, and the scan is the same one `poll` makes.
+   event into a ready list the moment it becomes ready. Here shared streams
+   and counters expose notification generations. A wait scans registered
+   descriptors and sleeps on those generations, retaining bounded rescans
+   for descriptor kinds without a notification word.
 
    What it buys over `poll` is the shape the callers want: the set is built
    once and waited on many times, and -- more than that -- a set can be waited
@@ -37,6 +35,7 @@
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <sys/epoll.h>
 
@@ -47,8 +46,15 @@
 #include "aether-posix.h"
 #include "event-local.h"
 #include "signal-session.h"
+#include "aether-poll.h"
 
-#define AETHER_EPOLL_PASS UINT64_C(1000000)
+static _Atomic uint32_t set_sequence[AETHER_EPOLL_SET_LIMIT];
+
+void __aether_epoll_notify(struct aether_epoll_set *set) {
+    _Atomic uint32_t *word = &set_sequence[set - aether_local_epoll_sets];
+    atomic_fetch_add_explicit(word, 1, memory_order_release);
+    (void)aether_futex_wake((const uint32_t *)word, UINT32_MAX);
+}
 
 /* Where a set's object goes, and where its number does. The two are found
    separately so that a set with no number -- which is a set nothing could wait
@@ -112,28 +118,6 @@ uint32_t __aether_epoll_current(struct aether_epoll_watch *watch,
     if (depth > AETHER_EPOLL_DEPTH_LIMIT)
         return 0;
 
-    /* A descriptor whose readiness is a change rather than a state carries a
-       number that moves when it changes, and a number that has moved since
-       this watch last looked is a new edge. Only an edge-triggered watch is
-       asked, and that is a saving as well as a statement: a level-triggered
-       one is reported whenever it is ready, so a descriptor that is always
-       readable is always reported to it and the number would change nothing it
-       was told. Asking is a request, and this is the scan of every watch on
-       every wait. */
-    uint64_t stamp = 0;
-    uint64_t write_stamp = 0;
-    if ((watch->events & EPOLLET) != 0 &&
-        __aether_fd_stamp(watch->descriptor, &stamp, &write_stamp) == 0) {
-        if (stamp != 0 && stamp != watch->stamp) {
-            watch->stamp = stamp;
-            watch->reported &= ~(EPOLLIN | EPOLLRDHUP | EPOLLHUP);
-        }
-        if (write_stamp != 0 && write_stamp != watch->write_stamp) {
-            watch->write_stamp = write_stamp;
-            watch->reported &= ~EPOLLOUT;
-        }
-    }
-
     uint32_t ready = 0;
     struct aether_epoll_set *inner = __aether_epoll_for(watch->descriptor);
     if (inner != NULL) {
@@ -194,6 +178,30 @@ uint32_t __aether_epoll_current(struct aether_epoll_watch *watch,
 
     if ((watch->events & EPOLLET) == 0)
         return ready;
+    /* Sample edges after readiness registered its wait words, so an arrival
+       during the probe either rearms this report or invalidates the wait. */
+    /* A descriptor whose readiness is a change rather than a state carries a
+       number that moves when it changes, and a number that has moved since
+       this watch last looked is a new edge. Only an edge-triggered watch is
+       asked, and that is a saving as well as a statement: a level-triggered
+       one is reported whenever it is ready, so a descriptor that is always
+       readable is always reported to it and the number would change nothing it
+       was told. Asking is a request, and this is the scan of every watch on
+       every wait. */
+    uint64_t stamp = 0;
+    uint64_t write_stamp = 0;
+    if ((watch->events & EPOLLET) != 0 &&
+        __aether_fd_stamp(watch->descriptor, &stamp, &write_stamp) == 0) {
+        if (stamp != 0 && stamp != watch->stamp) {
+            watch->stamp = stamp;
+            watch->reported &= ~(EPOLLIN | EPOLLRDHUP | EPOLLHUP);
+        }
+        if (write_stamp != 0 && write_stamp != watch->write_stamp) {
+            watch->write_stamp = write_stamp;
+            watch->reported &= ~EPOLLOUT;
+        }
+    }
+
     /* Rearm each event independently when its condition goes away. Keeping
        one boolean here loses read edges on a socket that remains writable. */
     watch->reported &= ready;
@@ -210,6 +218,8 @@ uint32_t __aether_epoll_ready(struct aether_epoll_watch *watch) {
 int __aether_epoll_pending(struct aether_epoll_set *set, unsigned int depth) {
     if (depth > AETHER_EPOLL_DEPTH_LIMIT)
         return 0;
+    __aether_poll_word(
+        (const uint32_t *)&set_sequence[set - aether_local_epoll_sets]);
     for (size_t index = 0; index < set->count; ++index)
         if (__aether_epoll_current(&set->watches[index], depth) != 0)
             return 1;
@@ -238,6 +248,7 @@ void __aether_epoll_forget(int descriptor) {
                place of what is leaving. */
             watches->watches[index] = watches->watches[watches->count - 1];
             --watches->count;
+            __aether_epoll_notify(watches);
         }
     }
 }
@@ -280,6 +291,7 @@ int epoll_ctl(int epoll, int operation, int descriptor,
                                         .reported = false,
                                         .stamp = 0};
         ++set->count;
+        __aether_epoll_notify(set);
         return 0;
     case EPOLL_CTL_MOD:
         if (found == set->count)
@@ -293,6 +305,7 @@ int epoll_ctl(int epoll, int operation, int descriptor,
            descriptor went quiet -- which for the one this exists for is
            never. */
         set->watches[found].reported = false;
+        __aether_epoll_notify(set);
         return 0;
     case EPOLL_CTL_DEL:
         if (found == set->count)
@@ -303,6 +316,7 @@ int epoll_ctl(int epoll, int operation, int descriptor,
            reads it. */
         set->watches[found] = set->watches[set->count - 1];
         --set->count;
+        __aether_epoll_notify(set);
         return 0;
     default:
         return __aether_finish(EINVAL);
@@ -337,6 +351,10 @@ static int epoll_wait_common(int epoll, struct epoll_event *events,
             error = EINTR;
             break;
         }
+        struct aether_poll_wait wait;
+        __aether_poll_begin(&wait);
+        __aether_poll_word(
+            (const uint32_t *)&set_sequence[set - aether_local_epoll_sets]);
         int ready = 0;
         /* The scan starts where the last one stopped. A set reports no more
            watches than one wait asked for, so a scan that always began at the
@@ -366,17 +384,20 @@ static int epoll_wait_common(int epoll, struct epoll_event *events,
         }
         if (ready != 0) {
             *raised = ready;
+            __aether_poll_end(&wait);
             break;
         }
-        if (timeout == 0)
+        if (timeout == 0) {
+            __aether_poll_end(&wait);
             break;
+        }
         uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
-        if (now >= deadline)
+        if (now >= deadline) {
+            __aether_poll_end(&wait);
             break;
-        uint64_t next = now + AETHER_EPOLL_PASS;
-        if (next < now || next > deadline)
-            next = deadline;
-        int result = aether_wait_queues(NULL, 0, next);
+        }
+        int result = __aether_poll_sleep(&wait, deadline, notified);
+        __aether_poll_end(&wait);
         if (result == AETHER_INTERRUPTED) {
             error = EINTR;
             break;

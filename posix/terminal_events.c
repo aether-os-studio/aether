@@ -34,7 +34,7 @@ static uint32_t page_size;
 static _Atomic uint64_t next_tag = 1;
 /* Which process rows are owed to the terminals, one bit per slot. */
 static _Atomic uint64_t dirty_processes[(POSIX_PROCESS_LIMIT + 63) / 64];
-static atomic_uint dirty_count;
+static atomic_bool dirty;
 static struct posix_terminal *response_terminal;
 static struct aether_message response;
 static uint64_t response_deadline;
@@ -44,10 +44,9 @@ _Static_assert(sizeof(struct aether_terminal_process) == 64,
 
 void posix_terminal_changed(struct posix_process *process) {
     uint64_t mask = UINT64_C(1) << (process->slot % 64);
-    uint64_t previous = atomic_fetch_or_explicit(
-        &dirty_processes[process->slot / 64], mask, memory_order_release);
-    if ((previous & mask) == 0)
-        atomic_fetch_add_explicit(&dirty_count, 1, memory_order_release);
+    atomic_fetch_or_explicit(&dirty_processes[process->slot / 64], mask,
+                             memory_order_release);
+    atomic_store_explicit(&dirty, true, memory_order_release);
 }
 
 static size_t route_size(void) {
@@ -145,10 +144,13 @@ void posix_terminal_publish(struct posix_terminal *terminal) {
 }
 
 void posix_terminal_flush(void) {
-    if (atomic_load_explicit(&dirty_count, memory_order_acquire) == 0)
-        return;
     uint64_t changed[(POSIX_PROCESS_LIMIT + 63) / 64];
+    /* A concurrent publisher must finish before this caller can reply. */
     ulock_lock(&terminal_pool.lock);
+    if (!atomic_exchange_explicit(&dirty, false, memory_order_acquire)) {
+        ulock_unlock(&terminal_pool.lock);
+        return;
+    }
     unsigned int cleared = 0;
     for (size_t word = 0; word < sizeof(changed) / sizeof(changed[0]); ++word) {
         /* An empty word needs no cache-line write. */
@@ -163,7 +165,6 @@ void posix_terminal_flush(void) {
         ulock_unlock(&terminal_pool.lock);
         return;
     }
-    atomic_fetch_sub_explicit(&dirty_count, cleared, memory_order_release);
     /* The walk holds the pool's lock for its length. */
     for (struct session_link *link = terminal_pool.live; link != NULL;
          link = link->next)

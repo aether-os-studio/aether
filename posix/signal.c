@@ -16,6 +16,7 @@
 /* Every signal there is, turned on. */
 #define SIGNAL_MASK (~UINT64_C(0))
 #define SIGNAL_TIMEOUT UINT64_C(1000000000)
+#define SIGNAL_SESSION_PROBE UINT64_C(20000000)
 #define SIGNAL_ALARM 14U
 #define SIGNAL_VTALRM 26U
 #define SIGNAL_PROF 27U
@@ -34,6 +35,7 @@ struct signal_session {
     uint64_t mask;
     uint64_t pending;
     uint64_t deadline;
+    uint64_t probe_at;
     struct aether_message response;
     bool responding;
     bool closing;
@@ -1045,13 +1047,17 @@ static bool signal_sessions(struct posix_process *process, uint64_t now) {
     struct signal_session *session = process->signal_sessions;
     while (session != NULL) {
         struct signal_session *next = session->process_next;
-        if (!session_live(session) ||
+        bool probe = now >= session->probe_at || session->responding ||
+                     process->signal_pending != 0 || session->pending != 0;
+        if ((probe && !session_live(session)) ||
             (session->closing && !session->responding)) {
             close_session(session);
             work = true;
             session = next;
             continue;
         }
+        if (probe)
+            session->probe_at = now + SIGNAL_SESSION_PROBE;
         active = true;
         uint64_t available =
             process->signal_pending & ~session->mask & ~claimed;

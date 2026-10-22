@@ -6,6 +6,7 @@
 #include <aether/posix.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
+#include <aether/umalloc.h>
 
 /* What an entry is. */
 enum posix_proc_kind {
@@ -1144,8 +1145,8 @@ static int proc_stat(void *context, uint64_t identifier,
 }
 
 /* Read one of the two texts. */
-static int proc_read(void *context, uint64_t identifier, uint64_t offset,
-                     uint8_t *bytes, size_t length, size_t *actual) {
+static int proc_read_bytes(void *context, uint64_t identifier, uint64_t offset,
+                           uint8_t *bytes, size_t length, size_t *actual) {
     (void)context;
     struct aether_archive_entry entry;
     int result = proc_entry_of(identifier, &entry);
@@ -1235,8 +1236,9 @@ static int proc_read(void *context, uint64_t identifier, uint64_t offset,
 }
 
 /* The one file here that takes bytes. */
-static int proc_write(void *context, uint64_t identifier, uint64_t offset,
-                      const uint8_t *bytes, size_t length, size_t *actual) {
+static int proc_write_bytes(void *context, uint64_t identifier, uint64_t offset,
+                            const uint8_t *bytes, size_t length,
+                            size_t *actual) {
     (void)context;
     uint32_t pid = 0;
     unsigned int which = 0;
@@ -1285,6 +1287,36 @@ static int proc_write(void *context, uint64_t identifier, uint64_t offset,
     process->oom_score_adjust = value;
     *actual = length;
     return AETHER_OK;
+}
+
+static int proc_read(void *context, uint64_t identifier, uint64_t offset,
+                     aether_handle_t memory, uint64_t memory_offset,
+                     size_t length, size_t *actual) {
+    uint8_t *bytes = umalloc(length == 0 ? 1 : length);
+    if (bytes == NULL)
+        return AETHER_NO_MEMORY;
+    int result =
+        proc_read_bytes(context, identifier, offset, bytes, length, actual);
+    if (result == AETHER_OK && *actual != 0)
+        result = aether_memory_write(memory, memory_offset, bytes, *actual);
+    ufree(bytes);
+    return result;
+}
+
+static int proc_write(void *context, uint64_t identifier, uint64_t offset,
+                      aether_handle_t memory, uint64_t memory_offset,
+                      size_t length, size_t *actual) {
+    uint8_t *bytes = umalloc(length == 0 ? 1 : length);
+    if (bytes == NULL)
+        return AETHER_NO_MEMORY;
+    int result = length == 0
+                     ? AETHER_OK
+                     : aether_memory_read(memory, memory_offset, bytes, length);
+    if (result == AETHER_OK)
+        result = proc_write_bytes(context, identifier, offset, bytes, length,
+                                  actual);
+    ufree(bytes);
+    return result;
 }
 
 /* A procfs has no room to report, and that is what it says. */

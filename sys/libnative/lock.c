@@ -1,6 +1,7 @@
 #include <aether/lock.h>
 
 #include <aether/syscall.h>
+#include <aether/cpu.h>
 
 /* A deadline that has not arrived and will not: the kernel reads the same
  * value as "no deadline at all" when it is asked to wait. */
@@ -31,6 +32,15 @@ void ulock_lock(struct ulock *lock) {
                                                 memory_order_acquire,
                                                 memory_order_relaxed)) {
         return;
+    }
+    /* Let short critical sections on another CPU finish before parking. */
+    if (aether_online_cpus() > 1) {
+        for (unsigned int attempt = 0; attempt < 64; ++attempt) {
+            aether_cpu_relax();
+            if (atomic_load_explicit(&lock->word, memory_order_relaxed) == 0 &&
+                ulock_try(lock))
+                return;
+        }
     }
     /* Held. */
     if (expected != 2)

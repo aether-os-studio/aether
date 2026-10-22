@@ -4,6 +4,7 @@
 #include <kernel/heap.h>
 #include <kernel/page.h>
 #include <kernel/cpu.h>
+#include <aether/syscall.h>
 
 #define FUTEX_BUCKETS 256U
 #define WAIT_POLL_ATTEMPTS 256U
@@ -18,10 +19,19 @@ struct wait_node {
 };
 
 struct wait_link {
-    struct wait_link *next;
-    struct wait_link *previous;
     struct wait_group *group;
-    struct wait_target target;
+    union {
+        struct {
+            struct wait_link *next;
+            struct wait_link *previous;
+            struct wait_target target;
+        };
+        struct {
+            struct wait_node futex_node;
+            struct memory *futex_memory;
+            size_t futex_offset;
+        };
+    };
 };
 
 /* Cached groups cover the common source counts. */
@@ -36,8 +46,7 @@ struct wait_group {
     uint64_t deadline;
     size_t count;
     uint32_t capacity;
-    struct memory *futex_memory;
-    size_t futex_offset;
+    size_t futex_count;
     struct wait_group *cached_next;
     struct wait_link links[];
 };
@@ -67,14 +76,17 @@ static struct wait_group *group_alloc(size_t count) {
         if (group != NULL) {
             /* Registration overwrites the remaining fields. */
             group->count = 0;
-            group->futex_memory = NULL;
+            group->futex_count = 0;
             return group;
         }
     }
     struct wait_group *group =
         heap_alloc(sizeof(*group) + links * sizeof(struct wait_link));
-    if (group != NULL)
+    if (group != NULL) {
+        group->count = 0;
+        group->futex_count = 0;
         group->capacity = (uint32_t)links;
+    }
     return group;
 }
 
@@ -255,15 +267,8 @@ static struct wait_group *deadline_group(struct wait_node *node) {
     return (struct wait_group *)node;
 }
 
-/* Futex groups have no sources; their link storage holds the index node. */
-static struct wait_node *futex_node(struct wait_group *group) {
-    _Static_assert(sizeof(struct wait_node) <= sizeof(struct wait_link),
-                   "futex index must fit in cached link storage");
-    return (void *)group->links;
-}
-
-static struct wait_group *futex_group(struct wait_node *node) {
-    return (void *)((uint8_t *)node - offsetof(struct wait_group, links));
+static struct wait_link *futex_link(struct wait_node *node) {
+    return (void *)((uint8_t *)node - offsetof(struct wait_link, futex_node));
 }
 
 static struct wait_node **futex_bucket(struct memory *memory, size_t offset) {
@@ -272,13 +277,13 @@ static struct wait_node **futex_bucket(struct memory *memory, size_t offset) {
 }
 
 static int futex_compare(const struct page_mapping *mapping,
-                         const struct wait_group *group) {
+                         const struct wait_link *link) {
     uintptr_t memory = (uintptr_t)mapping->memory;
-    uintptr_t other = (uintptr_t)group->futex_memory;
+    uintptr_t other = (uintptr_t)link->futex_memory;
     if (memory != other)
         return memory < other ? -1 : 1;
-    return (mapping->offset > group->futex_offset) -
-           (mapping->offset < group->futex_offset);
+    return (mapping->offset > link->futex_offset) -
+           (mapping->offset < link->futex_offset);
 }
 
 static void deadline_remove(struct wait_group *group) {
@@ -306,8 +311,8 @@ static void unlink_sources(struct wait_group *group) {
 }
 
 static void release_group(struct wait_group *group) {
-    if (group->futex_memory != NULL)
-        resource_put(&group->futex_memory->resource);
+    for (size_t index = 0; index < group->futex_count; ++index)
+        resource_put(&group->links[index].futex_memory->resource);
     for (size_t index = 0; index < group->count; ++index)
         resource_put(group->links[index].target.resource);
     group_free(group);
@@ -318,9 +323,11 @@ static struct wait_group *remove_group(struct thread *thread) {
     if (group == NULL)
         return NULL;
     thread->wait = NULL;
-    if (group->futex_memory != NULL)
-        tree_remove(futex_bucket(group->futex_memory, group->futex_offset),
-                    futex_node(group));
+    for (size_t index = 0; index < group->futex_count; ++index) {
+        struct wait_link *link = &group->links[index];
+        tree_remove(futex_bucket(link->futex_memory, link->futex_offset),
+                    &link->futex_node);
+    }
     unlink_sources(group);
     if (group->deadline != UINT64_MAX)
         deadline_remove(group);
@@ -331,7 +338,7 @@ bool wait_cancel_locked(struct thread *thread) {
     struct wait_group *group = remove_group(thread);
     if (group == NULL)
         return false;
-    if (group->futex_memory != NULL)
+    if (group->futex_count != 0)
         scheduler_wait_cancel(thread, AETHER_INTERRUPTED);
     defer_group(group);
     return true;
@@ -373,8 +380,8 @@ void wait_expire(uint64_t now) {
     uint64_t flags = wait_lock();
     while (first_deadline != NULL && first_deadline->deadline <= now)
         wake_group(first_deadline,
-                   first_deadline->futex_memory != NULL ? AETHER_TIMED_OUT
-                                                        : AETHER_OK,
+                   first_deadline->futex_count != 0 ? AETHER_TIMED_OUT
+                                                    : AETHER_OK,
                    false);
     wait_unlock(flags);
 }
@@ -538,58 +545,93 @@ static bool futex_value(const struct page_mapping *mapping, uint32_t *value) {
     return false;
 }
 
-int futex_wait(uint64_t address, uint32_t expected, uint64_t deadline) {
-    struct thread *thread = thread_current();
-    struct page_mapping mapping;
-    int result = futex_mapping(address, &mapping);
-    if (UNLIKELY(result != AETHER_OK))
-        return result;
-    /* Untouched anonymous futex words still require a zero-filled page. */
-    if (memory_page_read(mapping.memory, mapping.offset / PAGE_SIZE) == NULL) {
-        resource_put(&mapping.memory->resource);
-        return AETHER_NO_MEMORY;
-    }
-    uint32_t value;
-    /* Rechecked under the wait lock before publishing a sleeper. */
-    if (!futex_value(&mapping, &value) || value != expected) {
-        resource_put(&mapping.memory->resource);
-        return AETHER_BUSY;
-    }
-    struct wait_group *group = group_alloc(0);
-    if (UNLIKELY(group == NULL)) {
-        resource_put(&mapping.memory->resource);
-        return AETHER_NO_MEMORY;
-    }
-    group->thread = thread;
-    group->deadline = deadline;
-    group->futex_memory = mapping.memory;
-    group->futex_offset = mapping.offset;
-    uint64_t flags = wait_lock();
-    if (!futex_value(&mapping, &value) || value != expected)
-        result = AETHER_BUSY;
-    else if (deadline <= arch_time_ns())
-        result = AETHER_TIMED_OUT;
-    else if (thread->wait != NULL)
-        result = AETHER_BUSY;
-    else
-        result = scheduler_wait_begin(thread, false);
-    if (result == AETHER_OK) {
-        struct wait_node **root = futex_bucket(mapping.memory, mapping.offset);
-        struct wait_node **slot = root;
-        struct wait_node *parent = NULL;
-        while (*slot != NULL) {
-            parent = *slot;
-            slot = futex_compare(&mapping, futex_group(parent)) < 0
-                       ? &parent->left
-                       : &parent->right;
+int futex_wait_many(const struct aether_futex_wait *words, size_t count,
+                    uint64_t deadline) {
+    if (count == 0 || count > AETHER_FUTEX_MAX_WAIT)
+        return AETHER_INVALID;
+    struct page_mapping mappings[AETHER_FUTEX_MAX_WAIT];
+    size_t held = 0;
+    int result = AETHER_OK;
+    for (size_t index = 0; index < count; ++index) {
+        if (words[index].reserved != 0) {
+            result = AETHER_INVALID;
+            break;
         }
-        tree_insert(root, slot, parent, futex_node(group));
+        result = futex_mapping(words[index].address, &mappings[index]);
+        if (result != AETHER_OK)
+            break;
+        ++held;
+        if (memory_page_read(mappings[index].memory,
+                             mappings[index].offset / PAGE_SIZE) == NULL) {
+            result = AETHER_NO_MEMORY;
+            break;
+        }
+        uint32_t value;
+        if (!futex_value(&mappings[index], &value) ||
+            value != words[index].expected) {
+            result = AETHER_BUSY;
+            break;
+        }
+    }
+    struct wait_group *group = result == AETHER_OK ? group_alloc(count) : NULL;
+    if (group == NULL) {
+        for (size_t index = 0; index < held; ++index)
+            resource_put(&mappings[index].memory->resource);
+        return result == AETHER_OK ? AETHER_NO_MEMORY : result;
+    }
+    group->thread = thread_current();
+    group->deadline = deadline;
+    group->futex_count = count;
+    for (size_t index = 0; index < count; ++index) {
+        struct wait_link *link = &group->links[index];
+        link->group = group;
+        link->futex_memory = mappings[index].memory;
+        link->futex_offset = mappings[index].offset;
+    }
+    uint64_t flags = wait_lock();
+    for (size_t index = 0; index < count; ++index) {
+        uint32_t value;
+        if (!futex_value(&mappings[index], &value) ||
+            value != words[index].expected) {
+            result = AETHER_BUSY;
+            break;
+        }
+    }
+    if (result == AETHER_OK) {
+        if (deadline <= arch_time_ns())
+            result = AETHER_TIMED_OUT;
+        else if (group->thread->wait != NULL)
+            result = AETHER_BUSY;
+        else
+            result = scheduler_wait_begin(group->thread, false);
+    }
+    if (result == AETHER_OK) {
+        for (size_t index = 0; index < count; ++index) {
+            struct wait_link *link = &group->links[index];
+            struct wait_node **root =
+                futex_bucket(link->futex_memory, link->futex_offset);
+            struct wait_node **slot = root;
+            struct wait_node *parent = NULL;
+            while (*slot != NULL) {
+                parent = *slot;
+                slot = futex_compare(&mappings[index], futex_link(parent)) < 0
+                           ? &parent->left
+                           : &parent->right;
+            }
+            tree_insert(root, slot, parent, &link->futex_node);
+        }
         insert_deadline(group, false);
     }
     wait_unlock(flags);
     if (result != AETHER_OK)
         release_group(group);
     return result;
+}
+
+int futex_wait(uint64_t address, uint32_t expected, uint64_t deadline) {
+    const struct aether_futex_wait word = {.address = address,
+                                           .expected = expected};
+    return futex_wait_many(&word, 1, deadline);
 }
 
 int64_t futex_wake(uint64_t address, uint32_t count) {
@@ -602,20 +644,28 @@ int64_t futex_wake(uint64_t address, uint32_t count) {
     struct wait_node *node = *futex_bucket(mapping.memory, mapping.offset);
     struct wait_node *first = NULL;
     while (node != NULL && count != 0) {
-        int compared = futex_compare(&mapping, futex_group(node));
+        int compared = futex_compare(&mapping, futex_link(node));
         if (compared == 0)
             first = node;
         node = compared <= 0 ? node->left : node->right;
     }
     node = first;
     while (node != NULL && woken < count) {
-        struct wait_group *group = futex_group(node);
-        if (futex_compare(&mapping, group) != 0)
+        struct wait_link *link = futex_link(node);
+        if (futex_compare(&mapping, link) != 0)
             break;
-        struct wait_node *next = tree_next(node);
-        wake_group(group, AETHER_OK, true);
+        wake_group(link->group, AETHER_OK, true);
         ++woken;
-        node = next;
+        /* One group can contain several aliases of the same futex key. */
+        node = *futex_bucket(mapping.memory, mapping.offset);
+        first = NULL;
+        while (node != NULL) {
+            int compared = futex_compare(&mapping, futex_link(node));
+            if (compared == 0)
+                first = node;
+            node = compared <= 0 ? node->left : node->right;
+        }
+        node = first;
     }
     wait_unlock(flags);
     resource_put(&mapping.memory->resource);

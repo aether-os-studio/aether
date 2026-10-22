@@ -39,11 +39,12 @@ static int receive(aether_handle_t *capability, uint32_t *length) {
 }
 
 static int request(uint32_t operation, uint64_t inode, uint64_t offset,
-                   uint32_t *length) {
+                   uint64_t memory_offset, uint32_t *length) {
     ++cookie;
     int result = aether_fs_request(
         session, operation, inode, offset,
         operation == AETHER_FS_CLOSE ? 0 : memory,
+        operation == AETHER_FS_CLOSE ? 0 : memory_offset,
         operation == AETHER_FS_CLOSE ? 0 : AETHER_FS_MAX_TRANSFER, cookie);
     if (result != AETHER_OK)
         return result;
@@ -78,19 +79,19 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     result = receive(&session, &length);
     if (result != AETHER_OK || session == 0)
         return result != AETHER_OK ? result : AETHER_INVALID;
-    handle = aether_memory_create(AETHER_FS_MAX_TRANSFER,
+    handle = aether_memory_create(AETHER_FS_MAX_TRANSFER + 4096,
                                   AETHER_PROT_READ | AETHER_PROT_WRITE);
     if (handle < 0)
         return (int)handle;
     memory = (uint64_t)handle;
-    result =
-        aether_map_fixed(0, BUFFER_ADDRESS, memory, 0, AETHER_FS_MAX_TRANSFER,
-                         AETHER_PROT_READ | AETHER_PROT_WRITE);
+    result = aether_map_fixed(0, BUFFER_ADDRESS, memory, 0,
+                              AETHER_FS_MAX_TRANSFER + 4096,
+                              AETHER_PROT_READ | AETHER_PROT_WRITE);
     if (result != AETHER_OK)
         return result;
     uint8_t *buffer = (void *)BUFFER_ADDRESS;
     memcpy(buffer, "payload", 8);
-    result = request(AETHER_FS_LOOKUP, 2, 0, &length);
+    result = request(AETHER_FS_LOOKUP, 2, 0, 0, &length);
     if (result != AETHER_OK || length != sizeof(struct aether_fs_stat))
         return result != AETHER_OK ? result : AETHER_INVALID;
     struct aether_fs_stat stat;
@@ -101,21 +102,24 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     for (size_t position = 0; position < sizeof(positions) / sizeof(*positions);
          ++position) {
         uint64_t offset = positions[position];
-        result = request(AETHER_FS_READ, stat.inode, offset, &length);
+        uint64_t memory_offset = position == 1 ? 13 : 0;
+        result =
+            request(AETHER_FS_READ, stat.inode, offset, memory_offset, &length);
         uint64_t expected = stat.size - offset;
         if (expected > AETHER_FS_MAX_TRANSFER)
             expected = AETHER_FS_MAX_TRANSFER;
         if (result != AETHER_OK || length != expected)
             return result != AETHER_OK ? result : AETHER_INVALID;
         for (uint32_t index = 0; index < length; ++index) {
-            if (buffer[index] != (uint8_t)((offset + index) * 29U + 7U))
+            if (buffer[memory_offset + index] !=
+                (uint8_t)((offset + index) * 29U + 7U))
                 return AETHER_FAULT;
         }
     }
     uint64_t offset = 0;
     bool found = false;
     for (unsigned int entry = 0; entry < 32; ++entry) {
-        result = request(AETHER_FS_READDIR, 2, offset, &length);
+        result = request(AETHER_FS_READDIR, 2, offset, 0, &length);
         if (result != AETHER_OK)
             return result;
         if (length == 0)
@@ -137,15 +141,15 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     if (!found)
         return AETHER_NOT_FOUND;
     memcpy(buffer, "link", 5);
-    result = request(AETHER_FS_LOOKUP, 2, 0, &length);
+    result = request(AETHER_FS_LOOKUP, 2, 0, 0, &length);
     if (result != AETHER_OK)
         return result;
     memcpy(&stat, buffer, sizeof(stat));
-    result = request(AETHER_FS_READ, stat.inode, 0, &length);
+    result = request(AETHER_FS_READ, stat.inode, 0, 0, &length);
     if (result != AETHER_OK || length != 7 || buffer[0] != 'p' ||
         buffer[6] != 'd')
         return AETHER_FAULT;
-    result = request(AETHER_FS_CLOSE, 0, 0, &length);
+    result = request(AETHER_FS_CLOSE, 0, 0, 0, &length);
     if (result != AETHER_OK)
         return result;
     const char success[] = "fs: ext2 lookup/read/readdir/symlink passed";

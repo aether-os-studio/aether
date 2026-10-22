@@ -25,6 +25,8 @@ int __aether_stream_write(int descriptor, const void *buffer, size_t size,
    AETHER_POSIX_STREAM_RING_WRITE. */
 int __aether_stream_readiness(int descriptor, uint32_t direction,
                               int *ready) attribute_hidden;
+int __aether_socket_readiness(int descriptor, int writing, int *ready,
+                              int *hangup, int *failed) attribute_hidden;
 
 /* Read and write notification generations, or -1 for a server probe. */
 int __aether_stream_stamp(int descriptor, uint64_t *stamp,

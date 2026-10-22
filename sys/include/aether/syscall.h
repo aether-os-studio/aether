@@ -35,6 +35,8 @@
 #define AETHER_SYS_MINCORE 0x2b
 #define AETHER_SYS_SYNC_CODE 0x2c
 #define AETHER_SYS_MEMORY_VIEW 0x2d
+#define AETHER_SYS_MEMORY_READ 0x2e
+#define AETHER_SYS_MEMORY_WRITE 0x2f
 
 /* Threads and scheduling: 0x30-0x3f. */
 #define AETHER_SYS_THREAD_CREATE 0x30
@@ -86,6 +88,8 @@
 /* Futex synchronization: 0x60-0x6f. */
 #define AETHER_SYS_FUTEX_WAIT 0x60
 #define AETHER_SYS_FUTEX_WAKE 0x61
+#define AETHER_SYS_FUTEX_WAIT_MANY 0x62
+#define AETHER_FUTEX_MAX_WAIT 64U
 
 /* Devices and DMA: 0x70-0x7f. */
 #define AETHER_SYS_DEVICE_OPEN 0x70
@@ -107,6 +111,11 @@ enum aether_clock {
     AETHER_CLOCK_MONOTONIC,
     AETHER_CLOCK_RTC,
     AETHER_CLOCK_REALTIME,
+};
+struct aether_futex_wait {
+    uint64_t address;
+    uint32_t expected;
+    uint32_t reserved;
 };
 enum aether_log_level {
     AETHER_LOG_TRACE,
@@ -164,6 +173,10 @@ int aether_memory_resize(aether_handle_t memory, size_t size);
 int aether_memory_copy(aether_handle_t source, uint64_t source_offset,
                        aether_handle_t destination, uint64_t destination_offset,
                        size_t length);
+int aether_memory_read(aether_handle_t memory, uint64_t offset,
+                       void *destination, size_t length);
+int aether_memory_write(aether_handle_t memory, uint64_t offset,
+                        const void *source, size_t length);
 /* Hand a memory object's pages to a pager, and stop being the one that makes
  * them: a fault on a page the pager has not supplied goes out on `channel` as a
  * demand -- `cookie`, the page index -- that the pager answers by copying the
@@ -227,6 +240,8 @@ int aether_memory_seal(aether_handle_t memory);
 int aether_futex_wait(const uint32_t *word, uint32_t expected,
                       uint64_t deadline);
 int64_t aether_futex_wake(const uint32_t *word, uint32_t count);
+int aether_futex_wait_many(const struct aether_futex_wait *words, size_t count,
+                           uint64_t deadline);
 /* Powers the machine off. */
 AETHER_NORETURN void aether_system_shutdown(void);
 #endif

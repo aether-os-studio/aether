@@ -69,7 +69,7 @@ static int request(uint32_t operation, uint64_t inode, uint64_t offset,
                    uint32_t length, uint32_t *result_length) {
     ++cookie;
     int result = aether_fs_request(session, operation, inode, offset,
-                                   length == 0 ? 0 : memory, length, cookie);
+                                   length == 0 ? 0 : memory, 0, length, cookie);
     if (result != AETHER_OK)
         return result;
     return answer(result_length);

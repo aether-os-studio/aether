@@ -805,25 +805,35 @@ bool posix_file_request_is_local(struct posix_process *process,
     return description != NULL && description->kind == POSIX_DESCRIPTION_MEMFD;
 }
 
-/* The bytes of a file this server holds or knows how to ask for -- everything
- * that is not a device and not a memfd -- at `position`, into `bytes`. */
+/* The bytes of a file this server holds or knows how to ask for at `position`.
+ */
 int posix_file_bytes(struct posix_description *description, uint64_t position,
-                     uint8_t *bytes, size_t count, size_t *actual) {
+                     aether_handle_t memory, uint64_t memory_offset,
+                     size_t count, size_t *actual) {
     *actual = 0;
     const struct posix_volume *volume =
         posix_vfs_volume_of(description->entry.data);
     if (volume != NULL) {
-        /* The bytes are handed over where they lie, so the volume is wanted
-         * for the answer and not for the handing over. */
-        posix_vfs_release_volume(volume);
         uint64_t length = description->entry.size;
         size_t take = 0;
         if (position < length) {
             take = (size_t)(length - position);
             if (take > count)
                 take = count;
-            memcpy(bytes, description->entry.data + position, take);
         }
+        uintptr_t base = (uintptr_t)volume->data;
+        uintptr_t data = (uintptr_t)description->entry.data;
+        uint64_t source = data >= base ? data - base : UINT64_MAX;
+        int result =
+            source > volume->size || position > volume->size - source ||
+                    take > volume->size - source - position
+                ? AETHER_INVALID
+            : take == 0 ? AETHER_OK
+                        : aether_memory_copy(volume->memory, source + position,
+                                             memory, memory_offset, take);
+        posix_vfs_release_volume(volume);
+        if (result != AETHER_OK)
+            return result;
         *actual = take;
         return AETHER_OK;
     }
@@ -836,8 +846,8 @@ int posix_file_bytes(struct posix_description *description, uint64_t position,
         driver = posix_vfs_owner(description->entry.identifier, &context);
     if (driver == NULL || driver->read == NULL)
         return AETHER_NOT_SUPPORTED;
-    return driver->read(context, description->entry.identifier, position, bytes,
-                        count, actual);
+    return driver->read(context, description->entry.identifier, position,
+                        memory, memory_offset, count, actual);
 }
 
 static int read_data_request(struct posix_process *process,
@@ -846,9 +856,6 @@ static int read_data_request(struct posix_process *process,
                              const struct aether_completion *completion) {
     uint64_t *arguments = control->arguments;
     uint64_t count = arguments[2];
-    /* A pass that follows one which had to wait starts by letting go of the
-     * window that pass left mapped. */
-    posix_files_release_window(process->request);
     struct posix_description *description;
     int result = described(process, arguments, AETHER_POSIX_READ, &description);
     if (result != AETHER_OK)
@@ -872,8 +879,8 @@ static int read_data_request(struct posix_process *process,
     bool served = device != 0 && posix_nodes_self_served(device);
     bool events = device != 0 && posix_inputclient_owns(device);
     bool pseudoterminal = device != 0 && posix_pty_owns(device);
-    if (device != 0 && !served && !events && !pseudoterminal &&
-        !posix_blockclient_owns(device))
+    bool block = device != 0 && posix_blockclient_owns(device);
+    if (device != 0 && !served && !events && !pseudoterminal && !block)
         return AETHER_POSIX_NO_DEVICE;
     if (completion->flags != AETHER_COMPLETION_MEMORY ||
         completion->offset != 0 || completion->length < count)
@@ -881,13 +888,19 @@ static int read_data_request(struct posix_process *process,
     /* A read of /dev/null answers with nothing and looks at nothing to say so,
      * so it needs no window either. */
     bool discarding = served && device == AETHER_DEVICE_NULL;
+    bool mapped =
+        (device != 0 && !block) || description->kind == POSIX_DESCRIPTION_MEMFD;
     size_t size = ((size_t)count + page_size - 1) & ~((size_t)page_size - 1);
-    int64_t window = 0;
-    if (!discarding) {
+    int64_t window = mapped ? (int64_t)process->request->file_window : 0;
+    /* Deferred reads retain this request's capability and mapped destination.
+     */
+    if (mapped && !discarding && window == 0) {
         window = aether_map_any(0, memory, 0, size,
                                 AETHER_PROT_READ | AETHER_PROT_WRITE);
         if (window < 0)
             return (int)window;
+        process->request->file_window = (uint64_t)window;
+        process->request->file_window_size = size;
     }
     size_t actual = 0;
     uint64_t position = position_of(arguments, description);
@@ -928,10 +941,12 @@ static int read_data_request(struct posix_process *process,
             }
         } else
             /* A block device is read where it is: the sectors the caller's
-               range falls in are fetched from the driver that holds it. */
+               range falls in are fetched from the driver that holds it, with
+               the caller's memory object passed through when whole sectors
+               are covered. */
             result = posix_blockclient_transfer(
-                process->request->identifier, false, device, position,
-                (uint8_t *)(uintptr_t)window, (size_t)count, &actual);
+                process->request->identifier, false, device, position, memory,
+                completion->offset, (size_t)count, &actual);
     } else if (description->kind == POSIX_DESCRIPTION_MEMFD) {
         /* A memfd is a file whose bytes the server holds itself: there is no
          * filesystem to ask for them and no driver, so they are copied out of
@@ -944,19 +959,21 @@ static int read_data_request(struct posix_process *process,
         /* A file whose bytes are in an image this server holds -- an initramfs
          * entry, or a file in a tmpfs -- has them here already, and a read of
          * one is a copy out of where they lie. */
-        result = posix_file_bytes(description, position,
-                                  (uint8_t *)(uintptr_t)window, (size_t)count,
-                                  &actual);
+        result = posix_file_bytes(description, position, memory, 0,
+                                  (size_t)count, &actual);
     }
     /* The bytes of an answer that is still to come are written into this window
      * as it arrives, so a read that has to wait keeps it. */
-    if (result == AETHER_BUSY) {
+    if (result == AETHER_BUSY && mapped && !discarding) {
         process->request->file_window = (uint64_t)window;
         process->request->file_window_size = size;
         return result;
     }
-    int unmapped =
-        discarding ? AETHER_OK : aether_unmap(0, (uint64_t)window, size);
+    int unmapped = !mapped || discarding
+                       ? AETHER_OK
+                       : aether_unmap(0, (uint64_t)window, size);
+    process->request->file_window = 0;
+    process->request->file_window_size = 0;
     /* An event device is the one read that leaves the descriptor where it was:
      * there is no place in it that the events were taken from, and a position
      * that grew by what was read would be a length of a file that has none. */
@@ -1119,8 +1136,8 @@ static int write_data_request(struct posix_process *process,
      * descriptor is at. */
     bool served = device != 0 && posix_nodes_self_served(device);
     bool pseudoterminal = device != 0 && posix_pty_owns(device);
-    if (device != 0 && !served && !pseudoterminal &&
-        !posix_blockclient_owns(device))
+    bool block = device != 0 && posix_blockclient_owns(device);
+    if (device != 0 && !served && !pseudoterminal && !block)
         return AETHER_POSIX_NO_DEVICE;
     if (completion->flags != AETHER_COMPLETION_MEMORY ||
         completion->offset != 0 || completion->length < count)
@@ -1131,9 +1148,12 @@ static int write_data_request(struct posix_process *process,
      * looks at them. */
     bool discarding = served && device != AETHER_DEVICE_KMSG &&
                       device != AETHER_DEVICE_CONSOLE;
+    bool filesystem =
+        device == 0 && description->kind != POSIX_DESCRIPTION_MEMFD;
     size_t size = ((size_t)count + page_size - 1) & ~((size_t)page_size - 1);
     int64_t window = 0;
-    if (!discarding) {
+    bool mapped = !discarding && !filesystem && !block;
+    if (mapped) {
         window = aether_map_any(0, memory, 0, size, AETHER_PROT_READ);
         if (window < 0)
             return (int)window;
@@ -1158,10 +1178,11 @@ static int write_data_request(struct posix_process *process,
                 posix_pty_write(description, bytes, (size_t)count, &actual);
         else
             /* The driver owns the sectors, so the bytes go there rather than
-               anywhere this server can reach. */
+               anywhere this server can reach. Whole sectors can be sent from
+               the caller's memory object without mapping it here. */
             result = posix_blockclient_transfer(
-                process->request->identifier, true, device, offset,
-                (uint8_t *)bytes, (size_t)count, &actual);
+                process->request->identifier, true, device, offset, memory,
+                completion->offset, (size_t)count, &actual);
     } else if (description->kind == POSIX_DESCRIPTION_MEMFD) {
         /* The same as a read in the other direction, and the one place a write
          * does something a file on a disk cannot: a write past the end of a
@@ -1177,10 +1198,10 @@ static int write_data_request(struct posix_process *process,
             result = AETHER_POSIX_READ_ONLY;
         else
             result = driver->write(context, description->entry.identifier,
-                                   offset, bytes, (size_t)count, &actual);
+                                   offset, memory, 0, (size_t)count, &actual);
     }
     int unmapped =
-        discarding ? AETHER_OK : aether_unmap(0, (uint64_t)window, size);
+        !mapped ? AETHER_OK : aether_unmap(0, (uint64_t)window, size);
     /* A filesystem that runs out of room mid-write still wrote what fit, and
      * saying so is what lets the caller report a short write rather than losing
      * the bytes. */

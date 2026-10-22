@@ -27,17 +27,21 @@
 #include "aether-libc.h"
 #include "aether-posix.h"
 #include "aether-stream.h"
+#include "aether-poll.h"
 #include "signal-session.h"
 
 /* Bound mappings while retaining the read and write rings of a desktop's
    idle sockets across readiness scans. */
-#define STREAM_SLOTS 64U
+#define STREAM_SLOTS 256U
 
 /* The ring's question has been asked and the answer was no. */
 #define RING_ABSENT ((struct aether_ring *)1)
+#define POLL_STATE_DIRECTION 2U
 
 struct stream_slot {
-    bool busy;
+    unsigned int users;
+    bool published;
+    uint64_t recent;
     /* Which ring this slot holds, by both of the two things a view reports.
        The inode says which stream: it is counted up and never given back
        (`posix_pipe_inode`, `socket_inode`), while `object` -- the description's
@@ -59,6 +63,8 @@ struct stream_slot {
 
 static struct stream_slot slots[STREAM_SLOTS];
 static struct ulock slots_lock = ULOCK_INITIALIZER;
+static uint64_t cache_generation;
+static AETHER_THREAD_LOCAL struct aether_poll_wait *poll_wait;
 
 /* A handler runs on the frame it interrupted, so one that reads or writes --
    and so asks for this lock -- would wait for a frame that cannot run until
@@ -85,11 +91,8 @@ static void free_ring(struct stream_slot *slot) {
     slot->size = 0;
 }
 
-/* The slot this descriptor's ring is kept in, taken and marked busy. A slot
-   that is in use by another thread is left alone: what it holds is the same
-   ring only by coincidence of the object number, and a thread's mapping is not
-   another's to give up. A program with every slot busy gets a temporary one,
-   which is disposed of when this call is done with it. */
+/* Published mappings are immutable and shared by concurrent users. An entry
+   still being mapped cannot be shared or evicted. */
 static struct stream_slot *acquire(uint64_t stream, uint64_t object,
                                    uint32_t direction,
                                    struct stream_slot *temporary) {
@@ -105,17 +108,18 @@ static struct stream_slot *acquire(uint64_t stream, uint64_t object,
     struct stream_slot *occupied = NULL;
     for (size_t index = 0; index < STREAM_SLOTS; ++index) {
         struct stream_slot *slot = &slots[index];
-        if (slot->busy)
-            continue;
         if (slot->stream == stream && slot->object == object &&
-            slot->direction == direction) {
+            slot->direction == direction &&
+            (slot->users == 0 || slot->published)) {
             selected = slot;
             break;
         }
+        if (slot->users != 0)
+            continue;
         if (slot->stream == 0) {
             if (empty == NULL)
                 empty = slot;
-        } else if (occupied == NULL) {
+        } else if (occupied == NULL || slot->recent < occupied->recent) {
             occupied = slot;
         }
     }
@@ -123,7 +127,7 @@ static struct stream_slot *acquire(uint64_t stream, uint64_t object,
         selected = empty != NULL ? empty : occupied;
     if (selected == NULL) {
         unlock();
-        *temporary = (struct stream_slot){.busy = true,
+        *temporary = (struct stream_slot){.users = 1,
                                           .stream = stream,
                                           .object = object,
                                           .direction = direction};
@@ -131,15 +135,16 @@ static struct stream_slot *acquire(uint64_t stream, uint64_t object,
     }
     bool reuse = selected->stream == stream && selected->object == object &&
                  selected->direction == direction;
-    selected->busy = true;
+    ++selected->users;
+    selected->recent = ++cache_generation;
+    if (!reuse)
+        selected->published = false;
     selected->stream = stream;
     selected->object = object;
     selected->direction = direction;
     unlock();
-    /* Giving up the ring a slot held for another stream is a mapping and a
-       handle to let go of, and both are system calls: done with the lock given
-       back, and safe because the slot is marked busy and nobody else will reach
-       what is being given up. */
+    /* Eviction runs outside the lock while this user owns the unpublished slot.
+     */
     if (!reuse)
         free_ring(selected);
     return selected;
@@ -153,11 +158,67 @@ static void release(struct stream_slot *slot, bool temporary) {
         return;
     }
     lock();
-    slot->busy = false;
+    --slot->users;
     unlock();
 }
 
+void __aether_poll_begin(struct aether_poll_wait *wait) {
+    wait->previous = poll_wait;
+    wait->count = wait->pins = 0;
+    wait->fallback = false;
+    poll_wait = wait;
+}
+
+void __aether_poll_word(const uint32_t *word) {
+    if (poll_wait == NULL)
+        return;
+    if (poll_wait->count == AETHER_FUTEX_MAX_WAIT) {
+        poll_wait->fallback = true;
+        return;
+    }
+    poll_wait->words[poll_wait->count++] = (struct aether_futex_wait){
+        .address = (uintptr_t)word,
+        .expected = __atomic_load_n(word, __ATOMIC_ACQUIRE)};
+}
+
+void __aether_poll_fallback(void) {
+    if (poll_wait != NULL)
+        poll_wait->fallback = true;
+}
+
+void __aether_poll_end(struct aether_poll_wait *wait) {
+    poll_wait = wait->previous;
+    for (size_t i = 0; i < wait->pins; ++i) {
+        struct aether_poll_pin *pin = &wait->held[i];
+        if (pin->slot != NULL)
+            release(pin->slot, false);
+        else {
+            (void)aether_unmap(0, (uintptr_t)pin->mapping, pin->size);
+            (void)aether_destroy_handle(pin->memory);
+        }
+    }
+}
+
+int __aether_poll_sleep(struct aether_poll_wait *wait, uint64_t deadline,
+                        uint64_t notified) {
+    if (wait->fallback || wait->count == 0) {
+        uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
+        uint64_t next = now + UINT64_C(1000000);
+        if (next > now && next < deadline)
+            deadline = next;
+    }
+    __aether_signal_hold();
+    int result =
+        __aether_signal_notified() != notified ? AETHER_INTERRUPTED
+        : wait->count != 0
+            ? aether_futex_wait_many(wait->words, wait->count, deadline)
+            : aether_wait_queues(NULL, 0, deadline);
+    __aether_signal_release();
+    return __aether_signal_notified() != notified ? AETHER_INTERRUPTED : result;
+}
+
 void __aether_stream_fork(void) {
+    poll_wait = NULL;
     ulock_init(&slots_lock);
     for (size_t index = 0; index < STREAM_SLOTS; ++index)
         slots[index] = (struct stream_slot){0};
@@ -173,19 +234,26 @@ static struct aether_ring *ring_acquire(struct stream_slot *slot,
         return slot->ring == RING_ABSENT ? NULL : slot->ring;
     struct aether_posix_control control = {
         .version = AETHER_POSIX_VERSION,
-        .operation = AETHER_POSIX_STREAM_RING,
-        .arguments = {(uint64_t)(uint32_t)descriptor, direction}};
+        .operation = direction == POLL_STATE_DIRECTION
+                         ? AETHER_POSIX_POLL_STATE
+                         : AETHER_POSIX_STREAM_RING,
+        .arguments = {(uint64_t)(uint32_t)descriptor,
+                      direction == POLL_STATE_DIRECTION ? 0 : direction}};
     aether_handle_t memory = 0;
     if (__aether_posix_request(&control, 0, 0, NULL, &memory) != 0 ||
         memory == 0)
         return NULL;
     size_t size = (size_t)control.arguments[0];
-    if (size < sizeof(struct aether_ring)) {
+    if (size < (direction == POLL_STATE_DIRECTION
+                    ? sizeof(struct aether_posix_poll_state)
+                    : sizeof(struct aether_ring))) {
         (void)aether_destroy_handle(memory);
         return NULL;
     }
-    int64_t address = aether_map_any(0, (uint64_t)memory, 0, size,
-                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
+    int64_t address = aether_map_any(
+        0, (uint64_t)memory, 0, size,
+        AETHER_PROT_READ |
+            (direction == POLL_STATE_DIRECTION ? 0 : AETHER_PROT_WRITE));
     if (address < 0) {
         (void)aether_destroy_handle(memory);
         return NULL;
@@ -193,8 +261,9 @@ static struct aether_ring *ring_acquire(struct stream_slot *slot,
     struct aether_ring *ring = (struct aether_ring *)(uintptr_t)address;
     /* A ring whose header is not one of this version is not one this file can
        move bytes through, and the request path is what it was before. */
-    if (atomic_load_explicit(&ring->version, memory_order_relaxed) !=
-        AETHER_RING_VERSION) {
+    if (direction != POLL_STATE_DIRECTION &&
+        atomic_load_explicit(&ring->version, memory_order_relaxed) !=
+            AETHER_RING_VERSION) {
         (void)aether_unmap(0, (uint64_t)address, size);
         (void)aether_destroy_handle(memory);
         return NULL;
@@ -202,6 +271,9 @@ static struct aether_ring *ring_acquire(struct stream_slot *slot,
     slot->ring = ring;
     slot->memory = memory;
     slot->size = size;
+    lock();
+    slot->published = true;
+    unlock();
     return ring;
 }
 
@@ -437,7 +509,9 @@ int __aether_stream_readiness(int descriptor, uint32_t direction, int *ready) {
     struct aether_posix_snapshot snapshot;
     if (__aether_posix_state((uint32_t)descriptor, &snapshot) != 0)
         return -1;
-    if ((snapshot.status_flags & AETHER_POSIX_SHARED_RING) == 0 ||
+    if ((snapshot.status_flags &
+         (AETHER_POSIX_SHARED_RING |
+          (direction == 0 ? AETHER_POSIX_SHARED_INBOX : 0))) == 0 ||
         snapshot.object == 0)
         return -1;
     struct stream_slot temporary;
@@ -448,6 +522,18 @@ int __aether_stream_readiness(int descriptor, uint32_t direction, int *ready) {
         release(slot, slot == &temporary);
         return -1;
     }
+    __aether_signal_hold();
+    bool pinned = poll_wait != NULL && poll_wait->count < AETHER_FUTEX_MAX_WAIT;
+    if (pinned) {
+        __aether_poll_word(
+            (const uint32_t *)(direction ? &ring->space : &ring->waiting));
+        poll_wait->held[poll_wait->pins++] =
+            (struct aether_poll_pin){.slot = slot == &temporary ? NULL : slot,
+                                     .mapping = ring,
+                                     .size = slot->size,
+                                     .memory = slot->memory};
+    } else
+        __aether_poll_fallback();
     uint32_t used = atomic_load_explicit(&ring->used, memory_order_relaxed);
     uint32_t ended = atomic_load_explicit(&ring->ended, memory_order_relaxed);
     if (direction == AETHER_POSIX_STREAM_RING_WRITE) {
@@ -457,7 +543,49 @@ int __aether_stream_readiness(int descriptor, uint32_t direction, int *ready) {
             used != 0 || (ended & AETHER_RING_WRITERS) != 0 ||
             atomic_load_explicit(&ring->messages, memory_order_relaxed) != 0;
     }
-    release(slot, slot == &temporary);
+    __aether_signal_release();
+    if (!pinned)
+        release(slot, slot == &temporary);
+    return 0;
+}
+
+int __aether_socket_readiness(int descriptor, int writing, int *ready,
+                              int *hangup, int *failed) {
+    struct aether_posix_snapshot snapshot;
+    if (__aether_posix_state((uint32_t)descriptor, &snapshot) != 0 ||
+        snapshot.object == 0 ||
+        (snapshot.status_flags & AETHER_POSIX_SHARED_POLL) == 0)
+        return -1;
+    struct stream_slot temporary;
+    struct stream_slot *slot = acquire(snapshot.inode, snapshot.object,
+                                       POLL_STATE_DIRECTION, &temporary);
+    struct aether_posix_poll_state *state =
+        (void *)ring_acquire(slot, descriptor, POLL_STATE_DIRECTION);
+    if (state == NULL) {
+        release(slot, slot == &temporary);
+        return -1;
+    }
+    __aether_signal_hold();
+    bool pinned = poll_wait != NULL && poll_wait->count < AETHER_FUTEX_MAX_WAIT;
+    if (pinned) {
+        __aether_poll_word(&state->sequence);
+        poll_wait->held[poll_wait->pins++] =
+            (struct aether_poll_pin){.slot = slot == &temporary ? NULL : slot,
+                                     .mapping = state,
+                                     .size = slot->size,
+                                     .memory = slot->memory};
+    } else
+        __aether_poll_fallback();
+    uint32_t events = __atomic_load_n(&state->events, __ATOMIC_ACQUIRE);
+    *ready = (events & (writing ? AETHER_POSIX_POLL_WRITABLE
+                                : AETHER_POSIX_POLL_READABLE)) != 0;
+    if (hangup != NULL)
+        *hangup = (events & AETHER_POSIX_POLL_HANGUP) != 0;
+    if (failed != NULL)
+        *failed = (events & AETHER_POSIX_POLL_ERROR) != 0;
+    __aether_signal_release();
+    if (!pinned)
+        release(slot, slot == &temporary);
     return 0;
 }
 
@@ -467,10 +595,35 @@ int __aether_stream_stamp(int descriptor, uint64_t *stamp,
     struct aether_posix_snapshot snapshot;
     if (__aether_posix_state((uint32_t)descriptor, &snapshot) != 0 ||
         snapshot.object == 0 ||
-        (snapshot.status_flags & AETHER_POSIX_SHARED_RING) == 0)
+        (snapshot.status_flags &
+         (AETHER_POSIX_SHARED_RING | AETHER_POSIX_SHARED_INBOX |
+          AETHER_POSIX_SHARED_POLL)) == 0)
         return -1;
+    if ((snapshot.status_flags & AETHER_POSIX_SHARED_RING) == 0 &&
+        (snapshot.status_flags & AETHER_POSIX_SHARED_POLL) != 0) {
+        struct stream_slot temporary;
+        struct stream_slot *slot = acquire(snapshot.inode, snapshot.object,
+                                           POLL_STATE_DIRECTION, &temporary);
+        struct aether_posix_poll_state *state =
+            (void *)ring_acquire(slot, descriptor, POLL_STATE_DIRECTION);
+        if (state == NULL) {
+            release(slot, slot == &temporary);
+            return -1;
+        }
+        *stamp =
+            (uint64_t)__atomic_load_n(&state->read_sequence, __ATOMIC_ACQUIRE) +
+            1;
+        *write_stamp = (uint64_t)__atomic_load_n(&state->write_sequence,
+                                                 __ATOMIC_ACQUIRE) +
+                       1;
+        release(slot, slot == &temporary);
+        return 0;
+    }
     uint64_t stamps[2] = {0};
     for (uint32_t direction = 0; direction < 2; ++direction) {
+        if (direction != 0 &&
+            (snapshot.status_flags & AETHER_POSIX_SHARED_RING) == 0)
+            continue;
         uint32_t access = direction == AETHER_POSIX_STREAM_RING_READ
                               ? AETHER_POSIX_READ
                               : AETHER_POSIX_WRITE;

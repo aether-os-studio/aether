@@ -76,7 +76,6 @@ static aether_handle_t channel;
 static struct pager_buffer buffers[PAGER_READS];
 static struct ulock start_lock;
 static aether_handle_t sync_scratch;
-static uint64_t sync_address;
 static uint32_t page;
 
 static void map_note(const char *message) {
@@ -218,10 +217,9 @@ static int fill_chunk(struct pager_entry *entry, uint64_t index,
     size_t actual = 0;
     while (actual < wanted) {
         size_t received = 0;
-        int result =
-            posix_file_bytes(entry->description, position + actual,
-                             (uint8_t *)(uintptr_t)buffer->address + actual,
-                             wanted - actual, &received);
+        int result = posix_file_bytes(entry->description, position + actual,
+                                      buffer->memory, actual, wanted - actual,
+                                      &received);
         if (result != AETHER_OK) {
             if (result != AETHER_BUSY)
                 entry->pending_pages = 0;
@@ -258,14 +256,7 @@ static int sync_buffer(void) {
         aether_memory_create(PAGER_CHUNK, AETHER_PROT_READ | AETHER_PROT_WRITE);
     if (memory < 0)
         return (int)memory;
-    int64_t address = aether_map_any(0, (aether_handle_t)memory, 0, PAGER_CHUNK,
-                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
-    if (address < 0) {
-        (void)aether_destroy_handle((aether_handle_t)memory);
-        return (int)address;
-    }
     sync_scratch = (aether_handle_t)memory;
-    sync_address = (uint64_t)address;
     return AETHER_OK;
 }
 
@@ -336,8 +327,7 @@ int posix_pager_sync(struct posix_process *process, uint32_t descriptor,
             size_t actual = 0;
             result = description->filesystem->write(
                 description->filesystem_context, description->entry.identifier,
-                position, (const uint8_t *)(uintptr_t)sync_address,
-                (size_t)count, &actual);
+                position, sync_scratch, 0, (size_t)count, &actual);
             if (result != AETHER_OK || actual != (size_t)count) {
                 if (result == AETHER_OK)
                     result = AETHER_NO_MEMORY;
@@ -450,9 +440,9 @@ static bool prefetch_serve(void) {
         if (result == AETHER_OK)
             result = posix_fsclient_begin(PREFETCH_COOKIE);
         if (result == AETHER_OK)
-            result = posix_file_bytes(
-                request->description, request->offset,
-                (uint8_t *)(uintptr_t)prefetch_buffer.address, length, &actual);
+            result =
+                posix_file_bytes(request->description, request->offset,
+                                 prefetch_buffer.memory, 0, length, &actual);
     }
     if (result == AETHER_BUSY) {
         ulock_unlock(&prefetch_lock);

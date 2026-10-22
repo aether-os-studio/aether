@@ -34,7 +34,8 @@ bool posix_blockclient_poll(void);
 /* Move `count` bytes between the caller's memory and the device, starting at
  * `position`. */
 int posix_blockclient_transfer(uint64_t cookie, bool write, uint64_t device,
-                               uint64_t position, uint8_t *bytes, size_t count,
+                               uint64_t position, aether_handle_t caller_memory,
+                               uint64_t memory_offset, size_t count,
                                size_t *actual);
 
 #endif

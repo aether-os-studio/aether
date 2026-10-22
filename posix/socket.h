@@ -187,6 +187,8 @@ int posix_socket_destination(const struct posix_process *process,
  */
 bool posix_socket_poll(const struct posix_process *process, uint32_t descriptor,
                        uint32_t direction, int *ready, uint32_t *net_events);
+int posix_socket_poll_state(struct posix_process *,
+                            struct aether_posix_control *, uint32_t page);
 /* A name that has been taken out of the filesystem. */
 void posix_socket_unbind(uint64_t node);
 

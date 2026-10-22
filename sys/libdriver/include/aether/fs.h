@@ -99,9 +99,11 @@ struct aether_fs_dirent {
  * to have, and the permissions an inode is to carry. */
 int aether_fs_connect(aether_handle_t endpoint, aether_handle_t reply,
                       uint64_t cookie);
+/* `memory_offset` selects the byte range in the transferred memory object;
+ * `offset` remains the position inside the file. */
 int aether_fs_request(aether_handle_t session, uint32_t operation,
                       uint64_t inode, uint64_t offset, aether_handle_t memory,
-                      uint32_t length, uint64_t cookie);
+                      uint64_t memory_offset, uint32_t length, uint64_t cookie);
 /* The request shape for the operations that say something about an inode's own
  * record rather than about its bytes: the two that make one, which say what it
  * is and who it belongs to, and the one that gives an existing inode away,

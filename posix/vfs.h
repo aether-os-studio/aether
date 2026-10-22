@@ -106,11 +106,13 @@ struct posix_filesystem {
                 struct aether_archive_entry *entry);
     /* Fetch bytes a volume cannot describe. */
     int (*read)(void *context, uint64_t identifier, uint64_t offset,
-                uint8_t *bytes, size_t length, size_t *actual);
+                aether_handle_t memory, uint64_t memory_offset, size_t length,
+                size_t *actual);
     /* Move bytes a volume cannot describe, and set a file's length. `actual`
      * is how much moved, and may be short. */
     int (*write)(void *context, uint64_t identifier, uint64_t offset,
-                 const uint8_t *bytes, size_t length, size_t *actual);
+                 aether_handle_t memory, uint64_t memory_offset, size_t length,
+                 size_t *actual);
     int (*truncate)(void *context, uint64_t identifier, uint64_t length);
     /* Set an inode's permissions. */
     int (*chmod)(void *context, uint64_t identifier, uint32_t mode);

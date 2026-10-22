@@ -18,7 +18,6 @@ struct posix_node {
     /* The directory that holds a name for this node, or zero for the root of
      * a mount, which is named by the mount and not by a directory. */
     uint64_t parent;
-    uint8_t *data;
     uint32_t mode;
     uint32_t uid;
     uint32_t gid;
@@ -93,8 +92,7 @@ static struct session_pool published_pool = {.live = NULL,
 
 static _Atomic uint64_t blocks_used;
 static uint64_t next_identifier;
-static void block_release(aether_handle_t memory, uint8_t *data,
-                          size_t capacity);
+static void block_release(aether_handle_t memory, size_t capacity);
 
 static uint64_t now(void) {
     int64_t seconds = aether_clock(AETHER_CLOCK_RTC);
@@ -165,7 +163,7 @@ static void node_free(struct posix_node *node) {
         ufree(entry);
     }
     if (node->memory != 0)
-        block_release(node->memory, node->data, node->capacity);
+        block_release(node->memory, node->capacity);
     ufree(node);
 }
 
@@ -331,36 +329,18 @@ static struct posix_name *name_of(const struct posix_node *directory,
     return NULL;
 }
 
-/* Blocks are zeroed when handed out, which is what makes a hole in a file read
- * back as zeros without anything having to fill it. */
-static uint8_t *block_alloc(aether_handle_t *result) {
+static int block_alloc(aether_handle_t *result) {
     int64_t memory = aether_memory_create(POSIX_NODE_BLOCK,
                                           AETHER_PROT_READ | AETHER_PROT_WRITE);
     if (memory < 0)
-        return NULL;
-    int64_t mapping = aether_map_any(0, (uint64_t)memory, 0, POSIX_NODE_BLOCK,
-                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
-    if (mapping < 0) {
-        (void)aether_destroy_handle((uint64_t)memory);
-        return NULL;
-    }
-    uint8_t *data = (uint8_t *)(uintptr_t)mapping;
-    if (posix_vfs_volume((uint64_t)memory, data, POSIX_NODE_BLOCK) !=
-        AETHER_OK) {
-        (void)aether_unmap(0, (uint64_t)mapping, POSIX_NODE_BLOCK);
-        (void)aether_destroy_handle((uint64_t)memory);
-        return NULL;
-    }
+        return (int)memory;
     atomic_fetch_add_explicit(&blocks_used, 1, memory_order_relaxed);
     *result = (aether_handle_t)memory;
-    return data;
+    return AETHER_OK;
 }
 
 /* Give a block back, and with it the room behind it. */
-static void block_release(aether_handle_t memory, uint8_t *data,
-                          size_t capacity) {
-    posix_vfs_forget_volume(memory);
-    (void)aether_unmap(0, (uintptr_t)data, capacity);
+static void block_release(aether_handle_t memory, size_t capacity) {
     (void)aether_destroy_handle(memory);
     atomic_fetch_sub_explicit(&blocks_used, capacity / POSIX_NODE_BLOCK,
                               memory_order_relaxed);
@@ -375,10 +355,10 @@ static int node_reserve(struct posix_node *node, uint64_t length) {
             return AETHER_NO_SPACE;
         capacity *= 2;
     }
-    if (node->data == NULL) {
-        node->data = block_alloc(&node->memory);
-        if (node->data == NULL)
-            return AETHER_NO_SPACE;
+    if (node->memory == 0) {
+        int result = block_alloc(&node->memory);
+        if (result != AETHER_OK)
+            return result;
         node->capacity = POSIX_NODE_BLOCK;
         if (capacity == POSIX_NODE_BLOCK)
             return AETHER_OK;
@@ -386,21 +366,9 @@ static int node_reserve(struct posix_node *node, uint64_t length) {
     int result = aether_memory_resize(node->memory, capacity);
     if (result != AETHER_OK)
         return result;
-    int64_t mapping = aether_map_any(0, node->memory, 0, capacity,
-                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
-    if (mapping < 0)
-        return (int)mapping;
-    result =
-        posix_vfs_volume(node->memory, (void *)(uintptr_t)mapping, capacity);
-    if (result != AETHER_OK) {
-        (void)aether_unmap(0, (uint64_t)mapping, capacity);
-        return result;
-    }
-    (void)aether_unmap(0, (uintptr_t)node->data, node->capacity);
     atomic_fetch_add_explicit(&blocks_used,
                               (capacity - node->capacity) / POSIX_NODE_BLOCK,
                               memory_order_relaxed);
-    node->data = (void *)(uintptr_t)mapping;
     node->capacity = capacity;
     return AETHER_OK;
 }
@@ -424,7 +392,7 @@ static void node_entry(const struct posix_node *node,
         }
     }
     *entry = (struct aether_archive_entry){.name = NULL,
-                                           .data = node->data,
+                                           .data = NULL,
                                            .size = (size_t)node->size,
                                            .mode = node->mode,
                                            .uid = node->uid,
@@ -698,7 +666,11 @@ static int mount_symlink(void *context, const char *path, const char *target,
         node_put(node);
         return AETHER_LIMIT;
     }
-    memcpy(node->data, target, length);
+    result = aether_memory_write(node->memory, 0, target, length);
+    if (result != AETHER_OK) {
+        node_put(node);
+        return result;
+    }
     node->size = length;
     if (name_add(holder, node, name) == NULL) {
         node_put(node);
@@ -774,7 +746,8 @@ static bool mount_owns(void *context, uint64_t identifier) {
 
 /* Read bytes back out of a file's block. */
 static int mount_read(void *context, uint64_t identifier, uint64_t offset,
-                      uint8_t *bytes, size_t length, size_t *actual) {
+                      aether_handle_t memory, uint64_t memory_offset,
+                      size_t length, size_t *actual) {
     (void)context;
     struct posix_node *node = node_for(identifier);
     if (node == NULL)
@@ -792,16 +765,32 @@ static int mount_read(void *context, uint64_t identifier, uint64_t offset,
     size_t available = (size_t)(node->size - offset);
     if (length > available)
         length = available;
-    if (node->data != NULL)
-        memcpy(bytes, node->data + offset, length);
-    else
-        memset(bytes, 0, length);
+    int result = AETHER_OK;
+    if (node->memory != 0) {
+        result = aether_memory_copy(node->memory, offset, memory, memory_offset,
+                                    length);
+    } else {
+        static const uint8_t zeros[256];
+        for (size_t copied = 0; copied < length;) {
+            size_t count = length - copied;
+            if (count > sizeof(zeros))
+                count = sizeof(zeros);
+            result = aether_memory_write(memory, memory_offset + copied, zeros,
+                                         count);
+            if (result != AETHER_OK)
+                break;
+            copied += count;
+        }
+    }
+    if (result != AETHER_OK)
+        return result;
     *actual = length;
     return AETHER_OK;
 }
 
 static int mount_write(void *context, uint64_t identifier, uint64_t offset,
-                       const uint8_t *bytes, size_t length, size_t *actual) {
+                       aether_handle_t memory, uint64_t memory_offset,
+                       size_t length, size_t *actual) {
     (void)context;
     struct posix_node *node = node_for(identifier);
     if (node == NULL)
@@ -820,7 +809,12 @@ static int mount_write(void *context, uint64_t identifier, uint64_t offset,
         *actual = 0;
         return result;
     }
-    memcpy(node->data + offset, bytes, length);
+    int copied =
+        aether_memory_copy(memory, memory_offset, node->memory, offset, length);
+    if (copied != AETHER_OK) {
+        *actual = 0;
+        return copied;
+    }
     if (offset + length > node->size)
         node->size = offset + length;
     node->modified = now();
@@ -866,6 +860,27 @@ static int mount_utimens(void *context, uint64_t identifier,
     return AETHER_OK;
 }
 
+static int mount_link_target(void *context, uint64_t identifier, uint32_t pid,
+                             char *target, size_t capacity) {
+    (void)context;
+    (void)pid;
+    struct posix_node *node = node_for(identifier);
+    if (node == NULL)
+        return AETHER_NOT_FOUND;
+    if ((node->mode & 0170000U) != 0120000U)
+        return AETHER_INVALID;
+    if (node->size == 0 || node->size >= capacity)
+        return AETHER_POSIX_NAME_TOO_LONG;
+    int result = aether_memory_read(node->memory, 0, target, node->size);
+    if (result != AETHER_OK)
+        return result;
+    for (size_t index = 0; index < node->size; ++index)
+        if (target[index] == 0)
+            return AETHER_INVALID;
+    target[node->size] = 0;
+    return AETHER_OK;
+}
+
 static int mount_truncate(void *context, uint64_t identifier, uint64_t length) {
     (void)context;
     struct posix_node *node = node_for(identifier);
@@ -879,8 +894,18 @@ static int mount_truncate(void *context, uint64_t identifier, uint64_t length) {
     int result = node_reserve(node, length);
     if (result != AETHER_OK)
         return result;
-    if (length < node->size)
-        memset(node->data + length, 0, (size_t)(node->size - length));
+    if (length < node->size) {
+        static const uint8_t zeros[256];
+        for (uint64_t offset = length; offset < node->size;) {
+            size_t count = (size_t)(node->size - offset);
+            if (count > sizeof(zeros))
+                count = sizeof(zeros);
+            result = aether_memory_write(node->memory, offset, zeros, count);
+            if (result != AETHER_OK)
+                return result;
+            offset += count;
+        }
+    }
     node->size = length;
     node->modified = now();
     return AETHER_OK;
@@ -933,6 +958,7 @@ static const struct posix_filesystem node_filesystem = {
     .read = mount_read,
     .write = mount_write,
     .truncate = mount_truncate,
+    .link_target = mount_link_target,
     .chmod = mount_chmod,
     .chown = mount_chown,
     .utimens = mount_utimens,
@@ -1274,7 +1300,7 @@ int posix_nodes_memory(uint64_t identifier, aether_handle_t *memory,
     struct posix_node *node = node_for(identifier);
     if (node == NULL || (node->mode & 0170000U) != 0100000U)
         return AETHER_NOT_SUPPORTED;
-    if (node->data == NULL)
+    if (node->memory == 0)
         return AETHER_INVALID;
     *memory = node->memory;
     *size = node->size;

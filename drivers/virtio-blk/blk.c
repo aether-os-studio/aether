@@ -9,6 +9,15 @@
 #define SLOT_SIZE (8192U + VIRTIO_BLK_TRANSFER)
 #define FEATURE_RO (UINT64_C(1) << 5)
 #define FEATURE_FLUSH (UINT64_C(1) << 9)
+#define CONFIG_INTERVAL INT64_C(1000000)
+
+static inline int block_dma_sync(const struct virtio_blk *block,
+                                 aether_handle_t memory, size_t offset,
+                                 size_t length, uint32_t direction) {
+    return block->transport.dma_coherent
+               ? AETHER_OK
+               : aether_dma_sync(memory, offset, length, direction);
+}
 
 struct descriptor {
     uint64_t address;
@@ -113,9 +122,11 @@ int virtio_blk_start(struct virtio_blk *block) {
     struct available_ring *available =
         (void *)((uintptr_t)dma_address + AVAILABLE_OFFSET);
     available->flags = 1;
-    result = aether_dma_sync(block->dma, 0, DMA_SIZE, AETHER_DMA_BIDIRECTIONAL);
+    result = block_dma_sync(block, block->dma, 0, DMA_SIZE,
+                            AETHER_DMA_BIDIRECTIONAL);
     if (result != AETHER_OK)
         return result;
+    atomic_thread_fence(memory_order_release);
     result = transport->ops->queue(
         transport, 0, VIRTIO_BLK_QUEUE_SIZE, info.address,
         info.address + AVAILABLE_OFFSET, info.address + USED_OFFSET);
@@ -177,11 +188,11 @@ int virtio_blk_submit(struct virtio_blk *block, uint32_t operation,
     }
     descriptors[head + (length == 0 ? 1 : 2)] =
         (struct descriptor){buffer_physical + 4096, 1, 2, 0};
-    result =
-        aether_dma_sync(buffer_dma, 0, 8192 + length, AETHER_DMA_BIDIRECTIONAL);
+    result = block_dma_sync(block, buffer_dma, 0, 8192 + length,
+                            AETHER_DMA_BIDIRECTIONAL);
     if (result == AETHER_OK)
-        result = aether_dma_sync(block->dma, 0, AVAILABLE_OFFSET,
-                                 AETHER_DMA_TO_DEVICE);
+        result = block_dma_sync(block, block->dma, 0, AVAILABLE_OFFSET,
+                                AETHER_DMA_TO_DEVICE);
     if (result != AETHER_OK)
         return result;
     block->requests[slot] = (struct virtio_blk_request){
@@ -194,20 +205,21 @@ int virtio_blk_submit(struct virtio_blk *block, uint32_t operation,
     struct available_ring *available =
         (void *)(block->mapping + AVAILABLE_OFFSET);
     available->entries[block->available % VIRTIO_BLK_QUEUE_SIZE] = head;
-    result = aether_dma_sync(block->dma, AVAILABLE_OFFSET, sizeof(*available),
-                             AETHER_DMA_TO_DEVICE);
+    result = block_dma_sync(block, block->dma, AVAILABLE_OFFSET,
+                            sizeof(*available), AETHER_DMA_TO_DEVICE);
     if (result != AETHER_OK) {
         block->failed = true;
         return AETHER_OK;
     }
     atomic_thread_fence(memory_order_release);
     available->index = ++block->available;
-    result = aether_dma_sync(block->dma, AVAILABLE_OFFSET, sizeof(*available),
-                             AETHER_DMA_TO_DEVICE);
+    result = block_dma_sync(block, block->dma, AVAILABLE_OFFSET,
+                            sizeof(*available), AETHER_DMA_TO_DEVICE);
     if (result != AETHER_OK) {
         block->failed = true;
         return AETHER_OK;
     }
+    atomic_thread_fence(memory_order_seq_cst);
     block->transport.ops->notify(&block->transport, 0);
     return AETHER_OK;
 }
@@ -238,20 +250,21 @@ int virtio_blk_poll(struct virtio_blk *block) {
     /* Cached filesystem work has no device completion to poll. */
     if (!virtio_blk_busy(block))
         return AETHER_OK;
-    int result =
-        aether_dma_sync(block->dma, USED_OFFSET, 4096, AETHER_DMA_FROM_DEVICE);
+    int result = block_dma_sync(block, block->dma, USED_OFFSET, 4096,
+                                AETHER_DMA_FROM_DEVICE);
     if (result != AETHER_OK)
         return fail_requests(block);
     volatile struct used_ring *used = (void *)(block->mapping + USED_OFFSET);
     uint16_t end = used->index;
-    bool progressed = block->used != end;
+    int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
     atomic_thread_fence(memory_order_acquire);
     if ((uint16_t)(end - block->used) > VIRTIO_BLK_SLOTS)
         return fail_requests(block);
-    if (progressed) {
+    if (now >= block->config_after) {
+        block->config_after = now + CONFIG_INTERVAL;
         uint32_t pending = block->transport.ops->acknowledge(&block->transport);
-        /* VirtIO 1.2 2.1.2 requires a config notification for NEEDS_RESET.
-         * Normal completions need no device-status MMIO read. */
+        /* Configuration checks are bounded; completions need only DMA reads.
+         * Also detect NEEDS_RESET when a broken device stops completing. */
         if ((pending & VIRTIO_INTERRUPT_CONFIG) != 0 &&
             (block->transport.ops->status(&block->transport) &
              (VIRTIO_STATUS_NEEDS_RESET | VIRTIO_STATUS_FAILED)) != 0)
@@ -267,8 +280,8 @@ int virtio_blk_poll(struct virtio_blk *block) {
         if (!request.active)
             return fail_requests(block);
         uintptr_t buffer_mapping = block->buffers[slot].mapping;
-        result = aether_dma_sync(block->buffers[slot].dma, 4096,
-                                 4096 + request.length, AETHER_DMA_FROM_DEVICE);
+        result = block_dma_sync(block, block->buffers[slot].dma, 4096,
+                                4096 + request.length, AETHER_DMA_FROM_DEVICE);
         if (result != AETHER_OK)
             return fail_requests(block);
         uint8_t status = *(volatile uint8_t *)(buffer_mapping + 4096);
@@ -286,7 +299,6 @@ int virtio_blk_poll(struct virtio_blk *block) {
                          (void *)(buffer_mapping + 8192),
                          result == AETHER_OK ? request.length : 0);
     }
-    int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
     for (unsigned int slot = 0; slot < VIRTIO_BLK_SLOTS; ++slot) {
         if (block->requests[slot].active &&
             now >= block->requests[slot].deadline)

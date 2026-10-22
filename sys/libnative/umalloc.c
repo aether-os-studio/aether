@@ -47,7 +47,8 @@ _Static_assert(
 /* The first block there is: the sentinel at the head of the newest chunk.
  * Every other block is reached from it. */
 static struct ublock *heap;
-static struct ublock *available;
+#define FREE_BINS (sizeof(size_t) * 8U)
+static struct ublock *available[FREE_BINS];
 static size_t mapped;
 static size_t page;
 
@@ -85,11 +86,20 @@ static struct free_links *links(struct ublock *block) {
     return (void *)((uint8_t *)block + sizeof(*block));
 }
 
+static size_t free_bin(size_t size) {
+    size_t bin = 0;
+    while ((size >>= 1) != 0)
+        ++bin;
+    return bin;
+}
+
 static void free_insert(struct ublock *block) {
-    *links(block) = (struct free_links){.previous = NULL, .next = available};
-    if (available != NULL)
-        links(available)->previous = block;
-    available = block;
+    size_t bin = free_bin(block->size);
+    *links(block) =
+        (struct free_links){.previous = NULL, .next = available[bin]};
+    if (available[bin] != NULL)
+        links(available[bin])->previous = block;
+    available[bin] = block;
     block->free = true;
 }
 
@@ -98,7 +108,7 @@ static void free_remove(struct ublock *block) {
     if (entry.previous != NULL)
         links(entry.previous)->next = entry.next;
     else
-        available = entry.next;
+        available[free_bin(block->size)] = entry.next;
     if (entry.next != NULL)
         links(entry.next)->previous = entry.previous;
     block->free = false;
@@ -202,13 +212,15 @@ static void *take(size_t size) {
     size_t wanted = wanted_for(size);
     if (wanted == 0)
         return NULL;
-    for (struct ublock *block = available; block != NULL;
-         block = links(block)->next) {
-        if (block->size < wanted)
-            continue;
-        free_remove(block);
-        split(block, wanted);
-        return (uint8_t *)block + sizeof(struct ublock);
+    for (size_t bin = free_bin(wanted); bin < FREE_BINS; ++bin) {
+        for (struct ublock *block = available[bin]; block != NULL;
+             block = links(block)->next) {
+            if (block->size < wanted)
+                continue;
+            free_remove(block);
+            split(block, wanted);
+            return (uint8_t *)block + sizeof(struct ublock);
+        }
     }
     /* Nothing that is already mapped is big enough, so the next block comes
      * from a chunk that does not exist yet -- which is grown to hold this one

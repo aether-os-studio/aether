@@ -9,14 +9,14 @@
 
 struct fast_view {
     _Atomic aether_handle_t channel;
-    _Atomic uint32_t publishing;
     struct aether_queue_header *header;
     struct aether_queue_control *control;
     struct aether_queue_consumer *consumer;
     struct aether_completion *entries;
 };
 
-/* Fast views are process-wide; the publishing gate serializes the ring. */
+/* Loader and libc caches share the publishing gate in the mapped control page.
+ */
 static struct fast_view fast_views[FAST_VIEWS];
 static atomic_uint fast_view_count;
 static _Atomic(struct fast_view *) last_view;
@@ -53,7 +53,6 @@ static struct fast_view *fast_claim(void) {
                 memory_order_acquire)) {
             atomic_fetch_add_explicit(&fast_view_count, 1,
                                       memory_order_relaxed);
-            atomic_store_explicit(&view->publishing, 0, memory_order_relaxed);
             return view;
         }
     }
@@ -135,8 +134,6 @@ void aether_channel_fork_child(void) {
     for (size_t index = 0; index < FAST_VIEWS; ++index) {
         atomic_store_explicit(&fast_views[index].channel, 0,
                               memory_order_release);
-        atomic_store_explicit(&fast_views[index].publishing, 0,
-                              memory_order_relaxed);
     }
     atomic_store_explicit(&fast_view_count, 0, memory_order_relaxed);
     atomic_store_explicit(&last_view, NULL, memory_order_relaxed);
@@ -151,6 +148,10 @@ static struct fast_view *fast_producer(aether_handle_t channel) {
     struct fast_view *view = fast_view(channel);
     if (view != NULL)
         return view->header != NULL ? view : NULL;
+    /* Keep uncached channels on the syscall path once all slots are taken. */
+    if (atomic_load_explicit(&fast_view_count, memory_order_relaxed) >=
+        FAST_VIEWS)
+        return NULL;
     int64_t mapped = aether_channel_map(channel);
     if (mapped < 0) {
         if (mapped != AETHER_BUSY)
@@ -163,18 +164,21 @@ static struct fast_view *fast_producer(aether_handle_t channel) {
 
 static int fast_publish(struct fast_view *view,
                         const struct aether_message *message, bool notify) {
-    if (atomic_exchange_explicit(&view->publishing, 1, memory_order_acquire))
+    struct aether_queue_control *control = view->control;
+    if (atomic_exchange_explicit(&control->fast_publishing, 1,
+                                 memory_order_acquire))
         return AETHER_BUSY;
     struct aether_queue_header *header = view->header;
-    struct aether_queue_control *control = view->control;
     uint32_t capacity = header->fast_capacity;
     if (atomic_load_explicit(&header->fast_state, memory_order_acquire) != 1 ||
         capacity == 0) {
-        atomic_store_explicit(&view->publishing, 0, memory_order_release);
+        atomic_store_explicit(&control->fast_publishing, 0,
+                              memory_order_release);
         return AETHER_NOT_SUPPORTED;
     }
     if (aether_queue_fast_closed(header)) {
-        atomic_store_explicit(&view->publishing, 0, memory_order_release);
+        atomic_store_explicit(&control->fast_publishing, 0,
+                              memory_order_release);
         return AETHER_CLOSED;
     }
     uint64_t tail =
@@ -182,7 +186,8 @@ static int fast_publish(struct fast_view *view,
     uint64_t head =
         atomic_load_explicit(&view->consumer->fast_head, memory_order_acquire);
     if (tail - head >= capacity) {
-        atomic_store_explicit(&view->publishing, 0, memory_order_release);
+        atomic_store_explicit(&control->fast_publishing, 0,
+                              memory_order_release);
         return AETHER_BUSY;
     }
     struct aether_completion *completion =
@@ -203,9 +208,10 @@ static int fast_publish(struct fast_view *view,
         atomic_load_explicit(&header->fast_watched, memory_order_acquire) != 0;
     bool wake = atomic_load_explicit(&view->consumer->waiters,
                                      memory_order_seq_cst) != 0;
+    /* Notification may hand the CPU to another publisher. */
+    atomic_store_explicit(&control->fast_publishing, 0, memory_order_release);
     if (notify && (watched || wake))
         (void)aether_channel_notify(view->channel);
-    atomic_store_explicit(&view->publishing, 0, memory_order_release);
     return AETHER_OK;
 }
 

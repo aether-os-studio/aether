@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/epoll.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define REQUIRE(x)                                                             \
@@ -255,8 +256,26 @@ static int routes(int type, int family) {
                             .nlmsg_seq = 123},
                  .body = {.rtgen_family = (unsigned char)family}};
     struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
-    REQUIRE(sendto(fd, &request, request.header.nlmsg_len, 0, (void *)&kernel,
-                   sizeof(kernel)) == request.header.nlmsg_len);
+    int set = epoll_create1(0);
+    struct epoll_event event = {.events = EPOLLIN | EPOLLOUT | EPOLLET,
+                                .data.fd = fd};
+    REQUIRE(set >= 0 && epoll_ctl(set, EPOLL_CTL_ADD, fd, &event) == 0);
+    REQUIRE(epoll_wait(set, &event, 1, 0) == 1 && event.events == EPOLLOUT);
+    REQUIRE(epoll_wait(set, &event, 1, 0) == 0);
+    /* Publish from another process after the parent starts waiting. */
+    pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        usleep(10000);
+        ssize_t sent = sendto(fd, &request, request.header.nlmsg_len, 0,
+                              (void *)&kernel, sizeof(kernel));
+        _exit(sent == request.header.nlmsg_len ? 0 : 1);
+    }
+    REQUIRE(epoll_wait(set, &event, 1, 2000) == 1 && event.data.fd == fd &&
+            event.events == EPOLLIN);
+    int status;
+    REQUIRE(waitpid(child, &status, 0) == child && status == 0);
+    REQUIRE(close(set) == 0);
     unsigned char bytes[8192];
     struct sockaddr_nl sender = {0};
     socklen_t sender_size = sizeof(sender);

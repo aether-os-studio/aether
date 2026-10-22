@@ -1142,7 +1142,8 @@ static int sysfs_stat(void *context, uint64_t identifier,
 
 /* Read one of the texts. */
 static int sysfs_read(void *context, uint64_t identifier, uint64_t offset,
-                      uint8_t *bytes, size_t length, size_t *actual) {
+                      aether_handle_t memory, uint64_t memory_offset,
+                      size_t length, size_t *actual) {
     (void)context;
     sysfs_names_build();
     if (identifier < POSIX_SYSFS_IDENTIFIER_BASE ||
@@ -1165,8 +1166,12 @@ static int sysfs_read(void *context, uint64_t identifier, uint64_t offset,
     size_t from = (size_t)offset < size ? (size_t)offset : size;
     size_t available = size - from;
     size_t taken = available < length ? available : length;
-    if (taken != 0)
-        memcpy(bytes, text + from, taken);
+    if (taken != 0) {
+        int result =
+            aether_memory_write(memory, memory_offset, text + from, taken);
+        if (result != AETHER_OK)
+            return result;
+    }
     *actual = taken;
     return AETHER_OK;
 }
@@ -1174,7 +1179,8 @@ static int sysfs_read(void *context, uint64_t identifier, uint64_t offset,
 /* Writing to a device's uevent, which is how a program asks the machine to say
  * again what it said when the device appeared. */
 static int sysfs_write(void *context, uint64_t identifier, uint64_t offset,
-                       const uint8_t *bytes, size_t length, size_t *actual) {
+                       aether_handle_t memory, uint64_t memory_offset,
+                       size_t length, size_t *actual) {
     (void)context;
     *actual = 0;
     sysfs_names_build();
@@ -1194,8 +1200,11 @@ static int sysfs_write(void *context, uint64_t identifier, uint64_t offset,
      * caller's own memory -- and what is being read out of it is a word. */
     char text[SYSFS_UEVENT_MAX];
     size_t room = length < sizeof(text) - 1U ? length : sizeof(text) - 1U;
-    if (room != 0)
-        memcpy(text, bytes, room);
+    if (room != 0) {
+        int copied = aether_memory_read(memory, memory_offset, text, room);
+        if (copied != AETHER_OK)
+            return copied;
+    }
     text[room] = 0;
     /* The device is named by its number, which is what the uevent this write is
      * usually a reply to reported: a program keeps MAJOR and MINOR and hands

@@ -53,6 +53,7 @@
 #include "aether-libc.h"
 #include "aether-posix.h"
 #include "aether-stream.h"
+#include "aether-poll.h"
 #include "event-local.h"
 #include "signal-session.h"
 
@@ -198,6 +199,10 @@ int __aether_fd_poll(int descriptor, int writing, int *ready, int *hangup,
        other descriptors still need the server's readiness query. */
     if (__aether_stream_readiness(descriptor, writing ? 1 : 0, ready) == 0)
         return 0;
+    if (__aether_socket_readiness(descriptor, writing, ready, hangup, failed) ==
+        0)
+        return 0;
+    __aether_poll_fallback();
     struct aether_posix_control control = {
         .version = AETHER_POSIX_VERSION,
         .operation = AETHER_POSIX_POLL_FD,
@@ -338,7 +343,9 @@ static uint32_t granted_rights(uint32_t operation) {
                AETHER_RIGHT_DUPLICATE;
     return AETHER_RIGHT_READ | AETHER_RIGHT_MAP |
            ((operation == AETHER_POSIX_SEND_MESSAGE ||
-             operation == AETHER_POSIX_RECEIVE_MESSAGE)
+             operation == AETHER_POSIX_RECEIVE_MESSAGE ||
+             operation == AETHER_POSIX_FD_READ_DATA ||
+             operation == AETHER_POSIX_FD_WRITE_DATA)
                 ? AETHER_RIGHT_TRANSFER
                 : 0) |
            (answer_is_written_back(operation) ? AETHER_RIGHT_WRITE : 0);

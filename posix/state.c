@@ -16,6 +16,7 @@
 #include "files.h"
 #include "nodes.h"
 #include "pager.h"
+#include "poll-state.h"
 #include "vfs.h"
 #include <aether/ambus.h>
 #include <aether/syscall.h>
@@ -24,6 +25,60 @@
 
 /* How many processes one chunk of the pool holds. */
 #define POSIX_PROCESS_CHUNK 4U
+struct posix_pidfd_watch {
+    struct posix_poll_state poll;
+    struct posix_pidfd_watch *next;
+    uint32_t pid;
+};
+static struct ulock pidfd_lock;
+static struct posix_pidfd_watch *pidfd_watches;
+
+static void pidfd_publish(uint32_t pid, uint32_t events) {
+    ulock_lock(&pidfd_lock);
+    for (struct posix_pidfd_watch *watch = pidfd_watches; watch != NULL;
+         watch = watch->next)
+        if (watch->pid == pid)
+            posix_poll_publish(&watch->poll, events);
+    ulock_unlock(&pidfd_lock);
+}
+
+int posix_pidfd_poll_state(struct posix_process *process,
+                           struct aether_posix_control *control,
+                           uint32_t page) {
+    uint64_t fd = control->arguments[0];
+    if (fd >= AETHER_POSIX_FD_LIMIT ||
+        process->descriptors[fd].description == NULL)
+        return AETHER_BAD_HANDLE;
+    struct posix_description *description =
+        process->descriptors[fd].description;
+    if (description->kind != POSIX_DESCRIPTION_PIDFD)
+        return AETHER_NOT_SUPPORTED;
+    ulock_lock(&pidfd_lock);
+    struct posix_pidfd_watch *watch = description->pidfd_watch;
+    if (watch == NULL) {
+        watch = umalloc(sizeof(*watch));
+        if (watch == NULL) {
+            ulock_unlock(&pidfd_lock);
+            return AETHER_NO_MEMORY;
+        }
+        *watch = (struct posix_pidfd_watch){.pid = description->pidfd,
+                                            .next = pidfd_watches};
+        description->pidfd_watch = watch;
+        pidfd_watches = watch;
+    }
+    ulock_lock(&posix_process_pool.lock);
+    struct posix_process *target = posix_find(watch->pid);
+    uint32_t events = target == NULL || target->state != AETHER_POSIX_RUNNING
+                          ? AETHER_POSIX_POLL_READABLE
+                          : 0;
+    if (target == NULL)
+        events |= AETHER_POSIX_POLL_HANGUP;
+    ulock_unlock(&posix_process_pool.lock);
+    int result = posix_poll_map(&watch->poll, process, control, page, events);
+    ulock_unlock(&pidfd_lock);
+    return result;
+}
+
 struct session_pool posix_process_pool = {
     .live = NULL,
     .free = NULL,
@@ -294,13 +349,27 @@ static void publish_descriptor(struct posix_descriptor *descriptor) {
         &view->status_flags,
         description != NULL
             ? description->status |
-                  (description->pipe != NULL ? AETHER_POSIX_SHARED_RING : 0)
+                  (description->pipe != NULL ? AETHER_POSIX_SHARED_RING : 0) |
+                  (description->kind == POSIX_DESCRIPTION_PIDFD
+                       ? AETHER_POSIX_SHARED_POLL
+                       : 0) |
+                  (description->socket != NULL &&
+                           (description->socket->inet != NULL ||
+                            (description->socket->listener != NULL &&
+                             description->socket->ops->pending != NULL))
+                       ? AETHER_POSIX_SHARED_POLL
+                       : 0) |
+                  (description->socket != NULL &&
+                           description->socket->inbox != NULL &&
+                           description->socket->ops->pending == NULL
+                       ? AETHER_POSIX_SHARED_INBOX
+                       : 0)
             : 0,
         memory_order_relaxed);
     view_end(process);
 }
 
-static void publish_aliases(struct posix_description *description) {
+void posix_description_publish(struct posix_description *description) {
     ulock_lock(&descriptions.lock);
     for (struct posix_descriptor *alias = description->aliases; alias != NULL;
          alias = alias->next)
@@ -472,6 +541,17 @@ static void description_hold(struct posix_description *description) {
  * at it, and no message that has been sent is still holding it. */
 static void description_release(struct posix_description *description) {
     description->identifier = 0;
+    if (description->pidfd_watch != NULL) {
+        ulock_lock(&pidfd_lock);
+        struct posix_pidfd_watch *watch = description->pidfd_watch;
+        struct posix_pidfd_watch **link = &pidfd_watches;
+        while (*link != watch)
+            link = &(*link)->next;
+        *link = watch->next;
+        posix_poll_dispose(&watch->poll);
+        ufree(watch);
+        ulock_unlock(&pidfd_lock);
+    }
     /* A lock belongs to the open file description, so what the description held
      * is given up here, while it is still this description: an entry left
      * behind would be a lock on a file that nothing holds and no one will ever
@@ -681,6 +761,8 @@ static bool reap_owned(struct posix_process *process) {
     posix_exec_discard(process);
     posix_pager_release(process);
     process->state = AETHER_POSIX_REAPED;
+    pidfd_publish(process->pid,
+                  AETHER_POSIX_POLL_READABLE | AETHER_POSIX_POLL_HANGUP);
     posix_publish(process);
     for (unsigned int index = 0; index < AETHER_POSIX_FD_LIMIT; ++index)
         (void)posix_close_fd(process, index);
@@ -730,6 +812,7 @@ static bool exit_owned(struct posix_process *process, uint32_t status,
      * the files open and the objects alive for a program that is gone. */
     posix_pager_release(process);
     process->state = AETHER_POSIX_ZOMBIE;
+    pidfd_publish(process->pid, AETHER_POSIX_POLL_READABLE);
     process->wait_status = status;
     /* A process that has stopped running has no more requests: the answer to
      * the call that exited it has been sent already, and everything else it
@@ -972,7 +1055,7 @@ int posix_install_device(struct posix_process *process,
 
 void posix_advance(struct posix_description *description, uint64_t offset) {
     description->offset = offset;
-    publish_aliases(description);
+    posix_description_publish(description);
 }
 
 int posix_install_character(struct posix_process *process,
@@ -1031,6 +1114,10 @@ int posix_install_pipe(struct posix_process *process,
         if (shape != NULL)
             posix_pipe_socket_options(end, shape->options);
         description_hold(description);
+        /* The pipe and socket are attached after install_description publishes
+           the initial view. Republish now so clients can use the shared ring
+           readiness path immediately instead of falling back to POLL_FD. */
+        posix_description_publish(description);
     } else if (socket != NULL) {
         posix_socket_free(socket);
     }
@@ -1151,7 +1238,7 @@ int posix_connect_description(struct posix_process *process,
     description->socket->peer_gid = 0;
     description->socket->peer_known = peer != 0;
     posix_pipe_socket_options(end, description->socket->options);
-    publish_aliases(description);
+    posix_description_publish(description);
     return AETHER_OK;
 }
 
@@ -1186,7 +1273,7 @@ int posix_read_file(struct posix_process *process, uint32_t descriptor,
         &description->offset, &position, position + *count,
         memory_order_acq_rel, memory_order_relaxed));
     *offset = position;
-    publish_aliases(description);
+    posix_description_publish(description);
     return AETHER_OK;
 }
 
@@ -1240,7 +1327,7 @@ int posix_set_status(struct posix_process *process, uint32_t descriptor,
         (description->status & (AETHER_POSIX_READ | AETHER_POSIX_WRITE |
                                 AETHER_POSIX_DATAGRAM | AETHER_POSIX_MESSAGE)) |
         status;
-    publish_aliases(description);
+    posix_description_publish(description);
     return AETHER_OK;
 }
 
@@ -1280,6 +1367,6 @@ int64_t posix_seek(struct posix_process *process, uint32_t descriptor,
     } while (!atomic_compare_exchange_weak_explicit(
         &description->offset, &position, next, memory_order_acq_rel,
         memory_order_relaxed));
-    publish_aliases(description);
+    posix_description_publish(description);
     return (int64_t)next;
 }

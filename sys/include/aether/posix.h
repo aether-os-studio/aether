@@ -102,6 +102,21 @@ enum aether_posix_vt_operation {
 #define AETHER_POSIX_MESSAGE 32U
 /* The mapped descriptor view has a shared byte ring available. */
 #define AETHER_POSIX_SHARED_RING 64U
+#define AETHER_POSIX_SHARED_POLL 128U
+#define AETHER_POSIX_SHARED_INBOX 256U
+
+#define AETHER_POSIX_POLL_READABLE 1U
+#define AETHER_POSIX_POLL_WRITABLE 2U
+#define AETHER_POSIX_POLL_ERROR 4U
+#define AETHER_POSIX_POLL_HANGUP 8U
+
+/* Capture sequence before events; wait only while sequence is unchanged. */
+struct aether_posix_poll_state {
+    uint32_t sequence;
+    uint32_t events;
+    uint32_t read_sequence;
+    uint32_t write_sequence;
+};
 #define AETHER_POSIX_WNOHANG 1U
 #define AETHER_POSIX_WUNTRACED 2U
 #define AETHER_POSIX_WCONTINUED 4U
@@ -288,6 +303,7 @@ enum aether_posix_operation {
     AETHER_POSIX_CHROOT,
     AETHER_POSIX_MAP_FILE,
     AETHER_POSIX_RECORD_LOCK,
+    AETHER_POSIX_POLL_STATE,
     AETHER_POSIX_CLONE = 160,
     AETHER_POSIX_CAPABILITY,
     AETHER_POSIX_PRCTL,

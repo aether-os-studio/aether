@@ -13,6 +13,8 @@
 
 /* Each session preserves its request sequence while other sessions progress. */
 #define FSCLIENT_TRANSCRIPT_LIMIT 1024
+#define FSCLIENT_TRANSCRIPT_BYTES                                              \
+    ((size_t)AETHER_FS_MAX_TRANSFER * FSCLIENT_TRANSCRIPT_LIMIT)
 #define FSCLIENT_DIRECTORY_BATCH                                               \
     (AETHER_FS_MAX_TRANSFER / sizeof(struct aether_fs_dirent))
 
@@ -69,10 +71,9 @@ struct fsclient_answer {
     uint32_t received;
     uint16_t name_length;
     uint16_t reserved;
+    uint64_t data_offset;
     struct fsclient_fields fields;
     char name[AETHER_FS_NAME_MAX + 1];
-    /* Where a read's bytes go. */
-    uint8_t *destination;
     struct aether_fs_dirent *dirents;
     /* The bytes a reply carries. A link's target is kept here as well, because
      * following one takes a second call before the first can be handed back. */
@@ -122,6 +123,11 @@ static bool same(const char *text, const char *other) {
 struct fsclient {
     int state;
     aether_handle_t service, session, queue, reply, memory;
+    /* File data can be sent directly to the VFS memory handle while a request
+     * is in flight. */
+    aether_handle_t transfer_memory;
+    uint64_t transfer_offset;
+    aether_handle_t transcript_memory;
     uintptr_t queue_mapping;
     uint8_t *scratch;
     size_t scratch_size;
@@ -129,6 +135,7 @@ struct fsclient {
     bool watching;
     struct fsclient_answer transcript[FSCLIENT_TRANSCRIPT_LIMIT];
     _Atomic size_t transcript_count;
+    size_t transcript_bytes;
     size_t replay;
     const struct fsclient_answer *directory_batch;
     size_t directory_index;
@@ -196,6 +203,8 @@ static void release(struct fsclient *client) {
     client->reply = 0;
     client->queue_mapping = 0;
     client->memory = 0;
+    client->transfer_memory = 0;
+    client->transfer_offset = 0;
     client->scratch = NULL;
     client->scratch_size = 0;
     client->watching = false;
@@ -492,6 +501,8 @@ static bool drop_session(struct fsclient *client) {
     client->scratch = NULL;
     client->scratch_size = 0;
     client->memory = 0;
+    client->transfer_memory = 0;
+    client->transfer_offset = 0;
     ++cache_generation;
     client->state = FSCLIENT_IDLE;
     return waking;
@@ -576,6 +587,11 @@ static bool poll_client(struct fsclient *client) {
         if (aether_fs_decode(&completion, &control) != AETHER_OK) {
             control = (struct aether_fs_control){.status = AETHER_INVALID};
         }
+        /* File data may have been written directly into the VFS handle rather
+         * than the session scratch handle. */
+        aether_handle_t response_memory = client->transfer_memory != 0
+                                              ? client->transfer_memory
+                                              : client->memory;
         /* Where the answer goes depends on who asked for it. */
         struct fsclient_answer *answer =
             client->serial ? &client->serial_answer
@@ -617,12 +633,35 @@ static bool poll_client(struct fsclient *client) {
                     answer->status = AETHER_INVALID;
                     break;
                 }
-                if (control.length != 0 && answer->destination != NULL)
-                    memcpy(answer->destination, client->scratch,
-                           (size_t)control.length);
-                if (control.length != 0 && control.length <= FSCLIENT_LINK_MAX)
-                    memcpy(answer->reply.link, client->scratch,
-                           (size_t)control.length);
+                if (!client->serial && control.length != 0) {
+                    if (client->transcript_memory == 0) {
+                        int64_t created = aether_memory_create(
+                            FSCLIENT_TRANSCRIPT_BYTES,
+                            AETHER_PROT_READ | AETHER_PROT_WRITE);
+                        if (created < 0) {
+                            answer->status = (int32_t)created;
+                            break;
+                        }
+                        client->transcript_memory = (aether_handle_t)created;
+                    }
+                    if (client->transcript_bytes >
+                        FSCLIENT_TRANSCRIPT_BYTES - control.length) {
+                        answer->status = AETHER_NO_MEMORY;
+                        break;
+                    }
+                    answer->data_offset = client->transcript_bytes;
+                    int copied = aether_memory_copy(
+                        response_memory,
+                        client->transfer_memory != 0 ? client->transfer_offset
+                                                     : 0,
+                        client->transcript_memory, answer->data_offset,
+                        control.length);
+                    if (copied != AETHER_OK) {
+                        answer->status = copied;
+                        break;
+                    }
+                    client->transcript_bytes += control.length;
+                }
                 break;
             default:
                 break;
@@ -707,6 +746,7 @@ int posix_fsclient_begin_file(uint64_t cookie, uint64_t order, bool serial) {
         client->order = order;
         client->holding = true;
         client->transcript_count = 0;
+        client->transcript_bytes = 0;
         client->inflight = false;
         client->serial = serial;
         client->serial_ready = false;
@@ -734,12 +774,18 @@ static bool finish_locked(struct fsclient *client) {
         ufree(client->transcript[index].dirents);
     ufree(client->serial_answer.dirents);
     client->serial_answer.dirents = NULL;
+    if (client->transcript_memory != 0)
+        (void)aether_destroy_handle(client->transcript_memory);
+    client->transcript_memory = 0;
+    client->transcript_bytes = 0;
     client->directory_batch = NULL;
     client->directory_inode = 0;
     client->holding = false;
     client->active_cookie = 0;
     client->transcript_count = 0;
     client->inflight = false;
+    client->transfer_memory = 0;
+    client->transfer_offset = 0;
     client->serial = false;
     client->serial_ready = false;
     return waking;
@@ -867,7 +913,7 @@ static int serial_wait(struct fsclient *client,
 /* Issue one call, or hand back the answer it already has. */
 static int submit(struct fsclient *client, uint32_t operation, uint64_t inode,
                   uint64_t offset, const char *name, uint32_t length,
-                  const struct fsclient_fields *fields, uint8_t *destination,
+                  const struct fsclient_fields *fields,
                   const struct fsclient_answer **answer) {
     if (answer != NULL)
         *answer = NULL;
@@ -886,6 +932,20 @@ static int submit(struct fsclient *client, uint32_t operation, uint64_t inode,
         if (!same_key(known, operation, inode, offset, name, length,
                       name_length, fields))
             return AETHER_INVALID;
+        if (known->operation == AETHER_FS_READ && known->status == AETHER_OK &&
+            known->received != 0) {
+            if (client->transcript_memory == 0)
+                return AETHER_NO_MEMORY;
+            aether_handle_t destination = client->transfer_memory != 0
+                                              ? client->transfer_memory
+                                              : client->memory;
+            int copied = aether_memory_copy(
+                client->transcript_memory, known->data_offset, destination,
+                client->transfer_memory != 0 ? client->transfer_offset : 0,
+                known->received);
+            if (copied != AETHER_OK)
+                return copied;
+        }
         ++client->replay;
         if (answer != NULL)
             *answer = known;
@@ -963,18 +1023,23 @@ static int submit(struct fsclient *client, uint32_t operation, uint64_t inode,
                                      .inode = inode,
                                      .offset = offset,
                                      .length = length,
-                                     .name_length = name_length,
-                                     .destination = destination};
+                                     .name_length = name_length};
         if (name_length != 0)
             memcpy(client->serial_answer.name, name, (size_t)name_length + 1);
         client->serial_ready = false;
+        aether_handle_t transfer = client->transfer_memory != 0
+                                       ? client->transfer_memory
+                                       : client->memory;
         int sent = fields == NULL
-                       ? aether_fs_request(
-                             client->session, operation, inode, offset,
-                             length == 0 ? 0 : client->memory, length, cookie)
+                       ? aether_fs_request(client->session, operation, inode,
+                                           offset, length == 0 ? 0 : transfer,
+                                           client->transfer_memory != 0
+                                               ? client->transfer_offset
+                                               : 0,
+                                           length, cookie)
                        : aether_fs_identity(client->session, operation, inode,
-                                            length == 0 ? 0 : client->memory,
-                                            length, fields->mode, fields->uid,
+                                            length == 0 ? 0 : transfer, length,
+                                            fields->mode, fields->uid,
                                             fields->gid, cookie);
         if (sent != AETHER_OK) {
             /* Nothing was issued, so there is nothing to wait for: the caller
@@ -999,13 +1064,18 @@ static int submit(struct fsclient *client, uint32_t operation, uint64_t inode,
         client->next_cookie = FSCLIENT_COOKIE_BASE;
     uint64_t cookie = client->next_cookie++;
     client->inflight_cookie = cookie;
+    aether_handle_t transfer =
+        client->transfer_memory != 0 ? client->transfer_memory : client->memory;
     int result = fields == NULL
-                     ? aether_fs_request(
-                           client->session, operation, inode, offset,
-                           length == 0 ? 0 : client->memory, length, cookie)
+                     ? aether_fs_request(client->session, operation, inode,
+                                         offset, length == 0 ? 0 : transfer,
+                                         client->transfer_memory != 0
+                                             ? client->transfer_offset
+                                             : 0,
+                                         length, cookie)
                      : aether_fs_identity(client->session, operation, inode,
-                                          length == 0 ? 0 : client->memory,
-                                          length, fields->mode, fields->uid,
+                                          length == 0 ? 0 : transfer, length,
+                                          fields->mode, fields->uid,
                                           fields->gid, cookie);
     if (result != AETHER_OK) {
         /* A call that could not be sent at all is a session that is over, and
@@ -1028,8 +1098,7 @@ static int submit(struct fsclient *client, uint32_t operation, uint64_t inode,
                                         .inode = inode,
                                         .offset = offset,
                                         .length = length,
-                                        .name_length = name_length,
-                                        .destination = destination};
+                                        .name_length = name_length};
     if (fields != NULL)
         pending->fields = *fields;
     if (name_length != 0)
@@ -1127,9 +1196,8 @@ static int step(struct fsclient *client, uint64_t inode, const char *component,
     memcpy(name, component, length);
     name[length] = 0;
     const struct fsclient_answer *answer;
-    int result =
-        submit(client, AETHER_FS_LOOKUP, inode, 0, name,
-               (uint32_t)sizeof(struct aether_fs_stat), NULL, NULL, &answer);
+    int result = submit(client, AETHER_FS_LOOKUP, inode, 0, name,
+                        (uint32_t)sizeof(struct aether_fs_stat), NULL, &answer);
     if (result != AETHER_OK)
         return result;
     *stat = answer->reply.stat;
@@ -1148,9 +1216,8 @@ static int walk(struct fsclient *client, const char *path, size_t from,
     uint64_t current = FSCLIENT_ROOT;
     struct aether_fs_stat current_stat;
     const struct fsclient_answer *answer;
-    int result =
-        submit(client, AETHER_FS_STAT, current, 0, NULL,
-               (uint32_t)sizeof(struct aether_fs_stat), NULL, NULL, &answer);
+    int result = submit(client, AETHER_FS_STAT, current, 0, NULL,
+                        (uint32_t)sizeof(struct aether_fs_stat), NULL, &answer);
     if (result != AETHER_OK)
         return result;
     current_stat = answer->reply.stat;
@@ -1219,11 +1286,15 @@ static int fsclient_lookup(void *context, const char *path,
         return AETHER_POSIX_NAME_TOO_LONG;
     const struct fsclient_answer *answer;
     result = submit(client, AETHER_FS_READ, inode, 0, NULL, (uint32_t)stat.size,
-                    NULL, NULL, &answer);
+                    NULL, &answer);
     if (result != AETHER_OK)
         return result;
     if (answer->received != stat.size)
         return AETHER_INVALID;
+    result = aether_memory_read(client->memory, 0, (void *)answer->reply.link,
+                                answer->received);
+    if (result != AETHER_OK)
+        return result;
     entry->data = answer->reply.link;
     entry->size = (size_t)stat.size;
     return AETHER_OK;
@@ -1278,7 +1349,7 @@ static int fsclient_next(void *context, const char *path, uint64_t *position,
         result = submit(client, AETHER_FS_READDIR, inode, *position, NULL,
                         FSCLIENT_DIRECTORY_BATCH *
                             (uint32_t)sizeof(struct aether_fs_dirent),
-                        NULL, NULL, &answer);
+                        NULL, &answer);
         if (result != AETHER_OK)
             return result;
         if (answer->received == 0)
@@ -1365,9 +1436,8 @@ static int fsclient_create(void *context, const char *path, uint32_t mode,
     const struct fsclient_fields fields = {
         .mode = mode & 07777U, .uid = owner.uid, .gid = owner.gid};
     const struct fsclient_answer *answer;
-    result =
-        submit(client, operation, parent, 0, name,
-               (uint32_t)sizeof(struct aether_fs_stat), &fields, NULL, &answer);
+    result = submit(client, operation, parent, 0, name,
+                    (uint32_t)sizeof(struct aether_fs_stat), &fields, &answer);
     if (result != AETHER_OK)
         return result;
     return describe(&answer->reply.stat, entry);
@@ -1386,7 +1456,7 @@ static int fsclient_unlink(void *context, const char *path, bool directory) {
         return result;
     const struct fsclient_answer *answer;
     return submit(client, AETHER_FS_UNLINK, parent, 0, name,
-                  (uint32_t)sizeof(struct aether_fs_stat), NULL, NULL, &answer);
+                  (uint32_t)sizeof(struct aether_fs_stat), NULL, &answer);
 }
 
 static bool fsclient_owns(void *context, uint64_t identifier) {
@@ -1406,7 +1476,7 @@ static int fsclient_chown(void *context, uint64_t identifier, uint32_t uid,
     const struct fsclient_fields fields = {.uid = uid, .gid = gid};
     const struct fsclient_answer *answer;
     return submit(client, AETHER_FS_CHOWN, inode_of(identifier), 0, NULL, 0,
-                  &fields, NULL, &answer);
+                  &fields, &answer);
 }
 
 static int fsclient_stat(void *context, uint64_t identifier,
@@ -1418,9 +1488,8 @@ static int fsclient_stat(void *context, uint64_t identifier,
     if (!fsclient_owns(NULL, identifier))
         return AETHER_NOT_FOUND;
     const struct fsclient_answer *answer;
-    int result =
-        submit(client, AETHER_FS_STAT, inode_of(identifier), 0, NULL,
-               (uint32_t)sizeof(struct aether_fs_stat), NULL, NULL, &answer);
+    int result = submit(client, AETHER_FS_STAT, inode_of(identifier), 0, NULL,
+                        (uint32_t)sizeof(struct aether_fs_stat), NULL, &answer);
     if (result != AETHER_OK)
         return result;
     return describe(&answer->reply.stat, entry);
@@ -1435,7 +1504,7 @@ static int fsclient_stats(void *context, struct posix_filesystem_space *space) {
     const struct fsclient_answer *answer;
     int result =
         submit(client, AETHER_FS_STATS, 0, 0, NULL,
-               (uint32_t)sizeof(struct aether_fs_space), NULL, NULL, &answer);
+               (uint32_t)sizeof(struct aether_fs_space), NULL, &answer);
     if (result != AETHER_OK)
         return result;
     const struct aether_fs_space *found = &answer->reply.space;
@@ -1455,30 +1524,38 @@ static int fsclient_stats(void *context, struct posix_filesystem_space *space) {
 /* --------------------------------------------------------------- the bytes */
 
 static int fsclient_read(void *context, uint64_t identifier, uint64_t offset,
-                         uint8_t *bytes, size_t length, size_t *actual) {
+                         aether_handle_t memory, uint64_t memory_offset,
+                         size_t length, size_t *actual) {
     struct fsclient *client = current_client();
     if (client == NULL || client->scratch == NULL)
         return AETHER_BUSY;
     (void)context;
-    if (length == 0)
+    if (length == 0 || memory == 0)
         return AETHER_INVALID;
     if (length > client->scratch_size)
         length = client->scratch_size;
+    client->transfer_memory = memory;
+    client->transfer_offset = memory_offset;
     const struct fsclient_answer *answer;
     int result = submit(client, AETHER_FS_READ, inode_of(identifier), offset,
-                        NULL, (uint32_t)length, NULL, bytes, &answer);
+                        NULL, (uint32_t)length, NULL, &answer);
+    if (result != AETHER_BUSY) {
+        client->transfer_memory = 0;
+        client->transfer_offset = 0;
+    }
     if (result != AETHER_OK)
         return result;
     if (answer->received > length)
         return AETHER_INVALID;
-    /* Nothing is copied here: the bytes went into `bytes` as they arrived,
-     * because that is where this call asked for them to be put. */
+    client->transfer_memory = 0;
+    client->transfer_offset = 0;
     *actual = answer->received;
     return AETHER_OK;
 }
 
 static int fsclient_write(void *context, uint64_t identifier, uint64_t offset,
-                          const uint8_t *bytes, size_t length, size_t *actual) {
+                          aether_handle_t memory, uint64_t memory_offset,
+                          size_t length, size_t *actual) {
     struct fsclient *client = current_client();
     if (client == NULL || client->scratch == NULL)
         return AETHER_BUSY;
@@ -1487,14 +1564,23 @@ static int fsclient_write(void *context, uint64_t identifier, uint64_t offset,
         return AETHER_INVALID;
     if (length > client->scratch_size)
         length = client->scratch_size;
-    memcpy(client->scratch, bytes, length);
+    if (memory == 0)
+        return AETHER_INVALID;
+    client->transfer_memory = memory;
+    client->transfer_offset = memory_offset;
     const struct fsclient_answer *answer;
     int result = submit(client, AETHER_FS_WRITE, inode_of(identifier), offset,
-                        NULL, (uint32_t)length, NULL, NULL, &answer);
+                        NULL, (uint32_t)length, NULL, &answer);
+    if (result != AETHER_BUSY) {
+        client->transfer_memory = 0;
+        client->transfer_offset = 0;
+    }
     if (result != AETHER_OK)
         return result;
     if (answer->received > length)
         return AETHER_INVALID;
+    client->transfer_memory = 0;
+    client->transfer_offset = 0;
     *actual = answer->received;
     return AETHER_OK;
 }
@@ -1507,7 +1593,7 @@ static int fsclient_truncate(void *context, uint64_t identifier,
     (void)context;
     const struct fsclient_answer *answer;
     return submit(client, AETHER_FS_TRUNCATE, inode_of(identifier), length,
-                  NULL, 0, NULL, NULL, &answer);
+                  NULL, 0, NULL, &answer);
 }
 
 /* The mode travels where a truncate's length travels -- in the call's offset --
@@ -1520,7 +1606,7 @@ static int fsclient_chmod(void *context, uint64_t identifier, uint32_t mode) {
     (void)context;
     const struct fsclient_answer *answer;
     return submit(client, AETHER_FS_CHMOD, inode_of(identifier), mode, NULL, 0,
-                  NULL, NULL, &answer);
+                  NULL, &answer);
 }
 
 /* The two times, which do not fit in a number and so travel the way bytes do:
@@ -1538,7 +1624,7 @@ static int fsclient_utimens(void *context, uint64_t identifier,
     memcpy(client->scratch, &asked, sizeof(asked));
     const struct fsclient_answer *answer;
     return submit(client, AETHER_FS_UTIMENS, inode_of(identifier), 0, NULL,
-                  (uint32_t)sizeof(asked), NULL, NULL, &answer);
+                  (uint32_t)sizeof(asked), NULL, &answer);
 }
 
 /* A rename is the one call whose refusals are about a pair of entries, and the
@@ -1585,7 +1671,7 @@ static int fsclient_rename(void *context, const char *from, const char *to) {
     memcpy(client->scratch + from_length + 1, to_name, to_length + 1);
     const struct fsclient_answer *answer;
     result = submit(client, AETHER_FS_RENAME, to_parent, from_parent, NULL,
-                    (uint32_t)total, NULL, NULL, &answer);
+                    (uint32_t)total, NULL, &answer);
     if (result != AETHER_OK)
         return rename_answer(result);
     /* What was remembered about the two names is no longer true: one of them no
@@ -1603,7 +1689,7 @@ static int fsclient_flush(void *context, uint64_t identifier) {
     (void)context;
     (void)identifier;
     const struct fsclient_answer *answer;
-    return submit(client, AETHER_FS_FLUSH, 0, 0, NULL, 0, NULL, NULL, &answer);
+    return submit(client, AETHER_FS_FLUSH, 0, 0, NULL, 0, NULL, &answer);
 }
 
 static int path_locked(void *context, uint64_t identifier, char *path,

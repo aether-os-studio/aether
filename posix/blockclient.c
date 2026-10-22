@@ -63,8 +63,11 @@ struct block_job {
     uint32_t skip;
     uint32_t span;
     uint32_t served;
+    aether_handle_t transfer_memory;
+    uint64_t transfer_offset;
     bool write;
     bool merging;
+    bool direct;
     int status;
 };
 
@@ -73,7 +76,6 @@ static aether_handle_t queue;
 static aether_handle_t reply;
 static uintptr_t queue_mapping;
 static aether_handle_t memory;
-static uint8_t *scratch;
 static uint64_t retry_at;
 static bool watching;
 static uint64_t lookup_cookie = BLOCK_LOOKUP_COOKIE;
@@ -152,7 +154,7 @@ static void node_name(char *name, size_t index) {
     name[2] = (char)('a' + (int)index);
 }
 
-/* The queue, the scratch and the channel every answer comes back on. */
+/* The queue, the scratch object and the channel every answer comes back on. */
 static bool open_ends(void) {
     int64_t handle = aether_queue_create(16);
     if (handle < 0)
@@ -167,11 +169,6 @@ static bool open_ends(void) {
     if (handle < 0)
         return false;
     memory = (aether_handle_t)handle;
-    handle = aether_map_any(0, memory, 0, AETHER_BLOCK_MAX_TRANSFER,
-                            AETHER_PROT_READ | AETHER_PROT_WRITE);
-    if (handle < 0)
-        return false;
-    scratch = (uint8_t *)handle;
     /* Everything said to this client comes back here: the request for a device
      * goes out with this as its reply, and the session the device names carries
      * on the same queue. */
@@ -496,11 +493,14 @@ static int submit(uint32_t operation) {
     const struct block_device *device = device_of(job.index);
     if (device == NULL)
         return AETHER_POSIX_NO_DEVICE;
+    aether_handle_t transfer_memory = job.direct ? job.transfer_memory : memory;
+    uint64_t transfer_offset = job.direct ? job.transfer_offset : 0;
     uint64_t wire = next_cookie++;
     job.wire = wire;
     job_state = BLOCK_JOB_OUT;
-    int result = aether_block_request(device->session, operation, job.sector,
-                                      memory, 0, job.span, wire);
+    int result =
+        aether_block_request(device->session, operation, job.sector,
+                             transfer_memory, transfer_offset, job.span, wire);
     if (result != AETHER_OK) {
         /* Nothing went out, so there is nothing to wait for and nothing that
          * can answer. */
@@ -511,9 +511,12 @@ static int submit(uint32_t operation) {
 }
 
 static int transfer_locked(uint64_t cookie, bool write, uint64_t device,
-                           uint64_t position, uint8_t *bytes, size_t count,
+                           uint64_t position, aether_handle_t transfer_memory,
+                           uint64_t transfer_offset, size_t count,
                            size_t *actual) {
     *actual = 0;
+    if (transfer_memory == 0 || transfer_offset > UINT64_MAX - (uint64_t)count)
+        return AETHER_INVALID;
     uint32_t index = AETHER_DEVICE_MINOR(device);
     const struct block_device *target = device_of(index);
     if (target == NULL || target->session == 0)
@@ -534,14 +537,32 @@ static int transfer_locked(uint64_t cookie, bool write, uint64_t device,
             /* What came back was the read half of a read-modify-write: the
              * caller's bytes go over the old ones in the scratch and the whole
              * span goes out again. */
-            memcpy(scratch + job.skip, bytes, job.served);
+            if (job.status != AETHER_OK) {
+                int status = job.status;
+                job_state = BLOCK_JOB_NONE;
+                return status;
+            }
+            int copied =
+                aether_memory_copy(job.transfer_memory, job.transfer_offset,
+                                   memory, job.skip, job.served);
+            if (copied != AETHER_OK) {
+                job_state = BLOCK_JOB_NONE;
+                return copied;
+            }
             job.merging = false;
             return submit(AETHER_BLOCK_WRITE);
         } else {
             int status = job.status;
             if (status == AETHER_OK) {
-                if (!job.write)
-                    memcpy(bytes, scratch + job.skip, job.served);
+                if (!job.write && !job.direct) {
+                    status = aether_memory_copy(
+                        memory, job.skip, job.transfer_memory,
+                        job.transfer_offset, job.served);
+                    if (status != AETHER_OK) {
+                        job_state = BLOCK_JOB_NONE;
+                        return status;
+                    }
+                }
                 *actual = job.served;
             }
             job_state = BLOCK_JOB_NONE;
@@ -575,6 +596,14 @@ static int transfer_locked(uint64_t cookie, bool write, uint64_t device,
     job.served = job.span - skip;
     if (job.served > count)
         job.served = (uint32_t)count;
+    job.transfer_memory = transfer_memory;
+    job.transfer_offset = transfer_offset;
+    /* The blockserver maps transferred memory at page granularity. A complete
+     * sector range can use the caller's object directly when its offset is
+     * page aligned; partial sectors still need the scratch read-modify-write.
+     */
+    job.direct = skip == 0 && job.span == job.served &&
+                 transfer_offset % AETHER_PAGE_SIZE == 0;
     if (!write) {
         /* A read takes the sectors its range touches and drops the bytes
          * before it; the caller gets `served` of them. */
@@ -582,8 +611,14 @@ static int transfer_locked(uint64_t cookie, bool write, uint64_t device,
     }
     if (skip == 0 && job.span == job.served) {
         /* Whole sectors, and the caller named all of them: nothing of what
-         * the sectors held is kept. */
-        memcpy(scratch, bytes, job.served);
+         * the sectors held is kept. A page-aligned handle can go as-is;
+         * otherwise copy it into the scratch object without reading first. */
+        if (!job.direct) {
+            int copied = aether_memory_copy(transfer_memory, transfer_offset,
+                                            memory, 0, job.served);
+            if (copied != AETHER_OK)
+                return copied;
+        }
         return submit(AETHER_BLOCK_WRITE);
     }
     /* A write that does not cover whole sectors is read back first, or the ends
@@ -601,11 +636,12 @@ bool posix_blockclient_poll(void) {
 }
 
 int posix_blockclient_transfer(uint64_t cookie, bool write, uint64_t device,
-                               uint64_t position, uint8_t *bytes, size_t count,
+                               uint64_t position, aether_handle_t caller_memory,
+                               uint64_t memory_offset, size_t count,
                                size_t *actual) {
     ulock_lock(&job_lock);
-    int result =
-        transfer_locked(cookie, write, device, position, bytes, count, actual);
+    int result = transfer_locked(cookie, write, device, position, caller_memory,
+                                 memory_offset, count, actual);
     ulock_unlock(&job_lock);
     return result;
 }

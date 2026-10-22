@@ -22,6 +22,7 @@ struct filesystem {
     bool registered;
     int64_t deadline;
     struct fs_session *mutator;
+    uint32_t page_size;
 };
 
 struct fs_session {
@@ -32,6 +33,7 @@ struct fs_session {
     aether_handle_t reply;
     aether_handle_t memory;
     uintptr_t queue_mapping;
+    uintptr_t mapping;
     uintptr_t buffer;
     size_t buffer_size;
     bool responding;
@@ -82,12 +84,15 @@ static void mounted(void *context, int result, uint32_t length) {
 }
 
 int blockserver_fs_attach(struct block_device *block, aether_handle_t bus,
-                          unsigned int index) {
+                          unsigned int index, uint32_t page_size) {
     if (index >= FILESYSTEM_LIMIT)
         return AETHER_LIMIT;
+    if (page_size == 0 || (page_size & (page_size - 1U)) != 0)
+        return AETHER_INVALID;
     struct filesystem *filesystem = &filesystems[index];
     filesystem->index = index;
     filesystem->bus = bus;
+    filesystem->page_size = page_size;
     /* A read-only device still mounts; it simply refuses every mutation. */
     return blockfs_mount(&filesystem->fs, &filesystem->mount, read_disk,
                          block->info.readonly ? NULL : write_disk,
@@ -97,10 +102,12 @@ int blockserver_fs_attach(struct block_device *block, aether_handle_t bus,
 
 static void release_memory(struct fs_session *session) {
     if (session->buffer_size != 0)
-        (void)aether_unmap(0, session->buffer, session->buffer_size);
+        (void)aether_unmap(0, session->mapping, session->buffer_size);
     if (session->memory != 0)
         (void)aether_destroy_handle(session->memory);
     session->buffer_size = 0;
+    session->mapping = 0;
+    session->buffer = 0;
     session->memory = 0;
 }
 
@@ -326,18 +333,29 @@ static void poll_session(struct fs_session *session, int64_t now) {
                 (plain && (memory != 0 || completion.flags != 0 ||
                            control->length != 0 || completion.offset != 0)) ||
                 (!plain && (completion.flags != AETHER_COMPLETION_MEMORY ||
-                            completion.offset != 0 ||
                             completion.length != control->length ||
                             control->length == 0)))
                 result = AETHER_INVALID;
         }
         if (result == AETHER_OK && !bufferless(control->operation)) {
-            size_t size = (control->length + 4095) & ~UINT64_C(4095);
+            size_t page = session->filesystem->page_size;
+            size_t within = (size_t)(completion.offset % page);
+            size_t size =
+                (within + (size_t)control->length + page - 1) & ~(page - 1);
+            uint64_t offset = completion.offset - within;
             int64_t buffer = aether_map_any(
-                0, memory, 0, size, AETHER_PROT_READ | AETHER_PROT_WRITE);
+                0, memory, (size_t)offset, size,
+                AETHER_PROT_READ |
+                    (control->operation == AETHER_FS_WRITE ||
+                             control->operation == AETHER_FS_UNLINK ||
+                             control->operation == AETHER_FS_RENAME ||
+                             control->operation == AETHER_FS_UTIMENS
+                         ? 0U
+                         : AETHER_PROT_WRITE));
             result = buffer < 0 ? (int)buffer : AETHER_OK;
             if (result == AETHER_OK) {
-                session->buffer = (uintptr_t)buffer;
+                session->mapping = (uintptr_t)buffer;
+                session->buffer = session->mapping + within;
                 session->buffer_size = size;
             }
         }

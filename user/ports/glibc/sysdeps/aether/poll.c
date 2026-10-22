@@ -1,25 +1,5 @@
-/* `poll`, and the reason it is a loop rather than a wait.
-
-   There is nothing to wait *on*. A descriptor's readiness here is a question
-   the posix server answers about one descriptor at a time -- is a read of this
-   one going to return now -- and a set of descriptors is a list of those
-   questions with an `or` in front of it. The kernel has no idea any of them
-   were asked, so it cannot wake this thread when one of the answers changes.
-   What it can do is what `aether_wait_queues` is for: sleep this thread for a
-   while and let anything at all wake it. So the loop asks every question,
-   sleeps briefly if none of them is yes, and asks again.
-
-   That is a poll, and it is not a busy wait -- the sleep is a real one and the
-   thread is not running during it. What it costs is the resolution: a
-   descriptor that becomes ready a microsecond after a pass is noticed on the
-   next one, so a program that polls in a loop wakes within a millisecond of an
-   event rather than at it. The calls that must be prompt rather than prompt
-   enough do not come through here: a read of a stream blocks in the server,
-   which is where the wakeup belongs and where it already is.
-
-   The descriptors the library keeps for itself -- a set, a counter, a timer and
-   a signal descriptor -- are answered before the server is asked anything, by
-   `__aether_fd_poll`, because the server never issued those numbers.
+/* Poll shared streams and local counters by notification generations.
+   Other descriptor kinds retain bounded readiness rescans.
 
    Copyright (C) 1994-2026 Free Software Foundation, Inc.
    This file is part of the GNU C Library.
@@ -50,12 +30,7 @@
 #include "aether-libc.h"
 #include "aether-posix.h"
 #include "signal-session.h"
-
-/* How long a pass that found nothing sleeps for. A millisecond is the number
-   the syscall's own timeout is counted in, and it is where the two costs meet:
-   a shorter sleep is a thread that spends its time in the kernel asking, and a
-   longer one is a program that answers late. */
-#define AETHER_POLL_PASS UINT64_C(1000000)
+#include "aether-poll.h"
 
 int __poll(struct pollfd *fds, nfds_t nfds, int timeout) {
     if (nfds != 0 && fds == NULL)
@@ -85,6 +60,8 @@ int __poll(struct pollfd *fds, nfds_t nfds, int timeout) {
             error = EINTR;
             break;
         }
+        struct aether_poll_wait wait;
+        __aether_poll_begin(&wait);
         ready = 0;
         for (nfds_t index = 0; index < nfds; ++index) {
             fds[index].revents = 0;
@@ -150,20 +127,24 @@ int __poll(struct pollfd *fds, nfds_t nfds, int timeout) {
             if (fds[index].revents != 0)
                 ++ready;
         }
-        if (error != 0 || ready != 0)
+        if (error != 0 || ready != 0) {
+            __aether_poll_end(&wait);
             break;
+        }
         /* A poll asked not to wait answers now rather than sleeping out a
            millisecond first. */
-        if (timeout == 0)
+        if (timeout == 0) {
+            __aether_poll_end(&wait);
             break;
+        }
 
         uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
-        if (now >= deadline)
+        if (now >= deadline) {
+            __aether_poll_end(&wait);
             break;
-        uint64_t next = now + AETHER_POLL_PASS;
-        if (next < now || next > deadline)
-            next = deadline;
-        int result = aether_wait_queues(NULL, 0, next);
+        }
+        int result = __aether_poll_sleep(&wait, deadline, notified);
+        __aether_poll_end(&wait);
         if (result == AETHER_INTERRUPTED) {
             error = EINTR;
             break;

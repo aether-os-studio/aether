@@ -27,6 +27,16 @@
 #include "aether-libc.h"
 #include "event-local.h"
 #include "signal-session.h"
+#include "aether-poll.h"
+
+/* Generations survive descriptor close and slot reuse. */
+static _Atomic uint32_t eventfd_sequence[AETHER_EVENTFD_LIMIT];
+
+static void eventfd_notify(struct aether_eventfd *counter) {
+    _Atomic uint32_t *word = &eventfd_sequence[counter - aether_local_eventfds];
+    atomic_fetch_add_explicit(word, 1, memory_order_release);
+    (void)aether_futex_wake((const uint32_t *)word, UINT32_MAX);
+}
 
 /* The conditions the four kinds are waited on with. Each is a function of the
    object alone, which is what `__aether_local_wait` asks over and over. */
@@ -49,6 +59,8 @@ static bool eventfd_update(struct aether_eventfd *counter, uint64_t *expected,
         memory_order_relaxed);
     if (ATOMIC_LLONG_LOCK_FREE != 2)
         __aether_signal_release();
+    if (updated)
+        eventfd_notify(counter);
     return updated;
 }
 
@@ -166,14 +178,18 @@ void __aether_local_hold(enum aether_local_kind kind, size_t index) {
 void __aether_local_release(enum aether_local_kind kind, size_t index) {
     switch (kind) {
     case AETHER_LOCAL_EPOLL:
-        if (--aether_local_epoll_sets[index].references == 0)
+        if (--aether_local_epoll_sets[index].references == 0) {
+            __aether_epoll_notify(&aether_local_epoll_sets[index]);
             memset(&aether_local_epoll_sets[index], 0,
                    sizeof(aether_local_epoll_sets[index]));
+        }
         break;
     case AETHER_LOCAL_EVENTFD:
-        if (--aether_local_eventfds[index].references == 0)
+        if (--aether_local_eventfds[index].references == 0) {
+            eventfd_notify(&aether_local_eventfds[index]);
             memset(&aether_local_eventfds[index], 0,
                    sizeof(aether_local_eventfds[index]));
+        }
         break;
     case AETHER_LOCAL_TIMERFD:
         if (--aether_local_timerfds[index].references == 0)
@@ -295,15 +311,21 @@ int __aether_local_dup_to(int descriptor, int target, int *value) {
 int __aether_local_poll(int descriptor, int writing, int *ready) {
     /* A card is readable when it has a flip the program has not been told
        about, which is the question a compositor's event loop is asking. */
-    if (__aether_card_poll(descriptor, writing, ready))
+    if (__aether_card_poll(descriptor, writing, ready)) {
+        __aether_poll_fallback();
         return 1;
+    }
     struct aether_epoll_set *set = __aether_epoll_for(descriptor);
     if (set != NULL) {
+        __aether_poll_fallback();
         *ready = !writing && __aether_epoll_pending(set, 0);
         return 1;
     }
     struct aether_eventfd *counter = __aether_eventfd_for(descriptor);
     if (counter != NULL) {
+        __aether_poll_word(
+            (const uint32_t
+                 *)&eventfd_sequence[counter - aether_local_eventfds]);
         const uint64_t count = eventfd_count(counter);
         *ready = writing ? count < UINT64_MAX - 1 : count > 0;
         return 1;
@@ -313,6 +335,7 @@ int __aether_local_poll(int descriptor, int writing, int *ready) {
         struct aether_signalfd *signals = __aether_signalfd_for(descriptor);
         if (signals == NULL)
             return 0;
+        __aether_poll_fallback();
         /* A signal descriptor is readable when one of the signals it is about
            is waiting, and is never writable -- the same shape a timer has, and
            for the same reason: what it reports is something that happened.
@@ -328,6 +351,7 @@ int __aether_local_poll(int descriptor, int writing, int *ready) {
         *ready = error == 0 && (waiting & signals->mask) != 0;
         return 1;
     }
+    __aether_poll_fallback();
     /* A timer is only ever readable, and only once its time has come. Writing
        to one is a mistake Linux answers by not being a thing that can
        happen. */

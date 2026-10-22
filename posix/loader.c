@@ -33,15 +33,15 @@ static uint64_t little(const uint8_t *bytes, size_t count) {
 }
 
 static int read_exact(const struct posix_filesystem *driver, void *context,
-                      uint64_t inode, uint64_t offset, uint8_t *bytes,
-                      size_t length) {
+                      uint64_t inode, uint64_t offset, aether_handle_t memory,
+                      uint64_t memory_offset, size_t length) {
     for (size_t done = 0; done < length;) {
         size_t actual = 0;
         size_t wanted = length - done;
         if (wanted > AETHER_POSIX_TRANSFER_MAX)
             wanted = AETHER_POSIX_TRANSFER_MAX;
-        int result = driver->read(context, inode, offset + done, bytes + done,
-                                  wanted, &actual);
+        int result = driver->read(context, inode, offset + done, memory,
+                                  memory_offset + done, wanted, &actual);
         if (result != AETHER_OK)
             return result;
         if (actual == 0 || actual > wanted)
@@ -59,22 +59,37 @@ static int runtime_size(const struct posix_filesystem *driver, void *context,
     uint8_t header[64], headers[128 * 56];
     if (entry->size < sizeof(header))
         return AETHER_INVALID;
-    int result = read_exact(driver, context, entry->identifier, 0, header,
-                            sizeof(header));
+    size_t scratch_size = (sizeof(headers) + page - 1) & ~((size_t)page - 1);
+    int64_t scratch = aether_memory_create(scratch_size, AETHER_PROT_READ |
+                                                             AETHER_PROT_WRITE);
+    if (scratch < 0)
+        return (int)scratch;
+    int result = read_exact(driver, context, entry->identifier, 0,
+                            (aether_handle_t)scratch, 0, sizeof(header));
+    if (result == AETHER_OK)
+        result = aether_memory_read((aether_handle_t)scratch, 0, header,
+                                    sizeof(header));
     if (result != AETHER_OK)
-        return result;
-    if (memcmp(header, "\177ELF\002\001\001", 7) != 0)
-        return AETHER_NOT_SUPPORTED;
+        goto done;
+    if (memcmp(header, "\177ELF\002\001\001", 7) != 0) {
+        result = AETHER_NOT_SUPPORTED;
+        goto done;
+    }
     uint64_t offset = little(header + 32, 8);
     size_t count = (size_t)little(header + 56, 2);
     if (little(header + 52, 2) != 64 || little(header + 54, 2) != 56 ||
         count == 0 || count > 128 || offset > entry->size ||
-        count * 56 > entry->size - offset)
-        return AETHER_INVALID;
-    result = read_exact(driver, context, entry->identifier, offset, headers,
-                        count * 56);
+        count * 56 > entry->size - offset) {
+        result = AETHER_INVALID;
+        goto done;
+    }
+    result = read_exact(driver, context, entry->identifier, offset,
+                        (aether_handle_t)scratch, 0, count * 56);
+    if (result == AETHER_OK)
+        result = aether_memory_read((aether_handle_t)scratch, 0, headers,
+                                    count * 56);
     if (result != AETHER_OK)
-        return result;
+        goto done;
     uint64_t end = offset + count * 56;
     if (end < sizeof(header))
         end = sizeof(header);
@@ -84,13 +99,17 @@ static int runtime_size(const struct posix_filesystem *driver, void *context,
         if (type != 1 && type != 2 && type != 3 && type != 7)
             continue;
         uint64_t first = little(item + 8, 8), size = little(item + 32, 8);
-        if (first > entry->size || size > entry->size - first)
-            return AETHER_INVALID;
+        if (first > entry->size || size > entry->size - first) {
+            result = AETHER_INVALID;
+            goto done;
+        }
         if (size != 0 && first + size > end)
             end = first + size;
     }
     *length = (size_t)end;
-    return AETHER_OK;
+done:
+    (void)aether_destroy_handle((aether_handle_t)scratch);
+    return result;
 }
 
 /* A file whose bytes are in an image the server holds -- an initramfs entry or
@@ -144,13 +163,12 @@ static int fetch(void *context, const struct aether_archive_entry *entry,
         size_t want = runtime - offset;
         if (want > AETHER_POSIX_TRANSFER_MAX)
             want = AETHER_POSIX_TRANSFER_MAX;
-        /* Commit through the kernel so OOM is returned to exec instead of
-         * killing the filesystem completion worker on a lazy write fault. */
         result = aether_memory_copy((uint64_t)memory, offset, (uint64_t)memory,
                                     offset, want);
-        if (result == AETHER_OK)
-            result = read_exact(driver, driver_context, entry->identifier,
-                                offset, destination + offset, want);
+        if (result != AETHER_OK)
+            return result;
+        result = read_exact(driver, driver_context, entry->identifier, offset,
+                            (aether_handle_t)memory, offset, want);
         if (result != AETHER_OK)
             return result;
         offset += want;
@@ -239,13 +257,18 @@ int posix_loader_head(const struct posix_process *process, const char *path,
     size_t want = (size_t)entry.size < room ? (size_t)entry.size : room;
     const struct posix_volume *volume = posix_vfs_volume_of(entry.data);
     if (volume != NULL) {
-        /* The copy is out of memory the volume names, not out of the volume, so
-         * the answer is complete before the hold is given back. */
-        if (want != 0)
-            memcpy(bytes, entry.data, want);
+        uintptr_t base = (uintptr_t)volume->data;
+        uintptr_t data = (uintptr_t)entry.data;
+        uint64_t offset = data >= base ? data - base : UINT64_MAX;
+        result = offset > volume->size || want > volume->size - offset
+                     ? AETHER_INVALID
+                 : want == 0
+                     ? AETHER_OK
+                     : aether_memory_read(volume->memory, offset, bytes, want);
         posix_vfs_release_volume(volume);
-        *length = want;
-        return AETHER_OK;
+        if (result == AETHER_OK)
+            *length = want;
+        return result;
     }
     void *driver_context;
     const struct posix_filesystem *driver =
@@ -254,9 +277,17 @@ int posix_loader_head(const struct posix_process *process, const char *path,
         return AETHER_NOT_SUPPORTED;
     if (want == 0)
         return AETHER_OK;
+    size_t scratch_size = (want + page - 1) & ~((size_t)page - 1);
+    int64_t scratch = aether_memory_create(scratch_size, AETHER_PROT_READ |
+                                                             AETHER_PROT_WRITE);
+    if (scratch < 0)
+        return (int)scratch;
     size_t actual = 0;
-    result =
-        driver->read(driver_context, entry.identifier, 0, bytes, want, &actual);
+    result = driver->read(driver_context, entry.identifier, 0,
+                          (aether_handle_t)scratch, 0, want, &actual);
+    if (result == AETHER_OK && actual != 0)
+        result = aether_memory_read((aether_handle_t)scratch, 0, bytes, actual);
+    (void)aether_destroy_handle((aether_handle_t)scratch);
     if (result != AETHER_OK)
         return result;
     *length = actual;

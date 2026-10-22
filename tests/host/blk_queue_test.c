@@ -11,6 +11,7 @@ static uint8_t expected_byte;
 static bool synchronization_fails, allocation_fails;
 static unsigned int allocations;
 static unsigned int status_reads, acknowledgements, synchronizations;
+static int64_t clock_now = 1;
 static uint32_t device_status = VIRTIO_STATUS_DRIVER_OK, interrupt_status;
 
 int64_t aether_dma_create(aether_handle_t device, size_t size) {
@@ -58,7 +59,7 @@ int aether_destroy_handle(aether_handle_t handle) {
 }
 int64_t aether_clock(enum aether_clock clock) {
     (void)clock;
-    return 1;
+    return clock_now;
 }
 int virtio_reset(struct virtio_transport *transport) {
     (void)transport;
@@ -137,7 +138,7 @@ int main(void) {
     assert(virtio_blk_submit(&block, VIRTIO_BLK_READ, 0, NULL, 512, &callbacks,
                              completed) == AETHER_OK);
     assert(virtio_blk_poll(&block) == AETHER_OK);
-    assert(callbacks == 1 && acknowledgements == 0 && virtio_blk_busy(&block));
+    assert(callbacks == 1 && acknowledgements == 1 && virtio_blk_busy(&block));
     assert(status_reads == 0);
     memset((void *)(block.buffers[0].mapping + 8192), expected_byte, 512);
     *(uint8_t *)(block.buffers[0].mapping + 4096) = 0;
@@ -204,6 +205,7 @@ int main(void) {
         used = (void *)(block.mapping + USED_OFFSET);
         used->entries[at] = (struct used_element){.id = 0, .length = 513};
         used->index = (uint16_t)(at + 1);
+        clock_now += CONFIG_INTERVAL;
         interrupt_status = VIRTIO_INTERRUPT_CONFIG;
         previous_status = status_reads;
         if (at != 0) {
@@ -216,6 +218,64 @@ int main(void) {
         assert(!virtio_blk_busy(&block));
     }
     assert(callbacks == 5 + VIRTIO_BLK_SLOTS);
+    virtio_blk_stop(&block);
+    device_status = VIRTIO_STATUS_DRIVER_OK;
+    block = make_block();
+    unsigned int previous_ack = acknowledgements;
+    expected_result = AETHER_OK;
+    expected_length = 512;
+    for (unsigned int at = 0; at < 256; ++at) {
+        assert(virtio_blk_submit(&block, VIRTIO_BLK_READ, 0, NULL, 512,
+                                 &callbacks, completed) == AETHER_OK);
+        memset((void *)(block.buffers[0].mapping + 8192), expected_byte, 512);
+        *(uint8_t *)(block.buffers[0].mapping + 4096) = 0;
+        used = (void *)(block.mapping + USED_OFFSET);
+        used->entries[at % VIRTIO_BLK_QUEUE_SIZE] =
+            (struct used_element){.id = 0, .length = 513};
+        used->index = (uint16_t)(at + 1);
+        ++clock_now;
+        assert(virtio_blk_poll(&block) == AETHER_OK &&
+               !virtio_blk_busy(&block));
+    }
+    assert(acknowledgements == previous_ack + 1);
+    assert(virtio_blk_submit(&block, VIRTIO_BLK_READ, 0, NULL, 512, &callbacks,
+                             completed) == AETHER_OK);
+    device_status |= VIRTIO_STATUS_NEEDS_RESET;
+    interrupt_status = VIRTIO_INTERRUPT_CONFIG;
+    expected_result = AETHER_FAULT;
+    expected_length = 0;
+    clock_now += CONFIG_INTERVAL;
+    assert(virtio_blk_poll(&block) == AETHER_FAULT && !virtio_blk_busy(&block));
+    assert(acknowledgements == previous_ack + 2 && interrupt_status == 0);
+    virtio_blk_stop(&block);
+
+    device_status = VIRTIO_STATUS_DRIVER_OK;
+    block = make_block();
+    block.transport.dma_coherent = true;
+    previous_sync = synchronizations;
+    expected_result = AETHER_OK;
+    expected_length = 512;
+    /* Coherent DMA still publishes every slot and observes device completions.
+       Unknown domains above must retain their synchronization failure path. */
+    for (unsigned int slot = 0; slot < VIRTIO_BLK_SLOTS; ++slot) {
+        assert(virtio_blk_submit(&block, VIRTIO_BLK_READ, slot, NULL, 512,
+                                 &callbacks, completed) == AETHER_OK);
+        memset((void *)(block.buffers[slot].mapping + 8192), expected_byte,
+               512);
+        *(uint8_t *)(block.buffers[slot].mapping + 4096) = 0;
+    }
+    unsigned int previous_callbacks = callbacks;
+    for (unsigned int poll = 0; poll < 256; ++poll)
+        assert(virtio_blk_poll(&block) == AETHER_OK);
+    assert(callbacks == previous_callbacks);
+    used = (void *)(block.mapping + USED_OFFSET);
+    for (unsigned int slot = 0; slot < VIRTIO_BLK_SLOTS; ++slot)
+        used->entries[slot] =
+            (struct used_element){.id = slot * 3, .length = 513};
+    used->index = VIRTIO_BLK_SLOTS;
+    assert(virtio_blk_poll(&block) == AETHER_OK && !virtio_blk_busy(&block));
+    assert(callbacks == previous_callbacks + VIRTIO_BLK_SLOTS);
+    assert(synchronizations == previous_sync);
     virtio_blk_stop(&block);
     puts("virtio-blk: lazy buffers, full queue, OOM, completion and stop "
          "passed");

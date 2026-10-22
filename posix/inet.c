@@ -1,5 +1,6 @@
 #include "inet.h"
 #include "credential.h"
+#include "poll-state.h"
 #include <aether/ambus.h>
 #include <aether/hashmap.h>
 #include <aether/lock.h>
@@ -45,6 +46,7 @@ static bool append_control(uint8_t *bytes, size_t capacity, size_t *used,
     return true;
 }
 struct posix_inet_socket {
+    struct posix_poll_state poll;
     uint64_t id;
     uint32_t protocol;
     uint32_t ready;
@@ -81,6 +83,7 @@ static void event(const struct aether_net_control *control) {
         socket->ready = control->flags;
         socket->connection = control->value;
         socket->error = control->status;
+        posix_poll_publish(&socket->poll, socket->ready);
     }
 }
 static void disconnect(void) {
@@ -92,6 +95,7 @@ static void disconnect(void) {
             socket->ready = AETHER_NET_ERROR | AETHER_NET_HANGUP;
             socket->connection = 0;
             socket->error = AETHER_POSIX_CONNECTION_RESET;
+            posix_poll_publish(&socket->poll, socket->ready);
         }
     }
     if (session != 0)
@@ -623,6 +627,7 @@ void posix_inet_close(struct posix_socket *socket) {
         socket->inet->head = message->next;
         ufree(message);
     }
+    posix_poll_dispose(&socket->inet->poll);
     ufree(socket->inet);
     socket->inet = NULL;
     ulock_unlock(&lock);
@@ -632,6 +637,15 @@ uint32_t posix_inet_events(const struct posix_socket *socket) {
     uint32_t ready = socket->inet->ready;
     ulock_unlock(&lock);
     return ready;
+}
+int posix_inet_poll_state(struct posix_socket *socket,
+                          struct posix_process *process,
+                          struct aether_posix_control *control) {
+    ulock_lock(&lock);
+    int result = posix_poll_map(&socket->inet->poll, process, control,
+                                page_size, socket->inet->ready);
+    ulock_unlock(&lock);
+    return result;
 }
 bool posix_inet_ready(const struct posix_socket *socket, bool writing) {
     uint32_t ready = posix_inet_events(socket);
@@ -708,6 +722,7 @@ static int route_enqueue(struct posix_inet_socket *socket, const void *bytes,
     socket->tail = message;
     socket->queued += length;
     socket->ready |= AETHER_NET_READABLE;
+    posix_poll_publish(&socket->poll, socket->ready);
     return AETHER_OK;
 }
 
@@ -743,6 +758,7 @@ static int route_response(struct posix_inet_socket *sender,
                     if (result != AETHER_OK) {
                         socket->error = result;
                         socket->ready |= AETHER_NET_ERROR;
+                        posix_poll_publish(&socket->poll, socket->ready);
                     }
                 }
         } else {
@@ -850,6 +866,7 @@ static int route_message(struct posix_inet_socket *socket,
         if (socket->head == NULL) {
             socket->tail = NULL;
             socket->ready &= ~AETHER_NET_READABLE;
+            posix_poll_publish(&socket->poll, socket->ready);
         }
         socket->queued -= message->length;
         ufree(message);
@@ -981,9 +998,12 @@ int posix_inet_message(struct posix_process *process,
                              AETHER_RIGHT_READ | AETHER_RIGHT_MAP |
                                  AETHER_RIGHT_TRANSFER |
                                  (send ? 0U : AETHER_RIGHT_WRITE));
-        if (result == AETHER_BUSY)
+        if (result == AETHER_BUSY) {
             description->socket->inet->ready &=
                 ~(send ? AETHER_NET_WRITABLE : AETHER_NET_READABLE);
+            posix_poll_publish(&description->socket->inet->poll,
+                               description->socket->inet->ready);
+        }
         ulock_unlock(&lock);
     }
     if (result == AETHER_OK && !description->socket->inet->route) {

@@ -10,7 +10,8 @@ void posix_files_release_window(struct posix_request *request);
  * the filesystem branch of a read, which the pager asks for directly as well.
  */
 int posix_file_bytes(struct posix_description *description, uint64_t position,
-                     uint8_t *bytes, size_t count, size_t *actual);
+                     aether_handle_t memory, uint64_t memory_offset,
+                     size_t count, size_t *actual);
 
 void posix_files_init(const struct aether_archive *archive,
                       const struct aether_bootstrap *bootstrap,

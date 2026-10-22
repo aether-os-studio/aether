@@ -1,6 +1,8 @@
 #include "cgroupfs.h"
 #include "state.h"
 #include <aether/string.h>
+#include <aether/syscall.h>
+#include <aether/umalloc.h>
 
 /* The cgroup2 hierarchy. */
 
@@ -640,8 +642,9 @@ static int cgroup_stat(void *context, uint64_t identifier,
     return cgroup_entry(group, which, entry);
 }
 
-static int cgroup_read(void *context, uint64_t identifier, uint64_t offset,
-                       uint8_t *bytes, size_t length, size_t *actual) {
+static int cgroup_read_bytes(void *context, uint64_t identifier,
+                             uint64_t offset, uint8_t *bytes, size_t length,
+                             size_t *actual) {
     (void)context;
     size_t group = 0;
     unsigned int which = 0;
@@ -736,8 +739,9 @@ static int cgroup_subtree(size_t group, const uint8_t *bytes, size_t length,
     return AETHER_OK;
 }
 
-static int cgroup_write(void *context, uint64_t identifier, uint64_t offset,
-                        const uint8_t *bytes, size_t length, size_t *actual) {
+static int cgroup_write_bytes(void *context, uint64_t identifier,
+                              uint64_t offset, const uint8_t *bytes,
+                              size_t length, size_t *actual) {
     (void)context;
     size_t group = 0;
     unsigned int which = 0;
@@ -788,6 +792,36 @@ static int cgroup_write(void *context, uint64_t identifier, uint64_t offset,
          * tell it to do something else. */
         return AETHER_POSIX_READ_ONLY;
     }
+}
+
+static int cgroup_read(void *context, uint64_t identifier, uint64_t offset,
+                       aether_handle_t memory, uint64_t memory_offset,
+                       size_t length, size_t *actual) {
+    uint8_t *bytes = umalloc(length == 0 ? 1 : length);
+    if (bytes == NULL)
+        return AETHER_NO_MEMORY;
+    int result =
+        cgroup_read_bytes(context, identifier, offset, bytes, length, actual);
+    if (result == AETHER_OK && *actual != 0)
+        result = aether_memory_write(memory, memory_offset, bytes, *actual);
+    ufree(bytes);
+    return result;
+}
+
+static int cgroup_write(void *context, uint64_t identifier, uint64_t offset,
+                        aether_handle_t memory, uint64_t memory_offset,
+                        size_t length, size_t *actual) {
+    uint8_t *bytes = umalloc(length == 0 ? 1 : length);
+    if (bytes == NULL)
+        return AETHER_NO_MEMORY;
+    int result = length == 0
+                     ? AETHER_OK
+                     : aether_memory_read(memory, memory_offset, bytes, length);
+    if (result == AETHER_OK)
+        result = cgroup_write_bytes(context, identifier, offset, bytes, length,
+                                    actual);
+    ufree(bytes);
+    return result;
 }
 
 /* Name a group that is already open. */

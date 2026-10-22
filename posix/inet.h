@@ -28,6 +28,8 @@ void posix_inet_close(struct posix_socket *);
 bool posix_inet_pending(const struct posix_socket *);
 bool posix_inet_ready(const struct posix_socket *, bool writing);
 uint32_t posix_inet_events(const struct posix_socket *);
+int posix_inet_poll_state(struct posix_socket *, struct posix_process *,
+                          struct aether_posix_control *);
 bool posix_inet_connect_ready(const struct posix_socket *);
 int posix_inet_message(struct posix_process *, struct aether_posix_control *,
                        aether_handle_t, const struct aether_completion *,

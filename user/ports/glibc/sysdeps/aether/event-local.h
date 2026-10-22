@@ -226,6 +226,7 @@ uint64_t __aether_timerfd_expirations(const struct aether_timerfd *timer);
 
 /* epoll's readiness question, which is asked by `poll` and by a watch on a
    set. Defined in `epoll.c`. */
+void __aether_epoll_notify(struct aether_epoll_set *set);
 int __aether_epoll_pending(struct aether_epoll_set *set, unsigned int depth);
 uint32_t __aether_epoll_current(struct aether_epoll_watch *watch,
                                 unsigned int depth);

@@ -146,6 +146,45 @@ static int read_the_disk(void) {
     return 0;
 }
 
+/* Preserve the last sector byte for byte while exercising both transfer
+ * paths: a whole-sector handle handoff, then an unaligned read-modify-write. */
+static int write_back_same_bytes(void) {
+    struct stat info;
+    int descriptor = open(DISK_NODE, O_RDWR);
+    if (descriptor < 0 || fstat(descriptor, &info) != 0 || info.st_size < 512) {
+        complain("blockdev: /dev/vda cannot be opened for a safe write test");
+        if (descriptor >= 0)
+            (void)close(descriptor);
+        return 1;
+    }
+    unsigned char original[512];
+    unsigned char verify[512];
+    off_t position = info.st_size - (off_t)sizeof(original);
+    if (pread(descriptor, original, sizeof(original), position) !=
+            (ssize_t)sizeof(original) ||
+        pwrite(descriptor, original, sizeof(original), position) !=
+            (ssize_t)sizeof(original) ||
+        pread(descriptor, verify, sizeof(verify), position) !=
+            (ssize_t)sizeof(verify) ||
+        memcmp(original, verify, sizeof(original)) != 0) {
+        complain(
+            "blockdev: whole-sector write did not preserve the last sector");
+        (void)close(descriptor);
+        return 1;
+    }
+    if (pwrite(descriptor, original + 137, 37, position + 137) != 37 ||
+        pread(descriptor, verify, sizeof(verify), position) !=
+            (ssize_t)sizeof(verify) ||
+        memcmp(original, verify, sizeof(original)) != 0) {
+        complain(
+            "blockdev: partial-sector write did not preserve its neighbours");
+        (void)close(descriptor);
+        return 1;
+    }
+    (void)close(descriptor);
+    return 0;
+}
+
 int main(void) {
     if (node_is(DISK_NODE, S_IFBLK, DISK_NUMBER,
                 "blockdev: /dev/vda is not a block device with its own "
@@ -160,6 +199,8 @@ int main(void) {
     if (size_is_real() != 0)
         return 1;
     if (read_the_disk() != 0)
+        return 1;
+    if (write_back_same_bytes() != 0)
         return 1;
     const char success[] =
         "blockdev: the disk is published as a block device node and reads as "

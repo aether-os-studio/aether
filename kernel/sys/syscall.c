@@ -438,7 +438,8 @@ static bool is_ipc_syscall(uint64_t number) {
             number <= AETHER_SYS_WAIT_QUEUES) ||
            number == AETHER_SYS_CHANNEL_STATUS ||
            number == AETHER_SYS_CHANNEL_NOTIFY ||
-           (number >= AETHER_SYS_FUTEX_WAIT && number <= AETHER_SYS_FUTEX_WAKE);
+           (number >= AETHER_SYS_FUTEX_WAIT &&
+            number <= AETHER_SYS_FUTEX_WAIT_MANY);
 }
 
 int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
@@ -464,6 +465,17 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
             resource_put(resource);
         }
         return result;
+    }
+    case AETHER_SYS_FUTEX_WAIT_MANY: {
+        if (arguments[1] == 0 || arguments[1] > AETHER_FUTEX_MAX_WAIT ||
+            arguments[3] != 0 || arguments[4] != 0 || arguments[5] != 0)
+            return AETHER_INVALID;
+        struct aether_futex_wait words[AETHER_FUTEX_MAX_WAIT];
+        int result =
+            copy_in(words, arguments[0], (size_t)arguments[1] * sizeof(*words));
+        return result == AETHER_OK
+                   ? futex_wait_many(words, (size_t)arguments[1], arguments[2])
+                   : result;
     }
     case AETHER_SYS_FUTEX_WAIT:
     case AETHER_SYS_FUTEX_WAKE:
@@ -861,6 +873,56 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
             resource_put(destination);
         }
         resource_put(source);
+        return result;
+    }
+    case AETHER_SYS_MEMORY_READ:
+    case AETHER_SYS_MEMORY_WRITE: {
+        if (arguments[4] != 0 || arguments[5] != 0 || arguments[3] == 0 ||
+            arguments[3] > USER_LIMIT || arguments[2] == 0 ||
+            arguments[2] >= USER_LIMIT ||
+            arguments[3] > USER_LIMIT - arguments[2])
+            return AETHER_INVALID;
+        bool write = number == AETHER_SYS_MEMORY_WRITE;
+        struct resource *resource;
+        int result =
+            lookup(arguments[0], AETHER_MEMORY,
+                   write ? AETHER_RIGHT_WRITE : AETHER_RIGHT_READ, &resource);
+        if (result != AETHER_OK)
+            return result;
+        struct memory *memory = (struct memory *)resource;
+        uint32_t permission = write ? AETHER_PROT_WRITE : AETHER_PROT_READ;
+        if (memory->kind != MEMORY_PAGED ||
+            (memory->protections & permission) == 0) {
+            result = AETHER_DENIED;
+        } else if (arguments[1] > memory->size ||
+                   arguments[3] > memory->size - arguments[1]) {
+            result = AETHER_INVALID;
+        } else {
+            uint8_t bytes[PAGE_SIZE];
+            size_t done = 0;
+            while (done < arguments[3]) {
+                size_t within = (size_t)((arguments[1] + done) % PAGE_SIZE);
+                size_t count = MIN((size_t)arguments[3] - done,
+                                   (size_t)PAGE_SIZE - within);
+                if (write) {
+                    result = copy_in(bytes, arguments[2] + done, count);
+                    if (result == AETHER_OK)
+                        result = memory_write_fragment(
+                            memory, (size_t)((arguments[1] + done) / PAGE_SIZE),
+                            within, bytes, count);
+                } else {
+                    result = memory_read_fragment(
+                        memory, (size_t)((arguments[1] + done) / PAGE_SIZE),
+                        within, bytes, count);
+                    if (result == AETHER_OK)
+                        result = copy_out(arguments[2] + done, bytes, count);
+                }
+                if (result != AETHER_OK)
+                    break;
+                done += count;
+            }
+        }
+        resource_put(resource);
         return result;
     }
     case AETHER_SYS_MEMORY_VIEW: {

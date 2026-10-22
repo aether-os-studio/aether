@@ -30,6 +30,7 @@ struct virtio_blk {
     uintptr_t mapping;
     uint64_t physical;
     uint64_t sectors;
+    int64_t config_after;
     uint16_t available;
     uint16_t used;
     bool readonly;

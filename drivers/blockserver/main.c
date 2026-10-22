@@ -350,8 +350,8 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                  aether_clock(AETHER_CLOCK_MONOTONIC) < deadline);
         if (result != AETHER_OK)
             return result;
-        result =
-            blockserver_fs_attach(&service->block, bootstrap->endpoint, count);
+        result = blockserver_fs_attach(&service->block, bootstrap->endpoint,
+                                       count, page_size);
         if (result != AETHER_OK)
             return result;
         ++count;

@@ -839,7 +839,9 @@ int address_space_map_segments(struct address_space *space, uint64_t address,
                 (unsigned int)(segments[index].length / PAGE_SIZE),
                 segments[index].protections);
     } else {
-        arch_user_invalidate(space->asid, address, length);
+        /* New mappings replace absent entries; remote stale misses recover
+         * through demand faults. Revocations above still require a barrier. */
+        arch_user_invalidate_local(space->asid, address, length);
     }
     page_cursor_close(&cursor);
     return result;
@@ -1300,6 +1302,10 @@ int address_space_unmap(struct address_space *space, uint64_t address,
             memory_mapping_release(retired[index].memory, 1,
                                    retired[index].protections);
     }
+    uint64_t flags = spin_lock_irqsave(&space->tree_lock);
+    if (space->map_hint != 0 && address < space->map_hint)
+        space->map_hint = address;
+    spin_unlock_irqrestore(&space->tree_lock, flags);
     page_cursor_close(&cursor);
     return AETHER_OK;
 }

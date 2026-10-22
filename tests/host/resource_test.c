@@ -10,6 +10,7 @@
 #include <kernel/thread.h>
 #include <kernel/wait.h>
 #include <kernel/ipc.h>
+#include <aether/syscall.h>
 #include <assert.h>
 #include <pthread.h>
 #include <sched.h>
@@ -355,6 +356,68 @@ static void futex_waits(void) {
     resource_put(address_space_resource(wait_space));
     wait_space = NULL;
     wait_thread = NULL;
+    wait_cache_release();
+    drain();
+}
+
+static void futex_vectors(void) {
+    struct memory *memory = memory_create(2 * PAGE_SIZE, READ_WRITE);
+    wait_space = address_space_create();
+    assert(memory && wait_space);
+    assert(address_space_map(wait_space, TEST_VA, memory, 0, 2 * PAGE_SIZE,
+                             READ_WRITE) == AETHER_OK);
+    assert(address_space_map(wait_space, TEST_VA + 8 * PAGE_SIZE, memory, 0,
+                             PAGE_SIZE, READ_WRITE) == AETHER_OK);
+    struct aether_futex_wait words[AETHER_FUTEX_MAX_WAIT];
+    for (size_t i = 0; i < ARRAY_SIZE(words); ++i)
+        words[i] = (struct aether_futex_wait){
+            .address = TEST_VA + (i % 2) * PAGE_SIZE + (i / 2) * 4};
+    struct thread thread = {.identifier = 17};
+    wait_thread = &thread;
+    wake_count = 0;
+    assert(futex_wait_many(words, 0, UINT64_MAX) == AETHER_INVALID);
+    assert(futex_wait_many(words, ARRAY_SIZE(words) + 1, UINT64_MAX) ==
+           AETHER_INVALID);
+    for (size_t i = 0; i < ARRAY_SIZE(words); ++i) {
+        assert(futex_wait_many(words, ARRAY_SIZE(words), UINT64_MAX) ==
+               AETHER_OK);
+        assert(futex_wake(words[i].address, 1) == 1);
+        assert(thread.wait == NULL && thread.wait_result == AETHER_OK);
+        for (size_t j = 0; j < ARRAY_SIZE(words); ++j)
+            assert(futex_wake(words[j].address, UINT32_MAX) == 0);
+    }
+    words[1].address = TEST_VA + 8 * PAGE_SIZE;
+    words[2].address = TEST_VA;
+    assert(futex_wait_many(words, 3, UINT64_MAX) == AETHER_OK);
+    assert(futex_wake(TEST_VA, UINT32_MAX) == 1);
+    assert(futex_wake(TEST_VA, UINT32_MAX) == 0);
+    words[2].expected = 1;
+    assert(futex_wait_many(words, 3, UINT64_MAX) == AETHER_BUSY);
+    assert(thread.wait == NULL && futex_wake(TEST_VA, UINT32_MAX) == 0);
+    words[2].expected = 0;
+    words[2].reserved = 1;
+    assert(futex_wait_many(words, 3, UINT64_MAX) == AETHER_INVALID);
+    words[2].reserved = 0;
+    words[2].address = TEST_VA + 1;
+    assert(futex_wait_many(words, 3, UINT64_MAX) == AETHER_INVALID);
+    words[2].address = TEST_VA;
+    assert(futex_wait_many(words, 3, 100) == AETHER_OK);
+    wait_expire(100);
+    assert(thread.wait == NULL && thread.wait_result == AETHER_TIMED_OUT);
+    assert(futex_wait_many(words, 3, UINT64_MAX) == AETHER_OK);
+    cancel_wait(&thread);
+    assert(thread.wait_result == AETHER_INTERRUPTED);
+    assert(futex_wake(TEST_VA, UINT32_MAX) == 0);
+    assert(futex_wait_many(words, 3, UINT64_MAX) == AETHER_OK);
+    uint64_t flags = wait_lock();
+    wait_interrupt_locked(&thread);
+    wait_unlock(flags);
+    assert(thread.wait == NULL && thread.wait_result == AETHER_INTERRUPTED);
+    assert(futex_wake(TEST_VA, UINT32_MAX) == 0);
+    resource_put(&memory->resource);
+    resource_put(address_space_resource(wait_space));
+    wait_thread = NULL;
+    wait_space = NULL;
     wait_cache_release();
     drain();
 }
@@ -849,8 +912,12 @@ static void mappings(void) {
     assert(address_space_map(first, TEST_VA, memory, 0, PAGE_SIZE,
                              AETHER_PROT_READ | AETHER_PROT_EXECUTE) ==
            AETHER_DENIED);
+    uint64_t fresh_remote = atomic_load(&test_invalidations);
+    uint64_t fresh_local = atomic_load(&test_local_invalidations);
     assert(address_space_map(first, TEST_VA + PAGE_SIZE, memory, PAGE_SIZE,
                              PAGE_SIZE, READ_WRITE) == AETHER_OK);
+    assert(atomic_load(&test_invalidations) == fresh_remote);
+    assert(atomic_load(&test_local_invalidations) > fresh_local);
     assert(address_space_map(first, TEST_VA, memory, 0, 3 * PAGE_SIZE,
                              READ_WRITE) == AETHER_EXISTS);
     uint8_t byte;
@@ -1827,6 +1894,7 @@ int main(void) {
     wait_lifetime();
     wait_cache_bound();
     futex_waits();
+    futex_vectors();
     futex_collisions();
     assert(page_available() == baseline);
     lifecycle();

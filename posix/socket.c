@@ -10,6 +10,7 @@
 #include "nodes.h"
 #include "uevent.h"
 #include "inet.h"
+#include "poll-state.h"
 #include <aether/ambus.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
@@ -96,6 +97,7 @@ struct unix_listener {
     /* The pool these live in links them through here, which is why it comes
      * first: see `sessions.h`. */
     struct session_link link;
+    struct posix_poll_state poll;
     /* The filesystem entry that is the name, or zero once the name has been
      * taken away -- an unlinked socket is still a socket and still accepts what
      * is already queued on it, and is simply no longer reachable by any name,
@@ -204,6 +206,7 @@ static void listener_release(struct unix_listener *listener) {
     }
     listener->head = 0;
     listener->count = 0;
+    posix_poll_dispose(&listener->poll);
     ulock_unlock(&listener_pool.lock);
     for (unsigned int index = 0; index < count; ++index)
         posix_pipe_close(waiting[index]);
@@ -1260,9 +1263,11 @@ static int unix_listen(struct posix_socket *socket, uint32_t backlog) {
         backlog = 1;
     if (backlog > UNIX_BACKLOG_LIMIT)
         backlog = UNIX_BACKLOG_LIMIT;
+    ulock_lock(&listener_pool.lock);
     socket->listener->listening = true;
     socket->listener->backlog = backlog;
     socket->listener->options = socket->options;
+    ulock_unlock(&listener_pool.lock);
     return AETHER_OK;
 }
 
@@ -1289,6 +1294,7 @@ static int unix_pair(struct unix_listener *listener,
         listener->waiting[slot] =
             (struct unix_pending){.end = far, .peer = process->pid};
         ++listener->count;
+        posix_poll_publish(&listener->poll, AETHER_POSIX_POLL_READABLE);
     }
     ulock_unlock(&listener_pool.lock);
     if (!room) {
@@ -1309,6 +1315,9 @@ static int unix_pair(struct unix_listener *listener,
         if (ours) {
             listener->waiting[slot] = (struct unix_pending){0};
             --listener->count;
+            posix_poll_publish(&listener->poll, listener->count
+                                                    ? AETHER_POSIX_POLL_READABLE
+                                                    : 0);
         }
         ulock_unlock(&listener_pool.lock);
         posix_pipe_close(near);
@@ -1370,6 +1379,8 @@ static int unix_accept(struct posix_socket *socket,
     listener->waiting[listener->head] = (struct unix_pending){0};
     listener->head = (listener->head + 1) % UNIX_BACKLOG_LIMIT;
     --listener->count;
+    posix_poll_publish(&listener->poll,
+                       listener->count ? AETHER_POSIX_POLL_READABLE : 0);
     ulock_unlock(&listener_pool.lock);
     /* What is accepted is a socket of the same kind as the one that accepted it
      * -- the same family, type and protocol -- with the process that connected
@@ -1505,7 +1516,11 @@ int posix_socket_bind(struct posix_process *process, uint64_t descriptor,
         return AETHER_BAD_HANDLE;
     if (description->socket->ops->bind == NULL)
         return AETHER_NOT_SUPPORTED;
-    return description->socket->ops->bind(description->socket, process, path);
+    int result =
+        description->socket->ops->bind(description->socket, process, path);
+    if (result == AETHER_OK)
+        posix_description_publish(description);
+    return result;
 }
 
 /* Which of the two calls an address is arriving for: the one that gives a
@@ -1551,6 +1566,8 @@ static int address_request(struct posix_process *process,
             ? ops->bind_address(description->socket, process, bytes, length)
             : ops->connect_address(description->socket, bytes, length, process,
                                    (uint32_t)descriptor);
+    if (result == AETHER_OK)
+        posix_description_publish(description);
     int released = aether_unmap(0, (uint64_t)window, size);
     return result == AETHER_OK ? released : result;
 }
@@ -1706,6 +1723,29 @@ bool posix_socket_poll(const struct posix_process *process, uint32_t descriptor,
      * not bound has nothing for either direction to be ready for. */
     *ready = 0;
     return true;
+}
+
+int posix_socket_poll_state(struct posix_process *process,
+                            struct aether_posix_control *control,
+                            uint32_t page) {
+    struct posix_description *description =
+        socket_description(process, control->arguments[0]);
+    if (description == NULL)
+        return AETHER_BAD_HANDLE;
+    struct posix_socket *socket = description->socket;
+    if (socket->inet != NULL)
+        return posix_inet_poll_state(socket, process, control);
+    if (description->pipe != NULL || socket->listener == NULL ||
+        socket->ops->pending == NULL)
+        return AETHER_NOT_SUPPORTED;
+    ulock_lock(&listener_pool.lock);
+    struct unix_listener *listener = socket->listener;
+    int result = posix_poll_map(&listener->poll, process, control, page,
+                                listener->listening && listener->count != 0
+                                    ? AETHER_POSIX_POLL_READABLE
+                                    : 0);
+    ulock_unlock(&listener_pool.lock);
+    return result;
 }
 
 int posix_socket_address(struct posix_process *process,

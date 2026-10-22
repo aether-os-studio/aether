@@ -148,6 +148,10 @@ static struct fast_view *fast_producer(aether_handle_t channel) {
     struct fast_view *view = fast_view(channel);
     if (view != NULL)
         return view->header != NULL ? view : NULL;
+    /* Keep uncached channels on the syscall path once all slots are taken. */
+    if (atomic_load_explicit(&fast_view_count, memory_order_relaxed) >=
+        FAST_VIEWS)
+        return NULL;
     int64_t mapped = aether_channel_map(channel);
     if (mapped < 0) {
         if (mapped != AETHER_BUSY)

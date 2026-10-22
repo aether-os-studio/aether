@@ -188,6 +188,12 @@ int aether_futex_wait(const uint32_t *word, uint32_t expected,
                              deadline, 0, 0, 0);
 }
 
+int aether_futex_wait_many(const struct aether_futex_wait *words, size_t count,
+                           uint64_t deadline) {
+    return (int)aether_call6(AETHER_SYS_FUTEX_WAIT_MANY, (uintptr_t)words,
+                             count, deadline, 0, 0, 0);
+}
+
 int64_t aether_futex_wake(const uint32_t *word, uint32_t count) {
     return aether_call6(AETHER_SYS_FUTEX_WAKE, (uintptr_t)word, count, 0, 0, 0,
                         0);

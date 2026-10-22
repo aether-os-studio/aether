@@ -10,12 +10,14 @@ static size_t staged, read_end, committed;
 static bool oom;
 
 static int read_file(void *context, uint64_t inode, uint64_t offset,
-                     uint8_t *bytes, size_t length, size_t *actual) {
+                     aether_handle_t memory, uint64_t memory_offset,
+                     size_t length, size_t *actual) {
     (void)context;
     assert(inode == 42 && offset + length <= sizeof(file));
+    assert(memory == 1 && memory_offset + length <= staged);
     /* Real filesystems are allowed to return short successful reads. */
     *actual = length < 173 ? length : 173;
-    memcpy(bytes, file + offset, *actual);
+    memcpy(staging + memory_offset, file + offset, *actual);
     if (offset + *actual > read_end)
         read_end = offset + *actual;
     return AETHER_OK;
@@ -54,6 +56,18 @@ int aether_memory_copy(aether_handle_t source, uint64_t first,
     committed += length;
     return oom ? AETHER_NO_MEMORY : AETHER_OK;
 }
+int aether_memory_read(aether_handle_t memory, uint64_t offset,
+                       void *destination, size_t length) {
+    assert(memory == 1 && offset + length <= staged);
+    memcpy(destination, staging + offset, length);
+    return AETHER_OK;
+}
+int aether_memory_write(aether_handle_t memory, uint64_t offset,
+                        const void *source, size_t length) {
+    assert(memory == 1 && offset + length <= staged);
+    memcpy(staging + offset, source, length);
+    return AETHER_OK;
+}
 int aether_protect(aether_handle_t space, uint64_t address, size_t length,
                    uint32_t access) {
     (void)space;
@@ -74,6 +88,7 @@ int aether_destroy_handle(aether_handle_t handle) {
     assert(handle == 1);
     free(staging);
     staging = NULL;
+    staged = 0;
     return 0;
 }
 int64_t aether_memory_view(aether_handle_t memory, uint64_t offset,

@@ -16,7 +16,8 @@ bool posix_fsclient_frozen(void) { return provider_frozen; }
 static size_t selected_slot;
 static size_t releases;
 static struct {
-    uint8_t *destination;
+    aether_handle_t destination;
+    uint64_t destination_offset;
     uint64_t position;
     size_t length;
     bool pending, ready;
@@ -55,17 +56,21 @@ int64_t aether_get_kernel_info(uint64_t selector, uint64_t offset, void *data,
     return (int64_t)size;
 }
 int posix_file_bytes(struct posix_description *description, uint64_t position,
-                     uint8_t *data, size_t length, size_t *actual) {
+                     aether_handle_t memory, uint64_t memory_offset,
+                     size_t length, size_t *actual) {
     (void)description;
     ++reads;
     if (asynchronous) {
         if (!pending_reads[selected_slot].pending) {
-            pending_reads[selected_slot].destination = data;
+            pending_reads[selected_slot].destination = memory;
+            pending_reads[selected_slot].destination_offset = memory_offset;
             pending_reads[selected_slot].position = position;
             pending_reads[selected_slot].length = length;
             pending_reads[selected_slot].pending = true;
         }
-        assert(pending_reads[selected_slot].destination == data &&
+        assert(pending_reads[selected_slot].destination == memory &&
+               pending_reads[selected_slot].destination_offset ==
+                   memory_offset &&
                pending_reads[selected_slot].position == position &&
                pending_reads[selected_slot].length == length);
         if (!pending_reads[selected_slot].ready)
@@ -78,7 +83,11 @@ int posix_file_bytes(struct posix_description *description, uint64_t position,
     *actual = position >= file_end           ? 0
               : length < file_end - position ? length
                                              : file_end - (size_t)position;
-    memcpy(data, file + position, *actual);
+    uint8_t *destination = memory == 1 ? buffer
+                           : memory >= 10 && memory < 10 + PAGER_READS
+                               ? parallel_buffers[memory - 10]
+                               : writeback;
+    memcpy(destination + memory_offset, file + position, *actual);
     read_bytes += *actual;
     return AETHER_OK;
 }
@@ -199,12 +208,14 @@ int64_t posix_vfs_image_view(const void *data, size_t file_size, size_t total,
 }
 
 static int write_pages(void *context, uint64_t identifier, uint64_t offset,
-                       const uint8_t *data, size_t length, size_t *actual) {
+                       aether_handle_t memory, uint64_t memory_offset,
+                       size_t length, size_t *actual) {
     (void)context;
     (void)identifier;
     /* Complete an unrelated read while writeback is using its buffer. */
     memset(buffer, 0xee, sizeof(buffer));
-    assert(memcmp(data, supplied + offset, length) == 0);
+    assert(memory == 3 && memory_offset == 0);
+    assert(memcmp(writeback, supplied + offset, length) == 0);
     *actual = length;
     return AETHER_OK;
 }
@@ -325,8 +336,11 @@ int main(void) {
     assert(waiting_count == 3 && pending_reads[0].pending &&
            pending_reads[1].pending);
     assert(pending_reads[0].destination != pending_reads[1].destination);
-    memcpy(pending_reads[1].destination, file + pending_reads[1].position,
-           pending_reads[1].length);
+    uint8_t *target = pending_reads[1].destination == 1
+                          ? buffer
+                          : parallel_buffers[pending_reads[1].destination - 10];
+    memcpy(target + pending_reads[1].destination_offset,
+           file + pending_reads[1].position, pending_reads[1].length);
     pending_reads[1].ready = true;
     assert(posix_pager_serve());
     assert(waiting_count == 2 && !page_filled(left, 0) &&

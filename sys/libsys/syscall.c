@@ -70,6 +70,16 @@ int aether_memory_copy(aether_handle_t source, uint64_t source_offset,
     return (int)aether_call6(AETHER_SYS_MEMORY_COPY, source, source_offset,
                              destination, destination_offset, length, 0);
 }
+int aether_memory_read(aether_handle_t memory, uint64_t offset,
+                       void *destination, size_t length) {
+    return (int)aether_call6(AETHER_SYS_MEMORY_READ, memory, offset,
+                             (uintptr_t)destination, length, 0, 0);
+}
+int aether_memory_write(aether_handle_t memory, uint64_t offset,
+                        const void *source, size_t length) {
+    return (int)aether_call6(AETHER_SYS_MEMORY_WRITE, memory, offset,
+                             (uintptr_t)source, length, 0, 0);
+}
 int64_t aether_thread_create(const struct aether_thread_options *options) {
     return aether_call6(AETHER_SYS_THREAD_CREATE, (uintptr_t)options, 0, 0, 0,
                         0, 0);
@@ -219,6 +229,12 @@ int aether_futex_wait(const uint32_t *word, uint32_t expected,
                       uint64_t deadline) {
     return (int)aether_call6(AETHER_SYS_FUTEX_WAIT, (uintptr_t)word, expected,
                              deadline, 0, 0, 0);
+}
+
+int aether_futex_wait_many(const struct aether_futex_wait *words, size_t count,
+                           uint64_t deadline) {
+    return (int)aether_call6(AETHER_SYS_FUTEX_WAIT_MANY, (uintptr_t)words,
+                             count, deadline, 0, 0, 0);
 }
 
 int64_t aether_futex_wake(const uint32_t *word, uint32_t count) {

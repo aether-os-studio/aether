@@ -80,6 +80,8 @@ static uintptr_t poke_mapping;
 static aether_handle_t service_queue;
 static aether_handle_t service_channel;
 static uintptr_t service_mapping;
+static _Atomic bool poke_pending;
+static _Atomic bool service_pending;
 
 /* Whether the queue this mapping describes has nothing to read. */
 static bool queue_empty(const void *mapping) {
@@ -91,16 +93,21 @@ static bool queue_empty(const void *mapping) {
            atomic_load_explicit(&header->tail, memory_order_acquire);
 }
 
+static void notify_once(aether_handle_t channel, _Atomic bool *pending) {
+    if (atomic_exchange_explicit(pending, true, memory_order_acq_rel))
+        return;
+    struct aether_message mark = {.cookie = 1};
+    (void)aether_channel_send(channel, &mark);
+}
+
 static void posix_poke(size_t slot) {
     posix_ready_restore(slot);
-    struct aether_message mark = {.cookie = 1};
-    (void)aether_channel_send(poke_channel, &mark);
+    notify_once(poke_channel, &poke_pending);
 }
 
 static void worker_done(size_t slot) {
     posix_poke(slot);
-    struct aether_message mark = {.cookie = 1};
-    (void)aether_channel_send(service_channel, &mark);
+    notify_once(service_channel, &service_pending);
 }
 
 /* Driver completions are handled independently of request dispatch. */
@@ -1037,6 +1044,9 @@ static void dispatch(struct posix_request *request,
     case AETHER_POSIX_STREAM_RING:
         used = 2;
         break;
+    case AETHER_POSIX_POLL_STATE:
+        used = 1;
+        break;
     /* The offset of the handle within the request's memory, the flags, the size
      * the caller's handle buffer has, and whether this is the call that asks
      * how much room would be needed rather than the one that asks for the
@@ -1865,6 +1875,11 @@ static void dispatch(struct posix_request *request,
     case AETHER_POSIX_STREAM_RING:
         result = posix_pipe_stream_ring(process, &control);
         break;
+    case AETHER_POSIX_POLL_STATE:
+        result = posix_pidfd_poll_state(process, &control, page_size);
+        if (result == AETHER_NOT_SUPPORTED)
+            result = posix_socket_poll_state(process, &control, page_size);
+        break;
     case AETHER_POSIX_PIDFD_OPEN: {
         /* A pidfd watches a process the server knows about, and the caller need
          * not be its parent -- any pid will do, which is what Linux does and
@@ -2287,6 +2302,7 @@ static bool serve_ready(void) {
 
 static void service_main(void) {
     for (;;) {
+        atomic_store_explicit(&service_pending, false, memory_order_release);
         uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
         (void)posix_fsclient_start(boot->endpoint);
         (void)posix_blockclient_start(boot->endpoint);
@@ -2561,6 +2577,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                     deadlines[index].probe = now + RESPONSE_TIMEOUT;
             }
         }
+        atomic_store_explicit(&poke_pending, false, memory_order_release);
         struct aether_queue_wait observed[4];
         size_t count = 1;
         const struct aether_queue_header *mapping = (void *)endpoint_mapping;
@@ -2596,7 +2613,8 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                 (void)aether_destroy_handle(notice_handle);
             notice_handle = 0;
         }
-        bool work = controls;
+        /* Recheck readiness after disarming the coalesced completion notice. */
+        bool work = serve_ready() || controls;
         /* What is parked is a record in the pool now and not a state of a
          * process, so each of these three walks is over the requests rather
          * than over the processes: a process can have several of them waiting

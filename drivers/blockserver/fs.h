@@ -5,7 +5,7 @@
 #include <aether/ipc.h>
 
 int blockserver_fs_attach(struct block_device *block, aether_handle_t bus,
-                          unsigned int index);
+                          unsigned int index, uint32_t page_size);
 int blockserver_fs_poll(void);
 
 /* The queues this layer is woken by, written into a wait set the caller is

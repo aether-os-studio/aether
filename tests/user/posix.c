@@ -674,6 +674,18 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         command(AETHER_POSIX_WAIT, forked, AETHER_POSIX_WNOHANG, 0, 0,
                 &control) != AETHER_NOT_FOUND)
         return fail(__LINE__);
+    if (command(AETHER_POSIX_PIPE, AETHER_POSIX_NONBLOCK, 0, 0, 0, &control) !=
+        AETHER_OK)
+        return fail(__LINE__);
+    uint32_t pipe_fds[2] = {(uint32_t)control.arguments[0],
+                            (uint32_t)control.arguments[1]};
+    for (unsigned int index = 0; index < 2; ++index) {
+        if (snapshot(pipe_fds[index], &state) != AETHER_OK ||
+            (state.status_flags & AETHER_POSIX_SHARED_RING) == 0 ||
+            command(AETHER_POSIX_FD_CLOSE, pipe_fds[index], 0, 0, 0,
+                    &control) != AETHER_OK)
+            return fail(__LINE__);
+    }
     if (check_parallel_processes() != AETHER_OK)
         return fail(__LINE__);
     aether_posix_close(&client);

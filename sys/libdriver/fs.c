@@ -21,9 +21,10 @@ int aether_fs_connect(aether_handle_t endpoint, aether_handle_t reply,
 /* The one place a request is built, whatever it carries. */
 static int send_request(aether_handle_t session, uint32_t operation,
                         uint64_t inode, uint64_t offset, aether_handle_t memory,
-                        uint32_t length, uint64_t mode, uint64_t uid,
-                        uint64_t gid, uint64_t cookie) {
-    if (length > AETHER_FS_MAX_TRANSFER || (memory == 0) != (length == 0))
+                        uint64_t memory_offset, uint32_t length, uint64_t mode,
+                        uint64_t uid, uint64_t gid, uint64_t cookie) {
+    if (length > AETHER_FS_MAX_TRANSFER || (memory == 0) != (length == 0) ||
+        (memory == 0 && memory_offset != 0))
         return AETHER_INVALID;
     struct aether_fs_control control = {.version = AETHER_FS_VERSION,
                                         .operation = operation,
@@ -33,23 +34,26 @@ static int send_request(aether_handle_t session, uint32_t operation,
                                         .mode = mode,
                                         .uid = uid,
                                         .gid = gid};
-    struct aether_message message = {
-        .memory = memory,
-        .cookie = cookie,
-        .length = length,
-        .control_length = sizeof(control),
-        .rights = memory == 0 ? 0
-                              : AETHER_RIGHT_READ | AETHER_RIGHT_WRITE |
-                                    AETHER_RIGHT_MAP};
+    uint32_t rights = AETHER_RIGHT_READ | AETHER_RIGHT_MAP;
+    if (operation != AETHER_FS_WRITE && operation != AETHER_FS_UNLINK &&
+        operation != AETHER_FS_RENAME && operation != AETHER_FS_UTIMENS)
+        rights |= AETHER_RIGHT_WRITE;
+    struct aether_message message = {.memory = memory,
+                                     .offset = memory_offset,
+                                     .cookie = cookie,
+                                     .length = length,
+                                     .control_length = sizeof(control),
+                                     .rights = memory == 0 ? 0 : rights};
     memcpy(message.control, &control, sizeof(control));
     return aether_channel_send(session, &message);
 }
 
 int aether_fs_request(aether_handle_t session, uint32_t operation,
                       uint64_t inode, uint64_t offset, aether_handle_t memory,
-                      uint32_t length, uint64_t cookie) {
-    return send_request(session, operation, inode, offset, memory, length, 0, 0,
-                        0, cookie);
+                      uint64_t memory_offset, uint32_t length,
+                      uint64_t cookie) {
+    return send_request(session, operation, inode, offset, memory,
+                        memory_offset, length, 0, 0, 0, cookie);
 }
 
 int aether_fs_identity(aether_handle_t session, uint32_t operation,
@@ -58,8 +62,8 @@ int aether_fs_identity(aether_handle_t session, uint32_t operation,
                        uint64_t cookie) {
     /* A creation names a name inside a directory and never an offset into
      * anything: the parent is the whole of where it goes. */
-    return send_request(session, operation, inode, 0, memory, length, mode, uid,
-                        gid, cookie);
+    return send_request(session, operation, inode, 0, memory, 0, length, mode,
+                        uid, gid, cookie);
 }
 
 int aether_fs_chown(aether_handle_t session, uint64_t inode, uint64_t uid,

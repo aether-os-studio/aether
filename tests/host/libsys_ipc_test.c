@@ -51,6 +51,17 @@ static void *produce(void *argument) {
 }
 
 int main(void) {
+    for (size_t index = 0; index < FAST_VIEWS; ++index) {
+        struct fast_view *view = fast_claim();
+        assert(view != NULL);
+        view->header = NULL;
+        atomic_store(&view->channel, index + 1);
+    }
+    /* A full cache must fall back without creating an unretained mapping. */
+    for (size_t attempt = 0; attempt < 1000; ++attempt)
+        assert(fast_producer(FAST_VIEWS + 1) == NULL);
+    assert(atomic_load(&notifications) == 0);
+    aether_channel_fork_child();
     void *mapping = calloc(4, AETHER_PAGE_SIZE);
     assert(mapping != NULL);
     for (size_t index = 0; index < PRODUCERS; ++index)

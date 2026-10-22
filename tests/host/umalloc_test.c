@@ -163,6 +163,36 @@ static void reuse_benchmark(void) {
     }
 }
 
+static void mixed_sizes(void) {
+    enum { COUNT = 12000 };
+    unsigned char *small[COUNT], *large[COUNT];
+    for (size_t i = 0; i < COUNT; ++i) {
+        small[i] = umalloc(128);
+        large[i] = umalloc(4160);
+        assert(small[i] && large[i]);
+        large[i][4159] = (unsigned char)i;
+    }
+    for (size_t i = 0; i < COUNT; ++i)
+        ufree(small[i]);
+    struct timespec start, end;
+    assert(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    for (size_t i = 0; i < COUNT; ++i) {
+        small[i] = umalloc(4160);
+        assert(small[i] && large[i][4159] == (unsigned char)i);
+        small[i][4159] = (unsigned char)(i + 1);
+    }
+    assert(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
+    printf("umalloc: %u large allocations beside small holes took %lld us\n",
+           COUNT,
+           (long long)((end.tv_sec - start.tv_sec) * 1000000 +
+                       (end.tv_nsec - start.tv_nsec) / 1000));
+    for (size_t i = COUNT; i-- != 0;) {
+        assert(small[i][4159] == (unsigned char)(i + 1));
+        ufree(large[i]);
+        ufree(small[i]);
+    }
+}
+
 int main(void) {
     /* Free chunks from the head, middle and tail; retain neighbours' data. */
     unsigned char *a = umalloc(100000), *b = umalloc(150000),
@@ -178,6 +208,7 @@ int main(void) {
     overflow();
     fragmented();
     reuse_benchmark();
+    mixed_sizes();
     pthread_t threads[4];
     for (size_t i = 0; i < 4; ++i)
         assert(pthread_create(&threads[i], NULL, exercise, NULL) == 0);

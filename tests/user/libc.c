@@ -824,7 +824,77 @@ static void *raw_futex_waker(void *pointer) {
     return (void *)(uintptr_t)(result < 0);
 }
 
+struct vector_wake {
+    atomic_uint words[AETHER_FUTEX_MAX_WAIT];
+    atomic_uint request;
+    atomic_bool stop;
+};
+
+static void *vector_waker(void *pointer) {
+    struct vector_wake *wake = pointer;
+    unsigned int previous = 0;
+    while (!atomic_load_explicit(&wake->stop, memory_order_acquire)) {
+        unsigned int request =
+            atomic_load_explicit(&wake->request, memory_order_acquire);
+        if (request == previous) {
+            sched_yield();
+            continue;
+        }
+        previous = request;
+        unsigned int index = (request - 1) % AETHER_FUTEX_MAX_WAIT;
+        atomic_store_explicit(&wake->words[index], request,
+                              memory_order_release);
+        if (aether_futex_wake((const uint32_t *)&wake->words[index],
+                              UINT32_MAX) < 0)
+            return (void *)1;
+    }
+    return NULL;
+}
+
+static int check_futex_vector(void) {
+    struct vector_wake wake = {0};
+    struct aether_futex_wait words[AETHER_FUTEX_MAX_WAIT];
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, vector_waker, &wake) != 0)
+        return 89;
+    int error = 0;
+    for (unsigned int turn = 1; turn <= 256; ++turn) {
+        for (unsigned int i = 0; i < AETHER_FUTEX_MAX_WAIT; ++i)
+            words[i] = (struct aether_futex_wait){
+                .address = (uintptr_t)&wake.words[i],
+                .expected =
+                    atomic_load_explicit(&wake.words[i], memory_order_acquire)};
+        atomic_store_explicit(&wake.request, turn, memory_order_release);
+        uint64_t deadline =
+            aether_clock(AETHER_CLOCK_MONOTONIC) + UINT64_C(1000000000);
+        unsigned int index = (turn - 1) % AETHER_FUTEX_MAX_WAIT;
+        while (atomic_load_explicit(&wake.words[index], memory_order_acquire) !=
+               turn) {
+            int result =
+                aether_futex_wait_many(words, AETHER_FUTEX_MAX_WAIT, deadline);
+            if (result != AETHER_OK && result != AETHER_BUSY) {
+                error = 89;
+                break;
+            }
+        }
+        if (error != 0)
+            break;
+    }
+    atomic_store_explicit(&wake.stop, true, memory_order_release);
+    void *result = NULL;
+    if (pthread_join(worker, &result) != 0 || result != NULL)
+        error = 89;
+    if (error == 0) {
+        const char passed[] =
+            "libc: multi-futex registration and concurrent wake passed";
+        (void)aether_log_print(AETHER_LOG_INFO, passed, sizeof(passed) - 1);
+    }
+    return error;
+}
+
 static int check_raw_futex(void) {
+    if (check_futex_vector() != 0)
+        return 89;
     atomic_uint word = 1;
     struct timespec timeout = {.tv_nsec = 20000000};
     long woken = syscall(SYS_futex, &word, FUTEX_WAKE_PRIVATE, 0);
@@ -2118,7 +2188,7 @@ static int pipe_copy(void) {
     }
 }
 
-#define POLL_CACHE_PAIRS 24
+#define POLL_CACHE_PAIRS 80
 
 static void *poll_cache_worker(void *pointer) {
     int (*pairs)[2] = pointer;
@@ -2177,9 +2247,208 @@ static int check_poll_cache(void) {
     return error;
 }
 
+struct poll_wake {
+    int output;
+    bool counter;
+};
+
+static void *poll_delayed_write(void *pointer) {
+    struct poll_wake *wake = pointer;
+    usleep(10000);
+    uint64_t value = 1;
+    ssize_t size = wake->counter ? sizeof(value) : 1;
+    return (void *)(uintptr_t)(write(wake->output, &value, size) != size);
+}
+
+struct socket_wake {
+    int socket;
+    struct sockaddr_un address;
+    unsigned int kind;
+};
+
+static void *socket_delayed_event(void *pointer) {
+    struct socket_wake *wake = pointer;
+    usleep(5000);
+    if (wake->kind == 0)
+        return (void *)(uintptr_t)(connect(wake->socket, (void *)&wake->address,
+                                           sizeof(wake->address)) != 0);
+    return (void *)(uintptr_t)(sendto(wake->socket, "x", 1, 0,
+                                      (void *)&wake->address,
+                                      sizeof(wake->address)) != 1);
+}
+
+static int check_socket_notifications(void) {
+    /* Recreate each source to exercise mapping retirement and descriptor reuse.
+       Alternate poll with edge-triggered epoll after an empty scan. */
+    for (unsigned int turn = 0; turn < 32; ++turn) {
+        unsigned int kind = turn % 2;
+        int source = socket(
+            AF_UNIX, (kind == 0 ? SOCK_STREAM : SOCK_DGRAM) | SOCK_NONBLOCK, 0);
+        if (source < 0)
+            return 1;
+        struct socket_wake wake = {
+            .socket = source, .kind = kind, .address = {.sun_family = AF_UNIX}};
+        snprintf(wake.address.sun_path, sizeof(wake.address.sun_path),
+                 "/tmp/poll-socket-%u", turn);
+        (void)unlink(wake.address.sun_path);
+        if (bind(source, (void *)&wake.address, sizeof(wake.address)) != 0 ||
+            (kind == 0 && listen(source, 4) != 0))
+            return 1;
+        wake.socket = socket(AF_UNIX, kind == 0 ? SOCK_STREAM : SOCK_DGRAM, 0);
+        if (wake.socket < 0)
+            return 1;
+        int set = epoll_create1(0);
+        struct epoll_event event = {.events = EPOLLIN | EPOLLET,
+                                    .data.u32 = turn};
+        struct pollfd entry = {.fd = source, .events = POLLIN};
+        if (set < 0 || epoll_ctl(set, EPOLL_CTL_ADD, source, &event) != 0 ||
+            poll(&entry, 1, 0) != 0 || epoll_wait(set, &event, 1, 0) != 0)
+            return 1;
+        pthread_t worker;
+        if (pthread_create(&worker, NULL, socket_delayed_event, &wake) != 0)
+            return 1;
+        int ready = (turn / 2) % 2 ? epoll_wait(set, &event, 1, 1000)
+                                   : poll(&entry, 1, 1000);
+        void *result = NULL;
+        if (pthread_join(worker, &result) != 0 || result != NULL || ready != 1)
+            return 1;
+        if ((turn / 2) % 2 &&
+            (event.data.u32 != turn || event.events != EPOLLIN))
+            return 1;
+        if (kind == 0) {
+            int accepted = accept4(source, NULL, NULL, SOCK_NONBLOCK);
+            if (accepted < 0 || close(accepted) != 0)
+                return 1;
+        } else {
+            char buffer[16384];
+            if (recv(source, buffer, sizeof(buffer), 0) <= 0)
+                return 1;
+        }
+        if (poll(&entry, 1, 0) != 0 || close(set) != 0 || close(source) != 0)
+            return 1;
+        if (close(wake.socket) != 0 || unlink(wake.address.sun_path) != 0)
+            return 1;
+    }
+    const char passed[] =
+        "libc: listener and inbox readiness notifications passed";
+    (void)aether_log_print(AETHER_LOG_INFO, passed, sizeof(passed) - 1);
+    return 0;
+}
+
+static int check_poll_notifications(void) {
+    int pairs[36][2], counter = eventfd(0, EFD_NONBLOCK);
+    if (counter < 0)
+        return 1;
+    struct pollfd entries[73];
+    for (unsigned int i = 0; i < 36; ++i) {
+        if (pipe(pairs[i]) != 0)
+            return 1;
+        entries[2 * i] = entries[2 * i + 1] =
+            (struct pollfd){.fd = pairs[i][0], .events = POLLIN};
+    }
+    entries[72] = (struct pollfd){.fd = counter, .events = POLLIN};
+    int set = epoll_create1(0);
+    if (set < 0)
+        return 1;
+    for (unsigned int i = 0; i < 36; ++i) {
+        struct epoll_event event = {.events = EPOLLIN, .data.u32 = i};
+        if (epoll_ctl(set, EPOLL_CTL_ADD, pairs[i][0], &event) != 0)
+            return 1;
+    }
+    struct epoll_event event = {.events = EPOLLIN, .data.u32 = 36};
+    if (epoll_ctl(set, EPOLL_CTL_ADD, counter, &event) != 0)
+        return 1;
+    for (unsigned int turn = 0; turn < 12; ++turn) {
+        unsigned int index = (turn * 7) % 36;
+        struct poll_wake wake = {.output = turn % 3 ? pairs[index][1] : counter,
+                                 .counter = turn % 3 == 0};
+        pthread_t worker;
+        if (pthread_create(&worker, NULL, poll_delayed_write, &wake) != 0)
+            return 1;
+        int ready;
+        if (turn % 2 == 0)
+            ready = poll(entries, 73, 1000);
+        else {
+            struct epoll_event raised;
+            ready = epoll_wait(set, &raised, 1, 1000);
+            if (ready == 1 && raised.data.u32 != (wake.counter ? 36 : index))
+                return 1;
+        }
+        void *result = NULL;
+        if (pthread_join(worker, &result) != 0 || result != NULL ||
+            ready != (turn % 2 == 0 && !wake.counter ? 2 : 1))
+            return 1;
+        uint64_t value = 0;
+        ssize_t size = wake.counter ? sizeof(value) : 1;
+        if (read(wake.counter ? counter : pairs[index][0], &value, size) !=
+            size)
+            return 1;
+    }
+    for (unsigned int i = 0; i < 36; ++i)
+        if (close(pairs[i][0]) != 0 || close(pairs[i][1]) != 0)
+            return 1;
+    if (close(set) != 0 || close(counter) != 0)
+        return 1;
+    const char passed[] =
+        "libc: poll and epoll notification vectors and overflow passed";
+    (void)aether_log_print(AETHER_LOG_INFO, passed, sizeof(passed) - 1);
+    return 0;
+}
+
+static int check_pidfd_notifications(void) {
+    for (unsigned int iteration = 0; iteration < 8; ++iteration) {
+        int gate[2];
+        if (pipe(gate) != 0)
+            return 1;
+        pid_t child = fork();
+        if (child == 0) {
+            char byte;
+            close(gate[1]);
+            _exit(read(gate[0], &byte, 1) == 1 ? 23 : 24);
+        }
+        if (child < 0)
+            return 1;
+        close(gate[0]);
+        int watched = (int)syscall(SYS_pidfd_open, child, 0);
+        int alias = dup(watched);
+        int set = epoll_create1(EPOLL_CLOEXEC);
+        struct epoll_event event = {.events = EPOLLIN | EPOLLOUT | EPOLLET,
+                                    .data.fd = alias};
+        if (watched < 0 || alias < 0 || set < 0 ||
+            epoll_ctl(set, EPOLL_CTL_ADD, alias, &event) != 0)
+            return 1;
+        struct pollfd probe = {.fd = watched, .events = POLLIN | POLLOUT};
+        if ((iteration & 1) == 0 &&
+            (poll(&probe, 1, 0) != 0 || epoll_wait(set, &event, 1, 0) != 0))
+            return 1;
+        if (write(gate[1], "x", 1) != 1 || close(gate[1]) != 0)
+            return 1;
+        if ((iteration & 1) == 0 &&
+            (epoll_wait(set, &event, 1, 2000) != 1 ||
+             (event.events & EPOLLIN) == 0 || (event.events & EPOLLOUT) != 0))
+            return 1;
+        int status;
+        if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+            WEXITSTATUS(status) != 23 || close(watched) != 0)
+            return 1;
+        probe.fd = alias;
+        if (poll(&probe, 1, 0) != 1 ||
+            (probe.revents & (POLLIN | POLLHUP)) != (POLLIN | POLLHUP) ||
+            (probe.revents & POLLOUT) != 0 || close(alias) != 0 ||
+            close(set) != 0)
+            return 1;
+    }
+    const char passed[] = "libc: pidfd notifications, aliases and reap passed";
+    (void)aether_log_print(AETHER_LOG_INFO, passed, sizeof(passed) - 1);
+    return 0;
+}
+
 /* poll(2), which is the readiness call a program falls back to when it has no
  * epoll. */
 static int check_poll(void) {
+    if (check_poll_notifications() != 0 || check_socket_notifications() != 0 ||
+        check_poll_cache() != 0 || check_pidfd_notifications() != 0)
+        return 63;
     int pair[2];
     if (pipe(pair) != 0)
         return 63;

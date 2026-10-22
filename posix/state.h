@@ -24,6 +24,7 @@ struct posix_description;
 struct posix_pipe_end;
 struct posix_pty;
 struct posix_terminal;
+struct posix_pidfd_watch;
 
 struct posix_descriptor {
     struct posix_description *description;
@@ -98,6 +99,7 @@ struct posix_description {
     /* Everything a socket is apart from the descriptor that names it: made for
      * the descriptions that are sockets, and null for every other kind. */
     struct posix_socket *socket;
+    struct posix_pidfd_watch *pidfd_watch;
     /* What one kind alone uses. A description is one of these, never two, so
      * they share their room rather than each taking some of it. */
     union {
@@ -152,6 +154,8 @@ int posix_reopen_memfd(struct posix_process *process,
  * program holds in a wait set so that it wakes when that process ends. */
 int posix_install_pidfd(struct posix_process *process, uint32_t pid,
                         uint32_t status, uint32_t flags);
+int posix_pidfd_poll_state(struct posix_process *,
+                           struct aether_posix_control *, uint32_t);
 
 /* The device number a pidfd reports. */
 #define POSIX_DEVICE_PIDFD AETHER_DEVICE(AETHER_MAJOR_MEMORY, 12)
@@ -552,6 +556,7 @@ int posix_duplicate_fd(struct posix_process *process, uint32_t source,
                        uint32_t target, bool exact, uint32_t flags);
 int posix_set_fd_flags(struct posix_process *process, uint32_t descriptor,
                        uint32_t flags);
+void posix_description_publish(struct posix_description *description);
 int posix_set_status(struct posix_process *process, uint32_t descriptor,
                      uint32_t status);
 int64_t posix_seek(struct posix_process *process, uint32_t descriptor,
