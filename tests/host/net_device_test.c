@@ -2,8 +2,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <aether/string.h>
-#include <netserver/device.h>
-#include <virtio-net/device.h>
+#include <net/netserver/device.h>
+#include <net/virtio-net/device.h>
 #include <aether/syscall.h>
 
 struct fake_backend {

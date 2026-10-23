@@ -1,7 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include "../../drivers/libblockfs/ext2.c"
+#include "../../drivers/block/libblockfs/ext2.c"
 
 static unsigned int reads, completed;
 static uint64_t expected_sector;

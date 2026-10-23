@@ -15,12 +15,15 @@ struct block_device_info {
     uint64_t sectors; /* 512-byte protocol sectors, independent of hardware. */
     uint32_t max_transfer;
     bool readonly, flush;
+    bool stable;
+    uint8_t identifier[16];
 };
 
 /* Completion data is valid until the callback returns. */
 typedef void (*block_device_complete)(void *context, int result, void *data,
                                       uint32_t length);
 struct block_device_ops {
+    int (*ready)(const void *state);
     int (*submit)(void *state, enum block_device_operation operation,
                   uint64_t sector, const void *data, uint32_t length,
                   void *context, block_device_complete complete);
@@ -34,6 +37,7 @@ struct block_device {
     void *state;
     struct block_device_info info;
     bool failed;
+    struct block_pending *pending, *pending_tail;
     struct block_cache *cache;
     size_t cache_limit;
 };
@@ -47,5 +51,15 @@ int block_device_submit(struct block_device *device,
 int block_device_poll(struct block_device *device);
 bool block_device_busy(const struct block_device *device);
 void block_device_stop(struct block_device *device);
+struct block_identity {
+    struct block_device *device;
+    bool pending, done;
+    int result;
+};
+int block_device_identify(struct block_identity *identity,
+                          struct block_device *device);
+int block_device_ready(const struct block_device *device);
+void block_device_identifier(struct block_device *device, const char *scope,
+                             const void *data, size_t length);
 
 #endif

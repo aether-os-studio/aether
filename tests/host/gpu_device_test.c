@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../drivers/virtio-gpu/device.c"
+#include "../../drivers/gpu/virtio-gpu/device.c"
 
 struct pending {
     bool active;

@@ -98,6 +98,8 @@ static void connect(const struct aether_completion *completion,
     if (block) {
         struct aether_block_control opened = {.version = AETHER_BLOCK_VERSION,
                                               .operation = AETHER_BLOCK_CONNECT,
+                                              .flags = AETHER_BLOCK_IDENTIFIED,
+                                              .identifier = {0x42},
                                               .sectors = SECTORS,
                                               .max_transfer =
                                                   AETHER_BLOCK_MAX_TRANSFER,
@@ -147,14 +149,26 @@ static bool named(aether_handle_t memory, const char *name) {
     return matches;
 }
 
+static int register_store(aether_handle_t bus) {
+    const uint8_t identifier[16] = {0x42};
+    char name[AMBUS_NAME_SIZE];
+    int result = ambus_register(bus, channel, "block/0", 1);
+    if (result != AETHER_OK)
+        return result;
+    aether_block_name(name, "block", identifier, true);
+    result = ambus_register(bus, channel, name, 2);
+    if (result != AETHER_OK)
+        return result;
+    aether_block_name(name, "fs", identifier, true);
+    return ambus_register(bus, channel, name, 3);
+}
+
 int aether_main(const struct aether_bootstrap *bootstrap) {
     if (bootstrap->version != AETHER_BOOT_VERSION || bootstrap->endpoint == 0)
         return AETHER_INVALID;
     if (!open_ends())
         return AETHER_LIMIT;
-    if (ambus_register(bootstrap->endpoint, channel, "block/0", 1) != AETHER_OK)
-        return AETHER_FAULT;
-    if (ambus_register(bootstrap->endpoint, channel, "fs/0", 2) != AETHER_OK)
+    if (register_store(bootstrap->endpoint) != AETHER_OK)
         return AETHER_FAULT;
     const char up[] = "fakestore: the device and its filesystem are up";
     (void)aether_log_print(AETHER_LOG_INFO, up, sizeof(up) - 1);
@@ -175,10 +189,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                 continue;
             }
             if (!open_ends() ||
-                ambus_register(bootstrap->endpoint, channel, "block/0", 3) !=
-                    AETHER_OK ||
-                ambus_register(bootstrap->endpoint, channel, "fs/0", 4) !=
-                    AETHER_OK)
+                register_store(bootstrap->endpoint) != AETHER_OK)
                 return AETHER_FAULT;
             back_at = 0;
             const char again[] = "fakestore: the store is back";

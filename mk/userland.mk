@@ -43,7 +43,7 @@ OVERLAY_INPUTS := user/ports user/tools/toolchain.sh \
 	$(filter-out user/tools/build-native.sh,$(wildcard user/tools/build-*.sh)) \
 	sys/include/aether sys/libdriver/include/aether \
 	sys/libsys sys/libdriver sys/libnative sys/libposix/client.c \
-	drivers/libdrmdrv \
+	drivers/gpu/libdrmdrv \
 	user/bootstrap.d/10-sources.yml user/bootstrap.d/30-ports.yml
 
 # The one part of the overlay that is the C library's own: the sysdeps laid

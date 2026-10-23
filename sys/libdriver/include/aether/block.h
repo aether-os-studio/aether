@@ -2,10 +2,12 @@
 #define AETHER_BLOCK_H
 
 #include <aether/ipc.h>
+#include <stdbool.h>
 
 #define AETHER_BLOCK_VERSION 0x424c0001U
 #define AETHER_BLOCK_READONLY 1U
 #define AETHER_BLOCK_CAN_FLUSH 2U
+#define AETHER_BLOCK_IDENTIFIED 4U
 #define AETHER_BLOCK_MAX_TRANSFER 65536U
 
 enum aether_block_operation {
@@ -27,7 +29,7 @@ struct aether_block_control {
     uint64_t sectors;
     uint32_t max_transfer;
     uint32_t depth;
-    uint64_t reserved[2];
+    uint8_t identifier[16];
 };
 
 int aether_block_connect(aether_handle_t endpoint, aether_handle_t reply,
@@ -37,5 +39,7 @@ int aether_block_request(aether_handle_t session, uint32_t operation,
                          uint64_t offset, uint32_t length, uint64_t cookie);
 int aether_block_decode(const struct aether_completion *completion,
                         struct aether_block_control *control);
+void aether_block_name(char name[48], const char *kind,
+                       const uint8_t identifier[16], bool stable);
 
 #endif

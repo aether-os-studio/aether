@@ -15,6 +15,7 @@ struct registration {
     char name[AMBUS_NAME_SIZE];
     aether_handle_t channel;
     uint64_t scope;
+    uint64_t owner;
     bool ready;
     struct registration *same_hash;
 };
@@ -60,6 +61,34 @@ static bool name_begins(const char *name, const char *prefix) {
     return true;
 }
 
+static int name_compare(const char *first, const char *second) {
+    while (*first != 0 && *first == *second) {
+        ++first;
+        ++second;
+    }
+    return (unsigned char)*first - (unsigned char)*second;
+}
+
+static struct registration *
+next_registration(const struct ambus_control *control, uint64_t scope) {
+    char prefix[AMBUS_NAME_SIZE] = {0};
+    memcpy(prefix, control->name, control->prefix_length);
+    struct registration *found = NULL;
+    for (size_t i = 0; i < registry.capacity; ++i) {
+        if (registry.entries[i].value == NULL)
+            continue;
+        for (struct registration *entry = registry.entries[i].value;
+             entry != NULL; entry = entry->same_hash)
+            if (entry->scope == scope && entry->ready &&
+                name_begins(entry->name, prefix) &&
+                name_compare(entry->name, control->name) > 0 &&
+                (found == NULL || name_compare(entry->name, found->name) < 0) &&
+                aether_channel_status(entry->channel) == AETHER_OK)
+                found = entry;
+    }
+    return found;
+}
+
 /* FNV-1a over the name, folded with the scope so the two differ as keys. */
 static uint64_t registry_key(const char *name, uint64_t scope) {
     uint64_t hash = UINT64_C(0xcbf29ce484222325);
@@ -103,6 +132,9 @@ static struct registration *add_registration(const char *name, uint64_t scope) {
 
 /* Take a name out of the registry, and let go of the channel it named. */
 static void drop_registration(struct registration *entry) {
+    for (size_t index = 0; index < response_count; ++index)
+        if (responses[index].registration == entry)
+            responses[index].registration = NULL;
     uint64_t key = registry_key(entry->name, entry->scope);
     struct registration *head = chain(entry->name, entry->scope);
     if (head == entry) {
@@ -216,6 +248,13 @@ static void dispatch(struct response *response,
     response->message.control_length = sizeof(control);
     struct registration *record =
         find_registration(control.name, completion->tag);
+    if (record != NULL &&
+        aether_channel_status(record->channel) == AETHER_CLOSED) {
+        if (record->ready)
+            announce(record->name);
+        drop_registration(record);
+        record = NULL;
+    }
     control.status = AETHER_OK;
     if (control.operation == AMBUS_REGISTER) {
         if (record != NULL) {
@@ -232,11 +271,29 @@ static void dispatch(struct response *response,
                     control.status = (int32_t)copy;
                 } else {
                     record->channel = (uint64_t)copy;
+                    record->owner = completion->sender_program;
                     response->registration = record;
                 }
             }
         }
-    } else if (control.operation == AMBUS_LOOKUP) {
+    } else if (control.operation == AMBUS_UNREGISTER) {
+        if (record == NULL) {
+            control.status = AETHER_NOT_FOUND;
+        } else if (record->owner != completion->sender_program) {
+            control.status = AETHER_DENIED;
+        } else {
+            bool ready = record->ready;
+            drop_registration(record);
+            if (ready)
+                announce(control.name);
+        }
+    } else if (control.operation == AMBUS_LOOKUP ||
+               control.operation == AMBUS_ENUMERATE) {
+        if (control.operation == AMBUS_ENUMERATE) {
+            record = next_registration(&control, completion->tag);
+            if (record != NULL)
+                memcpy(control.name, record->name, sizeof(control.name));
+        }
         if (record == NULL || !record->ready) {
             control.status = AETHER_NOT_FOUND;
         } else {

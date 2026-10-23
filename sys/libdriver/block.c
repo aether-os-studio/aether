@@ -48,8 +48,23 @@ int aether_block_decode(const struct aether_completion *completion,
     if (completion->control_length != sizeof(*control))
         return AETHER_INVALID;
     memcpy(control, completion->control, sizeof(*control));
-    if (control->version != AETHER_BLOCK_VERSION || control->reserved[0] != 0 ||
-        control->reserved[1] != 0)
+    if (control->version != AETHER_BLOCK_VERSION)
         return AETHER_NOT_SUPPORTED;
     return AETHER_OK;
+}
+
+void aether_block_name(char name[48], const char *kind,
+                       const uint8_t identifier[16], bool stable) {
+    size_t at = 0;
+    while (*kind != 0)
+        name[at++] = *kind++;
+    const char *scope = stable ? "/id/" : "/volatile/";
+    while (*scope != 0)
+        name[at++] = *scope++;
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < 16; ++i) {
+        name[at++] = digits[identifier[i] >> 4];
+        name[at++] = digits[identifier[i] & 15U];
+    }
+    name[at] = 0;
 }

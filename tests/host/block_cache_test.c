@@ -1,4 +1,4 @@
-#include <blockserver/cache.h>
+#include <block/blockserver/cache.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,7 +103,8 @@ static void stop(void *state) {
     }
     disk->tail = NULL;
 }
-static const struct block_device_ops operations = {submit, poll, busy, stop};
+static const struct block_device_ops operations = {
+    .submit = submit, .poll = poll, .busy = busy, .stop = stop};
 int virtio_block_open(struct block_device *device, aether_handle_t authority,
                       const struct aether_device_info *info) {
     (void)device;
@@ -184,9 +185,14 @@ int main(void) {
     disk.reject = true;
     first = (struct result){0};
     assert(block_device_submit(&device, BLOCK_DEVICE_READ, 24, NULL, 4096,
-                               &first, completed) == AETHER_BUSY);
-    assert(first.calls == 0);
+                               &first, completed) == AETHER_OK);
+    assert(first.calls == 0 && block_device_busy(&device));
+    assert(block_device_poll(&device) == AETHER_OK && first.calls == 0);
     disk.reject = false;
+    assert(block_device_poll(&device) == AETHER_OK && first.calls == 0);
+    assert(block_device_poll(&device) == AETHER_OK);
+    assert(first.calls == 1 && first.status == AETHER_OK);
+    disk.reject = true;
     /* Stop completes both native and cached pending reads exactly once. */
     read_block(&device, 2, &first);
     read_block(&device, 3, &second);
@@ -194,6 +200,7 @@ int main(void) {
     assert(first.calls == 1 && first.status == AETHER_CLOSED);
     assert(second.calls == 1 && second.status == AETHER_CLOSED);
     assert(allocations == 0);
+    disk.reject = false;
     device =
         (struct block_device){.ops = &operations,
                               .state = &disk,

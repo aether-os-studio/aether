@@ -1,7 +1,7 @@
 #ifndef AETHER_VIRTIO_GPU_DEVICE_H
 #define AETHER_VIRTIO_GPU_DEVICE_H
 
-#include <display/device.h>
+#include <gpu/display/device.h>
 
 /* A nonmatching record is released without resetting somebody else's device.
  * On failure no backend state or device authority remains allocated. */

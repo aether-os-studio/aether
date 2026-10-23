@@ -1,4 +1,5 @@
 #include <aether/ambus.h>
+#include <aether/syscall.h>
 
 extern void *memcpy(void *destination, const void *source, size_t length);
 
@@ -41,15 +42,63 @@ int ambus_watch(aether_handle_t bus, aether_handle_t notices,
     return request(bus, notices, prefix, cookie, AMBUS_WATCH);
 }
 
+int ambus_unregister(aether_handle_t bus, aether_handle_t reply,
+                     const char *name, uint64_t cookie) {
+    int64_t deadline =
+        aether_clock(AETHER_CLOCK_MONOTONIC) + INT64_C(1000000000);
+    int result;
+    do {
+        result = request(bus, reply, name, cookie, AMBUS_UNREGISTER);
+        if (result == AETHER_BUSY)
+            (void)aether_yield();
+    } while (result == AETHER_BUSY &&
+             aether_clock(AETHER_CLOCK_MONOTONIC) < deadline);
+    return result;
+}
+
+int ambus_enumerate(aether_handle_t bus, aether_handle_t reply,
+                    const char *prefix, const char *after, uint64_t cookie) {
+    struct ambus_control control = {.version = AMBUS_VERSION,
+                                    .operation = AMBUS_ENUMERATE};
+    size_t length = 0;
+    while (length < sizeof(control.name) && prefix[length] != 0)
+        ++length;
+    if (length == 0 || length == sizeof(control.name))
+        return AETHER_INVALID;
+    control.prefix_length = (uint32_t)length;
+    const char *cursor = after != NULL && after[0] != 0 ? after : prefix;
+    for (size_t i = 0; i < length; ++i)
+        if (cursor[i] != prefix[i])
+            return AETHER_INVALID;
+    size_t count = 0;
+    while (count < sizeof(control.name) && cursor[count] != 0)
+        ++count;
+    if (count == sizeof(control.name))
+        return AETHER_INVALID;
+    memcpy(control.name, cursor, count);
+    struct aether_message message = {.capability = reply,
+                                     .cookie = cookie,
+                                     .rights = AETHER_RIGHT_WRITE,
+                                     .control_length = sizeof(control)};
+    memcpy(message.control, &control, sizeof(control));
+    return aether_channel_send(bus, &message);
+}
+
 int ambus_decode(const struct aether_completion *completion,
                  struct ambus_control *control) {
     if (completion->control_length != sizeof(*control))
         return AETHER_INVALID;
     memcpy(control, completion->control, sizeof(*control));
-    if (control->version != AMBUS_VERSION || control->reserved != 0)
+    if (control->version != AMBUS_VERSION ||
+        (control->operation != AMBUS_ENUMERATE && control->prefix_length != 0))
         return AETHER_NOT_SUPPORTED;
     size_t length = 0;
     while (length < sizeof(control->name) && control->name[length] != 0)
         ++length;
-    return length < sizeof(control->name) ? AETHER_OK : AETHER_INVALID;
+    return length < sizeof(control->name) &&
+                   (control->operation != AMBUS_ENUMERATE ||
+                    (control->prefix_length != 0 &&
+                     control->prefix_length <= length))
+               ? AETHER_OK
+               : AETHER_INVALID;
 }

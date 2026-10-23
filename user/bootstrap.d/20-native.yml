@@ -138,6 +138,30 @@ packages:
           AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "libdrmdrv"]
+  - name: aether-libusb
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libsys", "aether-libdriver", "aether-libnative"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "libusb"]
+  - name: aether-xhci
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libusb"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "xhci"]
   - name: aether-virtio-blk
     architecture: "@OPTION:arch@"
     from_source: drivers
@@ -153,7 +177,7 @@ packages:
   - name: aether-blockserver
     architecture: "@OPTION:arch@"
     from_source: drivers
-    pkgs_required: ["aether-libdriver", "aether-libnative", "aether-virtio-blk"]
+    pkgs_required: ["aether-libdriver", "aether-libnative", "aether-virtio-blk", "aether-libusb"]
     build:
       - containerless: true
         environ:

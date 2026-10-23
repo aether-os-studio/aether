@@ -21,7 +21,6 @@
 #define PCI_COMMAND_MASTER 0x0004U
 #define PCI_HEADER_MULTIFUNCTION 0x80U
 #define PCI_VENDOR_NONE 0xffffU
-#define PCI_VENDOR_VIRTIO 0x1af4U
 #define PCI_BAR_SPACE_IO 0x1U
 #define PCI_BAR_TYPE_MASK 0x6U
 #define PCI_BAR_TYPE_64 0x4U
@@ -223,7 +222,7 @@ static bool window_is_hardware(const struct boot_info *boot, uint64_t base,
 }
 
 static int register_bars(struct pci_scan *scan, uint8_t bus, uint8_t slot,
-                         uint8_t function, uint16_t device_id) {
+                         uint8_t function, uint32_t identity) {
     volatile uint8_t *window = pci_function(scan->host, bus, slot, function);
     uint32_t subsystem = pci_read32(window, PCI_SUBSYSTEM);
     for (size_t bar = 0; bar < PCI_BAR_COUNT;) {
@@ -273,8 +272,8 @@ static int register_bars(struct pci_scan *scan, uint8_t bus, uint8_t slot,
                      .pci_slot = slot,
                      .pci_function = function,
                      .pci_bar = (uint8_t)(bar - step),
-                     .pci_vendor = PCI_VENDOR_VIRTIO,
-                     .pci_device = device_id,
+                     .pci_vendor = (uint16_t)identity,
+                     .pci_device = (uint16_t)(identity >> 16),
                      .pci_subsystem_vendor = (uint16_t)(subsystem & 0xffffU),
                      .pci_subsystem_device = (uint16_t)(subsystem >> 16)},
             .ops = &pci_ops,
@@ -287,18 +286,19 @@ static int register_bars(struct pci_scan *scan, uint8_t bus, uint8_t slot,
     return AETHER_OK;
 }
 
-/* Only the devices this kernel already recognises are published, the same way a
- * virtio-mmio window is recognised by the magic in it. */
+/* Publish endpoint resources; userspace selects drivers by PCI identity. */
 static int scan_bus(struct pci_scan *scan, uint8_t bus) {
     for (uint8_t slot = 0; slot < 32; ++slot) {
         for (uint8_t function = 0; function < 8; ++function) {
             volatile uint8_t *window =
                 pci_function(scan->host, bus, slot, function);
             uint32_t identity = pci_read32(window, PCI_VENDOR);
-            if ((uint16_t)(identity & 0xffffU) != PCI_VENDOR_VIRTIO)
+            if ((uint16_t)identity == PCI_VENDOR_NONE)
                 continue;
-            int result = register_bars(scan, bus, slot, function,
-                                       (uint16_t)(identity >> 16));
+            uint8_t header = pci_read8(window, PCI_HEADER_TYPE);
+            if ((header & 0x7fU) != 0)
+                continue;
+            int result = register_bars(scan, bus, slot, function, identity);
             if (result != AETHER_OK)
                 return result;
             /* A function 0 that is not part of a multifunction device is the

@@ -1,15 +1,16 @@
 #include "fs.h"
 #include <blockfs.h>
 #include <aether/ambus.h>
+#include <aether/block.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
-
-#define FILESYSTEM_LIMIT 8U
-#define SESSION_LIMIT 16U
+#include <aether/umalloc.h>
 
 struct fs_session;
 
 struct filesystem {
+    struct filesystem *next;
+    struct block_device *block;
     struct blockfs fs;
     struct blockfs_request mount;
     aether_handle_t bus;
@@ -20,12 +21,15 @@ struct filesystem {
     bool mounted;
     bool registration_sent;
     bool registered;
+    bool alias_sent;
+    char name[AMBUS_NAME_SIZE], alias[AMBUS_NAME_SIZE];
     int64_t deadline;
     struct fs_session *mutator;
     uint32_t page_size;
 };
 
 struct fs_session {
+    struct fs_session *next;
     struct filesystem *filesystem;
     struct blockfs_request request;
     aether_handle_t queue;
@@ -45,8 +49,8 @@ struct fs_session {
     struct aether_message response;
 };
 
-static struct filesystem filesystems[FILESYSTEM_LIMIT];
-static struct fs_session sessions[SESSION_LIMIT];
+static struct filesystem *filesystems;
+static struct fs_session *sessions;
 
 static int read_disk(void *disk, uint64_t sector, uint32_t length,
                      void *context, blockfs_io_done complete) {
@@ -85,19 +89,29 @@ static void mounted(void *context, int result, uint32_t length) {
 
 int blockserver_fs_attach(struct block_device *block, aether_handle_t bus,
                           unsigned int index, uint32_t page_size) {
-    if (index >= FILESYSTEM_LIMIT)
-        return AETHER_LIMIT;
     if (page_size == 0 || (page_size & (page_size - 1U)) != 0)
         return AETHER_INVALID;
-    struct filesystem *filesystem = &filesystems[index];
+    struct filesystem *filesystem = ucalloc(1, sizeof(*filesystem));
+    if (filesystem == NULL)
+        return AETHER_NO_MEMORY;
+    filesystem->block = block;
+    aether_block_name(filesystem->name, "fs", block->info.identifier,
+                      block->info.stable);
     filesystem->index = index;
     filesystem->bus = bus;
     filesystem->page_size = page_size;
     /* A read-only device still mounts; it simply refuses every mutation. */
-    return blockfs_mount(&filesystem->fs, &filesystem->mount, read_disk,
-                         block->info.readonly ? NULL : write_disk,
-                         block->info.flush ? flush_disk : NULL, block,
-                         block->info.sectors, mounted, filesystem);
+    int result = blockfs_mount(&filesystem->fs, &filesystem->mount, read_disk,
+                               block->info.readonly ? NULL : write_disk,
+                               block->info.flush ? flush_disk : NULL, block,
+                               block->info.sectors, mounted, filesystem);
+    if (result != AETHER_OK) {
+        ufree(filesystem);
+        return result;
+    }
+    filesystem->next = filesystems;
+    filesystems = filesystem;
+    return AETHER_OK;
 }
 
 static void release_memory(struct fs_session *session) {
@@ -126,7 +140,7 @@ static void close_session(struct fs_session *session) {
         (void)aether_destroy_handle(session->channel);
     if (session->reply != 0)
         (void)aether_destroy_handle(session->reply);
-    *session = (struct fs_session){0};
+    *session = (struct fs_session){.next = session->next};
 }
 
 static void responded(void *context, int result, uint32_t length) {
@@ -156,18 +170,18 @@ static void responded(void *context, int result, uint32_t length) {
 
 static int connect(struct filesystem *filesystem, aether_handle_t reply,
                    uint64_t cookie) {
-    unsigned int index = 0;
-    while (index < SESSION_LIMIT && sessions[index].filesystem != NULL)
-        ++index;
-    if (index == SESSION_LIMIT)
-        return AETHER_LIMIT;
-    struct fs_session *session = &sessions[index];
-    *session = (struct fs_session){.filesystem = filesystem,
-                                   .reply = reply,
-                                   .control = {.version = AETHER_FS_VERSION,
-                                               .operation = AETHER_FS_CONNECT,
-                                               .inode = 2},
-                                   .response = {.cookie = cookie}};
+    struct fs_session *session = ucalloc(1, sizeof(*session));
+    if (session == NULL)
+        return AETHER_NO_MEMORY;
+    session->next = sessions;
+    sessions = session;
+    session->filesystem = filesystem;
+    session->reply = reply;
+    session->control =
+        (struct aether_fs_control){.version = AETHER_FS_VERSION,
+                                   .operation = AETHER_FS_CONNECT,
+                                   .inode = 2};
+    session->response.cookie = cookie;
     int64_t handle = aether_queue_create(16);
     int result = handle < 0 ? (int)handle : AETHER_OK;
     if (result == AETHER_OK) {
@@ -209,16 +223,33 @@ static int poll_filesystem(struct filesystem *filesystem) {
         filesystem->channel = (uint64_t)handle;
     }
     if (!filesystem->registration_sent) {
-        char name[] = "fs/0";
-        name[3] = (char)('0' + filesystem->index);
-        int result = ambus_register(filesystem->bus, filesystem->channel, name,
-                                    filesystem->index + 1U);
+        memcpy(filesystem->alias, "fs/", 3);
+        char *name = filesystem->alias;
+        char digits[10];
+        unsigned int value = filesystem->index;
+        size_t count = 0, at = 3;
+        do {
+            digits[count++] = (char)('0' + value % 10U);
+            value /= 10U;
+        } while (value != 0);
+        while (count != 0)
+            name[at++] = digits[--count];
+        name[at] = 0;
+        int result = ambus_register(filesystem->bus, filesystem->channel,
+                                    filesystem->name, filesystem->index + 1U);
         if (result == AETHER_BUSY &&
             aether_clock(AETHER_CLOCK_MONOTONIC) < filesystem->deadline)
             return AETHER_OK;
         if (result != AETHER_OK)
             return result;
         filesystem->registration_sent = true;
+    }
+    if (filesystem->registered && !filesystem->alias_sent) {
+        int result = ambus_register(filesystem->bus, filesystem->channel,
+                                    filesystem->alias, 0);
+        if (result != AETHER_OK && result != AETHER_BUSY)
+            return result;
+        filesystem->alias_sent = result == AETHER_OK;
     }
     struct aether_completion completion;
     aether_handle_t capability;
@@ -387,51 +418,96 @@ static void poll_session(struct fs_session *session, int64_t now) {
 
 size_t blockserver_fs_waits(struct aether_queue_wait *waits, size_t limit) {
     size_t count = 0;
-    for (unsigned int index = 0; index < FILESYSTEM_LIMIT; ++index) {
-        if (filesystems[index].queue == 0 || filesystems[index].mapping == 0)
+    for (struct filesystem *filesystem = filesystems; filesystem != NULL;
+         filesystem = filesystem->next) {
+        if (filesystem->queue == 0 || filesystem->mapping == 0)
             continue;
         if (count == limit)
             return count;
-        const struct aether_queue_header *header =
-            (void *)filesystems[index].mapping;
+        const struct aether_queue_header *header = (void *)filesystem->mapping;
         waits[count++] = (struct aether_queue_wait){
-            filesystems[index].queue, aether_queue_sequence(header)};
+            filesystem->queue, aether_queue_sequence(header)};
     }
-    for (unsigned int index = 0; index < SESSION_LIMIT; ++index) {
-        if (sessions[index].queue == 0 || sessions[index].queue_mapping == 0)
+    for (struct fs_session *session = sessions; session != NULL;
+         session = session->next) {
+        if (session->queue == 0 || session->queue_mapping == 0)
             continue;
         if (count == limit)
             return count;
         const struct aether_queue_header *header =
-            (void *)sessions[index].queue_mapping;
+            (void *)session->queue_mapping;
         waits[count++] = (struct aether_queue_wait){
-            sessions[index].queue, aether_queue_sequence(header)};
+            session->queue, aether_queue_sequence(header)};
     }
     return count;
 }
 
 bool blockserver_fs_listens(aether_handle_t queue) {
-    for (unsigned int index = 0; index < FILESYSTEM_LIMIT; ++index)
-        if (filesystems[index].queue == queue &&
-            filesystems[index].mapping != 0)
+    for (struct filesystem *filesystem = filesystems; filesystem != NULL;
+         filesystem = filesystem->next)
+        if (filesystem->queue == queue && filesystem->mapping != 0)
             return true;
-    for (unsigned int index = 0; index < SESSION_LIMIT; ++index)
-        if (sessions[index].queue == queue &&
-            sessions[index].queue_mapping != 0)
+    for (struct fs_session *session = sessions; session != NULL;
+         session = session->next)
+        if (session->queue == queue && session->queue_mapping != 0)
             return true;
     return false;
 }
 
 int blockserver_fs_poll(void) {
     int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
-    for (unsigned int index = 0; index < FILESYSTEM_LIMIT; ++index) {
-        int result = poll_filesystem(&filesystems[index]);
+    for (struct filesystem *filesystem = filesystems; filesystem != NULL;
+         filesystem = filesystem->next) {
+        int result = poll_filesystem(filesystem);
         if (result != AETHER_OK)
             return result;
     }
-    for (unsigned int index = 0; index < SESSION_LIMIT; ++index) {
-        if (sessions[index].filesystem != NULL)
-            poll_session(&sessions[index], now);
+    for (struct fs_session *session = sessions; session != NULL;
+         session = session->next) {
+        if (session->filesystem != NULL)
+            poll_session(session, now);
+    }
+    for (struct fs_session **link = &sessions; *link != NULL;) {
+        struct fs_session *session = *link;
+        if (session->filesystem == NULL) {
+            *link = session->next;
+            ufree(session);
+        } else {
+            link = &session->next;
+        }
     }
     return AETHER_OK;
+}
+
+void blockserver_fs_detach(struct block_device *block) {
+    for (struct filesystem **link = &filesystems; *link != NULL;) {
+        struct filesystem *filesystem = *link;
+        if (filesystem->block != block) {
+            link = &filesystem->next;
+            continue;
+        }
+        for (struct fs_session *session = sessions; session != NULL;
+             session = session->next)
+            if (session->filesystem == filesystem)
+                close_session(session);
+        if (filesystem->channel != 0) {
+            if (filesystem->registration_sent)
+                (void)ambus_unregister(filesystem->bus, filesystem->channel,
+                                       filesystem->name, 0);
+            if (filesystem->alias_sent)
+                (void)ambus_unregister(filesystem->bus, filesystem->channel,
+                                       filesystem->alias, 0);
+            (void)aether_channel_close(filesystem->channel);
+            (void)aether_destroy_handle(filesystem->channel);
+        }
+        if (filesystem->mapping != 0) {
+            const struct aether_queue_header *header =
+                (void *)filesystem->mapping;
+            (void)aether_unmap(0, filesystem->mapping, header->mapping_size);
+        }
+        if (filesystem->queue != 0)
+            (void)aether_destroy_handle(filesystem->queue);
+        *link = filesystem->next;
+        ufree(filesystem);
+    }
 }

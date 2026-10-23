@@ -61,7 +61,8 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             struct aether_block_control answer = {
                 .version = AETHER_BLOCK_VERSION,
                 .operation = AETHER_BLOCK_CONNECT,
-                .flags = AETHER_BLOCK_CAN_FLUSH,
+                .flags = AETHER_BLOCK_CAN_FLUSH | AETHER_BLOCK_IDENTIFIED,
+                .identifier = {1},
                 .sectors = SECTORS,
                 .max_transfer = AETHER_BLOCK_MAX_TRANSFER,
                 .depth = 1};

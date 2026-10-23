@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../drivers/virtio-gpu/gpu.c"
+#include "../../drivers/gpu/virtio-gpu/gpu.c"
 
 static uint8_t pixels[3][4096];
 static unsigned int pins, completed, notifications;

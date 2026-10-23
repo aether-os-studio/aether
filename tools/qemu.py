@@ -370,6 +370,34 @@ def qmp(address, *requests):
         client.close()
 
 
+class QmpActions:
+    def __init__(self, actions):
+        if not isinstance(actions, list):
+            raise ValueError("QMP actions must be a list")
+        for action in actions:
+            if (not isinstance(action, dict)
+                or not isinstance(action.get("after"), str) or not action["after"]
+                or not isinstance(action.get("execute"), str) or not action["execute"]
+                or not isinstance(action.get("arguments", {}), dict)
+                or not isinstance(action.get("delay", 0), (int, float))
+                or not math.isfinite(action.get("delay", 0)) or action.get("delay", 0) < 0):
+                raise ValueError("invalid QMP action")
+        self.actions = list(actions)
+        self.due = None
+
+    def advance(self, transcript, monitor, now):
+        if not self.actions:
+            return
+        action = self.actions[0]
+        if self.due is None and action["after"].encode() in transcript:
+            self.due = now + action.get("delay", 0)
+        if self.due is None or now < self.due:
+            return
+        qmp(monitor, {"execute": action["execute"], "arguments": action.get("arguments", {})})
+        self.actions.pop(0)
+        self.due = None
+
+
 def cpu_list(value):
     try:
         cpus = [int(part) for part in value.split(",")]
@@ -465,6 +493,7 @@ def main(argv=None):
         help="host CPUs for QEMU's other threads; requires --vcpu-cpus",
     )
     parser.add_argument("--timeout", type=float, default=30)
+    parser.add_argument("--qmp-actions", type=Path, help="ordered QMP actions triggered by console markers")
     parser.add_argument(
         "--expect", help="additional userspace readiness marker for smoke mode"
     )
@@ -592,6 +621,7 @@ def main(argv=None):
 
 
 def run(options, command, mouse_delta):
+    actions = QmpActions(json.loads(options.qmp_actions.read_text()) if options.qmp_actions else [])
     monitor = None
     if (
         options.screendump
@@ -599,6 +629,7 @@ def run(options, command, mouse_delta):
         or options.mousemove
         or options.mousewheel
         or options.vcpu_cpus is not None
+        or options.qmp_actions
     ):
         monitor = str(options.log) + ".qmp"
         if os.path.lexists(monitor):
@@ -671,6 +702,7 @@ def run(options, command, mouse_delta):
                 key_sent = True
             if console is not None and state == "booted":
                 console.advance(transcript, process.stdin)
+            actions.advance(transcript, monitor, time.monotonic())
             if state == "autoboot" and b"Hit any key to stop autoboot" in transcript:
                 process.stdin.write(b"\n")
                 state = "prompt"
@@ -698,6 +730,7 @@ def run(options, command, mouse_delta):
                     ready_marker in transcript
                     and ready_since is None
                     and (not options.expect or options.expect.encode() in transcript)
+                    and not actions.actions
                 ):
                     ready_since = time.monotonic()
                 if ready_since is not None and time.monotonic() - ready_since >= 0.3:
@@ -726,6 +759,8 @@ def run(options, command, mouse_delta):
                 key.fileobj for key in selector.get_map().values()
             ]:
                 break
+        if actions.actions:
+            raise RuntimeError("QEMU exited before all QMP actions completed")
         if options.test and (not passed or process.returncode != 0):
             raise RuntimeError(
                 f"QEMU exited without test success (status {process.returncode})"

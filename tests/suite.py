@@ -228,8 +228,8 @@ def build_programs(args):
     includes = [
         "sys/include",
         "sys/libdriver/include",
-        "drivers/libblockfs/include",
-        "drivers/libdrmdrv/include",
+        "drivers/block/libblockfs/include",
+        "drivers/gpu/libdrmdrv/include",
         "tests/include",
         "sys/libnative/include",
     ]

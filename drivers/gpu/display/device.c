@@ -1,7 +1,7 @@
 #include "device.h"
 #include <aether/string.h>
 
-#include <virtio-gpu/device.h>
+#include <gpu/virtio-gpu/device.h>
 
 int display_device_open(struct display_device *device,
                         aether_handle_t authority,

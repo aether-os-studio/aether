@@ -2,6 +2,7 @@
 #define POSIX_BLOCKCLIENT_H
 
 #include <aether/ipc.h>
+#include <aether/ambus.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -24,6 +25,7 @@ bool posix_blockclient_busy(void);
 
 /* Whether this device number names a device the client reached. */
 bool posix_blockclient_owns(uint64_t device);
+int posix_blockclient_filesystem(uint64_t device, char name[AMBUS_NAME_SIZE]);
 
 /* Whether there is a queue for the answers to wait on. */
 bool posix_blockclient_watching(void);

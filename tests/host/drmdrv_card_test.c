@@ -3,7 +3,7 @@
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include "../../drivers/libdrmdrv/card.c"
+#include "../../drivers/gpu/libdrmdrv/card.c"
 
 static atomic_uint opened, closed, active;
 static atomic_bool started, release_ioctl, waiting, event_ready;

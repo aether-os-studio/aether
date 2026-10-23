@@ -1,7 +1,7 @@
 #include "device.h"
 #include <aether/string.h>
 #include <aether/syscall.h>
-#include <virtio-net/device.h>
+#include <net/virtio-net/device.h>
 
 int net_device_open(struct net_device *device, aether_handle_t authority,
                     const struct aether_device_info *info) {

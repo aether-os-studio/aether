@@ -18,13 +18,15 @@ enum ambus_operation {
     AMBUS_PROBE,
     AMBUS_WATCH,
     AMBUS_NOTICE,
+    AMBUS_UNREGISTER,
+    AMBUS_ENUMERATE,
 };
 
 struct ambus_control {
     uint32_t version;
     uint32_t operation;
     int32_t status;
-    uint32_t reserved;
+    uint32_t prefix_length;
     char name[AMBUS_NAME_SIZE];
 };
 
@@ -32,6 +34,11 @@ int ambus_register(aether_handle_t bus, aether_handle_t endpoint,
                    const char *name, uint64_t cookie);
 int ambus_lookup(aether_handle_t bus, aether_handle_t reply, const char *name,
                  uint64_t cookie);
+/* Returns the next name after `after` under `prefix`, in byte order. */
+int ambus_enumerate(aether_handle_t bus, aether_handle_t reply,
+                    const char *prefix, const char *after, uint64_t cookie);
+int ambus_unregister(aether_handle_t bus, aether_handle_t reply,
+                     const char *name, uint64_t cookie);
 /* Notices about every name under `prefix` arrive on `notices`. */
 int ambus_watch(aether_handle_t bus, aether_handle_t notices,
                 const char *prefix, uint64_t cookie);

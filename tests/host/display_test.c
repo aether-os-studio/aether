@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../drivers/display/main.c"
+#include "../../drivers/gpu/display/main.c"
 
 static unsigned int allocated, destroyed, handles;
 static bool in_callback, blocked;

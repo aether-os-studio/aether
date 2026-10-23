@@ -35,6 +35,25 @@ from package_tree import (
 
 
 class FrameworkTests(unittest.TestCase):
+    def test_qmp_actions_wait_for_markers_and_delays(self):
+        actions = qemu.QmpActions([
+            {"after": "ready", "delay": 0.5, "execute": "device_add", "arguments": {"id": "usb"}},
+            {"after": "attached", "execute": "device_del", "arguments": {"id": "usb"}},
+        ])
+        with patch.object(qemu, "qmp") as monitor:
+            actions.advance(b"booting", "socket", 1)
+            actions.advance(b"ready", "socket", 2)
+            actions.advance(b"ready", "socket", 2.4)
+            monitor.assert_not_called()
+            actions.advance(b"ready", "socket", 2.5)
+            self.assertEqual(monitor.call_count, 1)
+            actions.advance(b"ready attached", "socket", 3)
+            self.assertEqual(monitor.call_count, 2)
+            self.assertEqual(actions.actions, [])
+        for invalid in ({}, [None], [{"after": "ready", "execute": "x", "delay": -1}]):
+            with self.assertRaises(ValueError):
+                qemu.QmpActions(invalid)
+
     def test_affinity_inventory_checked_before_resuming(self):
         with patch.object(qemu, "qmp", return_value=[{"return": []}]) as monitor:
             with self.assertRaises(RuntimeError):

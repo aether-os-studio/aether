@@ -2,8 +2,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../drivers/virtio-net/net.c"
-#include "../../drivers/virtio-net/device.c"
+#include "../../drivers/net/virtio-net/net.c"
+#include "../../drivers/net/virtio-net/device.c"
 
 static uint8_t *dma_bytes;
 static size_t dma_size;

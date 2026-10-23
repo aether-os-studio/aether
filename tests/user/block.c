@@ -77,6 +77,9 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     if (result != AETHER_OK || session == 0 || control.sectors < 256 ||
         (control.flags & AETHER_BLOCK_CAN_FLUSH) == 0)
         return result != AETHER_OK ? result : AETHER_INVALID;
+    uint32_t length = control.max_transfer;
+    if (length == 0 || length > AETHER_BLOCK_MAX_TRANSFER || length % 512U != 0)
+        return AETHER_INVALID;
     handle = aether_memory_create(AETHER_BLOCK_MAX_TRANSFER,
                                   AETHER_PROT_READ | AETHER_PROT_WRITE);
     if (handle < 0)
@@ -89,20 +92,17 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         return result;
     uint8_t *buffer = (void *)BUFFER_ADDRESS;
     for (unsigned int round = 0; round < 70; ++round) {
-        for (unsigned int index = 0; index < AETHER_BLOCK_MAX_TRANSFER; ++index)
+        for (unsigned int index = 0; index < length; ++index)
             buffer[index] = (uint8_t)(index * 17U + round);
-        result = request(session, AETHER_BLOCK_WRITE, 128, memory,
-                         AETHER_BLOCK_MAX_TRANSFER);
+        result = request(session, AETHER_BLOCK_WRITE, 128, memory, length);
         if (result != AETHER_OK)
             return result;
-        for (unsigned int index = 0; index < AETHER_BLOCK_MAX_TRANSFER; ++index)
+        for (unsigned int index = 0; index < length; ++index)
             buffer[index] = 0;
-        result = request(session, AETHER_BLOCK_READ, 128, memory,
-                         AETHER_BLOCK_MAX_TRANSFER);
+        result = request(session, AETHER_BLOCK_READ, 128, memory, length);
         if (result != AETHER_OK)
             return result;
-        for (unsigned int index = 0; index < AETHER_BLOCK_MAX_TRANSFER;
-             ++index) {
+        for (unsigned int index = 0; index < length; ++index) {
             if (buffer[index] != (uint8_t)(index * 17U + round))
                 return AETHER_FAULT;
         }

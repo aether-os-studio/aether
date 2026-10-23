@@ -20,7 +20,8 @@ root="$(cd "$tools_dir/../.." && pwd)"
 # header as `<virtio/transport.h>`: the directories below it are libraries and
 CPPFLAGS="-I$root/sys/include -I$root/sys/libnative/include \
 -I$root/sys/libdriver/include \
--I$root/drivers/libblockfs/include -I$root/drivers/libdrmdrv/include \
+-I$root/drivers/block/libblockfs/include -I$root/drivers/gpu/libdrmdrv/include \
+-I$root/drivers/usb/include \
 -I$root/drivers"
 CFLAGS="-std=c11 -O3 -g -ffreestanding -fno-builtin -fno-stack-protector \
 -fno-common -Wall -Wextra -Werror -Wshadow -Wconversion -Wstrict-prototypes \
@@ -141,11 +142,11 @@ libposix)
 libdrmdrv)
 	# DRM, in the shape a compositor already asks for it. A library and not a
 	# service, the way libblockfs is: what it holds is somebody else's
-	objects=$(compile_tree "$root/drivers/libdrmdrv/*.c")
+	objects=$(compile_tree "$root/drivers/gpu/libdrmdrv/*.c")
 	mkdir -p "$DESTDIR/usr/lib" "$DESTDIR/usr/include"
 	# shellcheck disable=SC2086
 	"$AETHER_AR" rcs "$DESTDIR/usr/lib/libdrmdrv.a" $objects
-	cp "$root/drivers/libdrmdrv/include/drmdrv.h" "$DESTDIR/usr/include/"
+	cp "$root/drivers/gpu/libdrmdrv/include/drmdrv.h" "$DESTDIR/usr/include/"
 	;;
 libvirtio)
 	# The virtio transport, which is a library and not a driver: a machine's
@@ -157,27 +158,30 @@ libvirtio)
 	"$AETHER_AR" rcs "$DESTDIR/usr/lib/libvirtio.a" $objects
 	cp "$root/drivers/virtio/transport.h" "$DESTDIR/usr/include/virtio/"
 	;;
+libusb)
+	objects=$(compile_tree "$root/drivers/usb/libusb/*.c")
+	mkdir -p "$DESTDIR/usr/lib" "$DESTDIR/usr/include/aether"
+	"$AETHER_AR" rcs "$DESTDIR/usr/lib/libusb.a" $objects
+	cp "$root/drivers/usb/include/aether/"*.h "$DESTDIR/usr/include/aether/"
+	;;
 virtio-net | virtio-gpu | virtio-blk)
-    objects=$(compile_tree "$root/drivers/$component/*.c")
-    mkdir -p "$DESTDIR/usr/lib" "$DESTDIR/usr/include/$component"
+    case "$component" in
+    virtio-gpu) group=gpu; interface=display ;;
+    virtio-blk) group=block; interface=blockserver ;;
+    virtio-net) group=net; interface=netserver ;;
+    esac
+    objects=$(compile_tree "$root/drivers/$group/$component/*.c")
+    mkdir -p "$DESTDIR/usr/lib" "$DESTDIR/usr/include/$group/$component"
     # shellcheck disable=SC2086
     "$AETHER_AR" rcs "$DESTDIR/usr/lib/lib$component.a" $objects
-    cp "$root/drivers/$component/"*.h "$DESTDIR/usr/include/$component/"
-    case "$component" in
-    virtio-gpu) interface=display ;;
-    virtio-blk) interface=blockserver ;;
-    virtio-net) interface=netserver ;;
-    *) interface= ;;
-    esac
-    if [ -n "$interface" ]; then
-        mkdir -p "$DESTDIR/usr/include/$interface"
-        cp "$root/drivers/$interface/device.h" "$DESTDIR/usr/include/$interface/"
-    fi
+    cp "$root/drivers/$group/$component/"*.h "$DESTDIR/usr/include/$group/$component/"
+    mkdir -p "$DESTDIR/usr/include/$group/$interface"
+    cp "$root/drivers/$group/$interface/device.h" "$DESTDIR/usr/include/$group/$interface/"
     ;;
 liblwip)
 	: "${AETHER_SOURCE:?AETHER_SOURCE must name the downloaded lwIP source}"
-	CPPFLAGS="$CPPFLAGS -I$root/drivers/lwip/include -I$AETHER_SOURCE/src/include"
-	objects=$(compile_tree "$root/drivers/lwip/port.c")
+	CPPFLAGS="$CPPFLAGS -I$root/drivers/net/lwip/include -I$AETHER_SOURCE/src/include"
+	objects=$(compile_tree "$root/drivers/net/lwip/port.c")
 	CFLAGS="$CFLAGS -Wno-conversion -Wno-shadow -Wno-unused-parameter -Wno-tautological-constant-out-of-range-compare"
 	objects="$objects $(compile_tree "$AETHER_SOURCE/src/core/*.c" \
 		"$AETHER_SOURCE/src/core/ipv4/*.c" \
@@ -186,14 +190,14 @@ liblwip)
 	mkdir -p "$DESTDIR/usr/lib" "$DESTDIR/usr/include"
 	"$AETHER_AR" rcs "$DESTDIR/usr/lib/liblwip.a" $objects
 	cp -R "$AETHER_SOURCE/src/include/." "$DESTDIR/usr/include/"
-	cp -R "$root/drivers/lwip/include/aether/." "$DESTDIR/usr/include/aether/"
+	cp -R "$root/drivers/net/lwip/include/aether/." "$DESTDIR/usr/include/aether/"
 	# Keep platform headers apart from libc's stdio/string/stdlib headers.
 	mkdir -p "$DESTDIR/usr/include/aether-lwip"
-	cp -R "$root/drivers/lwip/include/." "$DESTDIR/usr/include/aether-lwip/"
+	cp -R "$root/drivers/net/lwip/include/." "$DESTDIR/usr/include/aether-lwip/"
 	mkdir -p "$DESTDIR/usr/share/licenses/aether-lwip"
 	cp "$AETHER_SOURCE/COPYING" "$DESTDIR/usr/share/licenses/aether-lwip/"
 	;;
-init | ambus | dtb | console | blockserver | netserver | display | fbcon | ps2 | posixd)
+init | ambus | dtb | console | blockserver | netserver | display | fbcon | ps2 | posixd | xhci)
 	pool_add assemble "$root/sys/libsys/arch/$AETHER_ARCH/start.S" "$crt"
 	pool_drain
 
@@ -226,22 +230,23 @@ init | ambus | dtb | console | blockserver | netserver | display | fbcon | ps2 |
 		;;
 	blockserver)
 		# Block IPC and ext2 are independent of the hardware backend.
-		objects=$(compile_tree "$root/drivers/blockserver/*.c" \
-			"$root/drivers/libblockfs/*.c")
-		libraries="$AETHER_LIBDIR/libvirtio-blk.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libvirtio.a $AETHER_LIBDIR/libdriver.a $libraries"
+		objects=$(compile_tree "$root/drivers/block/blockserver/*.c" \
+			"$root/drivers/block/libblockfs/*.c" \
+			"$root/drivers/block/usb-msc/*.c")
+		libraries="$AETHER_LIBDIR/libvirtio-blk.a $AETHER_LIBDIR/libusb.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libvirtio.a $AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/blockserver.elf"
 		destination=/drivers/blockserver.elf
 		;;
 	netserver)
 		CPPFLAGS="$CPPFLAGS -I$AETHER_LIBDIR/../include/aether-lwip -I$AETHER_LIBDIR/../include"
-		objects=$(compile_tree "$root/drivers/netserver/*.c")
+		objects=$(compile_tree "$root/drivers/net/netserver/*.c")
 		libraries="$AETHER_LIBDIR/libvirtio-net.a $AETHER_LIBDIR/liblwip.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libvirtio.a $AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/netserver.elf"
 		destination=/drivers/netserver.elf
 		;;
 	display)
 		# The graphics service links a replaceable device backend.
-		objects=$(compile_tree "$root/drivers/display/*.c")
+		objects=$(compile_tree "$root/drivers/gpu/display/*.c")
 		libraries="$AETHER_LIBDIR/libvirtio-gpu.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libvirtio.a $AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/display.elf"
 		destination=/drivers/display.elf
@@ -258,6 +263,12 @@ init | ambus | dtb | console | blockserver | netserver | display | fbcon | ps2 |
 		libraries="$AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/ps2.elf"
 		destination=/drivers/ps2.elf
+		;;
+	xhci)
+		objects=$(compile_tree "$root/drivers/usb/controllers/xhci/*.c")
+		libraries="$AETHER_LIBDIR/libusb.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
+		program="$objects_dir/xhci.elf"
+		destination=/drivers/xhci.elf
 		;;
 	posixd)
 		# The POSIX server grows tables and shares them between threads.

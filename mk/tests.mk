@@ -132,6 +132,9 @@ DISTRO_STAMP = $(USER_DISTROOT)/.distro-packages
 CHECK_MODE = $(if $(filter $(CHECK),$(POWEROFF_CHECKS)),--poweroff,--smoke)
 TEST_NETWORK ?= $(QEMU_NETWORK)
 QEMU_GPU = $(if $(check_$(CHECK)_large),$(if $(check_$(CHECK)_gl),$(QEMU_GPU_GL_LARGE),$(QEMU_GPU_DEFAULT_LARGE)),$(if $(check_$(CHECK)_gl),$(QEMU_GPU_GL),$(QEMU_GPU_DEFAULT)))
+ifneq ($(check_$(CHECK)_disk_device),)
+QEMU_DISK_FLAGS = -blockdev driver=raw,node-name=aether-disk,file.driver=file,file.filename="$(DISK)" $(if $(filter none,$(check_$(CHECK)_disk_device)),,-device $(check_$(CHECK)_disk_device),drive=aether-disk)
+endif
 CHECK_QEMU_FLAGS = $(if $(ARCH_CHECK_BOOT_IMAGE),$(subst $(ARCH_CHECK_BOOT_IMAGE),$(CHECK_IMAGE_COPY),$(QEMU_FLAGS)),$(QEMU_FLAGS)) $(if $(check_$(CHECK)_gl),,-display none)
 ifneq ($(check_$(CHECK)_network),)
 QEMU_NET = $(check_$(CHECK)_network)
@@ -160,6 +163,7 @@ _check: $(if $(filter 1,$(TEST_NO_BUILD)),,$(KERNEL_IMAGE) $(ARCH_ALL) $(ARCH_BO
 		$(foreach opt,screendump timeout sendkey mousemove mousewheel,$(if $(check_$(CHECK)_$(opt)),--$(opt) $(check_$(CHECK)_$(opt)),)) \
 		$(if $(check_$(CHECK)_sendkey_hold),--sendkey-hold $(check_$(CHECK)_sendkey_hold),) \
 		$(if $(check_$(CHECK)_sendkey_after),--sendkey-after '$(check_$(CHECK)_sendkey_after)',) \
+		$(if $(check_$(CHECK)_qmp_actions),--qmp-actions $(check_$(CHECK)_qmp_actions),) \
 		--expect '$(check_$(CHECK)_expect)' \
 		$(if $(check_$(CHECK)_verify),--verify "$(PYTHON) $(check_$(CHECK)_verify) $(CHECK_ARTIFACT)",) \
 		-- $(QEMU) $(CHECK_QEMU_FLAGS) $(check_$(CHECK)_qemu_extra)

@@ -2,7 +2,7 @@
 set -eu
 
 for program in /sbin/init.elf /sbin/ambus.elf /sbin/posix.elf \
-    /drivers/dtb.elf /drivers/console.elf /drivers/blockserver.elf \
+    /drivers/dtb.elf /drivers/console.elf /drivers/xhci.elf /drivers/blockserver.elf \
     /drivers/netserver.elf /drivers/display.elf /drivers/fbcon.elf /drivers/ps2.elf; do
     test -s "$program"
 done

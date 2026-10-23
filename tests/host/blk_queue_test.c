@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../drivers/virtio-blk/blk.c"
+#include "../../drivers/block/virtio-blk/blk.c"
 
 static unsigned int callbacks, resets, unmaps, destroyed, closed;
 static int expected_result;

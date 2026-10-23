@@ -120,7 +120,7 @@
         "sys/include",
         "sys/libdriver/include",
         "sys/libnative/include",
-        "drivers/libdrmdrv/include"
+        "drivers/gpu/libdrmdrv/include"
       ]
     },
     "gpu_queue": {
@@ -148,14 +148,14 @@
       "includes": [
         "sys/include",
         "sys/libdriver/include",
-        "drivers/libblockfs/include"
+        "drivers/block/libblockfs/include"
       ]
     },
     "block_cache": {
       "sources": [
         "tests/host/block_cache_test.c",
-        "drivers/blockserver/cache.c",
-        "drivers/blockserver/device.c",
+        "drivers/block/blockserver/cache.c",
+        "drivers/block/blockserver/device.c",
         "sys/libnative/hashmap.c"
       ],
       "includes": [
@@ -195,7 +195,7 @@
     "net_device": {
       "sources": [
         "tests/host/net_device_test.c",
-        "drivers/netserver/device.c"
+        "drivers/net/netserver/device.c"
       ],
       "includes": [
         "sys/include",
@@ -271,20 +271,98 @@
         "sys/include",
         "sys/libnative/include",
         "drivers",
-        "drivers/display",
+        "drivers/gpu/display",
         "sys/libdriver/include"
       ]
     },
     "display": {
       "sources": [
         "tests/host/display_test.c",
-        "drivers/display/device.c",
+        "drivers/gpu/display/device.c",
         "sys/libnative/hashmap.c"
       ],
       "includes": [
         "sys/include",
         "sys/libnative/include",
         "sys/libdriver/include",
+        "drivers"
+      ]
+    },
+    "usb_descriptor": {
+      "sources": [
+        "tests/host/usb_descriptor_test.c",
+        "drivers/usb/libusb/descriptor.c",
+        "tests/host/usb_alloc_mock.c"
+      ],
+      "includes": [
+        "sys/include",
+        "drivers/usb/include",
+        "drivers",
+        "sys/libdriver/include",
+        "sys/libnative/include"
+      ]
+    },
+    "usb_bus": {
+      "sources": [
+        "tests/host/usb_bus_test.c",
+        "drivers/usb/libusb/descriptor.c",
+        "drivers/usb/libusb/bus.c",
+        "tests/host/usb_alloc_mock.c",
+        "drivers/usb/libusb/hub.c"
+      ],
+      "includes": [
+        "sys/include",
+        "drivers/usb/include",
+        "drivers",
+        "sys/libdriver/include",
+        "sys/libnative/include"
+      ]
+    },
+    "xhci_ring": {
+      "sources": [
+        "tests/host/xhci_ring_test.c",
+        "drivers/usb/controllers/xhci/ring.c"
+      ],
+      "includes": [
+        "sys/include",
+        "drivers/usb/include",
+        "drivers",
+        "sys/libdriver/include"
+      ]
+    },
+    "block_identity": {
+      "sources": [
+        "tests/host/block_identity_test.c",
+        "drivers/block/blockserver/identity.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "drivers"
+      ]
+    },
+    "ambus_registry": {
+      "sources": [
+        "tests/host/ambus_registry_test.c",
+        "sys/libnative/hashmap.c",
+        "sys/libdriver/ambus.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include"
+      ]
+    },
+    "usb_msc": {
+      "sources": [
+        "tests/host/usb_msc_test.c",
+        "drivers/usb/libusb/descriptor.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include",
+        "drivers/usb/include",
         "drivers"
       ]
     }
@@ -1767,7 +1845,7 @@
       "mode": "smoke",
       "timeout": "60",
       "expect": "drm: display/0 is gone",
-      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --unordered --marker 'block: block/0 is gone' --marker 'input: the input service is gone' --marker 'drm: display/0 is gone'",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --unordered --marker 'block: block/id/01000000000000000000000000000000 is gone' --marker 'input: the input service is gone' --marker 'drm: display/0 is gone'",
       "artifact": "$(BUILD)/$(CHECK).log",
       "image_spec": {
         "files": [
@@ -1811,6 +1889,112 @@
           "file /tests/fsfreeze.elf @build/tests/fsfreeze.elf"
         ],
         "boot": "fs-freeze"
+      }
+    },
+    "usb-enumeration": {
+      "mode": "smoke",
+      "expect": "usb: device configured",
+      "timeout": "30",
+      "architectures": [
+        "x86_64"
+      ],
+      "qemu_extra": "-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/xhci.elf @sysroot/drivers/xhci.elf"
+        ],
+        "boot": "usb-enumeration"
+      }
+    },
+    "usb-hotplug": {
+      "mode": "smoke",
+      "expect": "usb: device configured id=2",
+      "timeout": "30",
+      "architectures": [
+        "x86_64"
+      ],
+      "qemu_extra": "-device qemu-xhci,id=xhci",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/xhci.elf @sysroot/drivers/xhci.elf"
+        ],
+        "boot": "usb-enumeration"
+      },
+      "qmp_actions": "tests/fixtures/usb-hotplug.json"
+    },
+    "usb-hub": {
+      "mode": "smoke",
+      "expect": "usb: device configured id=6",
+      "timeout": "30",
+      "architectures": [
+        "x86_64"
+      ],
+      "qemu_extra": "-device qemu-xhci,id=xhci",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/xhci.elf @sysroot/drivers/xhci.elf"
+        ],
+        "boot": "usb-enumeration"
+      },
+      "qmp_actions": "tests/fixtures/usb-hub.json"
+    },
+    "usb-msc": {
+      "mode": "smoke",
+      "expect": "block: read/write/flush and ring wrap passed",
+      "timeout": "30",
+      "architectures": [
+        "x86_64"
+      ],
+      "disk_required": true,
+      "disk_device": "usb-storage,bus=xhci.0",
+      "disk_spec": {
+        "size": "16M"
+      },
+      "qemu_extra": "-device qemu-xhci,id=xhci",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/xhci.elf @sysroot/drivers/xhci.elf",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /tests/block.elf @build/tests/block.elf"
+        ],
+        "boot": "usb-msc"
+      }
+    },
+    "usb-freeze": {
+      "mode": "poweroff",
+      "architectures": [
+        "x86_64"
+      ],
+      "timeout": "60",
+      "expect": "usb-freeze: original identity restored after another disk; read replay passed",
+      "disk_required": true,
+      "disk_device": "usb-storage,bus=xhci.0,id=original,serial=AETHER-ROOT",
+      "disk_spec": {
+        "filesystem": "ext2",
+        "payload": true,
+        "size": "16M"
+      },
+      "qemu_extra": "-device qemu-xhci,id=xhci",
+      "qmp_actions": "tests/fixtures/usb-freeze.json",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "dir /store 0755",
+          "file /drivers/xhci.elf @sysroot/drivers/xhci.elf",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /tests/usbfreeze.elf @build/tests/usbfreeze.elf"
+        ],
+        "boot": "usb-freeze"
       }
     }
   },
@@ -2354,6 +2538,23 @@
       "@console",
       "service /tests/fakestore.elf",
       "session /tests/fsfreeze.elf"
+    ],
+    "usb-enumeration": [
+      "@native",
+      "driver /drivers/xhci.elf"
+    ],
+    "usb-msc": [
+      "bus /sbin/ambus.elf",
+      "driver /drivers/xhci.elf",
+      "driver /drivers/blockserver.elf",
+      "service /tests/block.elf"
+    ],
+    "usb-freeze": [
+      "@native",
+      "driver /drivers/xhci.elf",
+      "driver /drivers/blockserver.elf",
+      "@console",
+      "session /tests/usbfreeze.elf"
     ]
   },
   "source_groups": {
@@ -2764,6 +2965,12 @@
       "profile": "static",
       "sources": [
         "tests/user/fsfreeze.c"
+      ]
+    },
+    "usbfreeze": {
+      "profile": "static",
+      "sources": [
+        "tests/user/usbfreeze.c"
       ]
     }
   },

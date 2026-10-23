@@ -7,6 +7,7 @@
 int blockserver_fs_attach(struct block_device *block, aether_handle_t bus,
                           unsigned int index, uint32_t page_size);
 int blockserver_fs_poll(void);
+void blockserver_fs_detach(struct block_device *block);
 
 /* The queues this layer is woken by, written into a wait set the caller is
  * building: the queue each filesystem is registered on and the queue each

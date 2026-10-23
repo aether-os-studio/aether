@@ -1,7 +1,25 @@
 #include "device.h"
 #include "cache.h"
 #include <aether/string.h>
-#include <virtio-blk/device.h>
+#include <aether/umalloc.h>
+#include <block/virtio-blk/device.h>
+
+struct block_pending {
+    struct block_pending *next;
+    enum block_device_operation operation;
+    uint64_t sector;
+    const void *data;
+    uint32_t length;
+    void *context;
+    block_device_complete complete;
+};
+
+int block_device_ready(const struct block_device *device) {
+    if (device == NULL || device->ops == NULL || device->failed)
+        return AETHER_CLOSED;
+    return device->ops->ready == NULL ? AETHER_OK
+                                      : device->ops->ready(device->state);
+}
 
 int block_device_open(struct block_device *device, aether_handle_t authority,
                       const struct aether_device_info *info) {
@@ -42,8 +60,27 @@ int block_device_submit(struct block_device *device,
          length / 512U > device->info.sectors - sector ||
          (operation == BLOCK_DEVICE_WRITE && data == NULL)))
         return AETHER_INVALID;
-    return block_cache_submit(device, operation, sector, data, length, context,
-                              complete);
+    if (device->pending == NULL) {
+        int result = block_cache_submit(device, operation, sector, data, length,
+                                        context, complete);
+        if (result != AETHER_BUSY)
+            return result;
+    }
+    struct block_pending *pending = umalloc(sizeof(*pending));
+    if (pending == NULL)
+        return AETHER_NO_MEMORY;
+    *pending = (struct block_pending){.operation = operation,
+                                      .sector = sector,
+                                      .data = data,
+                                      .length = length,
+                                      .context = context,
+                                      .complete = complete};
+    if (device->pending_tail != NULL)
+        device->pending_tail->next = pending;
+    else
+        device->pending = pending;
+    device->pending_tail = pending;
+    return AETHER_OK;
 }
 
 int block_device_poll(struct block_device *device) {
@@ -53,18 +90,39 @@ int block_device_poll(struct block_device *device) {
     if (result != AETHER_OK)
         device->failed = true;
     block_cache_poll(device);
+    while (!device->failed && device->pending != NULL) {
+        struct block_pending *pending = device->pending;
+        int submitted = block_cache_submit(
+            device, pending->operation, pending->sector, pending->data,
+            pending->length, pending->context, pending->complete);
+        if (submitted == AETHER_BUSY)
+            break;
+        device->pending = pending->next;
+        if (device->pending == NULL)
+            device->pending_tail = NULL;
+        if (submitted != AETHER_OK)
+            pending->complete(pending->context, submitted, NULL, 0);
+        ufree(pending);
+    }
     return result;
 }
 
 bool block_device_busy(const struct block_device *device) {
     return device != NULL && device->ops != NULL && !device->failed &&
-           (block_cache_busy(device) || device->ops->busy(device->state));
+           (device->pending != NULL || block_cache_busy(device) ||
+            device->ops->busy(device->state));
 }
 
 void block_device_stop(struct block_device *device) {
     if (device != NULL && device->ops != NULL) {
         device->failed = true;
         device->ops->stop(device->state);
+        while (device->pending != NULL) {
+            struct block_pending *pending = device->pending;
+            device->pending = pending->next;
+            pending->complete(pending->context, AETHER_CLOSED, NULL, 0);
+            ufree(pending);
+        }
         block_cache_destroy(device);
         memset(device, 0, sizeof(*device));
     }

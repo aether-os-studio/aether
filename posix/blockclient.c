@@ -11,9 +11,6 @@
 /* A request moves whole sectors, and says how much it moves in bytes. */
 #define BLOCK_SECTOR 512U
 
-/* How far the walk over the bus names goes. */
-#define BLOCK_NAME_LIMIT 10U
-
 /* How often the walk asks about a name nothing has answered to. */
 #define BLOCK_RETRY_INTERVAL UINT64_C(1000000000)
 
@@ -50,7 +47,9 @@ struct block_device {
     aether_handle_t session;
     uint64_t sectors;
     uint32_t max_transfer;
-    bool readonly;
+    bool readonly, stable;
+    uint8_t identifier[16];
+    char service[AMBUS_NAME_SIZE];
 };
 
 /* One transfer, from the call that starts it to the call that takes its answer.
@@ -81,6 +80,7 @@ static bool watching;
 static uint64_t lookup_cookie = BLOCK_LOOKUP_COOKIE;
 static uint64_t next_cookie = BLOCK_COOKIE_BASE;
 static enum blockclient_phase phase;
+static char scan_after[AMBUS_NAME_SIZE];
 /* The block devices found so far, in a pool rather than a table of fixed
  * length. */
 static struct session_pool device_pool = {.live = NULL,
@@ -88,7 +88,7 @@ static struct session_pool device_pool = {.live = NULL,
                                           .table = NULL,
                                           .table_capacity = 0,
                                           .next_id = 0,
-                                          .id_limit = BLOCK_NAME_LIMIT,
+                                          .id_limit = UINT32_MAX,
                                           .element_size =
                                               sizeof(struct block_device),
                                           .chunk = 1U,
@@ -143,15 +143,36 @@ static bool device_live(size_t index) {
     return live;
 }
 
-/* The bus name and the node name a device's place in the walk gives it. */
-static void device_name(char *name, size_t index) {
-    memcpy(name, "block/0", 8);
-    name[6] = (char)('0' + (int)index);
+static void node_name(char *name, size_t index) {
+    memcpy(name, "vd", 2);
+    char digits[16];
+    size_t count = 0, at = 2;
+    do {
+        digits[count++] = (char)('a' + index % 26U);
+        if (index < 26U)
+            break;
+        index = index / 26U - 1U;
+    } while (count < sizeof(digits));
+    while (count != 0)
+        name[at++] = digits[--count];
+    name[at] = 0;
 }
 
-static void node_name(char *name, size_t index) {
-    memcpy(name, "vda", 4);
-    name[2] = (char)('a' + (int)index);
+static void identity_node(char *name, const struct block_device *device) {
+    char service[AMBUS_NAME_SIZE];
+    aether_block_name(service, "block", device->identifier, true);
+    memcpy(name, "disk/by-id/", 11);
+    memcpy(name + 11, service + 9, 33);
+}
+
+int posix_blockclient_filesystem(uint64_t number, char name[AMBUS_NAME_SIZE]) {
+    if (AETHER_DEVICE_MAJOR(number) != AETHER_MAJOR_BLOCK)
+        return AETHER_NOT_FOUND;
+    const struct block_device *device = device_of(AETHER_DEVICE_MINOR(number));
+    if (device == NULL || device->session == 0)
+        return AETHER_NOT_FOUND;
+    aether_block_name(name, "fs", device->identifier, device->stable);
+    return AETHER_OK;
 }
 
 /* The queue, the scratch object and the channel every answer comes back on. */
@@ -182,7 +203,7 @@ static bool open_ends(void) {
 /* Ask the bus about the next name. The answer is caught by the poll, so a
  * name nothing answers to costs a message and no waiting at all. */
 static int ask(void) {
-    if (phase != BLOCK_IDLE || device_pool.live_count >= BLOCK_NAME_LIMIT)
+    if (phase != BLOCK_IDLE)
         return AETHER_BUSY;
     uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
     if (now < retry_at)
@@ -190,13 +211,13 @@ static int ask(void) {
     retry_at = now + BLOCK_RETRY_INTERVAL;
     /* The next name to ask about is the one after the devices already found:
      * a device's place in the walk is the number it will be given. */
-    char name[8];
-    device_name(name, device_pool.live_count);
+
     ++lookup_cookie;
     if (lookup_cookie == BLOCK_CONNECT_COOKIE ||
         lookup_cookie >= BLOCK_COOKIE_BASE)
         lookup_cookie = BLOCK_LOOKUP_COOKIE;
-    int result = ambus_lookup(bus, reply, name, lookup_cookie);
+    int result =
+        ambus_enumerate(bus, reply, BLOCK_PREFIX, scan_after, lookup_cookie);
     if (result != AETHER_OK)
         return result;
     lookup_is_recheck = false;
@@ -211,13 +232,14 @@ static int recheck(void) {
         return AETHER_BUSY;
     while (recheck_next < device_pool.live_count) {
         size_t index = recheck_next++;
-        char name[8];
-        device_name(name, index);
+        const struct block_device *device = device_of(index);
+        if (device == NULL)
+            continue;
         ++lookup_cookie;
         if (lookup_cookie == BLOCK_CONNECT_COOKIE ||
             lookup_cookie >= BLOCK_COOKIE_BASE)
             lookup_cookie = BLOCK_LOOKUP_COOKIE;
-        int result = ambus_lookup(bus, reply, name, lookup_cookie);
+        int result = ambus_lookup(bus, reply, device->service, lookup_cookie);
         if (result != AETHER_OK)
             continue;
         lookup_is_recheck = true;
@@ -271,6 +293,10 @@ void posix_blockclient_observe(struct aether_queue_wait *wait) {
 static void record(struct block_device *device, size_t number,
                    const struct aether_block_control *control,
                    aether_handle_t session) {
+    memcpy(device->identifier, control->identifier, sizeof(device->identifier));
+    device->stable = (control->flags & AETHER_BLOCK_IDENTIFIED) != 0;
+    aether_block_name(device->service, "block", device->identifier,
+                      device->stable);
     device->endpoint = connecting;
     connecting = 0;
     device->session = session;
@@ -288,11 +314,31 @@ static void record(struct block_device *device, size_t number,
         .subsystem = "block"};
     node_name(node.name, number);
     (void)posix_nodes_devtmpfs_publish(&node);
+    if (device->stable) {
+        identity_node(node.name, device);
+        (void)posix_nodes_devtmpfs_publish(&node);
+    }
 }
 
 /* A device has answered with a session, and said how big it is. */
 static void found(const struct aether_block_control *control,
                   aether_handle_t session) {
+    for (size_t index = 0; index < device_pool.live_count; ++index) {
+        struct block_device *known = device_at(index);
+        if (known == NULL ||
+            memcmp(known->identifier, control->identifier, 16) != 0)
+            continue;
+        if (known->session == 0) {
+            if (known->endpoint != 0)
+                (void)aether_destroy_handle(known->endpoint);
+            record(known, index, control, session);
+        } else {
+            (void)aether_destroy_handle(session);
+            (void)aether_destroy_handle(connecting);
+            connecting = 0;
+        }
+        return;
+    }
     size_t number = 0;
     struct block_device *device = session_pool_acquire(&device_pool, &number);
     if (device == NULL) {
@@ -313,7 +359,9 @@ static void found(const struct aether_block_control *control,
 static void refreshed(size_t index, const struct aether_block_control *control,
                       aether_handle_t session) {
     struct block_device *device = device_at(index);
-    if (device == NULL) {
+    if (device == NULL ||
+        memcmp(device->identifier, control->identifier, 16) != 0 ||
+        device->stable != ((control->flags & AETHER_BLOCK_IDENTIFIED) != 0)) {
         (void)aether_destroy_handle(session);
         if (connecting != 0) {
             (void)aether_destroy_handle(connecting);
@@ -344,19 +392,23 @@ static void lost(size_t index) {
     device->session = 0;
     device->endpoint = 0;
     ulock_unlock(&device_pool.lock);
-    char node[4];
+    char node[AMBUS_NAME_SIZE];
     node_name(node, index);
     posix_nodes_devtmpfs_unpublish(node);
-    char name[8];
-    device_name(name, index);
+    if (device->stable) {
+        identity_node(node, device);
+        posix_nodes_devtmpfs_unpublish(node);
+    }
+    const char *name = device->service;
     const char head[] = "block: ";
     const char tail[] = " is gone";
-    char message[sizeof(head) + sizeof(name) + sizeof(tail)];
+    char message[sizeof(head) + AMBUS_NAME_SIZE + sizeof(tail)];
     size_t length = 0;
     memcpy(message, head, sizeof(head) - 1);
     length += sizeof(head) - 1;
-    memcpy(message + length, name, sizeof(name) - 1);
-    length += sizeof(name) - 1;
+    size_t name_length = strlen(name);
+    memcpy(message + length, name, name_length);
+    length += name_length;
     memcpy(message + length, tail, sizeof(tail));
     length += sizeof(tail) - 1;
     (void)aether_log_print(AETHER_LOG_INFO, message, length);
@@ -398,6 +450,7 @@ static bool poll_locked(void) {
                 /* A name under the prefix appeared or went away: the walk asks
                  * on, and every device known is asked about again. */
                 retry_at = 0;
+                scan_after[0] = 0;
                 recheck_pending = true;
                 recheck_next = 0;
             }
@@ -407,10 +460,12 @@ static bool poll_locked(void) {
         }
         if (phase == BLOCK_RESOLVING && completion.cookie == lookup_cookie) {
             struct ambus_control control;
-            bool present = completion.flags == AETHER_COMPLETION_CHANNEL &&
-                           ambus_decode(&completion, &control) == AETHER_OK &&
-                           control.operation == AMBUS_LOOKUP &&
-                           control.status == AETHER_OK;
+            bool present =
+                completion.flags == AETHER_COMPLETION_CHANNEL &&
+                ambus_decode(&completion, &control) == AETHER_OK &&
+                control.operation ==
+                    (lookup_is_recheck ? AMBUS_LOOKUP : AMBUS_ENUMERATE) &&
+                control.status == AETHER_OK;
             bool rechecked = lookup_is_recheck;
             size_t index = lookup_index;
             lookup_is_recheck = false;
@@ -430,6 +485,8 @@ static bool poll_locked(void) {
                     phase = BLOCK_IDLE;
                 }
             } else if (present && capability != 0) {
+                memcpy(scan_after, control.name, sizeof(scan_after));
+                retry_at = 0;
                 resolved(capability);
             } else {
                 /* Nothing answers to that name yet, so the walk stays where it
@@ -437,6 +494,7 @@ static bool poll_locked(void) {
                  * that has none pays one message per interval. */
                 if (capability != 0)
                     (void)aether_destroy_handle(capability);
+                scan_after[0] = 0;
                 phase = BLOCK_IDLE;
             }
             continue;

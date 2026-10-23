@@ -1,0 +1,41 @@
+[
+  {
+    "after": "usb-freeze: ready to unplug",
+    "execute": "device_del",
+    "arguments": {
+      "id": "original"
+    }
+  },
+  {
+    "after": "usb-freeze: original device withdrawn",
+    "execute": "blockdev-add",
+    "arguments": {
+      "node-name": "unrelated",
+      "driver": "null-co",
+      "size": 16777216
+    }
+  },
+  {
+    "after": "usb-freeze: original device withdrawn",
+    "execute": "device_add",
+    "arguments": {
+      "driver": "usb-storage",
+      "id": "other",
+      "drive": "unrelated",
+      "bus": "xhci.0",
+      "serial": "AETHER-OTHER"
+    }
+  },
+  {
+    "after": "usb-freeze: process ran while filesystem frozen",
+    "delay": 2,
+    "execute": "device_add",
+    "arguments": {
+      "driver": "usb-storage",
+      "id": "original",
+      "drive": "aether-disk",
+      "bus": "xhci.0",
+      "serial": "AETHER-ROOT"
+    }
+  }
+]

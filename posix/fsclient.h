@@ -2,6 +2,7 @@
 #define POSIX_FSCLIENT_H
 
 #include <aether/archive.h>
+#include <aether/ambus.h>
 #include <aether/ipc.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -15,7 +16,7 @@ struct aether_bootstrap;
 #define POSIX_FSCLIENT_IDENTIFIER_BASE (UINT64_C(1) << 41)
 
 /* The longest bus name a filesystem service can be asked for by. */
-#define POSIX_FSCLIENT_SERVICE_MAX 16
+#define POSIX_FSCLIENT_SERVICE_MAX AMBUS_NAME_SIZE
 #define POSIX_FSCLIENT_SESSIONS 8U
 
 /* Ask for the filesystem served at `service` -- a bus name such as "fs/0" -- to

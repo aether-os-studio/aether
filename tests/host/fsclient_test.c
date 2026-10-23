@@ -136,6 +136,7 @@ int64_t aether_get_kernel_info(uint64_t selector, uint64_t offset, void *data,
         (struct aether_kernel_info){.total_pages = 4096, .page_size = 4096};
     return (int64_t)size;
 }
+int aether_yield(void) { return sched_yield(); }
 int64_t aether_clock(enum aether_clock clock) {
     (void)clock;
     return 0;

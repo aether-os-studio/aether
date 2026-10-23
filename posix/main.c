@@ -797,21 +797,10 @@ static int mount_device(const char *source, const char *target,
     if ((entry.mode & 0170000U) != 0060000U ||
         !posix_blockclient_owns(entry.device))
         return AETHER_NOT_SUPPORTED;
-    uint32_t index = AETHER_DEVICE_MINOR(entry.device);
     char service[POSIX_FSCLIENT_SERVICE_MAX];
-    size_t used = 0;
-    service[used++] = 'f';
-    service[used++] = 's';
-    service[used++] = '/';
-    char digits[4];
-    size_t count = 0;
-    do {
-        digits[count++] = (char)('0' + (int)(index % 10));
-        index /= 10;
-    } while (index != 0 && count < sizeof(digits));
-    while (count > 0 && used + 1 < sizeof(service))
-        service[used++] = digits[--count];
-    service[used] = 0;
+    result = posix_blockclient_filesystem(entry.device, service);
+    if (result != AETHER_OK)
+        return result;
     result = posix_fsclient_request(boot->endpoint, service, target, source,
                                     (uint32_t)entry.device, (uint32_t)flags);
     /* Being told the filesystem is already at that path is being told the

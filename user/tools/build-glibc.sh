@@ -58,11 +58,11 @@ done
 # DRM's userspace implementation is shared with native clients. Copy it from
 # its canonical source so fixes to resource allocation and ioctls reach libc.
 for name in card.c drmdrv.c drmioctl.c; do
-    cp "$repo_root/drivers/libdrmdrv/$name" \
+    cp "$repo_root/drivers/gpu/libdrmdrv/$name" \
         "$AETHER_SOURCE/sysdeps/aether/libdrmdrv-$name"
 done
 for name in drmdrv.h drmioctl.h; do
-    cp "$repo_root/drivers/libdrmdrv/include/$name" \
+    cp "$repo_root/drivers/gpu/libdrmdrv/include/$name" \
         "$AETHER_SOURCE/sysdeps/aether/include/$name"
 done
 
