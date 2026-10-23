@@ -1,10 +1,12 @@
 #include "msc.h"
+#include <block/blockserver/cache.h>
+#include <aether/block.h>
 #include <aether/string.h>
 #include <aether/umalloc.h>
 #include <aether/usb-service.h>
 
 #define DATA_OFFSET 4096U
-#define MSC_TRANSFER (USB_MAX_TRANSFER - DATA_OFFSET)
+#define MSC_TRANSFER AETHER_BLOCK_MAX_TRANSFER
 #define COMMAND_FAILED (-67)
 
 enum phase {
@@ -582,7 +584,7 @@ int usb_msc_open(struct block_device *device, aether_handle_t endpoint) {
     }
     device->state = msc;
     device->ops = &operations;
-    device->cache_limit = 1024U * 1024U;
+    device->cache_limit = BLOCK_CACHE_DEFAULT_BYTES;
     device->info =
         (struct block_device_info){.max_transfer = MSC_TRANSFER, .flush = true};
     return AETHER_OK;

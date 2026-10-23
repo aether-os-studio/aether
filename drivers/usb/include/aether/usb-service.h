@@ -27,6 +27,7 @@ struct usb_client {
     struct usb_dma buffer;
     struct usb_configuration configuration;
     uint64_t id, cookie;
+    int64_t probe_at;
     uint32_t operation, length;
     uint8_t speed;
     bool pending;

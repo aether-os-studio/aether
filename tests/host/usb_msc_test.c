@@ -141,6 +141,17 @@ int main(void) {
     msc.actual = 18;
     buffer[DATA_OFFSET + 2] = 5;
     assert(command_done(&msc, AETHER_OK) == AETHER_OK && msc.ready);
+    msc.physical_block = 512;
+    assert(DATA_OFFSET + MSC_TRANSFER <= msc.client.buffer.size);
+    assert(submit(&msc, BLOCK_DEVICE_READ, 0, NULL, MSC_TRANSFER, NULL, done) ==
+           AETHER_OK);
+    assert(usb_get_le32(buffer + 8) == MSC_TRANSFER);
+    event(&msc, AETHER_OK, 31);
+    assert(issued.offset == DATA_OFFSET && issued.length == MSC_TRANSFER);
+    event(&msc, AETHER_OK, MSC_TRANSFER);
+    csw(&msc, msc.tag, 0, 0);
+    event(&msc, AETHER_OK, 13);
+    assert(status == AETHER_OK && returned == MSC_TRANSFER);
     free(buffer);
     puts("USB MSC: BOT commands, backpressure, stalls, CSW tags, reset "
          "recovery, optional sense and capacity validation passed");

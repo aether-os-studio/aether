@@ -17,7 +17,7 @@
 #define TRB_IOC (1U << 5)
 #define TRB_ISP (1U << 2)
 
-static int poll_events(struct xhci *xhci);
+static int poll_events(struct xhci *xhci, int64_t now);
 static int clear_halt(struct usb_host *host, uint8_t slot, uint8_t address);
 
 static int wait_bits(struct xhci *xhci, uint32_t offset, uint32_t mask,
@@ -68,10 +68,11 @@ static int command(struct xhci *xhci, uint8_t type, uint8_t slot,
         int64_t deadline = aether_clock(AETHER_CLOCK_MONOTONIC) + TIMEOUT_NS;
         while (xhci->command_pending &&
                aether_clock(AETHER_CLOCK_MONOTONIC) < deadline) {
-            result = poll_events(xhci);
+            result = poll_events(xhci, aether_clock(AETHER_CLOCK_MONOTONIC));
             if (result != AETHER_OK)
                 break;
-            (void)aether_yield();
+            if (xhci->command_pending)
+                (void)aether_yield();
         }
         if (result == AETHER_OK && xhci->command_pending)
             result = AETHER_TIMED_OUT;
@@ -111,20 +112,23 @@ static int context_command(struct xhci *xhci, struct xhci_device *device,
 static void endpoint_context(uint32_t *context, struct xhci_endpoint *endpoint,
                              uint8_t type, uint16_t packet, uint8_t interval,
                              uint8_t burst, uint8_t mult, uint16_t payload) {
+    endpoint->packet = packet;
     context[0] = (uint32_t)interval << 16 | (uint32_t)mult << 8;
     context[1] = 3U << 1 | (uint32_t)type << 3 | (uint32_t)burst << 8 |
                  (uint32_t)packet << 16;
     context[2] = (uint32_t)endpoint->dma.address | 1U;
     context[3] = (uint32_t)(endpoint->dma.address >> 32);
-    context[4] = 8U | (uint32_t)payload << 16;
+    context[4] = (type == 2 || type == 6 ? 3072U : 8U) | (uint32_t)payload
+                                                             << 16;
 }
 
-static void finish(struct xhci_endpoint *endpoint, int status,
-                   uint32_t actual) {
+static void finish(struct xhci *xhci, struct xhci_endpoint *endpoint,
+                   int status, uint32_t actual) {
     struct usb_transfer *transfer = endpoint->transfer;
     if (transfer == NULL)
         return;
     endpoint->transfer = NULL;
+    --xhci->pending;
     (void)xhci_ring_retire(&endpoint->ring, endpoint->trbs);
     endpoint->trbs = 0;
     transfer->actual = actual;
@@ -158,7 +162,7 @@ static int release_device(struct usb_host *host, uint8_t slot) {
     xhci->devices[slot] = NULL;
     for (size_t i = 1; i < 32; ++i)
         if (device->endpoints[i] != NULL)
-            finish(device->endpoints[i], AETHER_CLOSED, 0);
+            finish(xhci, device->endpoints[i], AETHER_CLOSED, 0);
     ((uint64_t *)xhci->core.mapping)[slot] = 0;
     free_device(device);
     return AETHER_OK;
@@ -409,7 +413,10 @@ static int submit(struct usb_host *host, uint8_t slot,
                            ? transfer->buffer->address + transfer->offset
                            : 0;
     uint32_t first_length = 65536U - (uint32_t)(address & 65535U);
-    uint16_t data_trbs = transfer->length > first_length ? 2 : 1;
+    uint16_t data_trbs =
+        (uint16_t)(((address & 65535U) + transfer->length + 65535U) / 65536U);
+    if (data_trbs == 0)
+        data_trbs = 1;
     if (transfer->type == USB_CONTROL && transfer->length == 0)
         data_trbs = 0;
     uint16_t count =
@@ -445,12 +452,19 @@ static int submit(struct usb_host *host, uint8_t slot,
     uint32_t remaining = transfer->length;
     for (uint16_t i = 0; i < data_trbs; ++i) {
         uint32_t take = remaining < first_length ? remaining : first_length;
+        uint32_t packets =
+            (transfer->length + endpoint->packet - 1U) / endpoint->packet -
+            (transfer->length - remaining + take) / endpoint->packet;
+        if (i + 1U == data_trbs)
+            packets = 0;
+        if (packets > 31)
+            packets = 31;
         bool control = transfer->type == USB_CONTROL;
         (void)xhci_ring_append(
             &endpoint->ring, &batch,
             (struct xhci_trb){
                 .parameter = address,
-                .status = take,
+                .status = take | packets << 17,
                 .control =
                     (control && i == 0 ? 3U : 1U) << 10 | TRB_ISP |
                     (control && input && i == 0 ? 1U << 16 : 0) |
@@ -483,6 +497,8 @@ static int submit(struct usb_host *host, uint8_t slot,
         (void)halt(xhci);
         return result;
     }
+    if (xhci->pending++ == 0 || endpoint->deadline < xhci->deadline)
+        xhci->deadline = endpoint->deadline;
     xhci_write(xhci, xhci->doorbells + (uint32_t)slot * 4U, id);
     return AETHER_OK;
 }
@@ -514,6 +530,7 @@ static int cancel_status(struct usb_host *host, uint8_t slot,
         if (endpoint == NULL || endpoint->transfer != transfer)
             return AETHER_OK;
         endpoint->transfer = NULL;
+        --xhci->pending;
         (void)xhci_ring_retire(&endpoint->ring, endpoint->trbs);
         endpoint->trbs = 0;
         result = restart_endpoint(xhci, slot, id);
@@ -596,11 +613,11 @@ static int transfer_event(struct xhci *xhci, const struct xhci_trb *event) {
         if (synced != AETHER_OK)
             result = synced;
     }
-    finish(endpoint, result, result == AETHER_OK ? actual : 0);
+    finish(xhci, endpoint, result, result == AETHER_OK ? actual : 0);
     return AETHER_OK;
 }
 
-static int poll_events(struct xhci *xhci) {
+static int poll_events(struct xhci *xhci, int64_t now) {
     if (xhci->core.memory == 0)
         return AETHER_INVALID;
     int result = usb_dma_sync(&xhci->host, &xhci->core, 8192, 4096,
@@ -635,6 +652,9 @@ static int poll_events(struct xhci *xhci) {
             xhci, xhci->runtime + 0x38,
             (xhci->core.address + 8192U + (uint64_t)xhci->event_index * 16U) |
                 8U);
+    if (now < xhci->health_at)
+        return AETHER_OK;
+    xhci->health_at = now + INT64_C(1000000);
     uint32_t status = xhci_read(xhci, xhci->operational + OP_STATUS);
     return status == UINT32_MAX || (status & ((1U << 2) | (1U << 12))) != 0
                ? AETHER_FAULT
@@ -645,26 +665,33 @@ static int poll(struct usb_host *host) {
     struct xhci *xhci = host->state;
     if (xhci->failed)
         return AETHER_CLOSED;
-    int result = poll_events(xhci);
+    int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
+    int result = poll_events(xhci, now);
     if (result != AETHER_OK) {
         xhci->failed = true;
         (void)halt(xhci);
         return result;
     }
-    int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
+    if (xhci->pending == 0 || now < xhci->deadline)
+        return AETHER_OK;
+    xhci->deadline = INT64_MAX;
     for (unsigned int slot_index = 1; slot_index <= xhci->slots; ++slot_index) {
         uint8_t slot = (uint8_t)slot_index;
         if (xhci->devices[slot] == NULL)
             continue;
         for (uint8_t id = 1; id < 32; ++id) {
             struct xhci_endpoint *endpoint = xhci->devices[slot]->endpoints[id];
-            if (endpoint == NULL || endpoint->transfer == NULL ||
-                now < endpoint->deadline)
+            if (endpoint == NULL || endpoint->transfer == NULL)
                 continue;
-            result =
-                cancel_status(host, slot, endpoint->transfer, AETHER_TIMED_OUT);
-            if (result != AETHER_OK)
-                return result;
+            if (now >= endpoint->deadline) {
+                result = cancel_status(host, slot, endpoint->transfer,
+                                       AETHER_TIMED_OUT);
+                if (result != AETHER_OK)
+                    return result;
+            }
+            if (endpoint->transfer != NULL &&
+                endpoint->deadline < xhci->deadline)
+                xhci->deadline = endpoint->deadline;
         }
     }
     return AETHER_OK;

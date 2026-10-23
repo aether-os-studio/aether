@@ -49,16 +49,6 @@ static int notice(void *context, struct usb_bus_device *device, bool attached) {
     return AETHER_OK;
 }
 
-static bool busy(const struct xhci *xhci) {
-    for (unsigned int slot = 1; slot <= xhci->slots; ++slot)
-        if (xhci->devices[slot] != NULL)
-            for (size_t endpoint = 1; endpoint < 32; ++endpoint)
-                if (xhci->devices[slot]->endpoints[endpoint] != NULL &&
-                    xhci->devices[slot]->endpoints[endpoint]->transfer != NULL)
-                    return true;
-    return false;
-}
-
 static void discover(struct controller **controllers,
                      aether_handle_t authority) {
     for (uint64_t offset = 0;; offset += sizeof(struct aether_device_info)) {
@@ -117,7 +107,6 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             discover_at = now + INT64_C(1000000000);
             discover(&controllers, bootstrap->devices);
         }
-        bool active = false;
         for (struct controller **link = &controllers; *link != NULL;) {
             struct controller *controller = *link;
             result = controller->xhci.failed
@@ -131,14 +120,16 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                     ufree(controller);
                     continue;
                 }
-            } else {
-                active |= busy(&controller->xhci);
             }
             link = &controller->next;
         }
         result = usb_server_poll(&server, now);
         if (result != AETHER_OK)
             return result;
+        bool active = false;
+        for (struct controller *controller = controllers; controller != NULL;
+             controller = controller->next)
+            active |= controller->xhci.pending != 0;
         if (active)
             (void)aether_yield();
         else

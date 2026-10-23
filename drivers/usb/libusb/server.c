@@ -38,6 +38,17 @@ struct usb_session {
 static int respond(struct usb_session *session, struct usb_control control,
                    uint64_t cookie, aether_handle_t capability,
                    uint32_t rights) {
+    control.version = USB_PROTOCOL_VERSION;
+    control.device = session->id;
+    if (session->responses == NULL && !session->closing) {
+        int result =
+            usb_send(session->reply, &control, capability, rights, cookie);
+        if (result != AETHER_BUSY) {
+            if (result != AETHER_OK)
+                session->closing = true;
+            return result;
+        }
+    }
     struct usb_reply *reply = session->response_count < USB_PROTOCOL_DEPTH
                                   ? ucalloc(1, sizeof(*reply))
                                   : NULL;
@@ -45,8 +56,6 @@ static int respond(struct usb_session *session, struct usb_control control,
         session->closing = true;
         return AETHER_NO_MEMORY;
     }
-    control.version = USB_PROTOCOL_VERSION;
-    control.device = session->id;
     *reply = (struct usb_reply){
         .control = control,
         .cookie = cookie,

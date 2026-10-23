@@ -5,8 +5,9 @@
 static int receive(struct usb_client *client, struct usb_control *control,
                    aether_handle_t *capability, bool wait) {
     const struct aether_queue_header *header = (void *)client->mapping;
-    uint64_t deadline =
-        (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + UINT64_C(3000000000);
+    uint64_t deadline = wait ? (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
+                                   UINT64_C(3000000000)
+                             : 0;
     for (;;) {
         struct aether_completion completion;
         int result = aether_queue_receive(client->queue, header, &completion,
@@ -165,9 +166,14 @@ int usb_client_poll(struct usb_client *client) {
         (void)aether_destroy_handle(capability);
         result = AETHER_INVALID;
     }
-    if (result == AETHER_BUSY &&
-        aether_channel_status(client->session) != AETHER_OK)
-        result = AETHER_CLOSED;
+    if (result == AETHER_BUSY) {
+        int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
+        if (now >= client->probe_at) {
+            client->probe_at = now + INT64_C(100000000);
+            if (aether_channel_status(client->session) != AETHER_OK)
+                result = AETHER_CLOSED;
+        }
+    }
     if (result == AETHER_BUSY)
         return AETHER_OK;
     if (client->pending) {

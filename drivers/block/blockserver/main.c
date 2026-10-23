@@ -49,6 +49,7 @@ struct connection {
 static struct block_service *services;
 static struct connection *connections;
 static uint32_t page_size;
+static size_t cache_limit;
 
 static void release_buffer(struct connection *connection) {
     if (connection->data_size != 0)
@@ -443,6 +444,8 @@ static int discover_usb(struct discovery *discovery, int64_t now) {
                                  ? AETHER_NO_MEMORY
                                  : usb_msc_open(&service->block, capability);
                     if (result == AETHER_OK) {
+                        if (cache_limit < service->block.cache_limit)
+                            service->block.cache_limit = cache_limit;
                         memcpy(service->source, control.name, AMBUS_NAME_SIZE);
                         service->next = services;
                         services = service;
@@ -476,6 +479,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     page_size = kernel.page_size;
     if (page_size != 4096)
         return AETHER_NOT_SUPPORTED;
+    cache_limit = (size_t)(kernel.total_pages * kernel.page_size / 64);
     for (uint64_t offset = 0;; offset += sizeof(struct aether_device_info)) {
         struct aether_device_info info;
         int64_t copied = aether_get_kernel_info(AETHER_INFO_DEVICES, offset,
@@ -495,9 +499,8 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                 continue;
             return result;
         }
-        uint64_t budget = kernel.total_pages * kernel.page_size / 64;
-        if (budget < service->block.cache_limit)
-            service->block.cache_limit = (size_t)budget;
+        if (cache_limit < service->block.cache_limit)
+            service->block.cache_limit = cache_limit;
         service->next = services;
         services = service;
     }

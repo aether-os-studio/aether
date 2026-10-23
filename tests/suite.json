@@ -330,6 +330,20 @@
         "sys/libdriver/include"
       ]
     },
+    "xhci_controller": {
+      "sources": [
+        "tests/host/xhci_controller_test.c",
+        "drivers/usb/controllers/xhci/ring.c",
+        "drivers/usb/libusb/descriptor.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include",
+        "drivers/usb/include",
+        "drivers"
+      ]
+    },
     "block_identity": {
       "sources": [
         "tests/host/block_identity_test.c",

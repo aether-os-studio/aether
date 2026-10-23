@@ -10,7 +10,7 @@ struct xhci_endpoint {
     struct xhci_ring ring;
     struct usb_transfer *transfer;
     int64_t deadline;
-    uint16_t trbs, first, last;
+    uint16_t trbs, first, last, packet;
     uint8_t type;
     bool halted, short_packet;
     uint32_t actual;
@@ -36,6 +36,8 @@ struct xhci {
     uint16_t event_index;
     uint8_t event_cycle, command_slot, command_code;
     uint64_t command_pointer;
+    int64_t deadline, health_at;
+    uint32_t pending;
     bool command_pending, failed, halted;
     struct xhci_device **devices;
 };
