@@ -76,6 +76,11 @@ struct net_socket {
     bool shut_write;
     bool dirty;
 };
+struct net_response {
+    struct net_response *next;
+    struct aether_message message;
+};
+
 struct net_client {
     struct net_client *next;
     struct net_socket *sockets;
@@ -84,8 +89,7 @@ struct net_client {
     uint64_t owner;
     aether_handle_t reply;
     aether_handle_t session;
-    struct aether_message response;
-    bool responding;
+    struct net_response *response_head, *response_tail;
 };
 struct net_tx_packet {
     struct net_tx_packet *next;
@@ -134,6 +138,7 @@ struct net_service {
     /* Keep one payload window alive between requests. */
     uintptr_t transfer_mapping;
     size_t transfer_size;
+    void *transfer_bytes;
 };
 
 int net_filter_install(struct net_socket *socket, const void *bytes,
@@ -159,6 +164,7 @@ struct net_socket *net_socket_create(struct net_service *service,
 void net_socket_destroy(struct net_service *service, struct net_socket *socket);
 uint32_t net_socket_ready(const struct net_socket *socket);
 void net_socket_changed(struct net_service *service, struct net_socket *socket);
+void net_socket_quiet(struct net_service *service, struct net_socket *socket);
 int net_socket_request(struct net_service *service, struct net_socket *socket,
                        struct aether_net_control *control, void *bytes,
                        size_t capacity);

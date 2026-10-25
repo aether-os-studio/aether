@@ -123,6 +123,57 @@
         "drivers/gpu/libdrmdrv/include"
       ]
     },
+    "fbcon": {
+      "sources": [
+        "tests/host/fbcon_test.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libdriver/include",
+        "sys/libnative/include"
+      ]
+    },
+    "console_log": {
+      "sources": [
+        "tests/host/console_log_test.c"
+      ],
+      "includes": [
+        "kernel/include",
+        "kernel/arch/x86_64/include",
+        "sys/include"
+      ]
+    },
+    "simple_display": {
+      "sources": [
+        "tests/host/simple_display_test.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libdriver/include",
+        "sys/libnative/include",
+        "drivers"
+      ]
+    },
+    "boot_framebuffer": {
+      "sources": [
+        "tests/host/boot_framebuffer_test.c"
+      ],
+      "includes": [
+        "kernel/include",
+        "kernel/arch/x86_64/include",
+        "sys/include"
+      ]
+    },
+    "format": {
+      "sources": [
+        "tests/host/format_test.c",
+        "sys/libnative/format.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include"
+      ]
+    },
     "gpu_queue": {
       "sources": [
         "tests/host/gpu_queue_test.c"
@@ -909,6 +960,44 @@
         "size": "{bench_size}"
       }
     },
+    "nginx": {
+      "mode": "smoke",
+      "disk_required": true,
+      "expect": "nginx-bench: done",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'nginx-bench: done' --forbid 'nginx-bench: failed' --forbid 'Failed at step' --forbid 'Failed with result'",
+      "timeout": "300",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "@shell",
+          "file /bin/mount @sysroot/usr/bin/mount",
+          "file /bin/switch_root @sysroot/usr/bin/switch_root",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "systemd"
+      },
+      "disk_spec": {
+        "copy": "{rootfs}",
+        "inject": [
+          {
+            "destination": "/nginx-bench.sh",
+            "source": "tests/fixtures/nginx-bench.sh"
+          },
+          {
+            "destination": "/etc/systemd/system/aether-boot-check.service",
+            "source": "tests/fixtures/nginx-bench.service",
+            "mode": "0100644"
+          }
+        ]
+      }
+    },
     "systemd": {
       "mode": "smoke",
       "disk_required": true,
@@ -1001,6 +1090,41 @@
           "file /etc/aether/boot.conf @generated/boot.conf"
         ],
         "boot": "display"
+      }
+    },
+    "simple-fbcon": {
+      "mode": "smoke",
+      "expect": "fbcon: the log is on the screen",
+      "gpu": "-device virtio-vga",
+      "verify": "tests/run.py verify fbcon",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_simple-fbcon_screendump)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/simple.elf @sysroot/drivers/simple.elf",
+          "file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "simple-fbcon"
+      }
+    },
+    "fbcon-handover": {
+      "mode": "smoke",
+      "expect": "simple: boot framebuffer released",
+      "gpu": "-device virtio-vga",
+      "verify": "tests/run.py verify fbcon",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_fbcon-handover_screendump)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/simple.elf @sysroot/drivers/simple.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "fbcon-handover"
       }
     },
     "fbcon": {
@@ -2249,6 +2373,18 @@
       "env HOME=/root",
       "env TMPDIR=/tmp",
       "session /bin/bash /dbus.sh"
+    ],
+    "simple-fbcon": [
+      "@native",
+      "driver /drivers/simple.elf",
+      "service /drivers/fbcon.elf"
+    ],
+    "fbcon-handover": [
+      "@native",
+      "driver /drivers/simple.elf",
+      "service /drivers/fbcon.elf",
+      "await console/framebuffer",
+      "driver /drivers/display.elf"
     ],
     "fbcon": [
       "@native",

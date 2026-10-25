@@ -9,8 +9,7 @@
 #include <kernel/device.h>
 #include <kernel/wait.h>
 #include <kernel/clock.h>
-
-#define LOG_LIMIT 1024
+#include <kernel/heap.h>
 
 /* How much of a `mincore` answer is built in the kernel before it is carried
  * out to the caller: one byte of vector per page of range, so this is how many
@@ -208,14 +207,17 @@ static int64_t mapping(uint64_t number, const uint64_t arguments[6]) {
         if (copied != AETHER_OK)
             return copied;
         if (options.version != AETHER_MAP_OPTIONS_VERSION ||
-            (options.flags & ~(AETHER_MAP_FIXED | AETHER_MAP_ANONYMOUS |
-                               AETHER_MAP_PRIVATE | AETHER_MAP_REPLACE)) != 0 ||
+            (options.flags &
+             ~(AETHER_MAP_FIXED | AETHER_MAP_ANONYMOUS | AETHER_MAP_PRIVATE |
+               AETHER_MAP_REPLACE | AETHER_MAP_SHARED)) != 0 ||
             options.reserved != 0 ||
+            ((options.flags & (AETHER_MAP_PRIVATE | AETHER_MAP_SHARED)) ==
+             (AETHER_MAP_PRIVATE | AETHER_MAP_SHARED)) ||
             ((options.flags & AETHER_MAP_REPLACE) != 0 &&
              (options.flags & AETHER_MAP_FIXED) == 0) ||
             ((options.flags & AETHER_MAP_ANONYMOUS) != 0 &&
              (options.memory != 0 || options.offset != 0 ||
-              (options.flags & AETHER_MAP_PRIVATE) != 0)))
+              (options.flags & (AETHER_MAP_PRIVATE | AETHER_MAP_SHARED)) != 0)))
             return AETHER_INVALID;
         space_handle = options.address_space;
     }
@@ -275,14 +277,13 @@ static int64_t mapping(uint64_t number, const uint64_t arguments[6]) {
                         result = AETHER_NO_MEMORY;
                 }
             }
-            /* A writable file pager behind MAP_SHARED is one object in every
-             * process that maps it.  Mark it before the address-space entry is
-             * installed so a later fork can retain the object instead of
-             * trying to make a private copy (which a pager cannot provide). */
+            /* Shared objects retain their backing across fork, including
+             * anonymous objects without a pager. */
             if (result == AETHER_OK &&
                 (options.flags & AETHER_MAP_PRIVATE) == 0) {
                 uint64_t flags = spin_lock_irqsave(&mapped->lock);
-                if (mapped->pager != NULL)
+                if (mapped->pager != NULL ||
+                    (options.flags & AETHER_MAP_SHARED) != 0)
                     mapped->clone_shared = true;
                 spin_unlock_irqrestore(&mapped->lock, flags);
             }
@@ -421,13 +422,22 @@ static int64_t control_program(uint64_t number, const uint64_t arguments[6]) {
     return result == AETHER_OK ? (int64_t)handle : result;
 }
 
-static int user_log(uint64_t level, uint64_t pointer, uint64_t length) {
-    if (level > AETHER_LOG_ERROR || length > LOG_LIMIT)
+static int user_log(uint64_t level, uint64_t pointer, uint64_t length,
+                    uint64_t flags) {
+    if (level > AETHER_LOG_ERROR || length > AETHER_LOG_LIMIT ||
+        (flags != 0 && flags != AETHER_LOG_RECORD_ONLY &&
+         flags != AETHER_LOG_STREAM))
         return AETHER_INVALID;
-    char buffer[LOG_LIMIT];
+    char buffer[AETHER_LOG_LIMIT];
     int result = copy_in(buffer, pointer, (size_t)length);
-    if (result == AETHER_OK)
-        log_write((enum log_level)level, buffer, (size_t)length);
+    if (result == AETHER_OK) {
+        if (flags == AETHER_LOG_RECORD_ONLY)
+            log_capture(buffer, (size_t)length);
+        else if (flags == AETHER_LOG_STREAM)
+            log_stream((enum log_level)level, buffer, (size_t)length);
+        else
+            log_write((enum log_level)level, buffer, (size_t)length);
+    }
     return result;
 }
 
@@ -467,15 +477,24 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
         return result;
     }
     case AETHER_SYS_FUTEX_WAIT_MANY: {
-        if (arguments[1] == 0 || arguments[1] > AETHER_FUTEX_MAX_WAIT ||
+        if (arguments[1] == 0 ||
+            arguments[1] > SIZE_MAX / sizeof(struct aether_futex_wait) ||
             arguments[3] != 0 || arguments[4] != 0 || arguments[5] != 0)
             return AETHER_INVALID;
-        struct aether_futex_wait words[AETHER_FUTEX_MAX_WAIT];
+        struct aether_futex_wait local[8];
+        size_t count = (size_t)arguments[1];
+        struct aether_futex_wait *words =
+            count <= ARRAY_SIZE(local) ? local
+                                       : heap_alloc(count * sizeof(*words));
+        if (words == NULL)
+            return AETHER_NO_MEMORY;
         int result =
             copy_in(words, arguments[0], (size_t)arguments[1] * sizeof(*words));
-        return result == AETHER_OK
-                   ? futex_wait_many(words, (size_t)arguments[1], arguments[2])
-                   : result;
+        if (result == AETHER_OK)
+            result = futex_wait_many(words, count, arguments[2]);
+        if (words != local)
+            heap_free(words);
+        return result;
     }
     case AETHER_SYS_FUTEX_WAIT:
     case AETHER_SYS_FUTEX_WAKE:
@@ -1061,9 +1080,9 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
         scheduler_yield();
         return AETHER_OK;
     case AETHER_SYS_LOG_PRINT:
-        return user_log(arguments[0], arguments[1], arguments[2]);
+        return user_log(arguments[0], arguments[1], arguments[2], arguments[3]);
     case AETHER_SYS_LOG_PANIC:
-        (void)user_log(AETHER_LOG_ERROR, arguments[0], arguments[1]);
+        (void)user_log(AETHER_LOG_ERROR, arguments[0], arguments[1], 0);
         thread_panic_current(AETHER_FAULT);
         return AETHER_OK;
     case AETHER_SYS_SYSTEM_SHUTDOWN:

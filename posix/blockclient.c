@@ -320,6 +320,12 @@ static void record(struct block_device *device, size_t number,
     }
 }
 
+/* The shared reply channel outlives each private session. */
+static void close_session(aether_handle_t session) {
+    (void)aether_block_request(session, AETHER_BLOCK_CLOSE, 0, 0, 0, 0, 0);
+    (void)aether_destroy_handle(session);
+}
+
 /* A device has answered with a session, and said how big it is. */
 static void found(const struct aether_block_control *control,
                   aether_handle_t session) {
@@ -333,7 +339,7 @@ static void found(const struct aether_block_control *control,
                 (void)aether_destroy_handle(known->endpoint);
             record(known, index, control, session);
         } else {
-            (void)aether_destroy_handle(session);
+            close_session(session);
             (void)aether_destroy_handle(connecting);
             connecting = 0;
         }
@@ -344,7 +350,7 @@ static void found(const struct aether_block_control *control,
     if (device == NULL) {
         /* No room to record it, so the device is given up and the walk asks
          * its name again: that is what a device that did not answer is. */
-        (void)aether_destroy_handle(session);
+        close_session(session);
         if (connecting != 0) {
             (void)aether_destroy_handle(connecting);
             connecting = 0;
@@ -362,7 +368,7 @@ static void refreshed(size_t index, const struct aether_block_control *control,
     if (device == NULL ||
         memcmp(device->identifier, control->identifier, 16) != 0 ||
         device->stable != ((control->flags & AETHER_BLOCK_IDENTIFIED) != 0)) {
-        (void)aether_destroy_handle(session);
+        close_session(session);
         if (connecting != 0) {
             (void)aether_destroy_handle(connecting);
             connecting = 0;
@@ -370,7 +376,7 @@ static void refreshed(size_t index, const struct aether_block_control *control,
         return;
     }
     if (device->session != 0)
-        (void)aether_destroy_handle(device->session);
+        close_session(device->session);
     if (device->endpoint != 0)
         (void)aether_destroy_handle(device->endpoint);
     record(device, index, control, session);
@@ -386,7 +392,7 @@ static void lost(size_t index) {
         ulock_unlock(&device_pool.lock);
         return;
     }
-    (void)aether_destroy_handle(device->session);
+    close_session(device->session);
     if (device->endpoint != 0)
         (void)aether_destroy_handle(device->endpoint);
     device->session = 0;

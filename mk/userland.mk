@@ -39,7 +39,7 @@ PORT_INPUTS := user/patches \
 
 # What the port overlay is made of. It is every file a build script copies into
 # a ported source tree plus the scripts that do the copying: the port's own
-OVERLAY_INPUTS := user/ports user/tools/toolchain.sh \
+OVERLAY_INPUTS := user/ports user/patches user/tools/toolchain.sh \
 	$(filter-out user/tools/build-native.sh,$(wildcard user/tools/build-*.sh)) \
 	sys/include/aether sys/libdriver/include/aether \
 	sys/libsys sys/libdriver sys/libnative sys/libposix/client.c \

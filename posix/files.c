@@ -584,44 +584,6 @@ static int directory_request(struct posix_process *process,
     return AETHER_OK;
 }
 
-/* Where a path is put so that this server can read it without a window. */
-static aether_handle_t path_page;
-static char *path_page_bytes;
-static struct ulock path_page_lock;
-
-static int path_copy_in(aether_handle_t memory, uint64_t length,
-                        char destination[AETHER_POSIX_PATH_MAX]) {
-    int result = AETHER_OK;
-    ulock_lock(&path_page_lock);
-    if (path_page_bytes == NULL) {
-        uint64_t size = (AETHER_POSIX_PATH_MAX + page_size - 1) &
-                        ~((uint64_t)page_size - 1);
-        int64_t created =
-            aether_memory_create(size, AETHER_PROT_READ | AETHER_PROT_WRITE);
-        if (created < 0) {
-            result = (int)created;
-        } else {
-            int64_t window =
-                aether_map_any(0, (aether_handle_t)created, 0, size,
-                               AETHER_PROT_READ | AETHER_PROT_WRITE);
-            if (window < 0) {
-                result = (int)window;
-                (void)aether_destroy_handle((aether_handle_t)created);
-            } else {
-                path_page = (aether_handle_t)created;
-                path_page_bytes = (char *)(uintptr_t)window;
-            }
-        }
-    }
-    if (result == AETHER_OK) {
-        result = aether_memory_copy(memory, 0, path_page, 0, (size_t)length);
-        if (result == AETHER_OK)
-            memcpy(destination, path_page_bytes, (size_t)length);
-    }
-    ulock_unlock(&path_page_lock);
-    return result;
-}
-
 static int path_snapshot(aether_handle_t memory,
                          const struct aether_completion *completion,
                          char path[AETHER_POSIX_PATH_MAX]) {
@@ -630,7 +592,8 @@ static int path_snapshot(aether_handle_t memory,
         completion->length > AETHER_POSIX_PATH_MAX) {
         return AETHER_INVALID;
     }
-    int result = path_copy_in(memory, completion->length, path);
+    int result =
+        aether_memory_read(memory, 0, path, (size_t)completion->length);
     if (result != AETHER_OK)
         return result;
     size_t length = strnlen(path, (size_t)completion->length);
@@ -659,7 +622,7 @@ static int path_prefix(aether_handle_t memory,
     uint64_t length = completion->length;
     if (length > AETHER_POSIX_PATH_MAX)
         length = AETHER_POSIX_PATH_MAX;
-    int result = path_copy_in(memory, length, path);
+    int result = aether_memory_read(memory, 0, path, (size_t)length);
     if (result != AETHER_OK)
         return result;
     /* A request with no null in it has no path in it, which is the same
@@ -685,6 +648,10 @@ _Static_assert(AETHER_POSIX_SLOTS == 6,
 static void file_data(struct posix_request *request,
                       struct aether_posix_control *control, uint32_t descriptor,
                       const struct posix_description *description) {
+    bool no_memory =
+        control->operation == AETHER_POSIX_OPEN
+            ? (control->arguments[2] & AETHER_POSIX_OPEN_NO_MEMORY) != 0
+            : control->arguments[2] != 0;
     const struct aether_archive_entry *entry = &description->entry;
     if (control->operation == AETHER_POSIX_OPEN) {
         control->arguments[0] = descriptor;
@@ -713,7 +680,7 @@ static void file_data(struct posix_request *request,
         }
         return;
     }
-    if (type == 0100000U && entry->size != 0) {
+    if (!no_memory && type == 0100000U && entry->size != 0) {
         const struct posix_volume *volume = posix_vfs_volume_of(entry->data);
         /* No image holds these bytes, so there is nothing to map: the
          * filesystem that owns the file fetches them when they are asked for,
@@ -732,6 +699,10 @@ static void file_data(struct posix_request *request,
 
 /* Let go of the window a waiting data request left mapped. */
 void posix_files_release_window(struct posix_request *request) {
+    if (request->sendfile_memory != 0) {
+        (void)aether_destroy_handle(request->sendfile_memory);
+        request->sendfile_memory = 0;
+    }
     if (request->file_window == 0)
         return;
     (void)aether_unmap(0, request->file_window, request->file_window_size);
@@ -794,15 +765,21 @@ bool posix_file_request_is_local(struct posix_process *process,
         return true;
     /* A memory object is the other thing that is already here rather than in a
      * filesystem. */
-    if (control->operation != AETHER_POSIX_FD_READ &&
-        control->operation != AETHER_POSIX_FD_READ_DATA)
+    bool pending = control->operation == AETHER_POSIX_FD_IOCTL &&
+                   control->arguments[3] == 0x541bU;
+    if (!pending && control->operation != AETHER_POSIX_FD_READ &&
+        control->operation != AETHER_POSIX_FD_READ_DATA &&
+        control->operation != AETHER_POSIX_SENDFILE)
         return false;
     uint64_t descriptor = control->arguments[0];
     if (descriptor >= AETHER_POSIX_FD_LIMIT)
         return false;
     struct posix_description *description =
         process->descriptors[descriptor].description;
-    return description != NULL && description->kind == POSIX_DESCRIPTION_MEMFD;
+    return description != NULL &&
+           (description->kind == POSIX_DESCRIPTION_MEMFD ||
+            (pending &&
+             (description->pipe != NULL || description->socket != NULL)));
 }
 
 /* The bytes of a file this server holds or knows how to ask for at `position`.
@@ -848,6 +825,108 @@ int posix_file_bytes(struct posix_description *description, uint64_t position,
         return AETHER_NOT_SUPPORTED;
     return driver->read(context, description->entry.identifier, position,
                         memory, memory_offset, count, actual);
+}
+
+static int sendfile_request(struct posix_process *process,
+                            struct aether_posix_control *control) {
+    uint64_t *args = control->arguments;
+    if (args[0] >= AETHER_POSIX_FD_LIMIT || args[2] >= AETHER_POSIX_FD_LIMIT)
+        return AETHER_BAD_HANDLE;
+    struct posix_description *input = process->descriptors[args[0]].description;
+    struct posix_description *output =
+        process->descriptors[args[2]].description;
+    if (input == NULL || input->identifier != args[1] ||
+        (input->status & AETHER_POSIX_READ) == 0 || output == NULL ||
+        output->identifier != args[3] ||
+        (output->status & AETHER_POSIX_WRITE) == 0)
+        return AETHER_BAD_HANDLE;
+    if (!input->file || (input->entry.mode & 0170000U) != 0100000U ||
+        (output->status & AETHER_POSIX_APPEND) != 0)
+        return AETHER_INVALID;
+    /* shortcut: only stream sinks, extend when file-to-file sendfile is needed.
+     */
+    bool inet = output->socket != NULL && output->socket->inet != NULL &&
+                output->socket->type == POSIX_SOCKET_STREAM &&
+                (output->socket->domain == 2 || output->socket->domain == 10);
+    if ((!inet && output->pipe == NULL) ||
+        (output->socket != NULL && output->socket->type != POSIX_SOCKET_STREAM))
+        return AETHER_INVALID;
+    uint64_t position =
+        args[5] == AETHER_POSIX_AT_DESCRIPTOR ? input->offset : args[5];
+    if (position > INT64_MAX)
+        return AETHER_INVALID;
+    int result = refresh(input);
+    if (result != AETHER_OK)
+        return result;
+    size_t count = args[4] > AETHER_POSIX_TRANSFER_MAX
+                       ? AETHER_POSIX_TRANSFER_MAX
+                       : (size_t)args[4];
+    if (position >= input->entry.size)
+        count = 0;
+    else if (count > input->entry.size - position)
+        count = (size_t)(input->entry.size - position);
+    if (count > INT64_MAX - position)
+        return AETHER_LIMIT;
+    size_t actual = 0;
+    if (count != 0) {
+        aether_handle_t memory;
+        uint64_t offset = position;
+        const struct posix_volume *volume = NULL;
+        if (input->kind == POSIX_DESCRIPTION_MEMFD)
+            memory = input->memfd->memory;
+        else if ((volume = posix_vfs_volume_of(input->entry.data)) != NULL) {
+            uint64_t base =
+                (uintptr_t)input->entry.data - (uintptr_t)volume->data;
+            if (base > volume->size || position > volume->size - base ||
+                count > volume->size - base - position) {
+                posix_vfs_release_volume(volume);
+                return AETHER_INVALID;
+            }
+            memory = volume->memory;
+            offset += base;
+        } else {
+            if ((inet && !posix_inet_ready(output->socket, true)) ||
+                (!inet && output->pipe->writes != NULL &&
+                 !output->pipe->shut_writes &&
+                 !posix_pipe_writable(output->pipe->writes)))
+                return AETHER_POSIX_WOULD_BLOCK;
+            if (process->request->sendfile_memory == 0) {
+                int64_t created =
+                    aether_memory_create(AETHER_POSIX_TRANSFER_MAX,
+                                         AETHER_PROT_READ | AETHER_PROT_WRITE);
+                if (created < 0)
+                    return (int)created;
+                process->request->sendfile_memory = (aether_handle_t)created;
+            }
+            memory = process->request->sendfile_memory;
+            result =
+                posix_file_bytes(input, position, memory, 0, count, &actual);
+            if (result != AETHER_OK)
+                return result;
+            if (actual > count)
+                return AETHER_INVALID;
+            count = actual;
+            offset = 0;
+        }
+        actual = 0;
+        if (count != 0)
+            result = inet ? posix_inet_send_memory(output->socket, memory,
+                                                   offset, count, &actual)
+                          : posix_pipe_send_memory(output->pipe, memory, offset,
+                                                   count, &actual);
+        if (volume != NULL)
+            posix_vfs_release_volume(volume);
+        if (result != AETHER_OK)
+            return result == AETHER_BUSY ? AETHER_POSIX_WOULD_BLOCK : result;
+        if (actual > count)
+            return AETHER_INVALID;
+    }
+    position += actual;
+    if (args[5] == AETHER_POSIX_AT_DESCRIPTOR)
+        posix_advance(input, position);
+    args[0] = actual;
+    args[1] = position;
+    return AETHER_OK;
 }
 
 static int read_data_request(struct posix_process *process,
@@ -1019,10 +1098,29 @@ static int ioctl_request(struct posix_process *process,
         return (int)window;
     size_t actual = 0;
     uint64_t device = description->entry.device;
-    if (description->socket != NULL && description->socket->inet != NULL)
-        result = posix_inet_ioctl(request, (void *)(uintptr_t)window,
-                                  (size_t)count, &actual);
-    else if (posix_inputclient_owns(device))
+    if ((request == 0x8901U || request == 0x8903U) &&
+        count == sizeof(int32_t)) {
+        result = posix_async_owner(process, description, request == 0x8901U,
+                                   (int32_t *)(uintptr_t)window);
+        actual = sizeof(int32_t);
+    } else if (description->socket != NULL && description->socket->inet != NULL)
+        result =
+            posix_inet_ioctl(description->socket, request,
+                             (void *)(uintptr_t)window, (size_t)count, &actual);
+    else if (request == 0x541bU && count == sizeof(int32_t) &&
+             (description->pipe != NULL || description->socket != NULL)) {
+        result = posix_pipe_pending(description, (int32_t *)(uintptr_t)window);
+        actual = sizeof(int32_t);
+    } else if (request == 0x541bU && count == sizeof(int32_t) &&
+               (description->entry.mode & 0170000U) == 0100000U) {
+        uint64_t pending = description->offset < description->entry.size
+                               ? description->entry.size - description->offset
+                               : 0;
+        *(int32_t *)(uintptr_t)window =
+            pending > INT32_MAX ? INT32_MAX : (int32_t)pending;
+        result = AETHER_OK;
+        actual = sizeof(int32_t);
+    } else if (posix_inputclient_owns(device))
         result = posix_inputclient_ioctl(device, request,
                                          (uint8_t *)(uintptr_t)window,
                                          (size_t)count, &actual);
@@ -1678,6 +1776,7 @@ uint64_t posix_file_request_order(struct posix_process *process,
     case AETHER_POSIX_FD_READ:
     case AETHER_POSIX_FD_READ_DATA:
     case AETHER_POSIX_FD_WRITE_DATA:
+    case AETHER_POSIX_SENDFILE:
     case AETHER_POSIX_FD_DATA:
     case AETHER_POSIX_FD_SEEK:
     case AETHER_POSIX_MAP_FILE_SYNC:
@@ -1733,6 +1832,8 @@ int posix_file_request(struct posix_process *process,
                           posix_file_request_order(process, control), loading);
     if (begun != AETHER_OK)
         return begun;
+    if (control->operation == AETHER_POSIX_SENDFILE)
+        return sendfile_request(process, control);
     if (control->operation == AETHER_POSIX_FD_SEEK) {
         if (arguments[0] > UINT32_MAX || arguments[2] > UINT32_MAX)
             return AETHER_INVALID;
@@ -1821,6 +1922,8 @@ int posix_file_request(struct posix_process *process,
         return result;
     }
     if (control->operation == AETHER_POSIX_FD_DATA) {
+        if (arguments[2] > 1)
+            return AETHER_INVALID;
         if (arguments[0] >= AETHER_POSIX_FD_LIMIT)
             return AETHER_BAD_HANDLE;
         struct posix_description *description =
@@ -1933,7 +2036,8 @@ int posix_file_request(struct posix_process *process,
                          AETHER_POSIX_OPEN_NOFOLLOW | AETHER_POSIX_OPEN_CREATE |
                          AETHER_POSIX_OPEN_EXCLUSIVE |
                          AETHER_POSIX_OPEN_TRUNCATE | AETHER_POSIX_OPEN_NOCTTY |
-                         AETHER_POSIX_OPEN_PATH)) != 0)
+                         AETHER_POSIX_OPEN_PATH |
+                         AETHER_POSIX_OPEN_NO_MEMORY)) != 0)
             return AETHER_INVALID;
         if ((arguments[4] & ~(uint64_t)07777) != 0)
             return AETHER_INVALID;

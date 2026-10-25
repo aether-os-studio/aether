@@ -51,7 +51,9 @@
 #undef __fcntl
 
 #include <errno.h>
+#include <asm/sockios.h>
 #include <stdarg.h>
+#include <sys/ioctl.h>
 
 #include <aether/posix.h>
 #include <aether/syscall.h>
@@ -79,6 +81,8 @@ static int open_flags(uint32_t status) {
         flags |= O_APPEND;
     if ((status & AETHER_POSIX_NONBLOCK) != 0)
         flags |= O_NONBLOCK;
+    if ((status & AETHER_POSIX_ASYNC) != 0)
+        flags |= O_ASYNC;
     return flags;
 }
 
@@ -148,6 +152,17 @@ int __libc_fcntl64(int fd, int command, ...) {
         }
         return __aether_finish(error);
     }
+    case F_SETOWN: {
+        va_list arguments;
+        va_start(arguments, command);
+        int owner = va_arg(arguments, int);
+        va_end(arguments);
+        return __ioctl(fd, FIOSETOWN, &owner);
+    }
+    case F_GETOWN: {
+        int owner;
+        return __ioctl(fd, FIOGETOWN, &owner) == 0 ? owner : -1;
+    }
     case F_GETFD: {
         /* The close-on-exec bit of a number the library issued is the
            library's to answer for: the object behind it has no description to
@@ -158,6 +173,9 @@ int __libc_fcntl64(int fd, int command, ...) {
         __attribute__((fallthrough));
     }
     case F_GETFL: {
+        int local_flags;
+        if (command == F_GETFL && __aether_local_status(fd, 0, &local_flags))
+            return local_flags;
         int error = __aether_connect();
         if (error != 0)
             return __aether_finish(error);
@@ -187,11 +205,14 @@ int __libc_fcntl64(int fd, int command, ...) {
             translated =
                 (flags & FD_CLOEXEC) != 0 ? AETHER_POSIX_FD_CLOEXEC : 0;
         } else {
-            if ((flags & ~(O_ACCMODE | O_APPEND | O_NONBLOCK)) != 0)
+            if ((flags & ~(O_ACCMODE | O_APPEND | O_NONBLOCK | O_ASYNC)) != 0)
                 return __aether_finish(EINVAL);
+            if (__aether_local_status(fd, 1, &flags))
+                return 0;
             translated =
                 ((flags & O_APPEND) != 0 ? AETHER_POSIX_APPEND : 0) |
-                ((flags & O_NONBLOCK) != 0 ? AETHER_POSIX_NONBLOCK : 0);
+                ((flags & O_NONBLOCK) != 0 ? AETHER_POSIX_NONBLOCK : 0) |
+                ((flags & O_ASYNC) != 0 ? AETHER_POSIX_ASYNC : 0);
         }
 
         struct aether_posix_control control = {

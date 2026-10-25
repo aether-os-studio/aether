@@ -7,6 +7,7 @@
 #include <kernel/page.h>
 
 static struct aether_kernel_info basic;
+static struct aether_framebuffer_info framebuffer;
 static const uint8_t *device_tree;
 
 static char command_line[BOOT_COMMAND_LINE_MAX + 1];
@@ -33,6 +34,7 @@ _Static_assert(LOG_RECORD_MAX == AETHER_INFO_KMSG_MAX, "log record ABI");
 
 void kernel_info_init(const struct boot_info *info) {
     memset(&basic, 0, sizeof(basic));
+    memset(&framebuffer, 0, sizeof(framebuffer));
     device_tree = NULL;
     command_line[0] = 0;
     command_line_length = 0;
@@ -49,6 +51,7 @@ void kernel_info_init(const struct boot_info *info) {
     basic.available_pages = (uint64_t)page_available();
     if (info == NULL)
         return;
+    framebuffer = info->framebuffer;
     basic.firmware_source = (uint32_t)info->firmware.source;
     basic.firmware_size = info->firmware.size;
     if (info->firmware.source == BOOT_FIRMWARE_DTB) {
@@ -120,6 +123,12 @@ int64_t kernel_info_read(struct address_space *space, uint64_t selector,
         break;
     case AETHER_INFO_DEVICES:
         source = (const void *)device_catalog(&size);
+        break;
+    case AETHER_INFO_FRAMEBUFFER:
+        if (!aether_framebuffer_valid(&framebuffer))
+            return AETHER_NOT_FOUND;
+        source = (const void *)&framebuffer;
+        size = sizeof(framebuffer);
         break;
     default:
         return AETHER_NOT_SUPPORTED;

@@ -12,6 +12,10 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
+#include <sys/sendfile.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -43,23 +47,34 @@ static void udp(int family) {
     REQUIRE(bind(server, (void *)&address, size) == 0);
     REQUIRE(getsockname(server, (void *)&address, &size) == 0);
     char buffer[32] = {0};
+    int pending = -1;
+    REQUIRE(ioctl(server, FIONREAD, &pending) == 0 && pending == 0);
     REQUIRE(recv(server, buffer, sizeof(buffer), 0) == -1 && errno == EAGAIN);
     REQUIRE(sendto(client, "", 0, 0, (void *)&address, size) == 0);
     struct pollfd pollfd = {server, POLLIN, 0};
     REQUIRE(poll(&pollfd, 1, 2000) == 1);
+    REQUIRE(ioctl(server, FIONREAD, &pending) == 0 && pending == 0);
+    REQUIRE(poll(&pollfd, 1, 0) == 1);
     struct sockaddr_storage source;
     socklen_t source_size = sizeof(source);
     REQUIRE(recvfrom(server, buffer, sizeof(buffer), 0, (void *)&source,
                      &source_size) == 0);
     REQUIRE(source.ss_family == family && source_size == size);
     REQUIRE(sendto(client, "0123456789", 10, 0, (void *)&address, size) == 10);
+    REQUIRE(sendto(client, "end", 3, 0, (void *)&address, size) == 3);
     REQUIRE(poll(&pollfd, 1, 2000) == 1);
     REQUIRE(recv(server, buffer, 4, MSG_PEEK | MSG_TRUNC) == 10);
+    REQUIRE(ioctl(server, FIONREAD, &pending) == 0 && pending == 10);
     REQUIRE(memcmp(buffer, "0123", 4) == 0);
     struct iovec iov = {buffer, 4};
     struct msghdr message = {.msg_iov = &iov, .msg_iovlen = 1};
     REQUIRE(recvmsg(server, &message, 0) == 4 &&
             (message.msg_flags & MSG_TRUNC) != 0);
+    REQUIRE(poll(&pollfd, 1, 2000) == 1);
+    REQUIRE(ioctl(server, FIONREAD, &pending) == 0 && pending == 3);
+    REQUIRE(recv(server, buffer, sizeof(buffer), 0) == 3 &&
+            memcmp(buffer, "end", 3) == 0);
+    REQUIRE(ioctl(server, FIONREAD, &pending) == 0 && pending == 0);
     REQUIRE(recv(server, buffer, sizeof(buffer), 0) == -1 && errno == EAGAIN);
     REQUIRE(connect(client, (void *)&address, size) == 0);
     REQUIRE(write(client, "connected", 9) == 9);
@@ -185,6 +200,8 @@ static void tcp(void) {
     socklen_t size = sizeof(address);
     REQUIRE(getsockname(listener, (void *)&address, &size) == 0);
     REQUIRE(listen(listener, 8) == 0);
+    int pending = -1;
+    REQUIRE(ioctl(listener, FIONREAD, &pending) == -1 && errno == EINVAL);
     REQUIRE(recv(listener, &byte, 1, MSG_DONTWAIT) == -1 && errno == ENOTCONN);
     struct pollfd listening = {listener, POLLIN, 0};
     REQUIRE(poll(&listening, 1, 0) == 0 && listening.revents == 0);
@@ -199,8 +216,22 @@ static void tcp(void) {
     REQUIRE(getsockopt(client, SOL_SOCKET, SO_ERROR, &error, &size) == 0 &&
             error == 0);
     REQUIRE(fcntl(client, F_SETFL, 0) == 0);
-    int server = accept(listener, NULL, NULL);
-    REQUIRE(server >= 0);
+    REQUIRE(write(client, "a", 1) == 1);
+    REQUIRE(usleep(20000) == 0);
+    struct sockaddr_in peer = {0}, local = {0};
+    size = sizeof(peer);
+    int server = accept(listener, (void *)&peer, &size);
+    REQUIRE(server >= 0 && size == sizeof(peer) && peer.sin_family == AF_INET);
+    size = sizeof(local);
+    REQUIRE(getsockname(client, (void *)&local, &size) == 0 &&
+            peer.sin_port == local.sin_port &&
+            peer.sin_addr.s_addr == local.sin_addr.s_addr);
+    REQUIRE(ioctl(server, FIONREAD, &pending) == 0 && pending == 1);
+    REQUIRE(ioctl(server, FIONREAD, NULL) == -1 && errno == EFAULT);
+    struct pollfd queued = {server, POLLIN, 0};
+    REQUIRE(poll(&queued, 1, 0) == 1 && (queued.revents & POLLIN) != 0);
+    REQUIRE(read(server, &byte, 1) == 1 && byte == 'a');
+    REQUIRE(ioctl(server, FIONREAD, &pending) == 0 && pending == 0);
     REQUIRE(recv(server, &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
     REQUIRE(setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) ==
             0);
@@ -214,19 +245,72 @@ static void tcp(void) {
         REQUIRE(count > 0);
         sent += (size_t)count;
     }
+    for (int attempt = 0; attempt < 2000; ++attempt) {
+        REQUIRE(ioctl(server, FIONREAD, &pending) == 0);
+        if (pending == 100000)
+            break;
+        REQUIRE(usleep(1000) == 0);
+    }
+    REQUIRE(pending == 100000);
+    int read_alias = dup(server);
+    REQUIRE(read_alias >= 0);
+    for (int query = 0; query < 10000; ++query)
+        REQUIRE(ioctl(read_alias, TIOCINQ, &pending) == 0 && pending == 100000);
+    REQUIRE(syscall(SYS_ioctl, read_alias, FIONREAD, &pending) == 0 &&
+            pending == 100000);
+    REQUIRE(read(read_alias, received, 4093) == 4093);
+    REQUIRE(ioctl(server, FIONREAD, &pending) == 0 && pending == 95907 &&
+            close(read_alias) == 0);
+    taken = 4093;
     while (taken < sent) {
         ssize_t count = read(server, received + taken, sent - taken);
         REQUIRE(count > 0);
         taken += (size_t)count;
     }
     REQUIRE(memcmp(data, received, sent) == 0);
-    REQUIRE(shutdown(client, SHUT_WR) == 0);
+    REQUIRE(ioctl(server, FIONREAD, &pending) == 0 && pending == 0);
+    int file = memfd_create("tcp-sendfile", 0);
+    REQUIRE(file >= 0 && write(file, data, 100000) == 100000);
+    off_t offset = 3;
+    taken = 3;
+    while (offset < 100000) {
+        ssize_t count = sendfile(client, file, &offset, 100000);
+        REQUIRE(count > 0 && offset == (off_t)taken + count);
+        size_t remaining = (size_t)count;
+        while (remaining != 0) {
+            count = read(server, received + taken, remaining);
+            REQUIRE(count > 0);
+            remaining -= (size_t)count;
+            taken += (size_t)count;
+        }
+    }
+    REQUIRE(memcmp(data + 3, received + 3, 99997) == 0 &&
+            lseek(file, 0, SEEK_CUR) == 100000);
+    REQUIRE(sendfile(client, file, &offset, 1) == 0 && close(file) == 0);
+    REQUIRE(write(client, "tail", 4) == 4 && shutdown(client, SHUT_WR) == 0);
+    REQUIRE(read(server, received, 2) == 2 &&
+            read(server, received + 2, 2) == 2 &&
+            memcmp(received, "tail", 4) == 0);
     REQUIRE(read(server, received, 1) == 0);
+    struct pollfd half = {server, POLLIN | POLLOUT | POLLRDHUP, 0};
+    REQUIRE(poll(&half, 1, 0) == 1);
+    REQUIRE((half.revents & (POLLIN | POLLOUT | POLLRDHUP)) ==
+            (POLLIN | POLLOUT | POLLRDHUP));
+    REQUIRE((half.revents & (POLLHUP | POLLERR)) == 0);
+    int half_epoll = epoll_create1(0);
+    struct epoll_event half_event = {.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP};
+    REQUIRE(half_epoll >= 0 &&
+            epoll_ctl(half_epoll, EPOLL_CTL_ADD, server, &half_event) == 0);
+    REQUIRE(epoll_wait(half_epoll, &half_event, 1, 0) == 1);
+    REQUIRE((half_event.events & (EPOLLIN | EPOLLOUT | EPOLLRDHUP)) ==
+            (EPOLLIN | EPOLLOUT | EPOLLRDHUP));
+    REQUIRE((half_event.events & (EPOLLHUP | EPOLLERR)) == 0 &&
+            close(half_epoll) == 0);
     REQUIRE(write(server, "reply", 5) == 5);
     REQUIRE(read(client, received, 5) == 5 &&
             memcmp(received, "reply", 5) == 0);
     int duplicate = dup(server);
-    REQUIRE(duplicate >= 0);
+    REQUIRE(duplicate >= 0 && read(duplicate, received, 1) == 0);
     REQUIRE(shutdown(server, SHUT_RD) == 0);
     close(server);
     REQUIRE(shutdown(duplicate, SHUT_WR) == 0);
@@ -239,6 +323,94 @@ static void tcp(void) {
     printf(
         "network: TCP connect/accept, large transfer and half-close passed\n");
 }
+static void tcp_reuse(void) {
+    int one = 1;
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in server = {.sin_family = AF_INET,
+                                 .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof(server);
+    REQUIRE(listener >= 0 && setsockopt(listener, SOL_SOCKET, SO_REUSEADDR,
+                                        &one, sizeof(one)) == 0);
+    REQUIRE(bind(listener, (void *)&server, size) == 0 &&
+            listen(listener, 8) == 0);
+    REQUIRE(getsockname(listener, (void *)&server, &size) == 0);
+    struct sockaddr_in local = {.sin_family = AF_INET,
+                                .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    for (int round = 0; round < 32; ++round) {
+        int client = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        REQUIRE(client >= 0 && setsockopt(client, SOL_SOCKET, SO_REUSEADDR,
+                                          &one, sizeof(one)) == 0);
+        REQUIRE(bind(client, (void *)&local, sizeof(local)) == 0);
+        REQUIRE(getsockname(client, (void *)&local, &size) == 0);
+        int connected = connect(client, (void *)&server, sizeof(server));
+        REQUIRE(connected == 0 || (connected == -1 && errno == EINPROGRESS));
+        struct pollfd ready = {listener, POLLIN, 0};
+        REQUIRE(poll(&ready, 1, 2000) == 1);
+        struct {
+            uint16_t family, guard;
+        } peer = {0, 0xbeef};
+        socklen_t peer_size = sizeof(peer.family);
+        int accepted = accept(listener, (void *)&peer, &peer_size);
+        REQUIRE(accepted >= 0 && peer.family == AF_INET &&
+                peer.guard == 0xbeef &&
+                peer_size == sizeof(struct sockaddr_in));
+        REQUIRE(accepted >= 0 && write(accepted, "x", 1) == 1 &&
+                close(accepted) == 0);
+        ready = (struct pollfd){client, POLLIN, 0};
+        REQUIRE(poll(&ready, 1, 2000) == 1);
+        char byte;
+        REQUIRE(read(client, &byte, 1) == 1 && byte == 'x');
+        REQUIRE(poll(&ready, 1, 2000) == 1 && read(client, &byte, 1) == 0);
+        REQUIRE(close(client) == 0 && usleep(20000) == 0);
+    }
+    REQUIRE(close(listener) == 0);
+    puts("network: loopback reconnect preserves both sequence spaces passed");
+}
+
+static void tcp_exit(void) {
+    int one = 1;
+    struct sockaddr_in address = {.sin_family = AF_INET,
+                                  .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof(address);
+    for (int round = 0; round < 16; ++round) {
+        int listener = socket(AF_INET, SOCK_STREAM, 0), gate[2];
+        REQUIRE(listener >= 0 && pipe(gate) == 0);
+        REQUIRE(setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one,
+                           sizeof(one)) == 0);
+        REQUIRE(bind(listener, (void *)&address, size) == 0 &&
+                listen(listener, 8) == 0);
+        REQUIRE(getsockname(listener, (void *)&address, &size) == 0);
+        pid_t child = fork();
+        REQUIRE(child >= 0);
+        if (child == 0) {
+            char byte;
+            close(gate[1]);
+            _exit(read(gate[0], &byte, 1) == 1 ? 0 : 1);
+        }
+        REQUIRE(close(listener) == 0 && close(gate[0]) == 0);
+        int client = socket(AF_INET, SOCK_STREAM, 0);
+        REQUIRE(client >= 0 && connect(client, (void *)&address, size) == 0);
+        REQUIRE(write(client, "queued", 6) == 6);
+        REQUIRE(write(gate[1], "x", 1) == 1 && close(gate[1]) == 0);
+        siginfo_t ended;
+        REQUIRE(waitid(P_PID, (id_t)child, &ended, WEXITED | WNOWAIT) == 0 &&
+                ended.si_pid == child && ended.si_status == 0);
+        listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        REQUIRE(listener >= 0);
+        REQUIRE(setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one,
+                           sizeof(one)) == 0);
+        REQUIRE(bind(listener, (void *)&address, size) == 0 &&
+                listen(listener, 8) == 0);
+        REQUIRE(accept(listener, NULL, NULL) == -1 && errno == EAGAIN);
+        REQUIRE(close(client) == 0 && close(listener) == 0);
+        int status;
+        REQUIRE(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+                WEXITSTATUS(status) == 0);
+    }
+    puts("network: exited processes release listeners and queued connections "
+         "passed");
+}
+
 static int routes(int type, int family) {
     int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
     REQUIRE(fd >= 0);
@@ -401,6 +573,8 @@ int main(void) {
     ping_datagram(AF_INET);
     ping_datagram(AF_INET6);
     tcp();
+    tcp_reuse();
+    tcp_exit();
     routes(RTM_GETLINK, AF_UNSPEC);
     routes(RTM_GETADDR, AF_UNSPEC);
     routes(RTM_GETROUTE, AF_UNSPEC);

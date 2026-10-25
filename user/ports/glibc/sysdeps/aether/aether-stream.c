@@ -23,6 +23,7 @@
 #include <aether/posix.h>
 #include <aether/ring.h>
 #include <aether/syscall.h>
+#include <aether/umalloc.h>
 
 #include "aether-libc.h"
 #include "aether-posix.h"
@@ -165,20 +166,53 @@ static void release(struct stream_slot *slot, bool temporary) {
 void __aether_poll_begin(struct aether_poll_wait *wait) {
     wait->previous = poll_wait;
     wait->count = wait->pins = 0;
+    wait->capacity = sizeof(wait->local_words) / sizeof(wait->local_words[0]);
+    wait->pin_capacity = sizeof(wait->local_pins) / sizeof(wait->local_pins[0]);
+    wait->words = wait->local_words;
+    wait->held = wait->local_pins;
     wait->fallback = false;
+    /* Zero is no timer of ours in the set, which is what the wait reads it
+       for. */
+    wait->deadline = 0;
     poll_wait = wait;
+}
+
+static void *poll_grow(void *buffer, void *local, size_t *capacity,
+                       size_t stride) {
+    if (*capacity > SIZE_MAX / 2 / stride)
+        return NULL;
+    void *grown = umalloc(*capacity * 2 * stride);
+    if (grown != NULL) {
+        memcpy(grown, buffer, *capacity * stride);
+        if (buffer != local)
+            ufree(buffer);
+        *capacity *= 2;
+    }
+    return grown;
 }
 
 void __aether_poll_word(const uint32_t *word) {
     if (poll_wait == NULL)
         return;
-    if (poll_wait->count == AETHER_FUTEX_MAX_WAIT) {
-        poll_wait->fallback = true;
-        return;
+    __aether_signal_hold();
+    for (size_t i = 0; i < poll_wait->count; ++i)
+        if (poll_wait->words[i].address == (uintptr_t)word)
+            goto out;
+    if (poll_wait->count == poll_wait->capacity) {
+        void *grown =
+            poll_grow(poll_wait->words, poll_wait->local_words,
+                      &poll_wait->capacity, sizeof(*poll_wait->words));
+        if (grown == NULL) {
+            poll_wait->fallback = true;
+            goto out;
+        }
+        poll_wait->words = grown;
     }
     poll_wait->words[poll_wait->count++] = (struct aether_futex_wait){
         .address = (uintptr_t)word,
         .expected = __atomic_load_n(word, __ATOMIC_ACQUIRE)};
+out:
+    __aether_signal_release();
 }
 
 void __aether_poll_fallback(void) {
@@ -186,7 +220,22 @@ void __aether_poll_fallback(void) {
         poll_wait->fallback = true;
 }
 
+static bool poll_pin_available(void) {
+    if (poll_wait == NULL)
+        return false;
+    if (poll_wait->pins == poll_wait->pin_capacity) {
+        void *grown =
+            poll_grow(poll_wait->held, poll_wait->local_pins,
+                      &poll_wait->pin_capacity, sizeof(*poll_wait->held));
+        if (grown == NULL)
+            return false;
+        poll_wait->held = grown;
+    }
+    return true;
+}
+
 void __aether_poll_end(struct aether_poll_wait *wait) {
+    __aether_signal_hold();
     poll_wait = wait->previous;
     for (size_t i = 0; i < wait->pins; ++i) {
         struct aether_poll_pin *pin = &wait->held[i];
@@ -197,11 +246,26 @@ void __aether_poll_end(struct aether_poll_wait *wait) {
             (void)aether_destroy_handle(pin->memory);
         }
     }
+    if (wait->words != wait->local_words)
+        ufree(wait->words);
+    if (wait->held != wait->local_pins)
+        ufree(wait->held);
+    __aether_signal_release();
 }
 
 int __aether_poll_sleep(struct aether_poll_wait *wait, uint64_t deadline,
                         uint64_t notified) {
-    if (wait->fallback || wait->count == 0) {
+    /* A timer of ours comes due at its own time, and the wait ends then: a
+     * timer is something to wait on rather than something to ask about over
+     * and over. */
+    if (wait->deadline != 0 && wait->deadline < deadline)
+        deadline = wait->deadline;
+    /* A descriptor with nothing to wait on is asked about again a millisecond
+     * later: it is the one kind of descriptor whose readiness this library
+     * cannot hear about. A wait with no descriptor at all is not that case --
+     * there is nothing to hear about and nothing to ask -- so it waits out its
+     * deadline in one go. */
+    if (wait->fallback) {
         uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
         uint64_t next = now + UINT64_C(1000000);
         if (next > now && next < deadline)
@@ -445,9 +509,17 @@ static int stream_io(int descriptor, void *buffer, size_t size, bool writing,
     struct aether_posix_snapshot snapshot;
     if (__aether_posix_state((uint32_t)descriptor, &snapshot) != 0)
         return -1;
+    if (!writing && (snapshot.status_flags & AETHER_POSIX_READ) != 0 &&
+        (snapshot.status_flags & AETHER_POSIX_DIRECT_POLL) != 0 &&
+        (__atomic_load_n(&__aether_view()->descriptors[descriptor].poll.events,
+                         __ATOMIC_ACQUIRE) &
+         AETHER_POSIX_POLL_EOF) != 0) {
+        *actual = 0;
+        return 0;
+    }
     /* A pipe end or a socket end is a ring; a file, a device and a terminal are
        not, and the request path is what moves their bytes. */
-    if ((snapshot.status_flags & AETHER_POSIX_MESSAGE) == 0 ||
+    if ((snapshot.status_flags & AETHER_POSIX_SHARED_RING) == 0 ||
         snapshot.object == 0)
         return -1;
     uint32_t direction = writing ? AETHER_POSIX_STREAM_RING_WRITE
@@ -487,7 +559,8 @@ int __aether_stream_pending(int descriptor, int *pending) {
         return error;
     if (snapshot.object == 0)
         return EBADF;
-    if ((snapshot.status_flags & AETHER_POSIX_MESSAGE) == 0)
+    if ((snapshot.status_flags & AETHER_POSIX_SHARED_RING) == 0 ||
+        (snapshot.status_flags & AETHER_POSIX_DATAGRAM) != 0)
         return -1;
     const uint32_t direction = AETHER_POSIX_STREAM_RING_READ;
     struct stream_slot temporary;
@@ -523,7 +596,7 @@ int __aether_stream_readiness(int descriptor, uint32_t direction, int *ready) {
         return -1;
     }
     __aether_signal_hold();
-    bool pinned = poll_wait != NULL && poll_wait->count < AETHER_FUTEX_MAX_WAIT;
+    bool pinned = poll_pin_available();
     if (pinned) {
         __aether_poll_word(
             (const uint32_t *)(direction ? &ring->space : &ring->waiting));
@@ -556,6 +629,21 @@ int __aether_socket_readiness(int descriptor, int writing, int *ready,
         snapshot.object == 0 ||
         (snapshot.status_flags & AETHER_POSIX_SHARED_POLL) == 0)
         return -1;
+    if ((snapshot.status_flags & AETHER_POSIX_DIRECT_POLL) != 0) {
+        const struct aether_posix_view *view = __aether_view();
+        const struct aether_posix_poll_state *state =
+            &view->descriptors[descriptor].poll;
+        __aether_poll_word(&state->sequence);
+        uint32_t events = __atomic_load_n(&state->events, __ATOMIC_ACQUIRE);
+        *ready = (events & (writing ? AETHER_POSIX_POLL_WRITABLE
+                                    : AETHER_POSIX_POLL_READABLE)) != 0;
+        if (hangup != NULL)
+            *hangup = events & (AETHER_POSIX_POLL_HANGUP |
+                                AETHER_POSIX_POLL_READ_HANGUP);
+        if (failed != NULL)
+            *failed = (events & AETHER_POSIX_POLL_ERROR) != 0;
+        return 0;
+    }
     struct stream_slot temporary;
     struct stream_slot *slot = acquire(snapshot.inode, snapshot.object,
                                        POLL_STATE_DIRECTION, &temporary);
@@ -566,7 +654,7 @@ int __aether_socket_readiness(int descriptor, int writing, int *ready,
         return -1;
     }
     __aether_signal_hold();
-    bool pinned = poll_wait != NULL && poll_wait->count < AETHER_FUTEX_MAX_WAIT;
+    bool pinned = poll_pin_available();
     if (pinned) {
         __aether_poll_word(&state->sequence);
         poll_wait->held[poll_wait->pins++] =
@@ -580,7 +668,8 @@ int __aether_socket_readiness(int descriptor, int writing, int *ready,
     *ready = (events & (writing ? AETHER_POSIX_POLL_WRITABLE
                                 : AETHER_POSIX_POLL_READABLE)) != 0;
     if (hangup != NULL)
-        *hangup = (events & AETHER_POSIX_POLL_HANGUP) != 0;
+        *hangup =
+            events & (AETHER_POSIX_POLL_HANGUP | AETHER_POSIX_POLL_READ_HANGUP);
     if (failed != NULL)
         *failed = (events & AETHER_POSIX_POLL_ERROR) != 0;
     __aether_signal_release();
@@ -601,6 +690,18 @@ int __aether_stream_stamp(int descriptor, uint64_t *stamp,
         return -1;
     if ((snapshot.status_flags & AETHER_POSIX_SHARED_RING) == 0 &&
         (snapshot.status_flags & AETHER_POSIX_SHARED_POLL) != 0) {
+        if ((snapshot.status_flags & AETHER_POSIX_DIRECT_POLL) != 0) {
+            const struct aether_posix_view *view = __aether_view();
+            const struct aether_posix_poll_state *state =
+                &view->descriptors[descriptor].poll;
+            *stamp = (uint64_t)__atomic_load_n(&state->read_sequence,
+                                               __ATOMIC_ACQUIRE) +
+                     1;
+            *write_stamp = (uint64_t)__atomic_load_n(&state->write_sequence,
+                                                     __ATOMIC_ACQUIRE) +
+                           1;
+            return 0;
+        }
         struct stream_slot temporary;
         struct stream_slot *slot = acquire(snapshot.inode, snapshot.object,
                                            POLL_STATE_DIRECTION, &temporary);

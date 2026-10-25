@@ -87,9 +87,6 @@ _Static_assert(PIPE_BUF == AETHER_RING_ATOMIC_SIZE,
 #define CONNECTION_OPEN 2U
 #define CONNECTION_FAILED 3U
 
-/* Replies usually follow a request by a few microseconds. */
-#define REPLY_SPIN 256U
-
 static struct aether_posix_connection *const connection =
     &__aether_posix_connection;
 
@@ -212,7 +209,9 @@ int __aether_fd_poll(int descriptor, int writing, int *ready, int *hangup,
         return error;
     *ready = control.arguments[0] != 0;
     if (hangup != NULL)
-        *hangup = control.arguments[2] != 0;
+        *hangup =
+            (control.arguments[2] != 0 ? AETHER_POSIX_POLL_HANGUP : 0) |
+            (control.arguments[4] != 0 ? AETHER_POSIX_POLL_READ_HANGUP : 0);
     if (failed != NULL)
         *failed = control.arguments[3] != 0;
     return 0;
@@ -458,6 +457,13 @@ static int serve(struct request *mine, uint64_t deadline) {
         __aether_signal_hold();
         if (!take_reading()) {
             __aether_signal_release();
+            /* Another turn is reading the queue, and the answer lands in this
+             * call's flag, so the flag is what is looked at. */
+            for (unsigned int spin = 0; spin < AETHER_IPC_SPIN; ++spin) {
+                if (__atomic_load_n(&mine->answered, __ATOMIC_ACQUIRE) != 0)
+                    break;
+                aether_cpu_relax();
+            }
             if (__atomic_load_n(&mine->answered, __ATOMIC_ACQUIRE) == 0)
                 (void)aether_futex_wait(
                     (const uint32_t *)&connection->progress, seen,
@@ -489,11 +495,19 @@ static int serve(struct request *mine, uint64_t deadline) {
             continue;
         if (result != AETHER_BUSY)
             return result;
-        unsigned int spins = aether_online_cpus() > 1 ? REPLY_SPIN : 0;
-        for (unsigned int spin = 0;
-             spin < spins && !aether_queue_pending(header); ++spin)
+        /* The answer is written into a page this side has mapped, so it is
+         * looked at rather than waited for: a look costs nothing, where a sleep
+         * costs a system call to wake and another to be woken. */
+        unsigned int spins = aether_online_cpus() > 1 ? AETHER_IPC_SPIN : 0;
+        for (unsigned int spin = 0; spin < spins; ++spin) {
+            if (__atomic_load_n(&mine->answered, __ATOMIC_ACQUIRE) != 0)
+                break;
+            if (aether_queue_pending(header))
+                break;
             aether_cpu_relax();
-        if (aether_queue_pending(header))
+        }
+        if (__atomic_load_n(&mine->answered, __ATOMIC_ACQUIRE) != 0 ||
+            aether_queue_pending(header))
             continue;
         /* Observe the tail before receiving: another reader may consume the
            next answer before this wait starts, but its arrival still changes
@@ -700,7 +714,7 @@ uint64_t __aether_directory(int descriptor) {
    pidfd, which is the answer a caller of either pidfd entry point gives. */
 int __aether_pidfd_watched(int descriptor, pid_t *pid) {
     if (descriptor < 0)
-        return __aether_errno(EBADF);
+        return EBADF;
     char path[AETHER_PIDFD_PATH_MAX];
     const char *prefix = "/proc/self/fdinfo/";
     size_t used = 0;
@@ -721,12 +735,12 @@ int __aether_pidfd_watched(int descriptor, pid_t *pid) {
 
     int file = __open(path, O_RDONLY | O_CLOEXEC);
     if (file < 0)
-        return __aether_errno(EBADF);
+        return EBADF;
     char bytes[512];
     ssize_t taken = __read(file, bytes, sizeof(bytes) - 1);
     __close(file);
     if (taken <= 0)
-        return __aether_errno(EBADF);
+        return EBADF;
     bytes[taken] = 0;
     /* The line that says which process. A line begins at the start or after a
        newline, and the number follows the name and its colon. */
@@ -739,8 +753,10 @@ int __aether_pidfd_watched(int descriptor, pid_t *pid) {
             continue;
         unsigned int value = 0;
         bool seen = false;
-        for (const char *digit = line + 4; *digit >= '0' && *digit <= '9';
-             ++digit) {
+        const char *digit = line + 4;
+        while (*digit == ' ' || *digit == '\t')
+            ++digit;
+        for (; *digit >= '0' && *digit <= '9'; ++digit) {
             value = value * 10 + (unsigned int)(*digit - '0');
             seen = true;
         }
@@ -749,7 +765,7 @@ int __aether_pidfd_watched(int descriptor, pid_t *pid) {
         *pid = (pid_t)value;
         return 0;
     }
-    return __aether_errno(EBADF);
+    return EBADF;
 }
 
 int __aether_scratch(void **address, size_t *capacity) {
@@ -950,6 +966,11 @@ int __aether_region_request(struct aether_posix_control *control,
         return EINVAL;
     if (length > AETHER_POSIX_MESSAGE_ADDRESS_MAX)
         return EINVAL;
+    if (length <= sizeof(control->arguments) - 2 * sizeof(uint64_t)) {
+        control->arguments[1] = length;
+        memcpy(&control->arguments[2], bytes, length);
+        return __aether_posix_request(control, 0, 0, NULL, NULL);
+    }
     void *region;
     size_t capacity;
     int error = __aether_scratch(&region, &capacity);
@@ -1513,6 +1534,7 @@ int __aether_open_at(int directory, const char *path, int flags, mode_t mode,
     if ((flags & O_NONBLOCK) != 0)
         status |= AETHER_POSIX_NONBLOCK;
     uint32_t options =
+        AETHER_POSIX_OPEN_NO_MEMORY |
         ((flags & O_DIRECTORY) != 0 ? AETHER_POSIX_OPEN_DIRECTORY : 0) |
         ((flags & O_NOFOLLOW) != 0 ? AETHER_POSIX_OPEN_NOFOLLOW : 0) |
         ((flags & O_CREAT) != 0 ? AETHER_POSIX_OPEN_CREATE : 0) |
@@ -1615,7 +1637,7 @@ int __aether_fd_stat_metadata(int descriptor, struct stat *status,
     struct aether_posix_control control = {
         .version = AETHER_POSIX_VERSION,
         .operation = AETHER_POSIX_FD_DATA,
-        .arguments = {(uint32_t)descriptor, snapshot.object}};
+        .arguments = {(uint32_t)descriptor, snapshot.object, 1}};
     struct aether_completion details;
     aether_handle_t memory = 0;
     error = __aether_posix_request(&control, 0, 0, &details, &memory);
@@ -1671,6 +1693,11 @@ void __aether_posix_fork(aether_handle_t endpoint) {
     /* The rings this process has mapped are the parent's: their handles are the
        parent's handles and the child was cloned, not given them. */
     __aether_stream_fork();
+    /* The watches are the parent's as well: the server answers them for the
+       process that made them, and a child that waited on one of them would be
+       asking about a set the server does not have. */
+    __aether_poll_fork();
+    __aether_epoll_fork();
     scratch = (struct aether_scratch){0};
 }
 

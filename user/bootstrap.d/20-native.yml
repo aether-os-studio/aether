@@ -222,6 +222,18 @@ packages:
           AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "virtio-gpu"]
+  - name: aether-simple
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libdriver", "aether-libnative"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "simple"]
   - name: aether-display
     architecture: "@OPTION:arch@"
     from_source: drivers
@@ -237,7 +249,7 @@ packages:
   - name: aether-fbcon
     architecture: "@OPTION:arch@"
     from_source: drivers
-    pkgs_required: ["aether-libdriver"]
+    pkgs_required: ["aether-libdriver", "aether-libnative"]
     build:
       - containerless: true
         environ:

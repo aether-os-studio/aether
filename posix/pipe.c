@@ -36,6 +36,7 @@ struct posix_pipe {
     /* Requests in flight through this stream, a direction each. */
     unsigned int readers;
     unsigned int writers;
+    uint64_t next_message;
     /* Whether this stream has been collected and given back. */
     bool collected;
 };
@@ -113,6 +114,7 @@ struct pipe_message {
     struct session_link link;
     struct posix_pipe *ring;
     uint64_t start;
+    uint64_t order;
     size_t length;
     size_t control_length;
     unsigned int count;
@@ -293,14 +295,16 @@ static struct pipe_front message_front(struct posix_pipe *pipe) {
         uint64_t distance = message->start - front.position;
         if (distance == 0) {
             front.plain = 0;
-            if (front.used >= message->length)
-                front.message =
-                    session_pool_hold_locked(&message_pool, message);
-            break;
+            /* Empty datagrams share an offset with the following message. */
+            if (front.used >= message->length &&
+                (front.message == NULL ||
+                 message->order < front.message->order))
+                front.message = message;
         }
         if (distance < front.plain)
             front.plain = (size_t)distance;
     }
+    front.message = session_pool_hold_locked(&message_pool, front.message);
     ulock_unlock(&message_pool.lock);
     return front;
 }
@@ -858,6 +862,7 @@ bool posix_pipe_inject_message(struct posix_pipe_end *end, const void *bytes,
         return false;
     }
     message->ring = pipe;
+    message->order = pipe->next_message++;
     /* Where in the ring's history this message begins, which is what finds it
      * again: a receiver asks for the message at the head, and the head is the
      * position the ring has reached less what it still holds. */
@@ -1161,6 +1166,43 @@ static bool move_bytes(struct posix_pipe *pipe, size_t ring_offset,
     return result == AETHER_OK;
 }
 
+int posix_pipe_send_memory(struct posix_pipe_end *end, aether_handle_t memory,
+                           uint64_t offset, size_t count, size_t *actual) {
+    struct posix_pipe *pipe = end->writes;
+    if (pipe == NULL || end->shut_writes ||
+        (reads_ended(pipe) && pipe->readers == 0))
+        return AETHER_CLOSED;
+    struct aether_ring *header = pipe->header;
+    if (!aether_ring_try_lock(header))
+        return AETHER_BUSY;
+    size_t amount = PIPE_CAPACITY - header->used;
+    if (amount > count)
+        amount = count;
+    if (amount == 0) {
+        ring_unlock(pipe);
+        return AETHER_BUSY;
+    }
+    size_t tail = (header->begin + header->used) % PIPE_CAPACITY;
+    size_t first = PIPE_CAPACITY - tail;
+    if (first > amount)
+        first = amount;
+    bool moved = move_bytes(pipe, tail, memory, offset, first, true);
+    if (moved && amount > first)
+        moved =
+            move_bytes(pipe, 0, memory, offset + first, amount - first, true);
+    if (moved) {
+        header->used += (uint32_t)amount;
+        atomic_fetch_add_explicit(&header->written, amount,
+                                  memory_order_relaxed);
+    }
+    ring_unlock(pipe);
+    if (!moved)
+        return AETHER_INVALID;
+    ring_moved(pipe, true);
+    *actual = amount;
+    return AETHER_OK;
+}
+
 static bool progress(struct pipe_session *session, uint64_t now) {
     struct posix_pipe *pipe = request_pipe(session);
     struct aether_ring *header = pipe->header;
@@ -1288,9 +1330,36 @@ static struct posix_pipe *message_ring(struct posix_process *process,
     return sending ? description->pipe->writes : description->pipe->reads;
 }
 
-/* Where each part of a message sits in the one region it travels in. */
+int posix_pipe_pending(const struct posix_description *description,
+                       int32_t *pending) {
+    struct posix_pipe *ring =
+        description->pipe != NULL
+            ? (description->pipe->reads != NULL ? description->pipe->reads
+                                                : description->pipe->writes)
+            : description->socket->inbox;
+    if (ring == NULL)
+        return AETHER_INVALID;
+    if ((description->status & AETHER_POSIX_DATAGRAM) != 0) {
+        struct pipe_message *message = message_at_head(ring);
+        *pending = message != NULL ? (int32_t)message->length : 0;
+        session_pool_put(&message_pool, message);
+    } else
+        *pending = (int32_t)atomic_load_explicit(&ring->header->used,
+                                                 memory_order_acquire);
+    return AETHER_OK;
+}
+
 void posix_pipe_stamp(struct posix_process *process, uint64_t descriptor,
                       uint64_t *read_stamp, uint64_t *write_stamp) {
+    if (descriptor < AETHER_POSIX_FD_LIMIT) {
+        struct posix_description *file =
+            process->descriptors[descriptor].description;
+        if (file != NULL && file->socket != NULL &&
+            file->socket->inet != NULL) {
+            posix_inet_stamp(file->socket, read_stamp, write_stamp);
+            return;
+        }
+    }
     struct posix_pipe *read = message_ring(process, descriptor, false);
     struct posix_pipe *write = message_ring(process, descriptor, true);
     if (read != NULL)
@@ -1303,6 +1372,7 @@ void posix_pipe_stamp(struct posix_process *process, uint64_t descriptor,
                        1;
 }
 
+/* Where each part of a message sits in the one region it travels in. */
 static size_t message_control_at(uint64_t payload, uint64_t count) {
     return (size_t)payload + (size_t)count * sizeof(int32_t);
 }
@@ -1402,6 +1472,7 @@ int posix_pipe_poll_fd(struct posix_process *process,
         control->arguments[0] = (uint64_t)answered;
         control->arguments[2] = (net_events & AETHER_NET_HANGUP) != 0;
         control->arguments[3] = (net_events & AETHER_NET_ERROR) != 0;
+        control->arguments[4] = (net_events & AETHER_NET_READ_HANGUP) != 0;
         return AETHER_OK;
     }
     /* The devices the server owns are asked before the rings are, because a
@@ -1504,14 +1575,10 @@ int posix_pipe_send_message(struct posix_process *process,
         (completion->length != total &&
          !(total == 0 && completion->length == 1)))
         return AETHER_INVALID;
-    /* A message with nothing in it is still a message: a program can send
-     * nothing at all, and the receiver is handed an empty one rather than being
-     * told there was nothing to receive. */
-    if (total == 0) {
-        control->arguments[0] = 0;
-        return AETHER_OK;
-    }
     size_t size = (total + page - 1) & ~((size_t)page - 1);
+    /* Empty datagrams still need a queued message and the IPC scratch page. */
+    if (size == 0)
+        size = page;
     int64_t window = aether_map_any(0, memory, 0, size, AETHER_PROT_READ);
     if (window < 0)
         return (int)window;
@@ -1672,6 +1739,7 @@ int posix_pipe_send_message(struct posix_process *process,
         } else {
             if (!plain_stream) {
                 message->ring = ring;
+                message->order = ring->next_message++;
                 message->start = atomic_load_explicit(&ring->header->written,
                                                       memory_order_relaxed);
             }

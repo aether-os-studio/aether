@@ -19,7 +19,7 @@ struct block_device_info {
     uint8_t identifier[16];
 };
 
-/* Completion data is valid until the callback returns. */
+/* Completion data contains the transferred bytes until the callback returns. */
 typedef void (*block_device_complete)(void *context, int result, void *data,
                                       uint32_t length);
 struct block_device_ops {

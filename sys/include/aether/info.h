@@ -21,7 +21,8 @@ enum aether_info_selector {
     AETHER_INFO_KMSG,
     /* Whether the log has a record at or after a sequence -- the question a
        readiness probe asks, and a call of its own for two reasons. */
-    AETHER_INFO_KMSG_PENDING
+    AETHER_INFO_KMSG_PENDING,
+    AETHER_INFO_FRAMEBUFFER
 };
 
 /* The largest record the log hands back, so that a reader can size its buffer

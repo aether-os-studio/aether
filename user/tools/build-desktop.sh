@@ -62,9 +62,13 @@ crt = os.environ['AETHER_CRT_DIR']
 flags = [f'--target={os.environ["AETHER_TRIPLE"]}', f'--sysroot={root}',
          f'--gcc-install-dir={crt}', '-fuse-ld=lld', f'-L{root}/usr/lib',
          f'-L{root}/lib', f'-L{Path(cross).parent}/compiler-runtime',
+         f'-isystem {root}/usr/include',
          '-Wno-unused-command-line-argument']
 # libgcc supplies compiler runtime objects and C++ headers, while -L above
 # chooses the distribution's libstdc++. Neither the host libc nor its loader
+# The sysroot's own include directory is named outright: a compiler that does
+# not search it -- a wrapper that replaces the system include paths with its
+# own -- cannot find the headers of the distribution it is building against.
 Path(cross).write_text(f'''[binaries]
 c = {repr([os.environ['AETHER_CC']] + flags)}
 cpp = {repr([os.environ['AETHER_CXX']] + flags)}

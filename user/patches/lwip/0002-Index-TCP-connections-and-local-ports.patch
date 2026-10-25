@@ -1,0 +1,157 @@
+diff --git a/src/core/tcp.c b/src/core/tcp.c
+--- a/src/core/tcp.c
++++ b/src/core/tcp.c
+@@ -213,6 +213,9 @@
+ #if LWIP_TCP_PCB_NUM_EXT_ARGS
+   tcp_ext_arg_invoke_callbacks_destroyed(pcb->ext_args);
+ #endif
++#ifdef LWIP_HOOK_TCP_PCB_FREE
++  LWIP_HOOK_TCP_PCB_FREE(pcb);
++#endif
+   memp_free(MEMP_TCP_PCB, pcb);
+ }
+ 
+@@ -223,6 +226,9 @@
+   LWIP_ASSERT("tcp_free_listen: !LISTEN", pcb->state != LISTEN);
+ #if LWIP_TCP_PCB_NUM_EXT_ARGS
+   tcp_ext_arg_invoke_callbacks_destroyed(pcb->ext_args);
++#endif
++#ifdef LWIP_HOOK_TCP_PCB_FREE
++  LWIP_HOOK_TCP_PCB_FREE(pcb);
+ #endif
+   memp_free(MEMP_TCP_PCB_LISTEN, pcb);
+ }
+@@ -1023,19 +1029,32 @@
+   if (tcp_port == TCP_LOCAL_PORT_RANGE_END) {
+     tcp_port = TCP_LOCAL_PORT_RANGE_START;
+   }
++#ifdef LWIP_HOOK_TCP_PORT_USED
++  {
++    int used = LWIP_HOOK_TCP_PORT_USED(tcp_port);
++    if (used == 0) {
++      return tcp_port;
++    }
++    if (used > 0) {
++      goto in_use;
++    }
++  }
++#endif
+   /* Check all PCB lists. */
+   for (i = 0; i < NUM_TCP_PCB_LISTS; i++) {
+     for (pcb = *tcp_pcb_lists[i]; pcb != NULL; pcb = pcb->next) {
+       if (pcb->local_port == tcp_port) {
+-        n++;
+-        if (n > (TCP_LOCAL_PORT_RANGE_END - TCP_LOCAL_PORT_RANGE_START)) {
+-          return 0;
+-        }
+-        goto again;
++        goto in_use;
+       }
+     }
+   }
+   return tcp_port;
++in_use:
++  n++;
++  if (n > (TCP_LOCAL_PORT_RANGE_END - TCP_LOCAL_PORT_RANGE_START)) {
++    return 0;
++  }
++  goto again;
+ }
+ 
+ /**
+diff --git a/src/core/tcp_in.c b/src/core/tcp_in.c
+--- a/src/core/tcp_in.c
++++ b/src/core/tcp_in.c
+@@ -247,7 +247,14 @@
+      for an active connection. */
+   prev = NULL;
+ 
+-  for (pcb = tcp_active_pcbs; pcb != NULL; pcb = pcb->next) {
++  int indexed = 0;
++#ifdef LWIP_HOOK_TCP_PCB_LOOKUP
++  indexed = LWIP_HOOK_TCP_PCB_LOOKUP(ip_current_dest_addr(), tcphdr->dest,
++      ip_current_src_addr(), tcphdr->src,
++      netif_get_index(ip_data.current_input_netif), 0, &pcb);
++#endif
++  for (pcb = indexed ? pcb : tcp_active_pcbs; pcb != NULL;
++       pcb = indexed ? NULL : pcb->next) {
+     LWIP_ASSERT("tcp_input: active pcb->state != CLOSED", pcb->state != CLOSED);
+     LWIP_ASSERT("tcp_input: active pcb->state != TIME-WAIT", pcb->state != TIME_WAIT);
+     LWIP_ASSERT("tcp_input: active pcb->state != LISTEN", pcb->state != LISTEN);
+@@ -283,7 +290,13 @@
+   if (pcb == NULL) {
+     /* If it did not go to an active connection, we check the connections
+        in the TIME-WAIT state. */
+-    for (pcb = tcp_tw_pcbs; pcb != NULL; pcb = pcb->next) {
++#ifdef LWIP_HOOK_TCP_PCB_LOOKUP
++    indexed = LWIP_HOOK_TCP_PCB_LOOKUP(ip_current_dest_addr(), tcphdr->dest,
++        ip_current_src_addr(), tcphdr->src,
++        netif_get_index(ip_data.current_input_netif), 1, &pcb);
++#endif
++    for (pcb = indexed ? pcb : tcp_tw_pcbs; pcb != NULL;
++         pcb = indexed ? NULL : pcb->next) {
+       LWIP_ASSERT("tcp_input: TIME-WAIT pcb->state == TIME-WAIT", pcb->state == TIME_WAIT);
+ 
+       /* check if PCB is bound to specific netif */
+diff --git a/src/include/lwip/priv/tcp_priv.h b/src/include/lwip/priv/tcp_priv.h
+--- a/src/include/lwip/priv/tcp_priv.h
++++ b/src/include/lwip/priv/tcp_priv.h
+@@ -351,6 +351,12 @@
+ #ifndef TCP_DEBUG_PCB_LISTS
+ #define TCP_DEBUG_PCB_LISTS 0
+ #endif
++#ifndef LWIP_HOOK_TCP_PCB_REGISTER
++#define LWIP_HOOK_TCP_PCB_REGISTER(list, pcb)
++#endif
++#ifndef LWIP_HOOK_TCP_PCB_UNLINK
++#define LWIP_HOOK_TCP_PCB_UNLINK(list, pcb) 0
++#endif
+ #if TCP_DEBUG_PCB_LISTS
+ #define TCP_REG(pcbs, npcb) do {\
+                             struct tcp_pcb *tcp_tmp_pcb; \
+@@ -364,6 +370,7 @@
+                             (npcb)->next = *(pcbs); \
+                             LWIP_ASSERT("TCP_REG: npcb->next != npcb", (npcb)->next != (npcb)); \
+                             *(pcbs) = (npcb); \
++                            LWIP_HOOK_TCP_PCB_REGISTER(pcbs, npcb); \
+                             LWIP_ASSERT("TCP_REG: tcp_pcbs sane", tcp_pcbs_sane()); \
+               tcp_timer_needed(); \
+                             } while(0)
+@@ -371,6 +378,7 @@
+                             struct tcp_pcb *tcp_tmp_pcb; \
+                             LWIP_ASSERT("TCP_RMV: pcbs != NULL", *(pcbs) != NULL); \
+                             LWIP_DEBUGF(TCP_DEBUG, ("TCP_RMV: removing %p from %p\n", (void *)(npcb), (void *)(*(pcbs)))); \
++                            if (!LWIP_HOOK_TCP_PCB_UNLINK(pcbs, npcb)) { \
+                             if(*(pcbs) == (npcb)) { \
+                                *(pcbs) = (*pcbs)->next; \
+                             } else for (tcp_tmp_pcb = *(pcbs); tcp_tmp_pcb != NULL; tcp_tmp_pcb = tcp_tmp_pcb->next) { \
+@@ -380,6 +388,7 @@
+                                } \
+                             } \
+                             (npcb)->next = NULL; \
++                            } \
+                             LWIP_ASSERT("TCP_RMV: tcp_pcbs sane", tcp_pcbs_sane()); \
+                             LWIP_DEBUGF(TCP_DEBUG, ("TCP_RMV: removed %p from %p\n", (void *)(npcb), (void *)(*(pcbs)))); \
+                             } while(0)
+@@ -390,11 +399,13 @@
+   do {                                             \
+     (npcb)->next = *pcbs;                          \
+     *(pcbs) = (npcb);                              \
++    LWIP_HOOK_TCP_PCB_REGISTER(pcbs, npcb);          \
+     tcp_timer_needed();                            \
+   } while (0)
+ 
+ #define TCP_RMV(pcbs, npcb)                        \
+   do {                                             \
++    if (!LWIP_HOOK_TCP_PCB_UNLINK(pcbs, npcb)) {    \
+     if(*(pcbs) == (npcb)) {                        \
+       (*(pcbs)) = (*pcbs)->next;                   \
+     }                                              \
+@@ -410,6 +421,7 @@
+       }                                            \
+     }                                              \
+     (npcb)->next = NULL;                           \
++    }                                              \
+   } while(0)
+ 
+ #endif /* LWIP_DEBUG */

@@ -53,9 +53,15 @@
 #include <aether/posix.h>
 #include <aether/types.h>
 
+struct aether_poll_watch;
+
 /* Take every watch naming a number out of the sets that hold one, because the
    number is going away. Called wherever a number is given up. */
 void __aether_epoll_forget(int descriptor);
+
+/* A fork does not copy the watches: they belong to the process that made them,
+   and the server answers them for that one. */
+void __aether_epoll_fork(void) attribute_hidden;
 
 #define AETHER_EPOLL_SET_LIMIT 16
 /* How many descriptors one set can watch. This is the number that matters to
@@ -109,9 +115,15 @@ struct aether_epoll_watch {
        edges are independent: an always-writable socket must still report an
        incoming message. */
     uint32_t reported;
+    /* The edges the server has counted for a descriptor it watches. */
+    uint32_t read_edge;
+    uint32_t write_edge;
     /* Last notification generations, zero for unsupported directions. */
     uint64_t stamp;
     uint64_t write_stamp;
+    /* Whether the server watches this descriptor, which is what decides
+       whether it is put to the server or answered here. */
+    bool watched;
 };
 
 struct aether_epoll_set {
@@ -126,7 +138,24 @@ struct aether_epoll_set {
        its ready list, and this is that kept as a place to start rather than as
        a list, because which watches are ready is asked fresh every time. */
     size_t next;
+    /* Where a scan of the server's ready list starts, which is rotated for
+       the same reason the scan of the watches below is. */
+    size_t ready_next;
     bool used;
+    /* The set the server is keeping, and the answer it works out for it. */
+    struct aether_poll_watch *watch;
+    /* Whether the set has changed since the server was last told about it. */
+    bool dirty;
+    /* Whether the server has to be told again: a set that has only lost a
+       member does not, because the server watching one the caller has given up
+       is harmless -- the caller does not have it, and does not act on what it
+       is told about it. */
+    bool resend;
+    /* How many of the watches below are answered here rather than by the
+       server: the library's own descriptors, and the shared streams another
+       program writes into. They are looked at on every wait, and a set with
+       none of them is answered entirely by the server. */
+    size_t local_count;
     struct aether_epoll_watch watches[AETHER_EPOLL_WATCH_LIMIT];
 };
 
@@ -196,9 +225,13 @@ int __aether_local_close(int descriptor);
    whether the number is one of the library's at all; `value` is the bit, and
    `set` says whether to read it or write it. */
 int __aether_local_cloexec(int descriptor, int set, int *value);
+int __aether_local_status(int descriptor, int set, int *value);
 int __aether_local_dup(int descriptor, int minimum, int exact, int *value);
 int __aether_local_dup_to(int descriptor, int target, int *value);
 int __aether_local_poll(int descriptor, int writing, int *ready);
+/* When a descriptor of ours that is a timer comes due, in the monotonic clock
+   the waits here are kept in, or zero when it is not a timer. */
+uint64_t __aether_local_timer_deadline(int descriptor);
 int __aether_local_read(int descriptor, void *buffer, size_t size,
                         ssize_t *actual, int *error);
 int __aether_local_write(int descriptor, const void *buffer, size_t size,

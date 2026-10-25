@@ -6,6 +6,8 @@
 enum log_level { LOG_TRACE, LOG_DEBUG, LOG_INFO, LOG_WARN, LOG_ERROR };
 
 void log_write(enum log_level level, const char *message, size_t length);
+void log_stream(enum log_level level, const char *message, size_t length);
+void log_capture(const char *message, size_t length);
 void log_printf(enum log_level level, const char *format, ...)
     __attribute__((format(printf, 2, 3)));
 

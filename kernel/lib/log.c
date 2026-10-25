@@ -33,6 +33,7 @@ struct log_record {
     uint64_t usec;
     uint32_t priority;
     uint32_t length;
+    bool stream;
     char text[LOG_TEXT_MAX];
 };
 
@@ -51,13 +52,14 @@ static uint32_t priority_of(enum log_level level) {
 }
 
 /* Add one line to the ring. */
-static void remember(enum log_level level, const char *text, size_t length) {
+static void remember(enum log_level level, const char *text, size_t length,
+                     bool stream) {
     /* A sequence of zero is what a reader means by "wherever the log begins",
      * so a log that had counted all the way round would hand out a number with
      * another meaning. */
     if (log_next == 0)
         return;
-    if (length != 0 && text[length - 1] == '\n')
+    if (!stream && length != 0 && text[length - 1] == '\n')
         --length;
     if (length > LOG_TEXT_MAX)
         length = LOG_TEXT_MAX;
@@ -65,6 +67,7 @@ static void remember(enum log_level level, const char *text, size_t length) {
     record->usec = arch_time_ns() / 1000;
     record->priority = priority_of(level);
     record->length = (uint32_t)length;
+    record->stream = stream;
     for (size_t index = 0; index < length; ++index)
         record->text[index] = text[index] != '\0' ? text[index] : '?';
     /* The sequence goes last, and it is what makes the record exist: a reader
@@ -85,12 +88,41 @@ static void log_emit(enum log_level level, const char *text, size_t length) {
         }
         put_string("\033[0m\n");
     }
-    remember(level, text, length);
+    do {
+        size_t count = MIN(length, (size_t)LOG_TEXT_MAX);
+        remember(level, text, count, length > count);
+        text += count;
+        length -= count;
+    } while (length != 0);
     spin_unlock_irqrestore(&console_lock, flags);
 }
 
 void log_write(enum log_level level, const char *message, size_t length) {
     log_emit(level, message, length);
+}
+
+void log_stream(enum log_level level, const char *message, size_t length) {
+    uint64_t flags = spin_lock_irqsave(&console_lock);
+    while (length != 0) {
+        size_t count = MIN(length, (size_t)LOG_TEXT_MAX);
+        for (size_t index = 0; index < count; ++index)
+            arch_console_putc(message[index]);
+        remember(level, message, count, true);
+        message += count;
+        length -= count;
+    }
+    spin_unlock_irqrestore(&console_lock, flags);
+}
+
+void log_capture(const char *message, size_t length) {
+    uint64_t flags = spin_lock_irqsave(&console_lock);
+    while (length != 0) {
+        size_t count = MIN(length, (size_t)LOG_TEXT_MAX);
+        remember(LOG_INFO, message, count, true);
+        message += count;
+        length -= count;
+    }
+    spin_unlock_irqrestore(&console_lock, flags);
 }
 
 /* A line being built rather than printed, so that the same bytes can be both
@@ -241,7 +273,7 @@ size_t log_read(uint64_t since, char *out, size_t capacity,
             if (used + 1 < capacity)
                 out[used++] = ',';
         }
-        static const char tail[] = "-;";
+        const char tail[] = {record->stream ? 'c' : '-', ';', '\0'};
         for (size_t index = 0; index < sizeof(tail) - 1 && used + 1 < capacity;
              ++index)
             out[used++] = tail[index];

@@ -43,8 +43,16 @@ static int destroy(void *state, uint32_t resource) {
     ++destroyed;
     return AETHER_OK;
 }
-static const struct display_device_ops ops = {.create_3d = create,
-                                              .destroy = destroy};
+static unsigned int boot_changes;
+static bool boot_enabled = true;
+static int boot_access(void *state, bool enable) {
+    (void)state;
+    ++boot_changes;
+    boot_enabled = enable;
+    return AETHER_OK;
+}
+static const struct display_device_ops ops = {
+    .create_3d = create, .destroy = destroy, .boot_access = boot_access};
 int virtio_display_open(struct display_device *device,
                         aether_handle_t authority,
                         const struct aether_device_info *info) {
@@ -283,6 +291,73 @@ static void test_resource_owner(void) {
     reset();
 }
 
+static void test_cpu_buffers(void) {
+    struct connection *owner = &display.connections[0];
+    struct buffer *dma = new_buffer(owner);
+    struct buffer *cpu[2];
+    for (size_t index = 0; index < 2; ++index) {
+        cpu[index] = allocate_buffer();
+        assert(cpu[index] != NULL);
+        cpu[index]->resource = next_resource++;
+        cpu[index]->memory = 42;
+        publish_buffer(cpu[index]);
+        assert(retain_buffer(owner, cpu[index]) == AETHER_OK);
+    }
+    assert(display.identifiers.count == 3 && display.addresses.count == 1);
+    assert(find_buffer_at(0) == NULL && find_buffer_at(4096) == dma);
+    for (size_t index = 0; index < 2; ++index) {
+        uint32_t identifier = cpu[index]->resource;
+        struct buffer_reference *reference =
+            uhashmap_get(&owner->buffers, identifier);
+        release_buffer(owner, reference);
+        collect_buffers();
+        assert(find_buffer(identifier) == NULL);
+        assert(find_buffer_at(4096) == dma && display.addresses.count == 1);
+    }
+    release_buffer(owner, owner->references);
+    reset();
+}
+
+static void test_boot_access(void) {
+    struct connection *first = &display.connections[0];
+    struct connection *second = &display.connections[1];
+    struct aether_display_control control = {.version = AETHER_DISPLAY_VERSION,
+                                             .operation =
+                                                 AETHER_DISPLAY_BOOT_ACCESS};
+    struct aether_message message = {.control_length = sizeof(control)};
+    memcpy(message.control, &control, sizeof(control));
+    serve(first, &message);
+    assert(first->last_status == AETHER_NOT_SUPPORTED && boot_changes == 0);
+    display.device.info.boot_framebuffer = true;
+    first->master = true;
+    serve(first, &message);
+    assert(first->last_status == AETHER_NOT_SUPPORTED && boot_changes == 0);
+    first->master = false;
+    serve(first, &message);
+    assert(first->last_status == AETHER_OK && !boot_enabled &&
+           boot_changes == 1);
+    serve(first, &message);
+    serve(second, &message);
+    assert(display.boot_holds == 2 && boot_changes == 1);
+    close_connection(first);
+    assert(display.boot_holds == 1 && !boot_enabled);
+    close_connection(second);
+    assert(display.boot_holds == 0 && boot_enabled && boot_changes == 2);
+    control.arguments[0] = 2;
+    memcpy(message.control, &control, sizeof(control));
+    serve(first, &message);
+    assert(first->last_status == AETHER_INVALID && boot_changes == 2);
+    assert(set_boot_access(first, false) == AETHER_OK);
+    assert(set_boot_access(first, true) == AETHER_OK);
+    assert(display.boot_holds == 0 && boot_enabled && boot_changes == 4);
+    assert(set_boot_access(first, false) == AETHER_OK);
+    display.retiring = true;
+    assert(set_boot_access(first, true) == AETHER_CLOSED);
+    close_connection(first);
+    assert(display.boot_holds == 0 && !boot_enabled && boot_changes == 5);
+    reset();
+}
+
 int main(void) {
     display.device.ops = &ops;
     test_creation(AETHER_OK);
@@ -299,6 +374,8 @@ int main(void) {
     release_buffer(owner, owner->references);
     reset();
     assert(handles == 6);
+    test_cpu_buffers();
+    test_boot_access();
     puts("Display asynchronous lifetime PASS");
     return 0;
 }

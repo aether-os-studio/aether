@@ -8,6 +8,7 @@
    asked for none is not given one. */
 
 #include <errno.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -29,7 +30,8 @@ int __libc_accept4(int fd, __SOCKADDR_ARG addr, socklen_t *addr_len,
         .version = AETHER_POSIX_VERSION,
         .operation = AETHER_POSIX_SOCKET_ACCEPT,
         .arguments = {(uint64_t)(uint32_t)fd, (uint64_t)status,
-                      (uint64_t)descriptor_flags}};
+                      (uint64_t)descriptor_flags,
+                      addr.__sockaddr__ != NULL && addr_len != NULL}};
     int error = __aether_posix_request(&control, 0, 0, NULL, NULL);
     if (error != 0)
         return __aether_finish(error == EOVERFLOW ? EMFILE : error);
@@ -38,8 +40,16 @@ int __libc_accept4(int fd, __SOCKADDR_ARG addr, socklen_t *addr_len,
     int accepted = (int)control.arguments[0];
 
     if (addr.__sockaddr__ != NULL && addr_len != NULL) {
-        error =
-            __aether_socket_address(accepted, 1, addr.__sockaddr__, addr_len);
+        size_t length = control.arguments[1];
+        if (length > sizeof(control.arguments) - 2 * sizeof(uint64_t))
+            error = EPROTO;
+        else if (length != 0) {
+            memcpy(addr.__sockaddr__, &control.arguments[2],
+                   *addr_len < length ? *addr_len : length);
+            *addr_len = (socklen_t)length;
+        } else
+            error = __aether_socket_address(accepted, 1, addr.__sockaddr__,
+                                            addr_len);
         if (error != 0) {
             /* A descriptor the caller is not told about is one it would never
                close, so the call that cannot finish gives it back. */

@@ -251,9 +251,20 @@ def build_programs(args):
         "--target=" + tc["AETHER_BARE_TRIPLE"],
         *shlex.split(tc["AETHER_BARE_CFLAGS"]),
     ]
-    compiler_headers = subprocess.check_output(
-        cc + ["--target=" + tc["AETHER_TRIPLE"], "-print-file-name=include"], text=True
-    ).strip()
+    # The compiler's own headers, and not the C compiler's: the two disagree
+    # about what an atomic load of an `_Atomic` object is, and the
+    # disagreement is an error rather than a warning. The C compiler's
+    # headers belong to a compiler this one is not.
+    try:
+        resource = subprocess.check_output(
+            cc + ["-print-resource-dir"], text=True
+        ).strip()
+        compiler_headers = str(Path(resource) / "include")
+    except subprocess.CalledProcessError:
+        compiler_headers = subprocess.check_output(
+            cc + ["--target=" + tc["AETHER_TRIPLE"], "-print-file-name=include"],
+            text=True,
+        ).strip()
     libc = [
         "--target=" + tc["AETHER_TRIPLE"],
         *shlex.split(tc["AETHER_SYSTEM_CFLAGS"]),

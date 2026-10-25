@@ -148,6 +148,17 @@ int device_init(const struct boot_info *boot) {
         return AETHER_BUSY;
     discovering = true;
     int result = arch_device_discover(boot);
+    if (result == AETHER_OK && aether_framebuffer_valid(&boot->framebuffer)) {
+        const struct device_descriptor framebuffer = {
+            .info = {.address = boot->framebuffer.address,
+                     .size = boot->framebuffer.size,
+                     .kind = AETHER_DEVICE_FRAMEBUFFER,
+                     .resource = AETHER_DEVICE_RESOURCE_MMIO},
+            .protections = AETHER_PROT_READ | AETHER_PROT_WRITE,
+            .flags = DEVICE_EXCLUSIVE,
+        };
+        result = device_register(&framebuffer);
+    }
     discovering = false;
     if (result == AETHER_OK && device_count != 0) {
         devices = heap_alloc(device_count * sizeof(*devices));

@@ -11,6 +11,7 @@ tasks:
       - aether-blockserver
       - aether-netserver
       - aether-display
+      - aether-simple
       - aether-fbcon
       - aether-posixd
       - glibc
@@ -35,6 +36,7 @@ tasks:
       - aether-blockserver
       - aether-netserver
       - aether-display
+      - aether-simple
       - aether-fbcon
       - aether-posixd
       - glibc

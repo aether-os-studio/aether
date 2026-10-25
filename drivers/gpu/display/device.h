@@ -26,6 +26,7 @@ struct display_device_info {
     uint32_t outputs;
     uint32_t max_buffer_width, max_buffer_height;
     uint32_t max_stream_bytes;
+    bool boot_framebuffer;
 };
 
 /* A successful submission completes exactly once from poll() or stop(),
@@ -37,6 +38,7 @@ struct display_device_ops {
     int (*poll)(void *state);
     bool (*pending)(const void *state);
     void (*stop)(void *state);
+    int (*boot_access)(void *state, bool enable);
     int (*mode)(void *state, uint32_t output, struct display_mode *mode);
     int64_t (*memory)(void *state, size_t size, bool contiguous);
     int (*create_2d)(void *state, uint32_t resource, uint32_t format,
@@ -85,6 +87,7 @@ int display_device_open(struct display_device *device,
 int display_device_poll(struct display_device *device);
 bool display_device_pending(const struct display_device *device);
 void display_device_stop(struct display_device *device);
+int display_device_boot_access(struct display_device *device, bool enable);
 int display_device_mode(struct display_device *device, uint32_t output,
                         struct display_mode *mode);
 int64_t display_device_memory(struct display_device *device, size_t size,

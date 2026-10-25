@@ -65,6 +65,21 @@ void net_socket_changed(struct net_service *service,
     service->dirty_tail = socket;
 }
 
+void net_socket_quiet(struct net_service *service, struct net_socket *socket) {
+    if (!socket->dirty)
+        return;
+    if (socket->dirty_previous != NULL)
+        socket->dirty_previous->dirty_next = socket->dirty_next;
+    else
+        service->dirty_head = socket->dirty_next;
+    if (socket->dirty_next != NULL)
+        socket->dirty_next->dirty_previous = socket->dirty_previous;
+    else
+        service->dirty_tail = socket->dirty_previous;
+    socket->dirty = false;
+    socket->dirty_next = socket->dirty_previous = NULL;
+}
+
 static struct net_socket *allocate_socket(struct net_service *service,
                                           struct net_client *client,
                                           uint32_t family, uint32_t protocol) {
@@ -297,8 +312,14 @@ uint32_t net_socket_ready(const struct net_socket *socket) {
         ready |= AETHER_NET_WRITABLE;
     if (socket->error != 0 || socket->error_head != NULL)
         ready |= AETHER_NET_ERROR;
-    if (socket->eof)
-        ready |= AETHER_NET_HANGUP;
+    if (socket->eof || socket->shut_read) {
+        ready |= AETHER_NET_READ_HANGUP;
+        if (socket->protocol == AETHER_NET_TCP && socket->error == 0 &&
+            socket->received_head == NULL)
+            ready |= AETHER_NET_EOF;
+        if (socket->shut_write || !socket->connected)
+            ready |= AETHER_NET_HANGUP;
+    }
     return ready;
 }
 
@@ -510,6 +531,18 @@ static int receive_bytes(struct net_socket *socket,
 int net_socket_request(struct net_service *service, struct net_socket *socket,
                        struct aether_net_control *control, void *bytes,
                        size_t capacity) {
+    if (control->operation == AETHER_NET_PENDING) {
+        if (socket->listening)
+            return AETHER_INVALID;
+        control->length =
+            socket->protocol == AETHER_NET_TCP
+                ? (uint32_t)socket->received_bytes
+            : socket->received_head == NULL
+                ? 0U
+                : (uint32_t)(socket->received_head->buffer->tot_len -
+                             socket->received_head->offset);
+        return AETHER_OK;
+    }
     if (control->operation == AETHER_NET_OPTION && control->value == 26)
         return net_filter_install(socket, bytes, capacity);
     if (socket->family == 17 && control->operation != AETHER_NET_RECEIVE &&
@@ -554,8 +587,11 @@ int net_socket_request(struct net_service *service, struct net_socket *socket,
                 return AETHER_INVALID;
             error = tcp_connect(socket->tcp, &ip, port, connected_tcp);
             socket->connecting = error == ERR_OK;
+            netif_poll_all();
         }
         net_socket_changed(service, socket);
+        if (socket->error != 0)
+            return socket->error;
         return error == ERR_OK && socket->connecting ? AETHER_BUSY
                                                      : net_error(error);
     case AETHER_NET_LISTEN:
@@ -599,6 +635,7 @@ int net_socket_request(struct net_service *service, struct net_socket *socket,
         accepted->accept_next = NULL;
         tcp_backlog_accepted(accepted->tcp);
         control->socket = accepted->id;
+        control->flags = net_socket_ready(accepted);
         encode_address(&accepted->tcp->remote_ip, accepted->tcp->remote_port,
                        &control->address);
         net_socket_changed(service, socket);

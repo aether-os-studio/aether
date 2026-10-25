@@ -7,6 +7,7 @@
 #include <aether/info.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
+#include <aether/umalloc.h>
 #include <stdbool.h>
 
 #define MAX_COLUMNS 256U
@@ -57,10 +58,20 @@ struct console {
      * changed, which is what a screen of a new size needs and what scrolling
      * cannot express. */
     bool repaint;
+    bool simple;
+    bool failed;
+    uint8_t escape;
     uint32_t sleep_word;
 };
 
 static struct console console;
+
+static struct {
+    aether_handle_t endpoint, queue, channel;
+    uintptr_t mapping;
+    bool lookup_main, lookup_simple;
+    bool registered, registering;
+} bus;
 
 static void log_text(enum aether_log_level level, const char *text,
                      size_t length) {
@@ -99,23 +110,42 @@ static void log_failure(const char *step, int result) {
 /* --- Talking to the display server ---------------------------------------- */
 
 /* Waits for the answer to the last request. */
-static int receive(aether_handle_t peer, struct aether_display_control *control,
-                   aether_handle_t *capability) {
+static int receive_from(struct console *target, aether_handle_t peer,
+                        struct aether_display_control *control,
+                        aether_handle_t *capability) {
+    int64_t deadline =
+        aether_clock(AETHER_CLOCK_MONOTONIC) + INT64_C(5000000000);
     for (;;) {
         struct aether_completion completion;
         int result =
-            aether_queue_receive(console.queue, (const void *)console.mapping,
+            aether_queue_receive(target->queue, (const void *)target->mapping,
                                  &completion, capability);
         if (result == AETHER_BUSY) {
-            if (aether_channel_status(peer) != AETHER_OK)
+            if (aether_channel_status(peer) != AETHER_OK) {
+                target->failed = true;
                 return AETHER_CLOSED;
+            }
+            if (aether_clock(AETHER_CLOCK_MONOTONIC) >= deadline) {
+                target->failed = true;
+                return AETHER_TIMED_OUT;
+            }
             (void)aether_yield();
             continue;
         }
-        if (result != AETHER_OK)
+        if (result != AETHER_OK) {
+            target->failed = true;
             return result;
-        return aether_display_decode(&completion, control);
+        }
+        result = aether_display_decode(&completion, control);
+        if (result != AETHER_OK)
+            target->failed = true;
+        return result;
     }
+}
+
+static int receive(aether_handle_t peer, struct aether_display_control *control,
+                   aether_handle_t *capability) {
+    return receive_from(&console, peer, control, capability);
 }
 
 static int ask(uint32_t operation, const uint64_t *arguments,
@@ -132,13 +162,8 @@ static int ask(uint32_t operation, const uint64_t *arguments,
     return result;
 }
 
-static int connect_display(aether_handle_t bus) {
-    int64_t endpoint = ambus_resolve(bus, "display/0", INT64_C(5000000000));
-    if (endpoint < 0) {
-        log_failure("resolving the display", (int)endpoint);
-        return (int)endpoint;
-    }
-    console.endpoint = (uint64_t)endpoint;
+static int connect_display(aether_handle_t endpoint) {
+    console.endpoint = endpoint;
     int64_t queue = aether_queue_create(REPLY_QUEUE_CAPACITY);
     if (queue < 0) {
         log_failure("making the reply queue", (int)queue);
@@ -158,6 +183,7 @@ static int connect_display(aether_handle_t bus) {
     }
     int result = aether_display_connect(console.endpoint, (uint64_t)channel,
                                         AETHER_DISPLAY_CONSOLE, 1);
+    (void)aether_destroy_handle((uint64_t)channel);
     if (result != AETHER_OK) {
         log_failure("asking to connect", result);
         return result;
@@ -168,10 +194,14 @@ static int connect_display(aether_handle_t bus) {
      * this is waiting for is the answer. */
     result = receive(console.endpoint, &control, &capability);
     if (result != AETHER_OK) {
+        if (capability != 0)
+            (void)aether_destroy_handle(capability);
         log_failure("waiting for the connection", result);
         return result;
     }
     if (control.status != AETHER_OK) {
+        if (capability != 0)
+            (void)aether_destroy_handle(capability);
         log_failure("the connection was refused", control.status);
         return control.status;
     }
@@ -181,6 +211,88 @@ static int connect_display(aether_handle_t bus) {
     }
     console.session = capability;
     return AETHER_OK;
+}
+
+static void disconnect_display(struct console *target, bool retire) {
+    if (target->session != 0) {
+        const uint64_t arguments[AETHER_DISPLAY_SLOTS] = {0};
+        int result = aether_display_request(target->session,
+                                            retire ? AETHER_DISPLAY_RETIRE
+                                                   : AETHER_DISPLAY_CLOSE,
+                                            0, arguments);
+        if (retire && result == AETHER_OK) {
+            struct aether_display_control control;
+            aether_handle_t capability = 0;
+            result =
+                receive_from(target, target->session, &control, &capability);
+            if (capability != 0)
+                (void)aether_destroy_handle(capability);
+            if (result == AETHER_OK)
+                result = control.status;
+        }
+        if (retire && result != AETHER_OK)
+            log_failure("retiring the boot framebuffer", result);
+        (void)aether_destroy_handle(target->session);
+    }
+    if (target->pixels != NULL)
+        (void)aether_unmap(0, (uintptr_t)target->pixels, target->size);
+    if (target->mapping != 0) {
+        const struct aether_queue_header *header = (void *)target->mapping;
+        (void)aether_unmap(0, target->mapping, header->mapping_size);
+    }
+    if (target->queue != 0)
+        (void)aether_destroy_handle(target->queue);
+    if (target->endpoint != 0)
+        (void)aether_destroy_handle(target->endpoint);
+}
+
+static int watch_displays(aether_handle_t endpoint) {
+    bus.endpoint = endpoint;
+    int64_t handle = aether_queue_create(REPLY_QUEUE_CAPACITY);
+    if (handle < 0)
+        return (int)handle;
+    bus.queue = (aether_handle_t)handle;
+    int64_t mapping = aether_queue_map(bus.queue, 0, 0);
+    if (mapping < 0)
+        return (int)mapping;
+    bus.mapping = (uintptr_t)mapping;
+    handle = aether_channel_create(bus.queue);
+    if (handle < 0)
+        return (int)handle;
+    bus.channel = (aether_handle_t)handle;
+    bus.lookup_main = bus.lookup_simple = true;
+    return ambus_watch(bus.endpoint, bus.channel, "display/", 0);
+}
+
+static aether_handle_t next_display(bool *simple) {
+    if (bus.lookup_main &&
+        ambus_lookup(bus.endpoint, bus.channel, "display/0", 1) == AETHER_OK)
+        bus.lookup_main = false;
+    if (bus.lookup_simple && ambus_lookup(bus.endpoint, bus.channel,
+                                          "display/simple", 2) == AETHER_OK)
+        bus.lookup_simple = false;
+    struct aether_completion completion;
+    aether_handle_t capability = 0;
+    if (aether_queue_receive(bus.queue, (void *)bus.mapping, &completion,
+                             &capability) != AETHER_OK)
+        return 0;
+    struct ambus_control control;
+    if (ambus_decode(&completion, &control) == AETHER_OK) {
+        if (control.operation == AMBUS_REGISTER && completion.cookie == 3) {
+            bus.registering = false;
+            bus.registered = control.status == AETHER_OK;
+        } else if (control.operation == AMBUS_NOTICE) {
+            bus.lookup_main = bus.lookup_simple = true;
+        } else if (control.operation == AMBUS_LOOKUP &&
+                   control.status == AETHER_OK && capability != 0 &&
+                   (completion.cookie == 1 || completion.cookie == 2)) {
+            *simple = completion.cookie == 2;
+            return capability;
+        }
+    }
+    if (capability != 0)
+        (void)aether_destroy_handle(capability);
+    return 0;
 }
 
 static int make_buffer(void) {
@@ -202,14 +314,27 @@ static int make_buffer(void) {
     }
     if (memory == 0)
         return AETHER_INVALID;
-    console.identifier = (uint32_t)control.arguments[0];
-    console.stride = (uint32_t)control.arguments[1];
-    console.size = (size_t)control.arguments[2];
-    int64_t mapped = aether_map_any(0, memory, 0, console.size,
+    uint32_t identifier = (uint32_t)control.arguments[0];
+    uint32_t stride = (uint32_t)control.arguments[1];
+    size_t size = (size_t)control.arguments[2];
+    if (identifier == 0 || control.arguments[0] > UINT32_MAX ||
+        control.arguments[1] > UINT32_MAX || control.arguments[2] > SIZE_MAX ||
+        (uint64_t)stride < (uint64_t)console.width * 4U ||
+        (uint64_t)stride * console.height > size) {
+        (void)aether_destroy_handle(memory);
+        return AETHER_INVALID;
+    }
+    int64_t mapped = aether_map_any(0, memory, 0, size,
                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
     (void)aether_destroy_handle(memory);
-    if (mapped < 0)
+    if (mapped < 0) {
+        uint64_t release_arguments[AETHER_DISPLAY_SLOTS] = {identifier};
+        (void)ask(AETHER_DISPLAY_DESTROY, release_arguments, &control);
         return (int)mapped;
+    }
+    console.identifier = identifier;
+    console.stride = stride;
+    console.size = size;
     console.pixels = (void *)(uintptr_t)mapped;
     return AETHER_OK;
 }
@@ -301,6 +426,8 @@ static int resize(uint32_t width, uint32_t height) {
     if (columns == 0 || rows == 0)
         return AETHER_INVALID;
     uint32_t old_identifier = console.identifier;
+    uint8_t *old_pixels = console.pixels;
+    size_t old_size = console.size;
     uint32_t old_columns = console.columns;
     uint32_t old_rows = console.rows;
     console.columns = columns;
@@ -323,6 +450,8 @@ static int resize(uint32_t width, uint32_t height) {
     console.owned = claim_screen() == AETHER_OK;
     console.painted = console.lines;
     console.repaint = true;
+    if (old_pixels != NULL)
+        (void)aether_unmap(0, (uintptr_t)old_pixels, old_size);
     if (old_identifier != 0) {
         uint64_t arguments[AETHER_DISPLAY_SLOTS] = {
             old_identifier, 0, 0, 0, 0, 0};
@@ -457,18 +586,19 @@ static void put_message(const uint8_t *text, size_t length) {
     size_t index = 0;
     while (index < length) {
         uint8_t byte = text[index++];
+        if (console.escape != 0) {
+            if (console.escape == 1)
+                console.escape = byte == '[' ? 2 : byte == ']' ? 3 : 0;
+            else if (console.escape == 2 && byte >= 0x40U && byte <= 0x7eU)
+                console.escape = 0;
+            else if (console.escape == 3)
+                console.escape = byte == 7 ? 0 : byte == 0x1bU ? 4 : 3;
+            else if (console.escape == 4)
+                console.escape = byte == '\\' ? 0 : 3;
+            continue;
+        }
         if (byte == 0x1bU) {
-            /* A sequence runs to a byte in the range that ends one. */
-            if (index < length && text[index] == '[') {
-                index++;
-                while (index < length &&
-                       (text[index] < 0x40U || text[index] > 0x7eU))
-                    index++;
-                if (index < length)
-                    index++;
-            } else if (index < length) {
-                index++;
-            }
+            console.escape = 1;
             continue;
         }
         if (byte == '\n') {
@@ -543,8 +673,13 @@ static bool drain_log(void) {
         if (sequence == 0 || sequence < console.sequence)
             break;
         size_t at = 0;
-        if (record_text(record, (size_t)length, &at))
-            put_message((const uint8_t *)record + at, (size_t)length - at);
+        if (record_text(record, (size_t)length, &at)) {
+            size_t end = (size_t)length;
+            if (at >= 2 && record[at - 2] == 'c' && end > at &&
+                record[end - 1] == '\n')
+                --end;
+            put_message((const uint8_t *)record + at, end - at);
+        }
         /* What the read returns is the record that was asked for, so the one
          * to ask for next is the one after it. */
         console.sequence = sequence + 1;
@@ -570,6 +705,46 @@ static void follow_screen(void) {
     paint();
 }
 
+static int switch_display(aether_handle_t endpoint, bool simple) {
+    struct console *previous = umalloc(sizeof(*previous));
+    if (previous == NULL) {
+        (void)aether_destroy_handle(endpoint);
+        return AETHER_NO_MEMORY;
+    }
+    *previous = console;
+    console.endpoint = console.queue = console.session = 0;
+    console.mapping = 0;
+    console.identifier = 0;
+    console.pixels = NULL;
+    console.size = 0;
+    console.owned = false;
+    console.failed = false;
+    int result = connect_display(endpoint);
+    uint32_t width = 0, height = 0;
+    if (result == AETHER_OK)
+        result = screen_size(&width, &height);
+    if (result == AETHER_OK)
+        result = resize(width, height);
+    if (result != AETHER_OK) {
+        disconnect_display(&console, false);
+        console = *previous;
+    } else {
+        console.simple = simple;
+        disconnect_display(previous, previous->simple && !simple);
+        console.repaint = true;
+        paint();
+        if (previous->simple && !simple) {
+            static const char switched[] =
+                "fbcon: switched from simple to GPU\n";
+            log_text(AETHER_LOG_INFO, switched, sizeof(switched) - 1);
+        }
+        static const char ready[] = "fbcon: the log is on the screen\n";
+        log_text(AETHER_LOG_INFO, ready, sizeof(ready) - 1);
+    }
+    ufree(previous);
+    return result;
+}
+
 /* --- Entry ---------------------------------------------------------------- */
 
 static void sleep_briefly(void) {
@@ -582,51 +757,43 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     if (bootstrap == NULL || bootstrap->version != AETHER_BOOT_VERSION ||
         bootstrap->size < sizeof(*bootstrap) || bootstrap->endpoint == 0)
         return AETHER_INVALID;
-    int result = connect_display(bootstrap->endpoint);
-    /* A machine with no display server has nothing to draw on, which is not a
-     * reason to hold up the boot: a server that exited would be restarted into
-     * the same answer. */
-    if (result != AETHER_OK) {
-        static const char absent[] = "fbcon: no display server to draw on\n";
-        log_text(AETHER_LOG_INFO, absent, sizeof(absent) - 1);
-        return AETHER_OK;
-    }
-    uint32_t width = 0;
-    uint32_t height = 0;
-    result = screen_size(&width, &height);
+    int result = watch_displays(bootstrap->endpoint);
     if (result != AETHER_OK)
         return result;
-    /* The screen is used in whole cells: a wide screen is not made wider by
-     * the columns that do not fit a letter, they are simply not drawn on. */
-    geometry_of(width, height, &console.columns, &console.rows);
-    if (console.columns == 0 || console.rows == 0)
-        return AETHER_INVALID;
-    console.width = console.columns * FONT_WIDTH;
-    console.height = console.rows * FONT_HEIGHT;
-    /* Said out loud because it is the number everything after this is laid out
-     * against, and because the screen this console is given is not always the
-     * one the GPU driver reported when it came up: the host sizes its window
-     * after that, and the two answers can differ. */
-    log_screen(console.width, console.height);
-    result = make_buffer();
-    if (result != AETHER_OK)
-        return result;
-    /* One line to begin with, so that the first paint has somewhere to put the
-     * text that is already arriving. */
     console.lines = 1;
-    console.painted = 0;
-    (void)memset(console.pixels, 0, console.size);
-    for (uint32_t row = 0; row < MAX_ROWS; ++row)
-        console.length[row] = 0;
-    /* The screen may already belong to a compositor, and a refusal is not a
-     * failure: the log is still read, so that the screen is right from the
-     * moment it is given back. */
-    console.owned = claim_screen() == AETHER_OK;
-    static const char ready[] = "fbcon: the log is on the screen\n";
-    log_text(AETHER_LOG_INFO, ready, sizeof(ready) - 1);
     for (;;) {
+        bool simple = false;
+        aether_handle_t endpoint = next_display(&simple);
+        if (endpoint != 0) {
+            if (console.session == 0 || (console.simple && !simple)) {
+                if (switch_display(endpoint, simple) != AETHER_OK)
+                    bus.lookup_main = bus.lookup_simple = true;
+            } else {
+                (void)aether_destroy_handle(endpoint);
+            }
+        }
+        if (console.session == 0) {
+            sleep_briefly();
+            continue;
+        }
+        if (console.failed ||
+            aether_channel_status(console.session) != AETHER_OK) {
+            disconnect_display(&console, false);
+            console.endpoint = console.queue = console.session = 0;
+            console.mapping = 0;
+            console.pixels = NULL;
+            console.identifier = 0;
+            console.size = 0;
+            console.owned = false;
+            bus.lookup_main = bus.lookup_simple = true;
+            continue;
+        }
         if (!drain_log())
             follow_screen();
+        if (!bus.registered && !bus.registering &&
+            ambus_register(bus.endpoint, bus.channel, "console/framebuffer",
+                           3) == AETHER_OK)
+            bus.registering = true;
         /* A console that does not own the screen asks for it back while there
          * is nothing else to do. */
         if (!console.owned && claim_screen() == AETHER_OK) {

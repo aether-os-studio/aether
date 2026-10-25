@@ -1,26 +1,14 @@
 #include <aether/lwip.h>
 #include <lwip/init.h>
 #include <lwip/ip_addr.h>
+#include <lwip/priv/tcp_priv.h>
+#include <aether/hashmap.h>
+#include <aether/umalloc.h>
 #include <aether/syscall.h>
 #include <aether/string.h>
 #include <limits.h>
 
 static uint64_t isn_key[2];
-
-void *memmove(void *destination, const void *source, size_t length) {
-    uint8_t *out = destination;
-    const uint8_t *in = source;
-    if ((uintptr_t)out <= (uintptr_t)in) {
-        for (size_t index = 0; index < length; ++index)
-            out[index] = in[index];
-    } else {
-        while (length != 0) {
-            --length;
-            out[length] = in[length];
-        }
-    }
-    return destination;
-}
 
 int strncmp(const char *left, const char *right, size_t length) {
     for (size_t index = 0; index < length; ++index) {
@@ -94,10 +82,8 @@ static uint64_t rotate(uint64_t value, unsigned shift) {
         v2 = rotate(v2, 32);                                                   \
     } while (0)
 
-/* RFC 6528: a secret-keyed connection tuple plus a clock advancing every 4 us.
- */
-uint32_t aether_lwip_isn(const ip_addr_t *local, uint16_t local_port,
-                         const ip_addr_t *remote, uint16_t remote_port) {
+static uint64_t tuple_hash(const ip_addr_t *local, uint16_t local_port,
+                           const ip_addr_t *remote, uint16_t remote_port) {
     uint8_t tuple[40] = {0};
     size_t address_size = IP_IS_V6(local) ? 16U : 4U;
     memcpy(tuple, &local->u_addr, address_size);
@@ -128,9 +114,154 @@ uint32_t aether_lwip_isn(const ip_addr_t *local, uint16_t local_port,
     SIPROUND();
     SIPROUND();
     SIPROUND();
-    return (uint32_t)(v0 ^ v1 ^ v2 ^ v3) +
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+/* RFC 6528: a secret-keyed tuple plus a clock advancing every 4 us. */
+uint32_t aether_lwip_isn(const ip_addr_t *local, uint16_t local_port,
+                         const ip_addr_t *remote, uint16_t remote_port) {
+    return (uint32_t)tuple_hash(local, local_port, remote, remote_port) +
            (uint32_t)((uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) /
                       UINT64_C(4000));
+}
+
+struct tcp_index_entry {
+    struct tcp_index_entry *next;
+    struct tcp_pcb *pcb;
+    struct tcp_pcb **list, *previous, *successor;
+    uint64_t hash;
+    uint16_t port;
+    bool connected;
+};
+static struct uhashmap tcp_entries, tcp_tuples, tcp_ports;
+static bool tcp_index_valid = true;
+
+static void index_unlink(struct tcp_index_entry *entry) {
+    if (entry->list == NULL)
+        return;
+    struct tcp_index_entry *previous =
+        uhashmap_get(&tcp_entries, (uintptr_t)entry->previous);
+    if (previous != NULL)
+        previous->successor = entry->successor;
+    struct tcp_index_entry *next =
+        uhashmap_get(&tcp_entries, (uintptr_t)entry->successor);
+    if (next != NULL)
+        next->previous = entry->previous;
+    entry->list = NULL;
+}
+
+bool aether_lwip_tcp_unlink(void *list, void *pcb) {
+    struct tcp_index_entry *entry = uhashmap_get(&tcp_entries, (uintptr_t)pcb);
+    if (entry == NULL || entry->list != list)
+        return false;
+    if (entry->previous != NULL)
+        entry->previous->next = entry->successor;
+    else
+        *entry->list = entry->successor;
+    entry->pcb->next = NULL;
+    index_unlink(entry);
+    return true;
+}
+
+void aether_lwip_tcp_remove(void *pcb) {
+    struct tcp_index_entry *entry =
+        uhashmap_remove(&tcp_entries, (uintptr_t)pcb);
+    if (entry == NULL)
+        return;
+    index_unlink(entry);
+    uintptr_t count = (uintptr_t)uhashmap_get(&tcp_ports, entry->port);
+    if (count == 1)
+        (void)uhashmap_remove(&tcp_ports, entry->port);
+    else
+        (void)uhashmap_put(&tcp_ports, entry->port, (void *)(count - 1));
+    if (entry->connected) {
+        struct tcp_index_entry *head = uhashmap_get(&tcp_tuples, entry->hash);
+        struct tcp_index_entry **link = &head;
+        while (*link != entry)
+            link = &(*link)->next;
+        *link = entry->next;
+        if (head != NULL)
+            (void)uhashmap_put(&tcp_tuples, entry->hash, head);
+        else
+            (void)uhashmap_remove(&tcp_tuples, entry->hash);
+    }
+    ufree(entry);
+    if (tcp_entries.count == 0) {
+        uhashmap_destroy(&tcp_entries);
+        uhashmap_destroy(&tcp_tuples);
+        uhashmap_destroy(&tcp_ports);
+    }
+}
+
+void aether_lwip_tcp_register(void *list, void *value) {
+    struct tcp_pcb *pcb = value;
+    aether_lwip_tcp_remove(pcb);
+    if (!tcp_index_valid)
+        return;
+    struct tcp_index_entry *entry = umalloc(sizeof(*entry));
+    if (entry == NULL ||
+        !uhashmap_reserve(&tcp_entries, tcp_entries.count + 1) ||
+        !uhashmap_reserve(&tcp_ports, tcp_ports.count + 1) ||
+        !uhashmap_reserve(&tcp_tuples, tcp_tuples.count + 1)) {
+        ufree(entry);
+        for (size_t index = 0; index < tcp_entries.capacity; ++index)
+            ufree(tcp_entries.entries[index].value);
+        uhashmap_destroy(&tcp_entries);
+        uhashmap_destroy(&tcp_tuples);
+        uhashmap_destroy(&tcp_ports);
+        /* Keep lwIP's list path until the service restarts after allocation
+         * failure. */
+        tcp_index_valid = false;
+        return;
+    }
+    *entry = (struct tcp_index_entry){.pcb = pcb,
+                                      .port = pcb->local_port,
+                                      .list = list,
+                                      .successor = pcb->next,
+                                      .connected = list == &tcp_active_pcbs ||
+                                                   list == &tcp_tw_pcbs};
+    struct tcp_index_entry *next =
+        uhashmap_get(&tcp_entries, (uintptr_t)entry->successor);
+    if (next != NULL)
+        next->previous = pcb;
+    if (entry->connected) {
+        entry->hash = tuple_hash(&pcb->local_ip, pcb->local_port,
+                                 &pcb->remote_ip, pcb->remote_port);
+        entry->next = uhashmap_get(&tcp_tuples, entry->hash);
+        (void)uhashmap_put(&tcp_tuples, entry->hash, entry);
+    }
+    uintptr_t count = (uintptr_t)uhashmap_get(&tcp_ports, entry->port);
+    (void)uhashmap_put(&tcp_ports, entry->port, (void *)(count + 1));
+    (void)uhashmap_put(&tcp_entries, (uintptr_t)pcb, entry);
+}
+
+int aether_lwip_tcp_port_used(uint16_t port) {
+    return tcp_index_valid ? uhashmap_get(&tcp_ports, port) != NULL : -1;
+}
+
+bool aether_lwip_tcp_lookup(const ip_addr_t *local, uint16_t local_port,
+                            const ip_addr_t *remote, uint16_t remote_port,
+                            uint8_t netif, bool time_wait,
+                            struct tcp_pcb **found) {
+    if (!tcp_index_valid)
+        return false;
+    uint64_t hash = tuple_hash(local, local_port, remote, remote_port);
+    *found = NULL;
+    for (struct tcp_index_entry *entry = uhashmap_get(&tcp_tuples, hash);
+         entry != NULL; entry = entry->next) {
+        struct tcp_pcb *pcb = entry->pcb;
+        if (entry->list != (time_wait ? &tcp_tw_pcbs : &tcp_active_pcbs) ||
+            (pcb->state == TIME_WAIT) != time_wait ||
+            (pcb->netif_idx != NETIF_NO_INDEX && pcb->netif_idx != netif))
+            continue;
+        if (pcb->local_port == local_port && pcb->remote_port == remote_port &&
+            ip_addr_eq(&pcb->local_ip, local) &&
+            ip_addr_eq(&pcb->remote_ip, remote)) {
+            *found = pcb;
+            break;
+        }
+    }
+    return true;
 }
 
 int aether_lwip_init(void) {

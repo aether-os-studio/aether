@@ -2,6 +2,7 @@
 #define KERNEL_BOOT_INFO_H
 
 #include <kernel/base.h>
+#include <aether/framebuffer.h>
 
 #define BOOT_MAX_REGIONS 32
 #define BOOT_MAX_DEVICES 64
@@ -118,6 +119,7 @@ struct boot_info {
     struct boot_blob firmware;
     struct boot_region initramfs;
     struct boot_power_interface power;
+    struct aether_framebuffer_info framebuffer;
     struct boot_irq_override irq_overrides[BOOT_MAX_IRQ_OVERRIDES];
     size_t irq_override_count;
     const char *command_line;

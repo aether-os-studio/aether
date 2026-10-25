@@ -1,6 +1,8 @@
 #include "netserver.h"
 #include <aether/ambus.h>
 #include <aether/boot.h>
+#include <aether/cpu.h>
+#include <aether/ipc.h>
 #include <aether/syscall.h>
 #include <aether/string.h>
 
@@ -133,6 +135,17 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             delay = 1;
         if (delay > 100)
             delay = 100; /* Peer death and a congested reply queue. */
+        /* A request is written into a page this side has mapped, so it is
+         * looked at rather than waited for: a look costs nothing, where a sleep
+         * costs a system call to wake and another to be woken. */
+        unsigned int spins = aether_online_cpus() > 1 ? AETHER_IPC_SPIN : 0;
+        for (unsigned int spin = 0; spin < spins; ++spin) {
+            if (aether_queue_sequence(header) != wait.sequence)
+                break;
+            aether_cpu_relax();
+        }
+        if (aether_queue_sequence(header) != wait.sequence)
+            continue;
         (void)aether_wait_queues(
             &wait, 1,
             (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +

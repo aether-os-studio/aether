@@ -368,7 +368,7 @@ static void futex_vectors(void) {
                              READ_WRITE) == AETHER_OK);
     assert(address_space_map(wait_space, TEST_VA + 8 * PAGE_SIZE, memory, 0,
                              PAGE_SIZE, READ_WRITE) == AETHER_OK);
-    struct aether_futex_wait words[AETHER_FUTEX_MAX_WAIT];
+    struct aether_futex_wait words[129U];
     for (size_t i = 0; i < ARRAY_SIZE(words); ++i)
         words[i] = (struct aether_futex_wait){
             .address = TEST_VA + (i % 2) * PAGE_SIZE + (i / 2) * 4};
@@ -376,8 +376,7 @@ static void futex_vectors(void) {
     wait_thread = &thread;
     wake_count = 0;
     assert(futex_wait_many(words, 0, UINT64_MAX) == AETHER_INVALID);
-    assert(futex_wait_many(words, ARRAY_SIZE(words) + 1, UINT64_MAX) ==
-           AETHER_INVALID);
+    assert(futex_wait_many(words, SIZE_MAX, UINT64_MAX) == AETHER_INVALID);
     for (size_t i = 0; i < ARRAY_SIZE(words); ++i) {
         assert(futex_wait_many(words, ARRAY_SIZE(words), UINT64_MAX) ==
                AETHER_OK);

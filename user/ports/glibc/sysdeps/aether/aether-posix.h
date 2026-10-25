@@ -177,13 +177,8 @@ int __aether_message_send(int descriptor, const struct msghdr *message,
 int __aether_message_receive(int descriptor, struct msghdr *message, int flags,
                              ssize_t *actual) attribute_hidden;
 
-/* Whether a descriptor is ready, in the direction asked about, and whether it
-   is at an end. This is the question `poll` and a watch in an epoll set are
-   made of, and it is asked here because the answer comes from two places: the
-   library's own descriptors -- see `event-local.h` -- answer for themselves,
-   and everything else is asked of the server. A descriptor the server does not
-   know is `EBADF`, which a caller of `poll` reports as `POLLNVAL` rather than
-   as a failure. */
+/* hangup returns AETHER_POSIX_POLL_HANGUP/READ_HANGUP bits.
+   Unknown descriptors return EBADF, translated to POLLNVAL by poll. */
 int __aether_fd_poll(int descriptor, int writing, int *ready, int *hangup,
                      int *failed) attribute_hidden;
 

@@ -34,7 +34,7 @@
    <https://www.gnu.org/licenses/>.  */
 
 #include <errno.h>
-#include <fcntl.h>
+#include <asm/sockios.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -202,18 +202,19 @@ int __ioctl(int fd, unsigned long int request, ...) {
             return error == 0 ? 0 : __aether_finish(error);
     }
 
-    /* FIONBIO changes the open description, so dup aliases must observe the
-       same status flags as a change made through fcntl. */
-    if (request == FIONBIO) {
+    /* These flags belong to the open description and are shared by dup aliases.
+     */
+    if (request == FIONBIO || request == FIOASYNC) {
         if (argument == NULL)
             return __aether_finish(EFAULT);
         int flags = __fcntl64(fd, F_GETFL);
         if (flags < 0)
             return -1;
+        int bit = request == FIONBIO ? O_NONBLOCK : O_ASYNC;
         if (*(const int *)argument != 0)
-            flags |= O_NONBLOCK;
+            flags |= bit;
         else
-            flags &= ~O_NONBLOCK;
+            flags &= ~bit;
         return __fcntl64(fd, F_SETFL, flags);
     }
 
@@ -335,6 +336,19 @@ int __ioctl(int fd, unsigned long int request, ...) {
     error = __aether_posix_state((uint32_t)fd, &snapshot);
     if (error != 0 || snapshot.object == 0)
         return __aether_finish(error != 0 ? error : EBADF);
+
+    if (request == FIONREAD)
+        return __aether_finish(device_request(
+            fd, snapshot.object, request, _IOC_READ, argument, sizeof(int)));
+
+    if (request == FIOSETOWN || request == FIOGETOWN) {
+        if (argument == NULL)
+            return __aether_finish(EFAULT);
+        error = device_request(fd, snapshot.object, request,
+                               request == FIOSETOWN ? _IOC_WRITE : _IOC_READ,
+                               argument, sizeof(int));
+        return __aether_finish(error);
+    }
 
     if (request == KDSETMODE || request == KDGETMODE ||
         (request >= VT_OPENQRY && request <= VT_SETACTIVATE)) {

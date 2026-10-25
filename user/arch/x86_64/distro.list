@@ -79,6 +79,8 @@ xkeyboard-config
 hwdata
 gsettings-desktop-schemas
 # Some useful apps
+nginx
+apache
 firefox
 binutils
 gcc

@@ -25,6 +25,7 @@ void posix_signal_exec(struct posix_process *process);
  * again, which is the half a parent can ask not to be told about. */
 bool posix_signal_child(struct posix_process *child, bool stopped);
 void posix_signal_group(uint32_t group, unsigned int number);
+int posix_signal_io(int32_t owner, uint32_t uid, uint32_t euid, bool deliver);
 /* The signal a process named for its parent's death, raised in it because that
  * is what has just happened. */
 void posix_signal_parent_died(struct posix_process *child);

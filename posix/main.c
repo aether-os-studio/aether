@@ -13,6 +13,7 @@
 #include "memfd.h"
 #include "pager.h"
 #include "pipe.h"
+#include "pollwatch.h"
 #include "socket.h"
 #include "control.h"
 #include "credential.h"
@@ -569,6 +570,7 @@ void posix_cancel_wait(struct posix_process *process, uint64_t cookie) {
 /* The operations that can have to reach the filesystem service. */
 static bool file_operation(uint32_t operation) {
     switch (operation) {
+    case AETHER_POSIX_SENDFILE:
     case AETHER_POSIX_FD_SEEK:
     case AETHER_POSIX_MAP_FILE_SYNC:
     case AETHER_POSIX_RECORD_LOCK:
@@ -1036,6 +1038,14 @@ static void dispatch(struct posix_request *request,
     case AETHER_POSIX_POLL_STATE:
         used = 1;
         break;
+    /* A watch is made with the number of members its area holds, and given
+     * back by its number; a set is put to a watch by its number alone. */
+    case AETHER_POSIX_POLL_WATCH:
+        used = 2;
+        break;
+    case AETHER_POSIX_POLL_SET:
+        used = 1;
+        break;
     /* The offset of the handle within the request's memory, the flags, the size
      * the caller's handle buffer has, and whether this is the call that asks
      * how much room would be needed rather than the one that asks for the
@@ -1047,6 +1057,7 @@ static void dispatch(struct posix_request *request,
      * fifth is the length of a name an addressed send is going to, and the two
      * are different things that both have to travel. */
     case AETHER_POSIX_SEND_MESSAGE:
+    case AETHER_POSIX_SENDFILE:
     case AETHER_POSIX_RECORD_LOCK:
         used = 6;
         break;
@@ -1191,9 +1202,11 @@ static void dispatch(struct posix_request *request,
         used = 5;
         break;
     case AETHER_POSIX_SOCKET_BIND:
+        used = 1;
+        break;
     case AETHER_POSIX_SOCKET_BIND_ADDRESS:
     case AETHER_POSIX_SOCKET_CONNECT_ADDRESS:
-        used = 1;
+        used = capability == 0 ? 6 : 1;
         break;
     case AETHER_POSIX_SOCKET_LISTEN:
     case AETHER_POSIX_SOCKET_CONNECT:
@@ -1201,7 +1214,7 @@ static void dispatch(struct posix_request *request,
         used = 2;
         break;
     case AETHER_POSIX_SOCKET_ACCEPT:
-        used = 3;
+        used = 4;
         break;
     /* An instance's flags, or the instance and what is being watched for. */
     case AETHER_POSIX_INOTIFY_CREATE:
@@ -1445,8 +1458,10 @@ static void dispatch(struct posix_request *request,
                                          (uint32_t)arguments[1]);
         break;
     case AETHER_POSIX_SOCKET_ACCEPT: {
-        if (arguments[1] > UINT32_MAX || arguments[2] > UINT32_MAX)
+        if (arguments[1] > UINT32_MAX || arguments[2] > UINT32_MAX ||
+            arguments[3] > 1)
             break;
+        bool address_wanted = arguments[3] != 0;
         uint32_t accepted = 0;
         uint32_t peer = 0;
         result = posix_socket_accept(
@@ -1459,6 +1474,18 @@ static void dispatch(struct posix_request *request,
         if (result == AETHER_OK) {
             arguments[0] = accepted;
             arguments[1] = peer;
+            if (address_wanted) {
+                struct aether_posix_control address = {
+                    .arguments = {accepted, 1}};
+                const struct aether_completion empty = {0};
+                int named = posix_socket_address(process, &address, 0, &empty,
+                                                 page_size);
+                arguments[1] = named == AETHER_OK && address.arguments[1] != 0
+                                   ? address.arguments[0]
+                                   : 0;
+                memcpy(&arguments[2], &address.arguments[2],
+                       sizeof(address.arguments) - 2 * sizeof(uint64_t));
+            }
         }
         break;
     }
@@ -1869,6 +1896,15 @@ static void dispatch(struct posix_request *request,
         if (result == AETHER_NOT_SUPPORTED)
             result = posix_socket_poll_state(process, &control, page_size);
         break;
+    /* A watch is the server's keeping of a set of descriptors, and the answer
+     * it works out for them. The set itself is in the area the two of them
+     * share, so putting a new one is a number and nothing else. */
+    case AETHER_POSIX_POLL_WATCH:
+        result = posix_poll_watch_create(process, &control);
+        break;
+    case AETHER_POSIX_POLL_SET:
+        result = posix_poll_watch_set(process, &control);
+        break;
     case AETHER_POSIX_PIDFD_OPEN: {
         /* A pidfd watches a process the server knows about, and the caller need
          * not be its parent -- any pid will do, which is what Linux does and
@@ -2089,6 +2125,40 @@ static void run_work(const struct posix_work *work) {
          (process->signal_work & 1U) != 0 || process->signal_child_pending))
         (void)posix_signal_poll(process,
                                 (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC));
+    if (!process_work && posix_work_current_slot() == process->slot) {
+        const struct aether_queue_header *header =
+            (void *)process->queue_mapping;
+        uint64_t deadline = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
+                            POSIX_SERVICE_INTERVAL;
+        while (process->state == AETHER_POSIX_RUNNING && !process->cloning &&
+               !process->replacement.pending && !process->exit_pending &&
+               !process->reap_pending && process->request == NULL &&
+               !process_waiting(process) && !process_answering(process)) {
+            struct aether_queue_wait observed = {process->queue,
+                                                 aether_queue_sequence(header)};
+            if ((uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) >= deadline)
+                break;
+            if (!aether_queue_pending(header)) {
+                (void)aether_wait_queues(&observed, 1, deadline);
+                if (!aether_queue_pending(header))
+                    break;
+            }
+            struct aether_completion next = {0};
+            struct posix_request *fresh =
+                posix_request_begin(process, &next, 0);
+            if (fresh == NULL)
+                break;
+            aether_handle_t memory = 0;
+            if (aether_queue_receive(process->queue, header, &next, &memory) !=
+                AETHER_OK) {
+                posix_request_end(fresh);
+                break;
+            }
+            fresh->queued = false;
+            fresh->response.cookie = next.cookie;
+            dispatch(fresh, &next, memory);
+        }
+    }
     posix_finish(process);
 }
 
@@ -2291,7 +2361,6 @@ static bool serve_ready(void) {
 
 static void service_main(void) {
     for (;;) {
-        atomic_store_explicit(&service_pending, false, memory_order_release);
         uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
         (void)posix_fsclient_start(boot->endpoint);
         (void)posix_blockclient_start(boot->endpoint);
@@ -2310,6 +2379,7 @@ static void service_main(void) {
                                     &received) == AETHER_OK)
             if (received != 0)
                 (void)aether_destroy_handle(received);
+        atomic_store_explicit(&service_pending, false, memory_order_release);
         posix_pager_observe(&observed[count]);
         if (observed[count].queue != 0)
             ++count;
@@ -2333,12 +2403,24 @@ static void service_main(void) {
         work = posix_blockclient_poll() || work;
         work = posix_drmclient_poll() || work;
         work = posix_inputclient_poll() || work;
+        work = posix_async_poll() || work;
         posix_terminal_flush();
-        if (work)
+        if (work) {
             posix_poke(POSIX_PROCESS_LIMIT);
-        else
-            (void)aether_wait_queues(observed, count,
-                                     now + POSIX_SERVICE_INTERVAL);
+            continue;
+        }
+        /* A request is written into a page this side has mapped, so it is
+         * looked at rather than waited for: a look costs nothing, where a sleep
+         * costs a system call to wake and another to be woken. */
+        unsigned int spins = aether_online_cpus() > 1 ? AETHER_IPC_SPIN : 0;
+        for (unsigned int spin = 0; spin < spins; ++spin) {
+            if (aether_queue_sequence(header) != observed[2].sequence)
+                break;
+            aether_cpu_relax();
+        }
+        if (aether_queue_sequence(header) != observed[2].sequence)
+            continue;
+        (void)aether_wait_queues(observed, count, now + POSIX_SERVICE_INTERVAL);
     }
 }
 
@@ -2566,7 +2648,6 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                     deadlines[index].probe = now + RESPONSE_TIMEOUT;
             }
         }
-        atomic_store_explicit(&poke_pending, false, memory_order_release);
         struct aether_queue_wait observed[4];
         size_t count = 1;
         const struct aether_queue_header *mapping = (void *)endpoint_mapping;
@@ -2602,6 +2683,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                 (void)aether_destroy_handle(notice_handle);
             notice_handle = 0;
         }
+        atomic_store_explicit(&poke_pending, false, memory_order_release);
         /* Recheck readiness after disarming the coalesced completion notice. */
         bool work = serve_ready() || controls;
         /* What is parked is a record in the pool now and not a state of a

@@ -4,11 +4,13 @@
 #include <aether/net.h>
 
 struct posix_inet_socket;
+struct posix_poll_state;
+struct posix_poll_state *posix_inet_poll_source(struct posix_socket *);
 void posix_inet_init(aether_handle_t bus, uint32_t page);
 /* Returns an owned snapshot; callers release it with ufree. */
 size_t posix_inet_interfaces(struct aether_net_interface **interfaces);
-int posix_inet_ioctl(uint64_t request, void *bytes, size_t size,
-                     size_t *actual);
+int posix_inet_ioctl(struct posix_socket *, uint64_t request, void *bytes,
+                     size_t size, size_t *actual);
 int posix_inet_open(struct posix_socket *socket);
 int posix_inet_bind(struct posix_socket *, struct posix_process *, const void *,
                     size_t);
@@ -28,12 +30,16 @@ void posix_inet_close(struct posix_socket *);
 bool posix_inet_pending(const struct posix_socket *);
 bool posix_inet_ready(const struct posix_socket *, bool writing);
 uint32_t posix_inet_events(const struct posix_socket *);
+uint32_t posix_inet_ready_events(const struct posix_socket *);
+void posix_inet_stamp(const struct posix_socket *, uint64_t *, uint64_t *);
 int posix_inet_poll_state(struct posix_socket *, struct posix_process *,
                           struct aether_posix_control *);
 bool posix_inet_connect_ready(const struct posix_socket *);
 int posix_inet_message(struct posix_process *, struct aether_posix_control *,
                        aether_handle_t, const struct aether_completion *,
                        uint32_t, bool);
+int posix_inet_send_memory(struct posix_socket *, aether_handle_t, uint64_t,
+                           size_t, size_t *);
 bool posix_inet_watching(void);
 void posix_inet_observe(struct aether_queue_wait *);
 bool posix_inet_poll(void);

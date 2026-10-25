@@ -100,6 +100,9 @@ int posix_pipe_receive_message(struct posix_process *process,
 bool posix_pipe_message_ready(struct posix_process *process,
                               uint64_t descriptor);
 void posix_pipe_close(struct posix_pipe_end *end);
+int posix_pipe_send_memory(struct posix_pipe_end *, aether_handle_t, uint64_t,
+                           size_t, size_t *);
+int posix_pipe_pending(const struct posix_description *, int32_t *);
 void posix_pipe_observe(struct aether_queue_wait *wait);
 bool posix_pipe_poll(uint64_t now);
 

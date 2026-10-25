@@ -2,7 +2,9 @@
 #include "credential.h"
 #include "poll-state.h"
 #include <aether/ambus.h>
+#include <aether/cpu.h>
 #include <aether/hashmap.h>
+#include <aether/ipc.h>
 #include <aether/lock.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
@@ -47,9 +49,11 @@ static bool append_control(uint8_t *bytes, size_t capacity, size_t *used,
 }
 struct posix_inet_socket {
     struct posix_poll_state poll;
+    struct aether_net_address peer;
     uint64_t id;
     uint32_t protocol;
     uint32_t ready;
+    uint64_t read_stamp, write_stamp;
     uint32_t connection;
     uint32_t nodelay;
     bool packet_auxiliary;
@@ -72,6 +76,16 @@ static aether_handle_t bus, queue, reply, session;
 static uintptr_t mapping;
 static uint32_t page_size;
 static uint64_t next_cookie = 1;
+struct net_call {
+    struct net_call *next;
+    struct aether_net_control *control;
+    aether_handle_t *received;
+    struct posix_inet_socket *created;
+    uint64_t cookie;
+    int result;
+    bool done;
+};
+static struct net_call *calls;
 
 void posix_inet_init(aether_handle_t endpoint, uint32_t page) {
     bus = endpoint;
@@ -80,6 +94,8 @@ void posix_inet_init(aether_handle_t endpoint, uint32_t page) {
 static void event(const struct aether_net_control *control) {
     struct posix_inet_socket *socket = uhashmap_get(&sockets, control->socket);
     if (socket != NULL) {
+        socket->read_stamp += (control->flags & AETHER_NET_READABLE) != 0;
+        socket->write_stamp += (control->flags & AETHER_NET_WRITABLE) != 0;
         socket->ready = control->flags;
         socket->connection = control->value;
         socket->error = control->status;
@@ -87,6 +103,22 @@ static void event(const struct aether_net_control *control) {
     }
 }
 static void disconnect(void) {
+    for (struct net_call *call = calls; call != NULL; call = call->next) {
+        if (call->created != NULL) {
+            (void)uhashmap_remove(&sockets, call->created->id);
+            ufree(call->created);
+            call->created = NULL;
+            call->done = false;
+        }
+        if (!call->done) {
+            call->result = AETHER_CLOSED;
+            call->done = true;
+        }
+    }
+    if (reply != 0) {
+        const struct aether_message wake = {0};
+        (void)aether_channel_send(reply, &wake);
+    }
     /* Old socket IDs cannot be reused against a restarted server. */
     for (size_t i = 0; i < sockets.capacity; ++i) {
         struct posix_inet_socket *socket = sockets.entries[i].value;
@@ -112,65 +144,163 @@ static void disconnect(void) {
     mapping = 0;
     uhashmap_destroy(&sockets);
 }
+static struct posix_inet_socket *adopt(uint64_t id, uint32_t ready);
+
+/* Apply replies before later readiness events, whichever worker receives them.
+ */
+static struct posix_inet_socket *
+reply_state(const struct aether_net_control *control) {
+    struct posix_inet_socket *socket;
+    if (control->status == AETHER_OK &&
+        (control->operation == AETHER_NET_CREATE ||
+         control->operation == AETHER_NET_ACCEPT)) {
+        socket = adopt(
+            control->socket,
+            control->operation == AETHER_NET_ACCEPT
+                ? control->flags
+                : (control->value == AETHER_NET_TCP ? 0 : AETHER_NET_WRITABLE));
+        if (socket != NULL && control->operation == AETHER_NET_ACCEPT)
+            socket->connection = 1;
+        return socket;
+    }
+    socket = uhashmap_get(&sockets, control->socket);
+    if (socket == NULL)
+        return NULL;
+    if (control->operation == AETHER_NET_CONNECT) {
+        if (control->status == AETHER_BUSY) {
+            socket->connecting = true;
+            socket->connection = 2;
+        } else if (control->status == AETHER_OK)
+            socket->connection = 1;
+    } else if ((control->flags & AETHER_NET_REPLY_STATE) != 0 &&
+               (control->operation == AETHER_NET_SEND ||
+                control->operation == AETHER_NET_RECEIVE)) {
+        socket->ready = (control->flags >> AETHER_NET_STATE_SHIFT) &
+                        ((1U << AETHER_NET_STATE_SHIFT) - 1U);
+        posix_poll_publish(&socket->poll, socket->ready);
+    } else if (control->operation == AETHER_NET_STATUS)
+        socket->connection = control->value;
+    if (control->status == AETHER_BUSY &&
+        (control->operation == AETHER_NET_SEND ||
+         control->operation == AETHER_NET_RECEIVE)) {
+        socket->ready &=
+            ~(control->operation == AETHER_NET_SEND ? AETHER_NET_WRITABLE
+                                                    : AETHER_NET_READABLE);
+        posix_poll_publish(&socket->poll, socket->ready);
+    }
+    return NULL;
+}
+
+static int receive_reply(void) {
+    struct aether_completion completion;
+    aether_handle_t capability = 0;
+    int result =
+        aether_queue_receive(queue, (void *)mapping, &completion, &capability);
+    if (result != AETHER_OK)
+        return result;
+    struct aether_net_control response;
+    if (completion.control_length == sizeof(response)) {
+        memcpy(&response, completion.control, sizeof(response));
+        if (response.version == AETHER_NET_VERSION) {
+            if (completion.cookie == 0 &&
+                response.operation == AETHER_NET_EVENT)
+                event(&response);
+            else
+                for (struct net_call *call = calls; call != NULL;
+                     call = call->next)
+                    if (!call->done && call->cookie == completion.cookie &&
+                        call->control->operation == response.operation) {
+                        call->created = reply_state(&response);
+                        *call->control = response;
+                        call->result = response.status;
+                        call->done = true;
+                        if (call->received != NULL) {
+                            *call->received = capability;
+                            capability = 0;
+                        }
+                        break;
+                    }
+        }
+    }
+    if (capability != 0)
+        (void)aether_destroy_handle(capability);
+    return AETHER_OK;
+}
 static int transact(aether_handle_t channel, struct aether_net_control *control,
-                    aether_handle_t memory, size_t length, uint32_t rights,
-                    aether_handle_t *received) {
+                    aether_handle_t memory, uint64_t offset, size_t length,
+                    uint32_t rights, aether_handle_t *received) {
     const struct aether_queue_header *header = (void *)mapping;
     uint64_t cookie = next_cookie++;
     if (cookie == 0)
         cookie = next_cookie++;
+    struct net_call call = {.next = calls,
+                            .control = control,
+                            .received = received,
+                            .cookie = cookie};
+    calls = &call;
+    bool concurrent = session != 0 && channel == session;
     struct aether_message message = {.cookie = cookie,
                                      .capability = memory,
+                                     .offset = offset,
                                      .length = length,
                                      .rights = rights,
                                      .control_length = sizeof(*control)};
     memcpy(message.control, control, sizeof(*control));
-    uint64_t deadline =
-        (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + UINT64_C(5000000000);
+    uint64_t deadline = 0;
     bool sent = false;
-    for (;;) {
+    while (!call.done) {
         struct aether_queue_wait wait = {queue, aether_queue_sequence(header)};
         if (!sent) {
             int result = aether_channel_send(channel, &message);
-            if (result != AETHER_OK && result != AETHER_BUSY)
-                return result;
+            if (result != AETHER_OK && result != AETHER_BUSY) {
+                call.result = result;
+                break;
+            }
             sent = result == AETHER_OK;
         }
-        struct aether_completion completion;
-        aether_handle_t capability = 0;
         int result;
-        while ((result = aether_queue_receive(queue, header, &completion,
-                                              &capability)) == AETHER_OK) {
-            struct aether_net_control response;
-            if (completion.control_length == sizeof(response)) {
-                memcpy(&response, completion.control, sizeof(response));
-                if (response.version == AETHER_NET_VERSION) {
-                    if (completion.cookie == 0 &&
-                        response.operation == AETHER_NET_EVENT)
-                        event(&response);
-                    else if (sent && completion.cookie == cookie &&
-                             response.operation == control->operation) {
-                        *control = response;
-                        if (received != NULL)
-                            *received = capability;
-                        else if (capability != 0)
-                            (void)aether_destroy_handle(capability);
-                        return response.status;
-                    }
-                }
-            }
-            if (capability != 0)
-                (void)aether_destroy_handle(capability);
-            capability = 0;
+        while ((result = receive_reply()) == AETHER_OK) {
+            if (call.done)
+                break;
         }
-        if (result != AETHER_BUSY)
-            return result;
-        if ((uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) >= deadline)
-            return AETHER_TIMED_OUT;
+        if (call.done)
+            break;
+        if (result != AETHER_BUSY) {
+            call.result = result;
+            break;
+        }
+        if (concurrent)
+            ulock_unlock(&lock);
+        /* The reply is written into a page this side has mapped, so it is
+         * looked at rather than waited for: a look costs nothing, where a
+         * sleep costs a system call to wake and another to be woken. */
+        unsigned int spins = aether_online_cpus() > 1 ? AETHER_IPC_SPIN : 0;
+        for (unsigned int spin = 0; spin < spins; ++spin) {
+            if (aether_queue_sequence(header) != wait.sequence)
+                break;
+            aether_cpu_relax();
+        }
+        if (aether_queue_sequence(header) != wait.sequence) {
+            if (concurrent)
+                ulock_lock(&lock);
+            continue;
+        }
+        if (deadline == 0)
+            deadline = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
+                       UINT64_C(5000000000);
         result = aether_wait_queues(&wait, 1, deadline);
-        if (result != AETHER_OK && result != AETHER_INTERRUPTED)
-            return result;
+        if (concurrent)
+            ulock_lock(&lock);
+        if (!call.done && result != AETHER_OK && result != AETHER_INTERRUPTED) {
+            call.result = result;
+            break;
+        }
     }
+    struct net_call **link = &calls;
+    while (*link != &call)
+        link = &(*link)->next;
+    *link = call.next;
+    return call.result;
 }
 static int connect_service_timeout(uint64_t timeout) {
     if (session != 0)
@@ -199,7 +329,7 @@ static int connect_service_timeout(uint64_t timeout) {
     reply = (aether_handle_t)handle;
     struct aether_net_control control = {.version = AETHER_NET_VERSION,
                                          .operation = AETHER_NET_HELLO};
-    result = transact((aether_handle_t)endpoint, &control, reply, 0,
+    result = transact((aether_handle_t)endpoint, &control, reply, 0, 0,
                       AMBUS_CHANNEL_RIGHTS, &session);
     if (result == AETHER_OK && session == 0)
         result = AETHER_INVALID;
@@ -214,15 +344,17 @@ done:
 static int connect_service(void) {
     return connect_service_timeout(UINT64_C(1000000000));
 }
-static int request(struct posix_inet_socket *socket,
-                   struct aether_net_control *control, aether_handle_t memory,
-                   size_t length, uint32_t rights) {
+static int request_at(struct posix_inet_socket *socket,
+                      struct aether_net_control *control,
+                      aether_handle_t memory, uint64_t offset, size_t length,
+                      uint32_t rights) {
     if (socket != NULL && socket->id == 0)
         return AETHER_POSIX_CONNECTION_RESET;
     control->version = AETHER_NET_VERSION;
     if (socket != NULL)
         control->socket = socket->id;
-    int result = transact(session, control, memory, length, rights, NULL);
+    int result =
+        transact(session, control, memory, offset, length, rights, NULL);
     if (result == AETHER_TIMED_OUT || result == AETHER_BAD_HANDLE ||
         result == AETHER_CLOSED) {
         if (aether_channel_status(session) != AETHER_OK ||
@@ -231,12 +363,32 @@ static int request(struct posix_inet_socket *socket,
     }
     return result;
 }
+static int request(struct posix_inet_socket *socket,
+                   struct aether_net_control *control, aether_handle_t memory,
+                   size_t length, uint32_t rights) {
+    return request_at(socket, control, memory, 0, length, rights);
+}
+
+int posix_inet_send_memory(struct posix_socket *socket, aether_handle_t memory,
+                           uint64_t offset, size_t count, size_t *actual) {
+    struct aether_net_control control = {.operation = AETHER_NET_SEND,
+                                         .length = (uint32_t)count};
+    ulock_lock(&lock);
+    int result = request_at(socket->inet, &control, memory, offset, count,
+                            AETHER_RIGHT_READ | AETHER_RIGHT_MAP |
+                                AETHER_RIGHT_TRANSFER);
+    ulock_unlock(&lock);
+    if (result == AETHER_OK)
+        *actual = control.length;
+    return result;
+}
 static struct posix_inet_socket *adopt(uint64_t id, uint32_t ready) {
     struct posix_inet_socket *inet = ucalloc(1, sizeof(*inet));
     if (inet == NULL)
         return NULL;
     inet->id = id;
     inet->ready = ready;
+    posix_poll_publish(&inet->poll, ready);
     if (!uhashmap_put(&sockets, id, inet)) {
         ufree(inet);
         return NULL;
@@ -304,8 +456,27 @@ size_t posix_inet_interfaces(struct aether_net_interface **interfaces) {
     return copied;
 }
 
-int posix_inet_ioctl(uint64_t request_code, void *bytes, size_t size,
-                     size_t *actual) {
+int posix_inet_ioctl(struct posix_socket *socket, uint64_t request_code,
+                     void *bytes, size_t size, size_t *actual) {
+    if (request_code == 0x541bU) {
+        if (size != sizeof(int32_t))
+            return AETHER_INVALID;
+        struct aether_net_control control = {.operation = AETHER_NET_PENDING};
+        ulock_lock(&lock);
+        int result = AETHER_OK;
+        if (socket->inet->route)
+            control.length = socket->inet->head != NULL
+                                 ? (uint32_t)socket->inet->head->length
+                                 : 0;
+        else
+            result = request(socket->inet, &control, 0, 0, 0);
+        ulock_unlock(&lock);
+        if (result == AETHER_OK) {
+            *(int32_t *)bytes = (int32_t)control.length;
+            *actual = sizeof(int32_t);
+        }
+        return result;
+    }
     if (size != 40)
         return AETHER_INVALID;
     struct aether_net_interface *interfaces;
@@ -395,6 +566,7 @@ int posix_inet_open(struct posix_socket *socket) {
             socket->inet->route_next = route_sockets;
             route_sockets = socket->inet;
             socket->inet->ready = AETHER_NET_WRITABLE;
+            posix_poll_publish(&socket->inet->poll, socket->inet->ready);
         }
         ulock_unlock(&lock);
         return result;
@@ -402,9 +574,7 @@ int posix_inet_open(struct posix_socket *socket) {
     if (result == AETHER_OK)
         result = request(NULL, &control, 0, 0, 0);
     if (result == AETHER_OK) {
-        socket->inet =
-            adopt(control.socket,
-                  socket->type == POSIX_SOCKET_DGRAM ? AETHER_NET_WRITABLE : 0);
+        socket->inet = uhashmap_get(&sockets, control.socket);
         if (socket->inet == NULL) {
             control.operation = AETHER_NET_CLOSE;
             control.status = 0;
@@ -498,18 +668,13 @@ int posix_inet_connect(struct posix_socket *socket, const void *address,
     ulock_lock(&lock);
     struct posix_inet_socket *inet = socket->inet;
     if (inet->connecting) {
-        control.operation = AETHER_NET_STATUS;
-        result = request(inet, &control, 0, 0, 0);
-        if (result == AETHER_OK && control.value != 1)
-            result = AETHER_BUSY;
-        inet->connection = control.value;
+        while (receive_reply() == AETHER_OK)
+            ;
+        result = inet->error != 0        ? inet->error
+                 : inet->connection == 1 ? AETHER_OK
+                                         : AETHER_BUSY;
     } else {
         result = request(inet, &control, 0, 0, 0);
-        if (result == AETHER_BUSY) {
-            inet->connecting = true;
-            inet->connection = 2;
-        } else if (result == AETHER_OK)
-            inet->connection = 1;
     }
     ulock_unlock(&lock);
     if (result == AETHER_BUSY &&
@@ -540,13 +705,13 @@ int posix_inet_accept(struct posix_socket *socket,
     ulock_lock(&lock);
     int result = request(socket->inet, &control, 0, 0, 0);
     if (result == AETHER_OK) {
-        shape.inet = adopt(control.socket, AETHER_NET_WRITABLE);
+        shape.inet = uhashmap_get(&sockets, control.socket);
         if (shape.inet == NULL) {
             control.operation = AETHER_NET_CLOSE;
             (void)request(NULL, &control, 0, 0, 0);
             result = AETHER_NO_MEMORY;
         } else
-            shape.inet->connection = 1;
+            shape.inet->peer = control.address;
     }
     ulock_unlock(&lock);
     if (result != AETHER_OK)
@@ -585,7 +750,15 @@ int posix_inet_address(const struct posix_socket *socket, bool peer,
     struct aether_net_control control = {.operation = AETHER_NET_ADDRESS,
                                          .value = peer};
     ulock_lock(&lock);
-    int result = request(socket->inet, &control, 0, 0, 0);
+    while (session != 0 && receive_reply() == AETHER_OK) {
+    }
+    int result;
+    if (peer && socket->inet->peer.family != 0 &&
+        socket->inet->connection == 1) {
+        control.address = socket->inet->peer;
+        result = AETHER_OK;
+    } else
+        result = request(socket->inet, &control, 0, 0, 0);
     ulock_unlock(&lock);
     if (result != AETHER_OK)
         return result;
@@ -638,6 +811,27 @@ uint32_t posix_inet_events(const struct posix_socket *socket) {
     ulock_unlock(&lock);
     return ready;
 }
+/* The readiness of a socket, read without the lock.
+ *
+ * The lock is held across a request to the network server, which is where the
+ * time goes, and a question about readiness must not queue behind it: a wait
+ * on a hundred sockets would otherwise wait for a hundred requests to finish.
+ * The field is one word, so a reader sees one value or the other, and a
+ * change it misses is one the generation beside it says about. */
+uint32_t posix_inet_ready_events(const struct posix_socket *socket) {
+    return __atomic_load_n(&socket->inet->ready, __ATOMIC_RELAXED);
+}
+void posix_inet_stamp(const struct posix_socket *socket, uint64_t *reading,
+                      uint64_t *writing) {
+    ulock_lock(&lock);
+    *reading = socket->inet->read_stamp;
+    *writing = socket->inet->write_stamp;
+    ulock_unlock(&lock);
+}
+struct posix_poll_state *posix_inet_poll_source(struct posix_socket *socket) {
+    return &socket->inet->poll;
+}
+
 int posix_inet_poll_state(struct posix_socket *socket,
                           struct posix_process *process,
                           struct aether_posix_control *control) {
@@ -648,7 +842,7 @@ int posix_inet_poll_state(struct posix_socket *socket,
     return result;
 }
 bool posix_inet_ready(const struct posix_socket *socket, bool writing) {
-    uint32_t ready = posix_inet_events(socket);
+    uint32_t ready = posix_inet_ready_events(socket);
     return (ready & (writing ? AETHER_NET_WRITABLE : AETHER_NET_READABLE)) !=
                0 ||
            (ready & (AETHER_NET_ERROR | AETHER_NET_HANGUP)) != 0;
@@ -679,25 +873,9 @@ bool posix_inet_poll(void) {
             disconnect();
             work = true;
         } else {
-            struct aether_completion completion;
-            aether_handle_t capability = 0;
             unsigned budget = 256;
-            while (budget-- != 0 &&
-                   aether_queue_receive(queue, (void *)mapping, &completion,
-                                        &capability) == AETHER_OK) {
-                struct aether_net_control control;
-                if (completion.control_length == sizeof(control)) {
-                    memcpy(&control, completion.control, sizeof(control));
-                    if (control.version == AETHER_NET_VERSION &&
-                        control.operation == AETHER_NET_EVENT &&
-                        completion.cookie == 0)
-                        event(&control);
-                }
-                if (capability != 0)
-                    (void)aether_destroy_handle(capability);
-                capability = 0;
+            while (budget-- != 0 && receive_reply() == AETHER_OK)
                 work = true;
-            }
         }
     }
     ulock_unlock(&lock);
@@ -998,12 +1176,6 @@ int posix_inet_message(struct posix_process *process,
                              AETHER_RIGHT_READ | AETHER_RIGHT_MAP |
                                  AETHER_RIGHT_TRANSFER |
                                  (send ? 0U : AETHER_RIGHT_WRITE));
-        if (result == AETHER_BUSY) {
-            description->socket->inet->ready &=
-                ~(send ? AETHER_NET_WRITABLE : AETHER_NET_READABLE);
-            posix_poll_publish(&description->socket->inet->poll,
-                               description->socket->inet->ready);
-        }
         ulock_unlock(&lock);
     }
     if (result == AETHER_OK && !description->socket->inet->route) {

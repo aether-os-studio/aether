@@ -131,7 +131,7 @@ CHECK_NEEDS_DISK = $(filter $(CHECK),$(DISK_CHECKS))
 DISTRO_STAMP = $(USER_DISTROOT)/.distro-packages
 CHECK_MODE = $(if $(filter $(CHECK),$(POWEROFF_CHECKS)),--poweroff,--smoke)
 TEST_NETWORK ?= $(QEMU_NETWORK)
-QEMU_GPU = $(if $(check_$(CHECK)_large),$(if $(check_$(CHECK)_gl),$(QEMU_GPU_GL_LARGE),$(QEMU_GPU_DEFAULT_LARGE)),$(if $(check_$(CHECK)_gl),$(QEMU_GPU_GL),$(QEMU_GPU_DEFAULT)))
+QEMU_GPU = $(if $(check_$(CHECK)_gpu),$(check_$(CHECK)_gpu),$(if $(check_$(CHECK)_large),$(if $(check_$(CHECK)_gl),$(QEMU_GPU_GL_LARGE),$(QEMU_GPU_DEFAULT_LARGE)),$(if $(check_$(CHECK)_gl),$(QEMU_GPU_GL),$(QEMU_GPU_DEFAULT))))
 ifneq ($(check_$(CHECK)_disk_device),)
 QEMU_DISK_FLAGS = -blockdev driver=raw,node-name=aether-disk,file.driver=file,file.filename="$(DISK)" $(if $(filter none,$(check_$(CHECK)_disk_device)),,-device $(check_$(CHECK)_disk_device),drive=aether-disk)
 endif

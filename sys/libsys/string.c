@@ -14,6 +14,24 @@ size_t strnlen(const char *text, size_t limit) {
 
 size_t strlen(const char *text) { return strnlen(text, (size_t)-1); }
 
+void *memmove(void *destination, const void *source, size_t length) {
+    unsigned char *out = destination;
+    const unsigned char *in = source;
+    if ((uintptr_t)out > (uintptr_t)in &&
+        (uintptr_t)out - (uintptr_t)in < length) {
+        while (length != 0) {
+            --length;
+            out[length] = in[length];
+        }
+    } else {
+        while (length != 0) {
+            *out++ = *in++;
+            --length;
+        }
+    }
+    return destination;
+}
+
 /* Eight bytes a move rather than one, on whatever address is given rather than
  * on an aligned one. */
 void *memcpy(void *destination, const void *source, size_t length) {

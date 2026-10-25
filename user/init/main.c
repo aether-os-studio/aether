@@ -1,4 +1,5 @@
 #include <aether/boot.h>
+#include <aether/framebuffer.h>
 #include <aether/exec.h>
 #include <aether/process.h>
 #include <aether/syscall.h>
@@ -120,6 +121,10 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &info, sizeof(info)) !=
         sizeof(info))
         return AETHER_INVALID;
+    struct aether_framebuffer_info framebuffer;
+    bool has_framebuffer =
+        aether_get_kernel_info(AETHER_INFO_FRAMEBUFFER, 0, &framebuffer,
+                               sizeof(framebuffer)) == sizeof(framebuffer);
     uint64_t length = (bootstrap->initramfs_size + info.page_size - 1) &
                       ~((uint64_t)info.page_size - 1);
     int64_t image =
@@ -169,6 +174,10 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                                "acpi ")) {
             firmware_selected = info.firmware_source == AETHER_FIRMWARE_ACPI;
             start += 5;
+        } else if (starts_with(configuration.data + start, end - start,
+                               "framebuffer ")) {
+            firmware_selected = has_framebuffer;
+            start += 12;
         }
         if (!firmware_selected)
             continue;
@@ -372,7 +381,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             .argument_count = service_argument_count,
             .argv = service_arguments,
             .abi = sysv ? AETHER_EXEC_SYSV : AETHER_EXEC_NATIVE,
-            .archive = same(service_arguments[0], "/sbin/posix.elf")
+            .archive = is_driver || same(service_arguments[0], "/sbin/posix.elf")
                            ? bootstrap->initramfs : 0,
             .image_memory = bootstrap->initramfs,
             .devices = is_driver ? bootstrap->devices : 0,

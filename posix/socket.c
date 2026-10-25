@@ -1547,20 +1547,27 @@ static int address_request(struct posix_process *process,
     if ((naming && ops->bind_address == NULL) ||
         (!naming && ops->connect_address == NULL))
         return AETHER_NOT_SUPPORTED;
-    if (completion->flags != AETHER_COMPLETION_MEMORY ||
-        completion->offset != 0 || completion->length == 0 ||
-        completion->length > SOCKET_ADDRESS_MAX)
-        return AETHER_INVALID;
-    size_t size = ((size_t)completion->length + page - 1) & ~((size_t)page - 1);
-    /* Read alone, which is what the direction of the request says: the address
-     * is the caller's and the server does not write it back, so a writable
-     * mapping of a region the caller shared for reading alone would be refused
-     * -- which is how a request that looks answered comes back refused. */
-    int64_t window = aether_map_any(0, memory, 0, size, AETHER_PROT_READ);
-    if (window < 0)
-        return (int)window;
-    const void *bytes = (const void *)(uintptr_t)window;
-    size_t length = (size_t)completion->length;
+    size_t length = (size_t)control->arguments[1], size = 0;
+    const void *bytes = &control->arguments[2];
+    int64_t window = 0;
+    if (memory == 0) {
+        if (completion->flags != 0 || completion->offset != 0 ||
+            completion->length != 0 || length == 0 ||
+            control->arguments[1] >
+                sizeof(control->arguments) - 2 * sizeof(uint64_t))
+            return AETHER_INVALID;
+    } else {
+        if (completion->flags != AETHER_COMPLETION_MEMORY ||
+            completion->offset != 0 || completion->length == 0 ||
+            completion->length > SOCKET_ADDRESS_MAX)
+            return AETHER_INVALID;
+        length = (size_t)completion->length;
+        size = (length + page - 1) & ~((size_t)page - 1);
+        window = aether_map_any(0, memory, 0, size, AETHER_PROT_READ);
+        if (window < 0)
+            return (int)window;
+        bytes = (const void *)(uintptr_t)window;
+    }
     int result =
         kind == ADDRESS_NAMING
             ? ops->bind_address(description->socket, process, bytes, length)
@@ -1568,7 +1575,8 @@ static int address_request(struct posix_process *process,
                                    (uint32_t)descriptor);
     if (result == AETHER_OK)
         posix_description_publish(description);
-    int released = aether_unmap(0, (uint64_t)window, size);
+    int released =
+        window != 0 ? aether_unmap(0, (uint64_t)window, size) : AETHER_OK;
     return result == AETHER_OK ? released : result;
 }
 
@@ -1684,7 +1692,7 @@ bool posix_socket_poll(const struct posix_process *process, uint32_t descriptor,
     /* A socket that has been connected to a name is a socket with a ring, just
      * as a connected stream socket is. */
     if (description->socket->inet != NULL) {
-        *net_events = posix_inet_events(description->socket);
+        *net_events = posix_inet_ready_events(description->socket);
         *ready = (*net_events & (direction != 0 ? AETHER_NET_WRITABLE
                                                 : AETHER_NET_READABLE)) != 0;
         return true;
@@ -1725,6 +1733,14 @@ bool posix_socket_poll(const struct posix_process *process, uint32_t descriptor,
     return true;
 }
 
+struct posix_poll_state *posix_socket_poll_source(struct posix_socket *socket) {
+    if (socket->inet != NULL)
+        return posix_inet_poll_source(socket);
+    if (socket->listener != NULL && socket->ops->pending != NULL)
+        return &socket->listener->poll;
+    return NULL;
+}
+
 int posix_socket_poll_state(struct posix_process *process,
                             struct aether_posix_control *control,
                             uint32_t page) {
@@ -1762,21 +1778,33 @@ int posix_socket_address(struct posix_process *process,
         return AETHER_BAD_HANDLE;
     if (description->socket->ops->address == NULL)
         return AETHER_NOT_SUPPORTED;
-    if (completion->flags != AETHER_COMPLETION_MEMORY ||
-        completion->offset != 0 || completion->length == 0 ||
-        completion->length > UNIX_PATH_MAX)
+    size_t capacity = sizeof(control->arguments) - 2 * sizeof(uint64_t);
+    size_t size = 0;
+    void *bytes = &control->arguments[2];
+    int64_t window = 0;
+    if (memory != 0) {
+        if (completion->flags != AETHER_COMPLETION_MEMORY ||
+            completion->offset != 0 || completion->length == 0 ||
+            completion->length > UNIX_PATH_MAX)
+            return AETHER_INVALID;
+        capacity = (size_t)completion->length;
+        size = (capacity + page - 1) & ~((size_t)page - 1);
+        window = aether_map_any(0, memory, 0, size,
+                                AETHER_PROT_READ | AETHER_PROT_WRITE);
+        if (window < 0)
+            return (int)window;
+        bytes = (void *)(uintptr_t)window;
+    } else if (completion->flags != 0 || completion->offset != 0 ||
+               completion->length != 0)
         return AETHER_INVALID;
-    size_t size = ((size_t)completion->length + page - 1) & ~((size_t)page - 1);
-    int64_t window = aether_map_any(0, memory, 0, size,
-                                    AETHER_PROT_READ | AETHER_PROT_WRITE);
-    if (window < 0)
-        return (int)window;
     size_t used = 0;
     bool structured = description->socket->domain != AF_UNIX;
     int result = description->socket->ops->address(
-        description->socket, peer != 0, (void *)(uintptr_t)window,
-        (size_t)completion->length, &used, &structured);
-    int released = aether_unmap(0, (uint64_t)window, size);
+        description->socket, peer != 0, bytes, capacity, &used, &structured);
+    int released =
+        window != 0 ? aether_unmap(0, (uint64_t)window, size) : AETHER_OK;
+    if (result == AETHER_OK && memory == 0 && used > capacity)
+        return AETHER_NO_SPACE;
     if (result != AETHER_OK)
         return result;
     control->arguments[0] = used;

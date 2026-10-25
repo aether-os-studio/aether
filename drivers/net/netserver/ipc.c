@@ -2,10 +2,10 @@
 #include <aether/syscall.h>
 #include <aether/string.h>
 
-static void answer(struct net_client *client,
+static void answer(struct net_service *service, struct net_client *client,
                    const struct aether_net_control *control, uint64_t cookie,
                    aether_handle_t capability) {
-    client->response = (struct aether_message){
+    struct aether_message message = {
         .cookie = cookie,
         .capability = capability,
         .control_length = sizeof(*control),
@@ -13,12 +13,36 @@ static void answer(struct net_client *client,
                       ? AETHER_RIGHT_DUPLICATE | AETHER_RIGHT_TRANSFER |
                             AETHER_RIGHT_WRITE | AETHER_RIGHT_INSPECT
                       : 0};
-    memcpy(client->response.control, control, sizeof(*control));
-    client->responding = true;
+    memcpy(message.control, control, sizeof(*control));
+    if (client->response_head == NULL) {
+        int result = aether_channel_send(client->reply, &message);
+        if (result == AETHER_OK)
+            return;
+        if (result != AETHER_BUSY) {
+            net_client_destroy(service, client);
+            return;
+        }
+    }
+    struct net_response *response = umalloc(sizeof(*response));
+    if (response == NULL) {
+        net_client_destroy(service, client);
+        return;
+    }
+    *response = (struct net_response){.message = message};
+    if (client->response_tail != NULL)
+        client->response_tail->next = response;
+    else
+        client->response_head = response;
+    client->response_tail = response;
 }
 
 void net_client_destroy(struct net_service *service,
                         struct net_client *client) {
+    while (client->response_head != NULL) {
+        struct net_response *response = client->response_head;
+        client->response_head = response->next;
+        ufree(response);
+    }
     while (client->sockets != NULL)
         net_socket_destroy(service, client->sockets);
     struct net_client **link = &service->clients;
@@ -141,25 +165,63 @@ void net_process_request(struct net_service *service,
             (void)aether_channel_send(capability, &response);
             goto release;
         }
-        answer(client, &control, completion->cookie, client->session);
+        answer(service, client, &control, completion->cookie, client->session);
         return; /* The client owns the received reply capability. */
     }
     struct net_client *client =
         uhashmap_get(&service->clients_by_id, completion->tag);
-    if (client == NULL || client->owner != completion->sender_program ||
-        client->responding)
+    if (client == NULL || client->owner != completion->sender_program)
         goto release;
+    struct net_socket *socket =
+        uhashmap_get(&client->identifiers, control.socket);
     control.status = AETHER_INVALID;
     uintptr_t mapping = 0;
     size_t mapped_size = 0;
     void *bytes = NULL;
     size_t capacity = 0;
+    bool copied_receive = false;
     if (capability != 0) {
         if (completion->flags != AETHER_COMPLETION_MEMORY ||
             completion->length > AETHER_NET_TRANSFER_MAX ||
             completion->offset >
                 SIZE_MAX - completion->length - service->page_size)
             goto respond;
+        capacity = (size_t)completion->length;
+        bool copied_send = control.operation == AETHER_NET_SEND &&
+                           control.length <= service->page_size &&
+                           control.length <= capacity;
+        copied_receive = control.operation == AETHER_NET_RECEIVE &&
+                         socket != NULL && socket->protocol == AETHER_NET_TCP &&
+                         (control.flags & AETHER_NET_ERRQUEUE) == 0 &&
+                         socket->received_bytes != 0 &&
+                         socket->received_bytes <= service->page_size &&
+                         control.length <= capacity;
+        if (copied_send || copied_receive) {
+            if (service->transfer_bytes == NULL)
+                service->transfer_bytes = umalloc(service->page_size);
+            if (service->transfer_bytes != NULL) {
+                /* Small payloads avoid page-table changes and TLB shootdowns.
+                 */
+                if (copied_receive) {
+                    if (control.length > socket->received_bytes)
+                        control.length = (uint32_t)socket->received_bytes;
+                } else if (control.length != 0) {
+                    control.status = aether_memory_read(
+                        capability, completion->offset, service->transfer_bytes,
+                        control.length);
+                    if (control.status != AETHER_OK)
+                        goto respond;
+                }
+                bytes = service->transfer_bytes;
+                goto perform;
+            }
+            copied_receive = false;
+        }
+        if (control.operation == AETHER_NET_RECEIVE && socket != NULL &&
+            ((control.flags & AETHER_NET_ERRQUEUE) != 0
+                 ? socket->error_head
+                 : socket->received_head) == NULL)
+            goto perform;
         uint64_t offset =
             completion->offset & ~((uint64_t)service->page_size - 1U);
         size_t within = (size_t)(completion->offset - offset);
@@ -206,13 +268,13 @@ void net_process_request(struct net_service *service,
             goto respond;
         }
         bytes = (uint8_t *)mapping + within;
-        capacity = (size_t)completion->length;
     } else if (completion->flags != 0 || completion->length != 0 ||
                completion->offset != 0)
         goto respond;
+perform:
     if (control.operation == AETHER_NET_CREATE) {
-        struct net_socket *socket = net_socket_create(
-            service, client, control.address.family, control.value);
+        socket = net_socket_create(service, client, control.address.family,
+                                   control.value);
         if (socket == NULL)
             control.status = AETHER_NO_MEMORY;
         else {
@@ -231,8 +293,6 @@ void net_process_request(struct net_service *service,
         control.length = (uint32_t)length;
         control.reserved = 0;
     } else {
-        struct net_socket *socket =
-            uhashmap_get(&client->identifiers, control.socket);
         if (socket == NULL)
             control.status = AETHER_BAD_HANDLE;
         else if (control.operation == AETHER_NET_CLOSE) {
@@ -241,11 +301,22 @@ void net_process_request(struct net_service *service,
         } else
             control.status =
                 net_socket_request(service, socket, &control, bytes, capacity);
+        if ((control.operation == AETHER_NET_SEND ||
+             control.operation == AETHER_NET_RECEIVE) &&
+            socket != NULL && socket->protocol == AETHER_NET_TCP) {
+            control.flags |=
+                AETHER_NET_REPLY_STATE |
+                (net_socket_ready(socket) << AETHER_NET_STATE_SHIFT);
+            net_socket_quiet(service, socket);
+        }
     }
 respond:
+    if (copied_receive && control.status == AETHER_OK && control.length != 0)
+        control.status = aether_memory_write(capability, completion->offset,
+                                             bytes, control.length);
     if (mapping != 0 && mapping != service->transfer_mapping)
         (void)aether_unmap(0, mapping, mapped_size);
-    answer(client, &control, completion->cookie, 0);
+    answer(service, client, &control, completion->cookie, 0);
 release:
     if (capability != 0)
         (void)aether_destroy_handle(capability);
@@ -261,18 +332,27 @@ bool net_service_poll(struct net_service *service) {
             work = true;
             continue;
         }
-        if (client->responding) {
-            int result = aether_channel_send(client->reply, &client->response);
+        while (client->response_head != NULL) {
+            struct net_response *response = client->response_head;
+            int result = aether_channel_send(client->reply, &response->message);
             if (result == AETHER_OK) {
-                client->responding = false;
+                client->response_head = response->next;
+                if (client->response_head == NULL)
+                    client->response_tail = NULL;
+                ufree(response);
                 work = true;
-            } else if (result != AETHER_BUSY)
-                net_client_destroy(service, client);
+            } else {
+                if (result != AETHER_BUSY)
+                    net_client_destroy(service, client);
+                break;
+            }
         }
     }
     unsigned budget = 64;
     while (service->dirty_head != NULL && budget-- != 0) {
         struct net_socket *socket = service->dirty_head;
+        if (socket->client->response_head != NULL)
+            break;
         struct aether_net_control event = {
             .version = AETHER_NET_VERSION,
             .operation = AETHER_NET_EVENT,

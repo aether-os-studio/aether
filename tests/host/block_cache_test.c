@@ -47,7 +47,7 @@ struct disk {
     unsigned char bytes[16384];
     struct io *head, *tail;
     unsigned int reads;
-    bool reject;
+    bool reject, fail_write;
 };
 
 static int submit(void *state, enum block_device_operation operation,
@@ -82,9 +82,13 @@ static int poll(void *state) {
         struct io *next = io->next;
         if (io->operation == BLOCK_DEVICE_READ)
             memcpy(io->data, disk->bytes + io->sector * 512, io->length);
-        else if (io->operation == BLOCK_DEVICE_WRITE)
+        else if (io->operation == BLOCK_DEVICE_WRITE && !disk->fail_write)
             memcpy(disk->bytes + io->sector * 512, io->data, io->length);
-        io->complete(io->context, AETHER_OK, io->data, io->length);
+        int result = io->operation == BLOCK_DEVICE_WRITE && disk->fail_write
+                         ? AETHER_FAULT
+                         : AETHER_OK;
+        io->complete(io->context, result, io->data,
+                     result == AETHER_OK ? io->length : 0);
         free(io);
         io = next;
     }
@@ -173,13 +177,13 @@ int main(void) {
     assert(block_device_poll(&device) == AETHER_OK);
     assert(first.bytes[0] == 0x11);
     read_block(&device, 2, &first);
-    assert(disk.reads == 6);
+    assert(disk.reads == 5);
     assert(block_device_poll(&device) == AETHER_OK);
     assert(first.bytes[0] == 0x22);
     /* OOM bypasses the cache and preserves asynchronous completion. */
     fail_allocation = true;
     read_block(&device, 2, &first);
-    assert(first.calls == 0 && disk.reads == 7);
+    assert(first.calls == 0 && disk.reads == 6);
     assert(block_device_poll(&device) == AETHER_OK);
     fail_allocation = false;
     disk.reject = true;
@@ -247,6 +251,18 @@ int main(void) {
     read_block(&device, 0, &second);
     assert(block_device_poll(&device) == AETHER_OK);
     assert(disk.reads == reads + 2);
+    /* Failed writes must not populate the cache with uncommitted data. */
+    disk.fail_write = true;
+    write = (struct result){0};
+    assert(block_device_submit(&device, BLOCK_DEVICE_WRITE, 0, data, 4096,
+                               &write, completed) == AETHER_OK);
+    assert(block_device_poll(&device) == AETHER_OK);
+    assert(write.calls == 1 && write.status == AETHER_FAULT);
+    disk.fail_write = false;
+    read_block(&device, 0, &second);
+    assert(disk.reads == reads + 3);
+    assert(block_device_poll(&device) == AETHER_OK);
+    assert(second.bytes[0] == disk.bytes[0] && second.bytes[0] != data[0]);
     block_device_stop(&device);
     assert(allocations == 0);
     puts("block cache: hits, partial writes, LRU, stale reads, OOM and stop "

@@ -1,4 +1,5 @@
 #include "device.h"
+#include "cache.h"
 #include "fs.h"
 #include <aether/ambus.h>
 #include <aether/block.h>
@@ -593,11 +594,15 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             }
         }
         bool busy = false;
+        bool ready = false;
         for (struct block_service *service = services; service != NULL;
-             service = service->next)
+             service = service->next) {
             busy |= block_device_busy(&service->block);
+            ready |= block_cache_busy(&service->block);
+        }
         if (busy) {
-            (void)aether_yield();
+            if (!ready)
+                (void)aether_yield();
             continue;
         }
         size_t kept = 0;

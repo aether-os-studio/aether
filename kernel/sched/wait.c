@@ -7,7 +7,7 @@
 #include <aether/syscall.h>
 
 #define FUTEX_BUCKETS 256U
-#define WAIT_POLL_ATTEMPTS 256U
+#define WAIT_POLL_NS UINT64_C(8000)
 
 struct wait_group;
 
@@ -45,7 +45,7 @@ struct wait_group {
     struct thread *thread;
     uint64_t deadline;
     size_t count;
-    uint32_t capacity;
+    size_t capacity;
     size_t futex_count;
     struct wait_group *cached_next;
     struct wait_link links[];
@@ -61,6 +61,9 @@ static struct wait_cache *group_cache(struct cpu *cpu, size_t capacity) {
 
 /* Reuse this CPU's cached wait groups. */
 static struct wait_group *group_alloc(size_t count) {
+    if (count >
+        (SIZE_MAX - sizeof(struct wait_group)) / sizeof(struct wait_link))
+        return NULL;
     size_t links = count <= WAIT_CACHED_LINKS  ? WAIT_CACHED_LINKS
                    : count <= WAIT_CACHED_MANY ? WAIT_CACHED_MANY
                                                : count;
@@ -85,7 +88,7 @@ static struct wait_group *group_alloc(size_t count) {
     if (group != NULL) {
         group->count = 0;
         group->futex_count = 0;
-        group->capacity = (uint32_t)links;
+        group->capacity = links;
     }
     return group;
 }
@@ -429,14 +432,16 @@ static int wait_current_enter(const struct wait_target *targets, size_t count,
     }
     /* Poll briefly; registration rechecks readiness after linking. */
     if (count == 1) {
-        for (unsigned int attempt = 0; attempt < WAIT_POLL_ATTEMPTS;
-             ++attempt) {
+        uint64_t until = arch_time_ns() + WAIT_POLL_NS;
+        if (deadline < until)
+            until = deadline;
+        for (unsigned int attempt = 0;; ++attempt) {
             if (!scheduler_can_poll(targets->source))
                 break;
-            if (target_ready(targets) ||
-                (deadline != UINT64_MAX && (attempt & 15U) == 0 &&
-                 arch_time_ns() >= deadline))
+            if (target_ready(targets))
                 return AETHER_OK;
+            if ((attempt & 15U) == 0 && arch_time_ns() >= until)
+                break;
             arch_relax();
         }
     }
@@ -547,9 +552,13 @@ static bool futex_value(const struct page_mapping *mapping, uint32_t *value) {
 
 int futex_wait_many(const struct aether_futex_wait *words, size_t count,
                     uint64_t deadline) {
-    if (count == 0 || count > AETHER_FUTEX_MAX_WAIT)
+    if (count == 0 || count > SIZE_MAX / sizeof(struct page_mapping))
         return AETHER_INVALID;
-    struct page_mapping mappings[AETHER_FUTEX_MAX_WAIT];
+    struct page_mapping single;
+    struct page_mapping *mappings =
+        count == 1 ? &single : heap_alloc(count * sizeof(*mappings));
+    if (mappings == NULL)
+        return AETHER_NO_MEMORY;
     size_t held = 0;
     int result = AETHER_OK;
     for (size_t index = 0; index < count; ++index) {
@@ -577,6 +586,8 @@ int futex_wait_many(const struct aether_futex_wait *words, size_t count,
     if (group == NULL) {
         for (size_t index = 0; index < held; ++index)
             resource_put(&mappings[index].memory->resource);
+        if (mappings != &single)
+            heap_free(mappings);
         return result == AETHER_OK ? AETHER_NO_MEMORY : result;
     }
     group->thread = thread_current();
@@ -623,6 +634,8 @@ int futex_wait_many(const struct aether_futex_wait *words, size_t count,
         insert_deadline(group, false);
     }
     wait_unlock(flags);
+    if (mappings != &single)
+        heap_free(mappings);
     if (result != AETHER_OK)
         release_group(group);
     return result;

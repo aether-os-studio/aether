@@ -12,6 +12,7 @@
    racing with itself -- which is a thing Linux lets happen too. */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -180,6 +181,10 @@ void __aether_local_release(enum aether_local_kind kind, size_t index) {
     case AETHER_LOCAL_EPOLL:
         if (--aether_local_epoll_sets[index].references == 0) {
             __aether_epoll_notify(&aether_local_epoll_sets[index]);
+            /* The set is over, and the server is told so: the area it was
+               answered in is let go of rather than held until the program
+               ends. */
+            __aether_poll_watch_free(aether_local_epoll_sets[index].watch);
             memset(&aether_local_epoll_sets[index], 0,
                    sizeof(aether_local_epoll_sets[index]));
         }
@@ -232,6 +237,31 @@ int __aether_local_cloexec(int descriptor, int set, int *value) {
         entry->cloexec = *value != 0;
     else
         *value = entry->cloexec ? 1 : 0;
+    return 1;
+}
+
+int __aether_local_status(int descriptor, int set, int *value) {
+    struct aether_eventfd *counter = __aether_eventfd_for(descriptor);
+    if (counter != NULL) {
+        if (set)
+            counter->flags = (counter->flags & ~EFD_NONBLOCK) |
+                             ((*value & O_NONBLOCK) != 0 ? EFD_NONBLOCK : 0);
+        else
+            *value = O_RDWR |
+                     ((counter->flags & EFD_NONBLOCK) != 0 ? O_NONBLOCK : 0);
+        return 1;
+    }
+    struct aether_timerfd *timer = __aether_timerfd_for(descriptor);
+    struct aether_signalfd *signals = __aether_signalfd_for(descriptor);
+    bool *nonblock = timer != NULL     ? &timer->nonblock
+                     : signals != NULL ? &signals->nonblock
+                                       : NULL;
+    if (nonblock == NULL)
+        return 0;
+    if (set)
+        *nonblock = (*value & O_NONBLOCK) != 0;
+    else
+        *value = O_RDWR | (*nonblock ? O_NONBLOCK : 0);
     return 1;
 }
 
@@ -296,6 +326,24 @@ int __aether_local_dup_to(int descriptor, int target, int *value) {
     return 1;
 }
 
+/* A fork does not copy the watches: they belong to the process that made them,
+   and the server answers them for that one. The child answers its own sets
+   here instead, which is what a set of the parent's was worth to it anyway. */
+void __aether_epoll_fork(void) {
+    for (size_t set = 0; set < (size_t)AETHER_EPOLL_SET_LIMIT; ++set) {
+        struct aether_epoll_set *watches = &aether_local_epoll_sets[set];
+        if (!watches->used || watches->watch == NULL)
+            continue;
+        (void)aether_unmap(0, (uint64_t)(uintptr_t)watches->watch->area,
+                           watches->watch->size);
+        watches->watch = NULL;
+        watches->dirty = true;
+        watches->local_count = watches->count;
+        for (size_t index = 0; index < watches->count; ++index)
+            watches->watches[index].watched = false;
+    }
+}
+
 /* Whether a descriptor of ours is ready, in the direction asked about.
  *
  * A set is readable when the set inside it has something to report and is
@@ -351,12 +399,31 @@ int __aether_local_poll(int descriptor, int writing, int *ready) {
         *ready = error == 0 && (waiting & signals->mask) != 0;
         return 1;
     }
-    __aether_poll_fallback();
     /* A timer is only ever readable, and only once its time has come. Writing
        to one is a mistake Linux answers by not being a thing that can
-       happen. */
+       happen. The wait ends when the timer does, so there is no word to
+       wait on here. */
     *ready = !writing && __aether_timerfd_expirations(timer) != 0;
     return 1;
+}
+
+/* When a descriptor of ours that is a timer comes due, in the monotonic clock
+ * the waits here are kept in, or zero when it is not a timer.
+ *
+ * A wait on a timer ends when the timer does, and that is what makes a timer
+ * something to wait on rather than something to ask about over and over. */
+uint64_t __aether_local_timer_deadline(int descriptor) {
+    const struct aether_timerfd *timer = __aether_timerfd_for(descriptor);
+    if (timer == NULL || !timer->armed)
+        return 0;
+    uint64_t now = 0;
+    if (__aether_timerfd_now(timer->clock_kind, &now) != 0)
+        return 0;
+    int64_t monotonic = aether_clock(AETHER_CLOCK_MONOTONIC);
+    if (monotonic < 0)
+        return 0;
+    uint64_t remaining = timer->deadline > now ? timer->deadline - now : 0;
+    return (uint64_t)monotonic + remaining;
 }
 
 /* A read of a descriptor of ours. `error` carries what the call answers when it

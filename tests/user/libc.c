@@ -39,6 +39,7 @@
 #include <sys/resource.h>
 #include <sys/reboot.h>
 #include <sys/socket.h>
+#include <sys/sendfile.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -824,8 +825,9 @@ static void *raw_futex_waker(void *pointer) {
     return (void *)(uintptr_t)(result < 0);
 }
 
+enum { VECTOR_WORDS = 129 };
 struct vector_wake {
-    atomic_uint words[AETHER_FUTEX_MAX_WAIT];
+    atomic_uint words[VECTOR_WORDS];
     atomic_uint request;
     atomic_bool stop;
 };
@@ -841,7 +843,7 @@ static void *vector_waker(void *pointer) {
             continue;
         }
         previous = request;
-        unsigned int index = (request - 1) % AETHER_FUTEX_MAX_WAIT;
+        unsigned int index = (request - 1) % VECTOR_WORDS;
         atomic_store_explicit(&wake->words[index], request,
                               memory_order_release);
         if (aether_futex_wake((const uint32_t *)&wake->words[index],
@@ -853,13 +855,13 @@ static void *vector_waker(void *pointer) {
 
 static int check_futex_vector(void) {
     struct vector_wake wake = {0};
-    struct aether_futex_wait words[AETHER_FUTEX_MAX_WAIT];
+    struct aether_futex_wait words[VECTOR_WORDS];
     pthread_t worker;
     if (pthread_create(&worker, NULL, vector_waker, &wake) != 0)
         return 89;
     int error = 0;
     for (unsigned int turn = 1; turn <= 256; ++turn) {
-        for (unsigned int i = 0; i < AETHER_FUTEX_MAX_WAIT; ++i)
+        for (unsigned int i = 0; i < VECTOR_WORDS; ++i)
             words[i] = (struct aether_futex_wait){
                 .address = (uintptr_t)&wake.words[i],
                 .expected =
@@ -867,11 +869,10 @@ static int check_futex_vector(void) {
         atomic_store_explicit(&wake.request, turn, memory_order_release);
         uint64_t deadline =
             aether_clock(AETHER_CLOCK_MONOTONIC) + UINT64_C(1000000000);
-        unsigned int index = (turn - 1) % AETHER_FUTEX_MAX_WAIT;
+        unsigned int index = (turn - 1) % VECTOR_WORDS;
         while (atomic_load_explicit(&wake.words[index], memory_order_acquire) !=
                turn) {
-            int result =
-                aether_futex_wait_many(words, AETHER_FUTEX_MAX_WAIT, deadline);
+            int result = aether_futex_wait_many(words, VECTOR_WORDS, deadline);
             if (result != AETHER_OK && result != AETHER_BUSY) {
                 error = 89;
                 break;
@@ -1060,6 +1061,7 @@ struct pipe_writer {
 };
 
 static atomic_uint io_interrupts;
+static volatile sig_atomic_t io_console = -1;
 
 struct interrupt_target {
     aether_handle_t native;
@@ -1068,6 +1070,9 @@ struct interrupt_target {
 };
 
 static void io_interrupted(int number) {
+    if (io_console >= 0 &&
+        write(io_console, "console: signal write\n", 22) != 22)
+        atomic_fetch_add_explicit(&io_interrupts, 100, memory_order_relaxed);
     atomic_fetch_add_explicit(&io_interrupts,
                               (number == SIGUSR1 || number == SIGUSR2 ||
                                number == SIGPIPE || number == SIGCHLD ||
@@ -1215,7 +1220,9 @@ static int check_cancelled_io(void) {
         read(console, buffer, 1) != -1 || errno != EAGAIN ||
         fcntl(console, F_SETFL, 0) != 0)
         return 79;
+    io_console = console;
     error = check_io_interrupt(console, buffer, NULL, -1);
+    io_console = -1;
     if (error != 0 || close(console) != 0)
         return error != 0 ? error : 79;
     int ready[2];
@@ -2294,6 +2301,10 @@ static int check_socket_notifications(void) {
         if (bind(source, (void *)&wake.address, sizeof(wake.address)) != 0 ||
             (kind == 0 && listen(source, 4) != 0))
             return 1;
+        int alias = dup(source);
+        if (alias < 0 || close(source) != 0)
+            return 1;
+        source = alias;
         wake.socket = socket(AF_UNIX, kind == 0 ? SOCK_STREAM : SOCK_DGRAM, 0);
         if (wake.socket < 0)
             return 1;
@@ -2691,6 +2702,13 @@ static bool eventfd_concurrent(int flags) {
 static int check_eventfd(void) {
     int counter = eventfd(0, EFD_NONBLOCK);
     if (counter < 0)
+        return 320;
+    int alias = dup(counter), enabled = 0;
+    if (alias < 0 || (fcntl(alias, F_GETFL) & O_NONBLOCK) == 0 ||
+        ioctl(counter, FIONBIO, &enabled) != 0 ||
+        (fcntl(alias, F_GETFL) & O_NONBLOCK) != 0 ||
+        fcntl(alias, F_SETFL, O_NONBLOCK) != 0 ||
+        (fcntl(counter, F_GETFL) & O_NONBLOCK) == 0 || close(alias) != 0)
         return 320;
     /* Empty, so nothing to read -- and with EFD_NONBLOCK that is a failure to
      * report rather than a wait, which is what makes the check above it
@@ -3287,8 +3305,167 @@ static int check_truncate(void) {
     return aether_log_print(AETHER_LOG_INFO, passed, sizeof(passed) - 1);
 }
 
+static int async_signal(int descriptor, int timeout) {
+    struct pollfd watched = {.fd = descriptor, .events = POLLIN};
+    int ready = poll(&watched, 1, timeout);
+    if (ready <= 0)
+        return ready;
+    struct signalfd_siginfo info;
+    return read(descriptor, &info, sizeof(info)) == sizeof(info)
+               ? (int)info.ssi_signo
+               : -1;
+}
+
+static int check_async_io(void) {
+    sigset_t signals, saved;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGIO);
+    if (sigprocmask(SIG_BLOCK, &signals, &saved) != 0)
+        return 941;
+    int notifications = signalfd(-1, &signals, SFD_NONBLOCK | SFD_CLOEXEC);
+    int pair[2], enabled = 1;
+    if (notifications < 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0)
+        return 942;
+    int alias = dup(pair[0]);
+    if (alias < 0 || fcntl(pair[0], F_GETOWN) != 0 ||
+        fcntl(pair[0], F_SETOWN, INT32_MAX) != -1 || errno != ESRCH ||
+        fcntl(pair[0], F_SETOWN, -getpgrp()) != 0 ||
+        fcntl(alias, F_GETOWN) != -getpgrp() ||
+        fcntl(alias, F_SETOWN, getpid()) != 0 ||
+        ioctl(pair[0], FIOASYNC, &enabled) != 0 ||
+        (fcntl(alias, F_GETFL) & O_ASYNC) == 0)
+        return 943;
+    if (async_signal(notifications, 20) != 0)
+        return 944;
+    char byte;
+    for (unsigned int turn = 0; turn < 2; ++turn)
+        if (write(pair[1], "a", 1) != 1 ||
+            async_signal(notifications, 2000) != SIGIO ||
+            read(alias, &byte, 1) != 1 || byte != 'a')
+            return 945;
+    enabled = 0;
+    if (ioctl(alias, FIOASYNC, &enabled) != 0 ||
+        (fcntl(pair[0], F_GETFL) & O_ASYNC) != 0 ||
+        write(pair[1], "b", 1) != 1 || async_signal(notifications, 20) != 0 ||
+        read(alias, &byte, 1) != 1 || byte != 'b' ||
+        fcntl(alias, F_SETFL, fcntl(alias, F_GETFL) | O_ASYNC) != 0)
+        return 946;
+    pid_t parent = getpid(), child = fork();
+    if (child == 0) {
+        if (fcntl(alias, F_GETOWN) != parent ||
+            (fcntl(alias, F_GETFL) & O_ASYNC) == 0 || close(pair[0]) != 0 ||
+            close(alias) != 0 || write(pair[1], "c", 1) != 1)
+            _exit(1);
+        _exit(0);
+    }
+    int status;
+    if (child < 0 || waitpid(child, &status, 0) != child ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+        async_signal(notifications, 2000) != SIGIO ||
+        read(alias, &byte, 1) != 1 || byte != 'c' || close(pair[0]) != 0 ||
+        close(alias) != 0 || close(pair[1]) != 0 || close(notifications) != 0)
+        return 947;
+    if (sigprocmask(SIG_SETMASK, &saved, NULL) != 0)
+        return 948;
+    puts("libc: async socket ownership, SIGIO, dup and fork passed");
+    return 0;
+}
+
+static int check_sendfile(void) {
+#define SENDFILE_CHECK(x)                                                      \
+    do {                                                                       \
+        if (!(x)) {                                                            \
+            printf("libc: sendfile line=%d errno=%d\n", __LINE__, errno);      \
+            return 949;                                                        \
+        }                                                                      \
+    } while (0)
+    static unsigned char data[131109], received[8191];
+    for (size_t i = 0; i < sizeof(data); ++i)
+        data[i] = (unsigned char)(i * 31U + i / 251U);
+    for (int kind = 0; kind < 2; ++kind) {
+        int source = kind == 0 ? memfd_create("sendfile", 0)
+                               : open("/tmp/sendfile-source",
+                                      O_CREAT | O_TRUNC | O_RDWR, 0600);
+        int pair[2];
+        SENDFILE_CHECK(source >= 0 &&
+                       write(source, data, sizeof(data)) == sizeof(data));
+        SENDFILE_CHECK(kind == 0
+                           ? pipe2(pair, O_NONBLOCK) == 0
+                           : socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0,
+                                        pair) == 0);
+        SENDFILE_CHECK(lseek(source, 17, SEEK_SET) == 17);
+        int pending = -1;
+        SENDFILE_CHECK(ioctl(source, FIONREAD, &pending) == 0 &&
+                       pending == sizeof(data) - 17);
+        int alias = dup(source);
+        off_t offset = 3;
+        ssize_t n = sendfile(pair[1], source, &offset, sizeof(data));
+        SENDFILE_CHECK(alias >= 0 && n == 65536 && offset == 3 + n &&
+                       lseek(alias, 0, SEEK_CUR) == 17);
+        SENDFILE_CHECK(sendfile(pair[1], source, &offset, 1) == -1 &&
+                       errno == EAGAIN && offset == 65539);
+        size_t taken = 0;
+        while (taken < sizeof(data) - 3) {
+            n = read(pair[0], received, sizeof(received));
+            SENDFILE_CHECK(n > 0 &&
+                           memcmp(received, data + 3 + taken, (size_t)n) == 0);
+            taken += (size_t)n;
+            off_t previous = offset;
+            n = sendfile(pair[1], source, &offset, sizeof(data));
+            SENDFILE_CHECK(n >= 0 && offset == previous + n);
+        }
+        SENDFILE_CHECK(offset == sizeof(data) &&
+                       sendfile(pair[1], source, &offset, 99) == 0);
+        SENDFILE_CHECK(lseek(source, 0, SEEK_CUR) == 17 &&
+                       sendfile(pair[1], alias, NULL, 11) == 11 &&
+                       lseek(source, 0, SEEK_CUR) == 28 &&
+                       read(pair[0], received, 11) == 11 &&
+                       memcmp(received, data + 17, 11) == 0);
+        off64_t wide = 4093;
+        SENDFILE_CHECK(sendfile64(pair[1], source, &wide, 127) == 127 &&
+                       wide == 4220 && read(pair[0], received, 127) == 127 &&
+                       memcmp(received, data + 4093, 127) == 0);
+#ifdef SYS_sendfile
+        offset = 8193;
+        SENDFILE_CHECK(syscall(SYS_sendfile, pair[1], source, &offset, 31) ==
+                           31 &&
+                       offset == 8224 && read(pair[0], received, 31) == 31 &&
+                       memcmp(received, data + 8193, 31) == 0);
+#endif
+        offset = -1;
+        SENDFILE_CHECK(sendfile(pair[1], source, &offset, 1) == -1 &&
+                       errno == EINVAL && offset == -1);
+        SENDFILE_CHECK(sendfile(pair[1], -1, NULL, 1) == -1 && errno == EBADF);
+        SENDFILE_CHECK(sendfile(pair[1], pair[0], NULL, 1) == -1 &&
+                       errno == EINVAL);
+        SENDFILE_CHECK(fcntl(pair[1], F_SETFL, O_APPEND | O_NONBLOCK) == 0 &&
+                       sendfile(pair[1], source, NULL, 1) == -1 &&
+                       errno == EINVAL &&
+                       fcntl(pair[1], F_SETFL, O_NONBLOCK) == 0);
+        SENDFILE_CHECK(close(pair[0]) == 0);
+        void (*previous)(int) = signal(SIGPIPE, SIG_IGN);
+        SENDFILE_CHECK(previous != SIG_ERR &&
+                       sendfile(pair[1], source, NULL, 1) == -1 &&
+                       errno == EPIPE && lseek(source, 0, SEEK_CUR) == 28 &&
+                       signal(SIGPIPE, previous) != SIG_ERR);
+        SENDFILE_CHECK(close(pair[1]) == 0 && close(alias) == 0 &&
+                       close(source) == 0);
+    }
+    SENDFILE_CHECK(unlink("/tmp/sendfile-source") == 0);
+    puts("libc: sendfile offsets, short writes, backpressure and stream "
+         "integrity passed");
+#undef SENDFILE_CHECK
+    return 0;
+}
+
 /* A socketpair, which is how two ends that are each other's peer are made. */
 static int check_socketpair(void) {
+    int sent = check_sendfile();
+    if (sent != 0)
+        return sent;
+    int asynchronous = check_async_io();
+    if (asynchronous != 0)
+        return asynchronous;
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0)
         return 118;
@@ -3522,6 +3699,8 @@ static int check_messages(void) {
     if (write(tube[1], marker, sizeof(marker)) != (ssize_t)sizeof(marker))
         return 202;
     if (ioctl(tube[0], FIONREAD, &pending) != 0 ||
+        pending != (int)sizeof(marker) ||
+        ioctl(tube[1], FIONREAD, &pending) != 0 ||
         pending != (int)sizeof(marker))
         return 927;
     const char payload[] = "with a descriptor";
@@ -4298,6 +4477,26 @@ static int check_named_sockets(void) {
  * that is told where to send by a command line, an environment variable or a
  * configuration file has instead of a connection. */
 static int check_datagram_sockets(void) {
+    int pair[2], pending = -1;
+    char bytes[8];
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) != 0 ||
+        ioctl(pair[1], FIONREAD, &pending) != 0 || pending != 0 ||
+        send(pair[0], "", 0, 0) != 0 || send(pair[0], "abcd", 4, 0) != 4 ||
+        send(pair[0], "xy", 2, 0) != 2 ||
+        ioctl(pair[1], FIONREAD, &pending) != 0 || pending != 0 ||
+        recv(pair[1], bytes, sizeof(bytes), 0) != 0)
+        return 950;
+    for (int query = 0; query < 2; ++query)
+        if (ioctl(pair[1], FIONREAD, &pending) != 0 || pending != 4)
+            return 951;
+    if (recv(pair[1], bytes, sizeof(bytes), 0) != 4 ||
+        memcmp(bytes, "abcd", 4) != 0 ||
+        ioctl(pair[1], FIONREAD, &pending) != 0 || pending != 2 ||
+        recv(pair[1], bytes, sizeof(bytes), 0) != 2 ||
+        memcmp(bytes, "xy", 2) != 0 ||
+        ioctl(pair[1], FIONREAD, &pending) != 0 || pending != 0 ||
+        close(pair[0]) != 0 || close(pair[1]) != 0)
+        return 952;
     const char *path = "/tmp/aether-libc-dgram";
     const char *refusing = "/tmp/aether-libc-dgram-refusing";
     const char *missing = "/tmp/aether-libc-dgram-missing";
@@ -4752,6 +4951,29 @@ static int check_pipes(void) {
 
 /* A memfd grows after it has been mapped. */
 static int check_shared_file(void) {
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    unsigned char *shared = mmap(NULL, 2 * page + 1, PROT_READ | PROT_WRITE,
+                                 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared == MAP_FAILED ||
+        mmap(shared, page, PROT_READ, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+             -1, 0) != shared ||
+        shared[0] != 0 ||
+        mprotect(shared, 3 * page, PROT_READ | PROT_WRITE) != 0)
+        return 939;
+    shared[0] = 41;
+    pid_t child = fork();
+    if (child == 0) {
+        if (shared[0] != 41 || shared[2 * page] != 0)
+            _exit(1);
+        shared[0] = 42;
+        shared[2 * page] = 43;
+        _exit(0);
+    }
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0 || shared[0] != 42 ||
+        shared[2 * page] != 43 || munmap(shared, 2 * page + 1) != 0)
+        return 940;
     const char *path = "/tmp/libc-shared-memory";
     int rw = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (rw < 0)
@@ -5459,7 +5681,9 @@ static int stage_thread_stacks(void) {
 }
 
 static int stage_unix_messages(void) {
-    int error = check_messages();
+    int error = check_async_io();
+    if (error == 0)
+        error = check_messages();
     if (error == 0)
         error = check_memfd_namespace();
     if (error != 0) {

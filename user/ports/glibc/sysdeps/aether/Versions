@@ -544,6 +544,7 @@ libc {
     aether_exec_decode;
     aether_exec_pack;
     aether_futex_wait;
+    aether_futex_wait_many;
     aether_futex_wake;
     aether_get_kernel_info;
     aether_get_registers;
@@ -556,6 +557,7 @@ libc {
     aether_interrupt_configure;
     aether_log_panic;
     aether_log_print;
+    aether_log_stream;
     aether_map;
     aether_map_any;
     aether_map_fixed;

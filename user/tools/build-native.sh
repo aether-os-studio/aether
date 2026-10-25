@@ -197,7 +197,7 @@ liblwip)
 	mkdir -p "$DESTDIR/usr/share/licenses/aether-lwip"
 	cp "$AETHER_SOURCE/COPYING" "$DESTDIR/usr/share/licenses/aether-lwip/"
 	;;
-init | ambus | dtb | console | blockserver | netserver | display | fbcon | ps2 | posixd | xhci)
+init | ambus | dtb | console | blockserver | netserver | display | simple | fbcon | ps2 | posixd | xhci)
 	pool_add assemble "$root/sys/libsys/arch/$AETHER_ARCH/start.S" "$crt"
 	pool_drain
 
@@ -244,6 +244,13 @@ init | ambus | dtb | console | blockserver | netserver | display | fbcon | ps2 |
 		program="$objects_dir/netserver.elf"
 		destination=/drivers/netserver.elf
 		;;
+	simple)
+		CPPFLAGS="$CPPFLAGS -DAETHER_SIMPLE_DISPLAY"
+		objects=$(compile_tree "$root/drivers/gpu/display/*.c" "$root/drivers/gpu/simple/*.c")
+		libraries="$AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
+		program="$objects_dir/simple.elf"
+		destination=/drivers/simple.elf
+		;;
 	display)
 		# The graphics service links a replaceable device backend.
 		objects=$(compile_tree "$root/drivers/gpu/display/*.c")
@@ -253,7 +260,7 @@ init | ambus | dtb | console | blockserver | netserver | display | fbcon | ps2 |
 		;;
 	fbcon)
 		objects=$(compile_tree "$root/drivers/fbcon/*.c")
-		libraries="$AETHER_LIBDIR/libdriver.a $libraries"
+		libraries="$AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/fbcon.elf"
 		destination=/drivers/fbcon.elf
 		;;

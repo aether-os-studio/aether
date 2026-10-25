@@ -37,11 +37,13 @@ enum aether_display_operation {
     AETHER_DISPLAY_IDENTITY,
     /* Retain memory without attaching it to a renderer context. The reply
      * uses IMPORT's slots; DESTROY releases the connection's reference. */
-    AETHER_DISPLAY_HOLD
+    AETHER_DISPLAY_HOLD,
+    AETHER_DISPLAY_RETIRE,
+    AETHER_DISPLAY_BOOT_ACCESS
 };
 
 /* The highest operation a request may name. */
-#define AETHER_DISPLAY_OPERATION_MAX AETHER_DISPLAY_HOLD
+#define AETHER_DISPLAY_OPERATION_MAX AETHER_DISPLAY_BOOT_ACCESS
 
 /* What the device is, as the driver driving it describes it. */
 #define AETHER_DISPLAY_NAME_MAX 32U

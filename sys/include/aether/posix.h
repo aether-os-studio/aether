@@ -4,7 +4,7 @@
 #include <aether/ipc.h>
 
 /* Ancillary credentials are authenticated by the server. */
-#define AETHER_POSIX_VERSION 0x5058000FU
+#define AETHER_POSIX_VERSION 0x50580011U
 /* The largest single transfer a read or write against a server-served file
  * moves in one request. */
 #define AETHER_POSIX_TRANSFER_MAX 65536U
@@ -104,11 +104,18 @@ enum aether_posix_vt_operation {
 #define AETHER_POSIX_SHARED_RING 64U
 #define AETHER_POSIX_SHARED_POLL 128U
 #define AETHER_POSIX_SHARED_INBOX 256U
+#define AETHER_POSIX_ASYNC 512U
+#define AETHER_POSIX_DIRECT_POLL 1024U
 
 #define AETHER_POSIX_POLL_READABLE 1U
 #define AETHER_POSIX_POLL_WRITABLE 2U
 #define AETHER_POSIX_POLL_ERROR 4U
 #define AETHER_POSIX_POLL_HANGUP 8U
+#define AETHER_POSIX_POLL_READ_HANGUP 256U
+/* The descriptor is not one the server holds. POSIX gives it a place of its
+   own in the answer, and the rest of the set is still looked at. */
+#define AETHER_POSIX_POLL_INVALID 16U
+#define AETHER_POSIX_POLL_EOF 1024U
 
 /* Capture sequence before events; wait only while sequence is unchanged. */
 struct aether_posix_poll_state {
@@ -116,6 +123,47 @@ struct aether_posix_poll_state {
     uint32_t events;
     uint32_t read_sequence;
     uint32_t write_sequence;
+};
+
+/* A watch: a set of descriptors the server watches for the caller.
+ *
+ * The caller writes the set into the area it shares with the server, and the
+ * server writes the answer back into it. The members come first and the ready
+ * list follows them, both `capacity` long, so that neither side has to move
+ * anything to make room for the other. */
+struct aether_posix_poll_member {
+    uint32_t descriptor;
+    uint32_t events;
+    uint32_t index;
+    uint32_t reserved;
+};
+
+/* One member of the ready list: what is ready, and how many times each
+ * direction has become ready. The counts are what tells an edge-triggered
+ * watcher whether it has been told about this readiness already; the two
+ * directions are counted apart, because a socket that stays writable must
+ * still report an incoming message. */
+struct aether_posix_poll_ready {
+    uint32_t descriptor;
+    uint32_t events;
+    uint32_t read_edge;
+    uint32_t write_edge;
+    uint32_t index;
+    uint32_t reserved[3];
+};
+
+struct aether_posix_poll_area {
+    /* The number that moves when the answer changes, and the word a wait ends
+     * on. */
+    _Alignas(64) uint32_t sequence;
+    uint32_t member_count;
+    uint32_t ready_count;
+    uint32_t capacity;
+    /* Set when the server cannot watch one of the members: there is nothing to
+     * be told about that one when it changes, so the caller has to ask. */
+    uint32_t stale;
+    uint32_t reserved[3];
+    /* The members follow, then the ready list. */
 };
 #define AETHER_POSIX_WNOHANG 1U
 #define AETHER_POSIX_WUNTRACED 2U
@@ -139,6 +187,8 @@ struct aether_posix_poll_state {
 /* Ask for a descriptor that names the file rather than one that reads it, and
  * -- together with NOFOLLOW -- let it be a descriptor for a link itself. */
 #define AETHER_POSIX_OPEN_PATH 64U
+/* FD_DATA argument 2 also omits regular-file memory when set to 1. */
+#define AETHER_POSIX_OPEN_NO_MEMORY 128U
 #define AETHER_POSIX_SPAWN_SETSID 1U
 #define AETHER_POSIX_SPAWN_CTTY 2U
 /* This child is the machine's init. */
@@ -307,8 +357,14 @@ enum aether_posix_operation {
     AETHER_POSIX_CLONE = 160,
     AETHER_POSIX_CAPABILITY,
     AETHER_POSIX_PRCTL,
-    AETHER_POSIX_MAP_FILE_SYNC
+    AETHER_POSIX_MAP_FILE_SYNC,
+    AETHER_POSIX_SENDFILE,
+    AETHER_POSIX_POLL_WATCH,
+    AETHER_POSIX_POLL_SET
 };
+
+/* SENDFILE: input fd/object, output fd/object, count, offset or AT_DESCRIPTOR.
+ * Returns accepted bytes and the resulting input offset in slots 0 and 1. */
 
 /* RECORD_LOCK: fd, QUERY|OFD flags, type, whence, signed start, signed length.
  * Queries return type/start/length/PID in slots 2..5; zero length means EOF. */
@@ -662,6 +718,7 @@ struct aether_posix_fd_view {
     _Atomic uint64_t inode;
     _Atomic uint32_t descriptor_flags;
     _Atomic uint32_t status_flags;
+    struct aether_posix_poll_state poll;
 };
 
 struct aether_posix_view {

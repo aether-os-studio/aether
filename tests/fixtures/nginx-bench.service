@@ -1,0 +1,11 @@
+[Unit]
+Description=Aether nginx benchmark
+Requires=multi-user.target
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/bin/sh /nginx-bench.sh
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console

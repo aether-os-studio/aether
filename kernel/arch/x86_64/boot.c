@@ -80,6 +80,36 @@ static bool add_legacy_device(struct boot_info *info,
     return true;
 }
 
+static bool read_framebuffer(const uint8_t *parameters,
+                             struct boot_info *info) {
+    /* Linux boot protocol screen_info: VESA linear framebuffer or EFI GOP. */
+    if (parameters[0x0f] != 0x23 && parameters[0x0f] != 0x70)
+        return true;
+    struct aether_framebuffer_info fb = {
+        .address = read32(parameters + 0x18),
+        .width = read16(parameters + 0x12),
+        .height = read16(parameters + 0x14),
+        .stride = read16(parameters + 0x24),
+        .bits_per_pixel = (uint8_t)read16(parameters + 0x16),
+        .red_size = parameters[0x26],
+        .red_shift = parameters[0x27],
+        .green_size = parameters[0x28],
+        .green_shift = parameters[0x29],
+        .blue_size = parameters[0x2a],
+        .blue_shift = parameters[0x2b],
+    };
+    if ((read32(parameters + 0x36) & 2U) != 0)
+        fb.address |= (uint64_t)read32(parameters + 0x3a) << 32;
+    fb.size = (uint64_t)fb.stride * fb.height;
+    if (!aether_framebuffer_valid(&fb) ||
+        !range_valid(fb.address, fb.size, PHYSICAL_LIMIT))
+        return true;
+    if (!add_region(info->reserved, &info->reserved_count, fb.address, fb.size))
+        return false;
+    info->framebuffer = fb;
+    return true;
+}
+
 bool arch_boot_info(const void *argument, uint64_t boot_level,
                     struct boot_info *info) {
     (void)boot_level;
@@ -111,6 +141,8 @@ bool arch_boot_info(const void *argument, uint64_t boot_level,
         return false;
     if (!add_region(info->reserved, &info->reserved_count, AP_TRAMPOLINE_BASE,
                     PAGE_SIZE))
+        return false;
+    if (!read_framebuffer(parameters, info))
         return false;
 
     uint64_t initramfs =

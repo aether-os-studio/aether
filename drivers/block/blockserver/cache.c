@@ -106,8 +106,8 @@ static void remember(struct block_device *device, uint64_t block,
     make_newest(cache, entry);
 }
 
-static void read_completed(void *context, int result, void *data,
-                           uint32_t length) {
+static void transfer_completed(void *context, int result, void *data,
+                               uint32_t length) {
     struct cached_read *read = context;
     struct block_device *device = read->device;
     if (!device->failed && result == AETHER_OK && data != NULL &&
@@ -137,7 +137,7 @@ int block_cache_submit(struct block_device *device,
         for (uint64_t block = first; block <= last; ++block)
             invalidate(cache, block);
     }
-    if (operation != BLOCK_DEVICE_READ ||
+    if ((operation != BLOCK_DEVICE_READ && operation != BLOCK_DEVICE_WRITE) ||
         length % BLOCK_CACHE_BLOCK_SIZE != 0 ||
         sector % (BLOCK_CACHE_BLOCK_SIZE / 512U) != 0 ||
         device->cache_limit == 0)
@@ -152,7 +152,9 @@ int block_cache_submit(struct block_device *device,
         return device->ops->submit(device->state, operation, sector, data,
                                    length, context, complete);
     uint64_t block = sector / (BLOCK_CACHE_BLOCK_SIZE / 512U);
-    struct cache_entry *entry = uhashmap_get(&cache->entries, block);
+    struct cache_entry *entry = operation == BLOCK_DEVICE_READ
+                                    ? uhashmap_get(&cache->entries, block)
+                                    : NULL;
     *read = (struct cached_read){.device = device,
                                  .entry = entry,
                                  .block = block,
@@ -202,7 +204,7 @@ int block_cache_submit(struct block_device *device,
         return AETHER_OK;
     }
     int result = device->ops->submit(device->state, operation, sector, data,
-                                     length, read, read_completed);
+                                     length, read, transfer_completed);
     if (result != AETHER_OK)
         ufree(read);
     return result;

@@ -16,6 +16,10 @@
 #define AETHER_WAIT_FOREVER UINT64_MAX
 /* A wait that observes the sequence after checking the queue. */
 #define AETHER_QUEUE_WAIT_NEXT UINT64_MAX
+/* How many times a waiter looks at the shared word before it sleeps on it. The
+ * answer usually arrives within a few microseconds, and a look costs nothing
+ * where a sleep costs a system call to wake and another to be woken. */
+#define AETHER_IPC_SPIN 4096U
 
 /* Channel mappings: read-only header, producer control, ring, consumer page. */
 #define AETHER_CHANNEL_CONTROL_OFFSET AETHER_PAGE_SIZE

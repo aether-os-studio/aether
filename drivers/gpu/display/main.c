@@ -74,6 +74,7 @@ struct connection {
     struct buffer_reference *references;
     bool master;
     bool closing;
+    bool boot_suspended;
     /* The device context this connection's renderer objects live in, or zero
      * when it has not asked for one. */
     uint32_t context;
@@ -124,6 +125,8 @@ struct display {
     aether_handle_t channel;
     uintptr_t mapping;
     bool registered;
+    bool retiring;
+    size_t boot_holds;
     uint32_t width;
     uint32_t height;
     /* Which connection owns the screen, as an index plus one, so that zero
@@ -285,7 +288,8 @@ static struct buffer *allocate_buffer(void) {
 
 static void publish_buffer(struct buffer *buffer) {
     (void)uhashmap_put(&display.identifiers, buffer->resource, buffer);
-    (void)uhashmap_put(&display.addresses, buffer->address, buffer);
+    if (buffer->address != 0)
+        (void)uhashmap_put(&display.addresses, buffer->address, buffer);
     buffer->next = display.buffers;
     if (buffer->next != NULL)
         buffer->next->previous = buffer;
@@ -317,7 +321,8 @@ static void put_buffer(struct buffer *buffer) {
     if (--buffer->references != 0)
         return;
     (void)uhashmap_remove(&display.identifiers, buffer->resource);
-    (void)uhashmap_remove(&display.addresses, buffer->address);
+    if (buffer->address != 0)
+        (void)uhashmap_remove(&display.addresses, buffer->address);
     buffer->retired_next = retired_buffers;
     retired_buffers = buffer;
 }
@@ -468,8 +473,10 @@ static int create_buffer(uint32_t width, uint32_t height, uint32_t format,
         return (int)memory;
     }
     aether_handle_t handle = (aether_handle_t)memory;
-    struct aether_dma_info info;
-    result = aether_dma_info(handle, &info);
+    struct aether_dma_info info = {0};
+    result = display.device.info.boot_framebuffer
+                 ? AETHER_OK
+                 : aether_dma_info(handle, &info);
     if (result != AETHER_OK) {
         unref_resource(resource);
         (void)aether_destroy_handle(handle);
@@ -670,7 +677,8 @@ static void destroy_buffer(struct buffer *buffer) {
     unref_resource(buffer->resource);
     (void)aether_destroy_handle(buffer->memory);
     (void)uhashmap_remove(&display.identifiers, buffer->resource);
-    (void)uhashmap_remove(&display.addresses, buffer->address);
+    if (buffer->address != 0)
+        (void)uhashmap_remove(&display.addresses, buffer->address);
     if (buffer->previous != NULL)
         buffer->previous->next = buffer->next;
     else
@@ -697,13 +705,18 @@ static void present_done(void *context, int result);
 static void answer(struct connection *connection, int result,
                    const uint64_t *arguments);
 
+static int sync_pixels(struct buffer *buffer, size_t offset, size_t size) {
+    if (display.device.info.boot_framebuffer)
+        return AETHER_OK;
+    return aether_dma_sync(buffer->memory, offset, size, AETHER_DMA_TO_DEVICE);
+}
+
 static int start_present(struct connection *connection, struct buffer *buffer,
                          uint32_t x, uint32_t y, uint32_t width,
                          uint32_t height) {
     size_t offset = (size_t)y * buffer->stride + (size_t)x * 4U;
     size_t length = (size_t)(height - 1U) * buffer->stride + (size_t)width * 4U;
-    int result =
-        aether_dma_sync(buffer->memory, offset, length, AETHER_DMA_TO_DEVICE);
+    int result = sync_pixels(buffer, offset, length);
     if (result != AETHER_OK)
         return result;
     connection->buffer = buffer->resource;
@@ -734,9 +747,8 @@ static int start_scanout(struct connection *connection, struct buffer *buffer) {
             display_device_scanout(&display.device, display.output, resource,
                                    &rect, present_done, connection);
     } else {
-        result = aether_dma_sync(buffer->memory, 0,
-                                 (size_t)buffer->stride * buffer->height,
-                                 AETHER_DMA_TO_DEVICE);
+        result =
+            sync_pixels(buffer, 0, (size_t)buffer->stride * buffer->height);
         if (result == AETHER_OK) {
             connection->stage = STAGE_TRANSFER;
             result = display_device_upload(&display.device, resource, &rect, 0,
@@ -948,7 +960,33 @@ static void answer(struct connection *connection, int result,
         aether_clock(AETHER_CLOCK_MONOTONIC) + RESPONSE_TIMEOUT_NS;
 }
 
+static int set_boot_access(struct connection *connection, bool enable) {
+    if (display.retiring)
+        return AETHER_CLOSED;
+    if (!display.device.info.boot_framebuffer || connection->master)
+        return AETHER_NOT_SUPPORTED;
+    if (connection->boot_suspended == !enable)
+        return AETHER_OK;
+    if (!enable && display.boot_holds == SIZE_MAX)
+        return AETHER_LIMIT;
+    if ((!enable && display.boot_holds == 0) ||
+        (enable && display.boot_holds == 1)) {
+        int result = display_device_boot_access(&display.device, enable);
+        if (result != AETHER_OK)
+            return result;
+    }
+    connection->boot_suspended = !enable;
+    if (enable)
+        --display.boot_holds;
+    else
+        ++display.boot_holds;
+    return AETHER_OK;
+}
+
 static void close_connection(struct connection *connection) {
+    if (connection->boot_suspended && --display.boot_holds == 0 &&
+        !display.retiring)
+        (void)display_device_boot_access(&display.device, true);
     if (display.master == connection_number(connection))
         display.master = 0;
     /* The connection gives up its claim on its program's context, and the
@@ -1425,6 +1463,22 @@ static void serve(struct connection *connection,
         answer(connection, AETHER_OK, out);
         return;
     }
+    case AETHER_DISPLAY_BOOT_ACCESS:
+        if (control.arguments[0] > 1) {
+            answer(connection, AETHER_INVALID, NULL);
+            return;
+        }
+        answer(connection,
+               set_boot_access(connection, control.arguments[0] != 0), NULL);
+        return;
+    case AETHER_DISPLAY_RETIRE:
+        if (!display.device.info.boot_framebuffer || connection->master) {
+            answer(connection, AETHER_NOT_SUPPORTED, NULL);
+            return;
+        }
+        display.retiring = true;
+        answer(connection, AETHER_OK, NULL);
+        return;
     case AETHER_DISPLAY_CLOSE:
         connection->closing = true;
         answer(connection, AETHER_OK, NULL);
@@ -1548,7 +1602,10 @@ static int publish(const struct aether_bootstrap *bootstrap) {
     int result;
     do {
         result = ambus_register(bootstrap->endpoint, display.channel,
-                                "display/0", 1);
+                                display.device.info.boot_framebuffer
+                                    ? "display/simple"
+                                    : "display/0",
+                                1);
         if (result == AETHER_BUSY)
             (void)aether_yield();
     } while (result == AETHER_BUSY &&
@@ -1634,6 +1691,21 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             owed |= connection->responding;
         }
         collect_buffers();
+        if (display.retiring && !parked && !owed) {
+            for (unsigned int index = 0; index < CONNECTION_LIMIT; ++index)
+                if (display.connections[index].active)
+                    close_connection(&display.connections[index]);
+            if (boot_buffer != NULL) {
+                destroy_buffer(boot_buffer);
+                boot_buffer = NULL;
+            }
+            collect_buffers();
+            display_device_stop(&display.device);
+            static const char released[] =
+                "simple: boot framebuffer released\n";
+            log_text(AETHER_LOG_INFO, released, sizeof(released) - 1);
+            return AETHER_OK;
+        }
         int count = build_wait_set(waits);
         uint64_t deadline =
             parked || owed ? (uint64_t)(aether_clock(AETHER_CLOCK_MONOTONIC) +

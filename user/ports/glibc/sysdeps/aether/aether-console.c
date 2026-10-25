@@ -72,6 +72,7 @@ struct console_connection {
        for: the terminal's questions need control, and a read needs reading. */
     uint32_t access;
     uint64_t cookie;
+    bool active;
 };
 
 static AETHER_THREAD_LOCAL struct console_connection console;
@@ -187,6 +188,28 @@ static void console_close(void) {
     }
     console.capacity = 0;
     console.access = 0;
+}
+
+/* A signal handler must not consume an interrupted request's reply. */
+static struct console_connection console_begin(void) {
+    __aether_signal_hold();
+    struct console_connection previous = console;
+    if (previous.active)
+        memset(&console, 0, sizeof(console));
+    console.active = true;
+    __aether_signal_release();
+    return previous;
+}
+
+static void console_end(const struct console_connection *previous) {
+    __aether_signal_hold();
+    if (previous->active) {
+        console_close();
+        console = *previous;
+    } else {
+        console.active = false;
+    }
+    __aether_signal_release();
 }
 
 /* Wait for the answer that carries `cookie`, and hand back whatever came with
@@ -409,7 +432,7 @@ static int console_ensure(uint32_t want) {
 void __aether_console_fork_child(void) { console_close(); }
 void __aether_console_thread_exit(void) { console_close(); }
 
-int __aether_console_terminal(int descriptor, struct aether_terminal *block) {
+static int console_terminal(int descriptor, struct aether_terminal *block) {
     if (block == NULL)
         return EFAULT;
     if (descriptor < 0)
@@ -418,6 +441,10 @@ int __aether_console_terminal(int descriptor, struct aether_terminal *block) {
     if (__aether_posix_state((uint32_t)descriptor, &snapshot) != 0 ||
         snapshot.object == 0)
         return EBADF;
+    if ((snapshot.status_flags &
+         (AETHER_POSIX_MESSAGE | AETHER_POSIX_SHARED_RING |
+          AETHER_POSIX_SHARED_POLL | AETHER_POSIX_SHARED_INBOX)) != 0)
+        return ENOTTY;
     if (!console_device((uint32_t)descriptor, snapshot.object, snapshot.inode))
         return ENOTTY;
     int error = console_ensure(AETHER_CONSOLE_CONTROLLABLE);
@@ -469,13 +496,17 @@ retry:
     return 0;
 }
 
-static int console_transfer(int descriptor, void *buffer, size_t length,
-                            ssize_t *actual, bool reading) {
+static int console_io(int descriptor, void *buffer, size_t length,
+                      ssize_t *actual, bool reading) {
     if (length == 0 || buffer == NULL || descriptor < 0)
         return -1;
     struct aether_posix_snapshot snapshot;
     if (__aether_posix_state((uint32_t)descriptor, &snapshot) != 0 ||
         snapshot.object == 0)
+        return -1;
+    if ((snapshot.status_flags &
+         (AETHER_POSIX_MESSAGE | AETHER_POSIX_SHARED_RING |
+          AETHER_POSIX_SHARED_POLL | AETHER_POSIX_SHARED_INBOX)) != 0)
         return -1;
     if (!console_device((uint32_t)descriptor, snapshot.object, snapshot.inode))
         return -1;
@@ -550,6 +581,21 @@ retry:
         memcpy(buffer, (void *)console.view, count);
     *actual = (ssize_t)count;
     return 0;
+}
+
+int __aether_console_terminal(int descriptor, struct aether_terminal *block) {
+    struct console_connection previous = console_begin();
+    int result = console_terminal(descriptor, block);
+    console_end(&previous);
+    return result;
+}
+
+static int console_transfer(int descriptor, void *buffer, size_t length,
+                            ssize_t *actual, bool reading) {
+    struct console_connection previous = console_begin();
+    int result = console_io(descriptor, buffer, length, actual, reading);
+    console_end(&previous);
+    return result;
 }
 
 int __aether_console_read(int descriptor, void *buffer, size_t length,

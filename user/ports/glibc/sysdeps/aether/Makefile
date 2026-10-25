@@ -449,7 +449,7 @@ endif
 # would build it twice and stop the link on a multiple definition. See the
 # `getrandom` note further down, which is the same mistake recorded.
 ifeq ($(subdir),misc)
-sysdep_routines += lowlevel thread-exit aether-posix aether-stream arch_fork clone-start aether-fork clone3 \
+sysdep_routines += lowlevel thread-exit aether-posix aether-stream aether-poll arch_fork clone-start aether-fork clone3 \
 	mount mremap \
 	event-local signal-session signal-stack epoll eventfd timerfd inotify signalfd \
 	aether-terminal aether-console capability unshare setns adjtimex \

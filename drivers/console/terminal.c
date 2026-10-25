@@ -1,6 +1,7 @@
 #include "terminal.h"
 #include <aether/string.h>
 #include <aether/ipc.h>
+#include <aether/syscall.h>
 
 #define INPUT_CAPACITY 4096U
 #define OUTPUT_CAPACITY 8192U
@@ -464,13 +465,18 @@ size_t terminal_read(unsigned char *bytes, size_t length, bool *complete) {
 
 void terminal_poll(struct serial_device *serial) {
     send_events();
+    char captured[256];
+    size_t captured_count = 0;
     for (unsigned int budget = 0;
          budget < 256 && output_count != 0 && !output_held; ++budget) {
         if (!serial_write(serial, output[output_head]))
             break;
+        captured[captured_count++] = (char)output[output_head];
         output_head = (output_head + 1) % OUTPUT_CAPACITY;
         --output_count;
     }
+    if (captured_count != 0)
+        (void)aether_log_record(captured, captured_count);
     for (unsigned int budget = 0; budget < 256; ++budget) {
         if (INPUT_CAPACITY - input_count < edit_count + 1 ||
             OUTPUT_CAPACITY - output_count < 32 ||

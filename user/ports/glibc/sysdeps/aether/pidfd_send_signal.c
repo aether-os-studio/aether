@@ -23,7 +23,7 @@
 
 int pidfd_send_signal(int pidfd, int signal, siginfo_t *info,
                       unsigned int flags) {
-    if (signal <= 0 || signal > (int)AETHER_SIGNAL_LIMIT || flags != 0)
+    if (signal < 0 || signal > (int)AETHER_SIGNAL_LIMIT || flags != 0)
         return __set_errno(EINVAL), -1;
     /* An `siginfo` naming a different signal than the one being sent is a
        caller with two answers to one question. */

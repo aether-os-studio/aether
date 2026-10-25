@@ -17,6 +17,7 @@
 #include "nodes.h"
 #include "pager.h"
 #include "poll-state.h"
+#include "pollwatch.h"
 #include "vfs.h"
 #include <aether/ambus.h>
 #include <aether/syscall.h>
@@ -119,6 +120,9 @@ static struct session_pool descriptions = {.live = NULL,
                                                sizeof(struct posix_description),
                                            .chunk = DESCRIPTION_CHUNK,
                                            .live_count = 0};
+static struct ulock async_lock;
+static struct posix_description *async_descriptions;
+
 /* PID 1 is held back for the machine's init, which the boot asks for by name
  * rather than being whoever reached this server first. */
 /* The two numbers every process and every description is named by. */
@@ -333,6 +337,11 @@ static void publish_descriptor(struct posix_descriptor *descriptor) {
     struct posix_description *description = descriptor->description;
     struct aether_posix_fd_view *view =
         &process->view->descriptors[descriptor->number];
+    posix_poll_follow(&descriptor->poll,
+                      description != NULL && description->socket != NULL
+                          ? posix_socket_poll_source(description->socket)
+                          : NULL,
+                      &view->poll);
     view_begin(process);
     atomic_store_explicit(&view->object,
                           description != NULL ? description->identifier : 0,
@@ -349,6 +358,7 @@ static void publish_descriptor(struct posix_descriptor *descriptor) {
         &view->status_flags,
         description != NULL
             ? description->status |
+                  (descriptor->poll != NULL ? AETHER_POSIX_DIRECT_POLL : 0) |
                   (description->pipe != NULL ? AETHER_POSIX_SHARED_RING : 0) |
                   (description->kind == POSIX_DESCRIPTION_PIDFD
                        ? AETHER_POSIX_SHARED_POLL
@@ -540,6 +550,13 @@ static void description_hold(struct posix_description *description) {
 /* A description is let go when nothing names it any more: no descriptor points
  * at it, and no message that has been sent is still holding it. */
 static void description_release(struct posix_description *description) {
+    ulock_lock(&async_lock);
+    struct posix_description **async_link = &async_descriptions;
+    while (*async_link != NULL && *async_link != description)
+        async_link = &(*async_link)->async_next;
+    if (*async_link != NULL)
+        *async_link = description->async_next;
+    ulock_unlock(&async_lock);
     description->identifier = 0;
     if (description->pidfd_watch != NULL) {
         ulock_lock(&pidfd_lock);
@@ -622,6 +639,7 @@ int posix_close_fd(struct posix_process *process, uint32_t number) {
         description->aliases = descriptor->next;
     if (descriptor->next != NULL)
         descriptor->next->previous = descriptor->previous;
+    posix_poll_unfollow(descriptor->poll);
     *descriptor =
         (struct posix_descriptor){.process = process, .number = number};
     if (description->kind == POSIX_DESCRIPTION_TERMINAL &&
@@ -629,6 +647,10 @@ int posix_close_fd(struct posix_process *process, uint32_t number) {
         posix_terminal_changed(process);
     publish_descriptor(descriptor);
     ulock_unlock(&descriptions.lock);
+    /* A watch that is following a descriptor that has gone is following
+     * nothing: the member is dropped rather than left to say something about a
+     * descriptor number that means something else now. */
+    posix_poll_watch_forget(process, number);
     posix_description_put(description);
     return AETHER_OK;
 }
@@ -760,6 +782,7 @@ static bool reap_owned(struct posix_process *process) {
     posix_clone_discard(process);
     posix_exec_discard(process);
     posix_pager_release(process);
+    posix_poll_watch_close(process);
     process->state = AETHER_POSIX_REAPED;
     pidfd_publish(process->pid,
                   AETHER_POSIX_POLL_READABLE | AETHER_POSIX_POLL_HANGUP);
@@ -807,6 +830,10 @@ static bool exit_owned(struct posix_process *process, uint32_t status,
     posix_control_close(process);
     posix_clone_discard(process);
     posix_exec_discard(process);
+    /* A process that has stopped running has no watches either: nobody is
+     * going to ask about them, and the memory they are answered in would be
+     * held for nothing. */
+    posix_poll_watch_close(process);
     /* The pages this process had paged are let go of here for the reason the
      * descriptors are: a pager that went on holding them would go on holding
      * the files open and the objects alive for a program that is gone. */
@@ -1312,23 +1339,110 @@ int posix_set_fd_flags(struct posix_process *process, uint32_t descriptor,
     return AETHER_OK;
 }
 
+static uint32_t async_events(struct posix_description *file,
+                             uint64_t *read_stamp, uint64_t *write_stamp) {
+    uint32_t events = 0;
+    /* Pin the alias while reusing the same readiness queries as poll. */
+    ulock_lock(&descriptions.lock);
+    struct posix_descriptor *alias = file->aliases;
+    if (alias != NULL) {
+        posix_pipe_stamp(alias->process, alias->number, read_stamp,
+                         write_stamp);
+        for (unsigned int direction = 0; direction < 2; ++direction) {
+            struct aether_posix_control control = {
+                .arguments = {alias->number, direction}};
+            if (posix_pipe_poll_fd(alias->process, &control) != AETHER_OK)
+                continue;
+            if (control.arguments[0] != 0)
+                events |= 1U << direction;
+            if (control.arguments[2] != 0)
+                events |= AETHER_POSIX_POLL_HANGUP;
+            if (control.arguments[3] != 0)
+                events |= AETHER_POSIX_POLL_ERROR;
+        }
+    }
+    ulock_unlock(&descriptions.lock);
+    return events;
+}
+
 int posix_set_status(struct posix_process *process, uint32_t descriptor,
                      uint32_t status) {
     if (descriptor >= AETHER_POSIX_FD_LIMIT ||
         process->descriptors[descriptor].description == NULL)
         return AETHER_BAD_HANDLE;
-    if ((status & ~(AETHER_POSIX_APPEND | AETHER_POSIX_NONBLOCK)) != 0)
+    if ((status & ~(AETHER_POSIX_APPEND | AETHER_POSIX_NONBLOCK |
+                    AETHER_POSIX_ASYNC)) != 0)
         return AETHER_INVALID;
     struct posix_description *description =
         process->descriptors[descriptor].description;
-    /* What survives the change and what is replaced are two different things
-     * and are told apart here. */
+    if (description->pipe == NULL && description->socket == NULL &&
+        description->kind != POSIX_DESCRIPTION_PTY)
+        status &= ~AETHER_POSIX_ASYNC;
+    ulock_lock(&async_lock);
+    struct posix_description **link = &async_descriptions;
+    while (*link != NULL && *link != description)
+        link = &(*link)->async_next;
+    if ((status & AETHER_POSIX_ASYNC) == 0 && *link != NULL)
+        *link = description->async_next;
+    else if ((status & AETHER_POSIX_ASYNC) != 0 && *link == NULL) {
+        description->async_next = async_descriptions;
+        async_descriptions = description;
+        description->async_read_stamp = description->async_write_stamp = 0;
+        description->async_events =
+            async_events(description, &description->async_read_stamp,
+                         &description->async_write_stamp);
+    }
     description->status =
         (description->status & (AETHER_POSIX_READ | AETHER_POSIX_WRITE |
                                 AETHER_POSIX_DATAGRAM | AETHER_POSIX_MESSAGE)) |
         status;
+    ulock_unlock(&async_lock);
     posix_description_publish(description);
     return AETHER_OK;
+}
+
+int posix_async_owner(struct posix_process *process,
+                      struct posix_description *description, bool setting,
+                      int32_t *owner) {
+    if (setting && *owner == INT32_MIN)
+        return AETHER_INVALID;
+    if (setting && *owner != 0) {
+        int result =
+            posix_signal_io(*owner, process->uid, process->euid, false);
+        if (result != AETHER_OK)
+            return result;
+    }
+    ulock_lock(&async_lock);
+    if (setting) {
+        description->async_owner = *owner;
+        description->async_uid = process->uid;
+        description->async_euid = process->euid;
+    } else
+        *owner = description->async_owner;
+    ulock_unlock(&async_lock);
+    return AETHER_OK;
+}
+
+bool posix_async_poll(void) {
+    bool work = false;
+    ulock_lock(&async_lock);
+    for (struct posix_description *file = async_descriptions; file != NULL;
+         file = file->async_next) {
+        uint64_t read_stamp = 0, write_stamp = 0;
+        uint32_t events = async_events(file, &read_stamp, &write_stamp);
+        bool changed =
+            (events & ~file->async_events) != 0 ||
+            (read_stamp != 0 && read_stamp != file->async_read_stamp) ||
+            (write_stamp != 0 && write_stamp != file->async_write_stamp);
+        file->async_events = events;
+        file->async_read_stamp = read_stamp;
+        file->async_write_stamp = write_stamp;
+        if (changed && file->async_owner != 0)
+            work |= posix_signal_io(file->async_owner, file->async_uid,
+                                    file->async_euid, true) == AETHER_OK;
+    }
+    ulock_unlock(&async_lock);
+    return work;
 }
 
 int64_t posix_seek(struct posix_process *process, uint32_t descriptor,

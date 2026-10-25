@@ -333,7 +333,7 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
         }
     }
     if (!paged) {
-        if (!copyable(flags, prot))
+        if (!anonymous && !copyable(flags, prot))
             return failed(ENOSYS);
         int64_t object =
             aether_memory_create(length, AETHER_PROT_READ | AETHER_PROT_WRITE);
@@ -360,22 +360,24 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
         }
     }
 
-    /* Anonymous reservations need a writable ceiling so pthread can enable
-       the stack later while leaving its guard inaccessible. */
+    /* Anonymous mappings need a writable ceiling for later mprotect changes. */
     const int closed = prot == PROT_NONE;
     uint32_t access =
-        closed ? AETHER_PROT_READ | (anonymous ? AETHER_PROT_WRITE : 0)
-               : access_of(prot);
+        closed || (anonymous && (prot & PROT_EXEC) == 0)
+            ? AETHER_PROT_READ | (anonymous ? AETHER_PROT_WRITE : 0)
+            : access_of(prot);
     if (!anonymous && (flags & MAP_PRIVATE) != 0 && !closed &&
         (prot & PROT_EXEC) == 0)
         access |= AETHER_PROT_WRITE;
 
     int64_t placed = (int64_t)(intptr_t)-1;
     if (error == 0) {
-        if (paged) {
+        if (paged || anonymous) {
             const struct aether_map_options options = {
                 .version = AETHER_MAP_OPTIONS_VERSION,
-                .flags = ((flags & MAP_PRIVATE) != 0 ? AETHER_MAP_PRIVATE : 0) |
+                .flags = (anonymous                    ? AETHER_MAP_SHARED
+                          : (flags & MAP_PRIVATE) != 0 ? AETHER_MAP_PRIVATE
+                                                       : 0) |
                          ((flags & MAP_FIXED) != 0
                               ? AETHER_MAP_FIXED | AETHER_MAP_REPLACE
                               : 0),

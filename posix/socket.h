@@ -11,6 +11,8 @@ struct posix_socket;
 struct unix_listener;
 struct posix_pipe;
 struct posix_inet_socket;
+struct posix_poll_state;
+struct posix_poll_state *posix_socket_poll_source(struct posix_socket *);
 
 /* What a socket can do beyond moving bytes. */
 struct posix_socket_ops {

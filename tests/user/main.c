@@ -628,6 +628,17 @@ __attribute__((section(".text.entry"))) void test_main(void) {
     check(aether_destroy_handle(0) == AETHER_BAD_HANDLE);
     check(aether_thread_create((void *)UINT64_MAX) < 0);
     check(aether_log_print(AETHER_LOG_INFO, (void *)UINT64_MAX, 1) < 0);
+    check(aether_log_stream(AETHER_LOG_INFO, (void *)UINT64_MAX, 1) < 0);
+    check(aether_log_stream(AETHER_LOG_INFO, "", AETHER_LOG_LIMIT + 1U) ==
+          AETHER_INVALID);
+    check(aether_log_stream((enum aether_log_level)(AETHER_LOG_ERROR + 1), "",
+                            0) == AETHER_INVALID);
+    check(aether_call6(AETHER_SYS_LOG_PRINT, AETHER_LOG_INFO, 0, 0,
+                       AETHER_LOG_RECORD_ONLY | AETHER_LOG_STREAM, 0,
+                       0) == AETHER_INVALID);
+    check(aether_log_stream(AETHER_LOG_INFO, "KTEST stream ", 13) == AETHER_OK);
+    check(aether_log_stream(AETHER_LOG_INFO, "continuation\n", 13) ==
+          AETHER_OK);
     check(aether_memory_create(4096, AETHER_PROT_WRITE | AETHER_PROT_EXECUTE) ==
           AETHER_INVALID);
     aether_handle_t handles[TEST_WORKERS];

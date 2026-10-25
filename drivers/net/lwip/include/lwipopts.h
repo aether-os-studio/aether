@@ -59,6 +59,12 @@
 #define ARP_QUEUE_LEN 16
 #define SO_REUSE 1
 #define LWIP_HOOK_FILENAME "hooks.h"
+#define LWIP_HOOK_TCP_PCB_REGISTER(list, pcb)                                  \
+    aether_lwip_tcp_register(list, pcb)
+#define LWIP_HOOK_TCP_PCB_FREE(pcb) aether_lwip_tcp_remove(pcb)
+#define LWIP_HOOK_TCP_PCB_UNLINK(list, pcb) aether_lwip_tcp_unlink(list, pcb)
+#define LWIP_HOOK_TCP_PORT_USED(port) aether_lwip_tcp_port_used(port)
+#define LWIP_HOOK_TCP_PCB_LOOKUP aether_lwip_tcp_lookup
 #define LWIP_HOOK_TCP_ISN(local, lport, remote, rport)                         \
     aether_lwip_isn(local, lport, remote, rport)
 

@@ -3,10 +3,11 @@
    glibc's own is `misc/pselect.c` and it is a stub: the real ones live under
    `unix/sysv/linux` and `mach/hurd`, and this port's `Implies` names neither,
    so the stub is what a program linking `pselect` gets. What the port does
-   have is a `poll` that works -- it asks the posix server about one descriptor
-   at a time and sleeps between passes -- and this call is the same question
-   asked with a bit set instead of an array. So the sets are unpacked into a
-   `pollfd` array, the poll is made, and the answer is packed back.
+   have is a `poll` that works -- it puts the descriptors the server can watch
+   to the POSIX server, which works out which of them are ready, and waits on
+   the word that moves when that answer changes -- and this call is the same
+   question asked with a bit set instead of an array. So the sets are unpacked
+   into a `pollfd` array, the poll is made, and the answer is packed back.
 
    An exceptional condition is the one thing `poll` has no answer for: the
    server reports a descriptor readable, writable or finished, and none of

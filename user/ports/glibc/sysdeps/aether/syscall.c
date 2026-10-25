@@ -42,6 +42,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/sendfile.h>
 #include <sys/capability.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
@@ -427,6 +428,28 @@ long int syscall(long int number, ...) {
         result = (long int)write(descriptor, buffer, size);
         break;
     }
+
+#ifdef SYS_sendfile
+    case SYS_sendfile: {
+        int out_fd = (int)va_arg(arguments, long int);
+        int in_fd = (int)va_arg(arguments, long int);
+        off_t *offset = va_arg(arguments, void *);
+        size_t count = va_arg(arguments, unsigned long int);
+        result = sendfile(out_fd, in_fd, offset, count);
+        break;
+    }
+#endif
+#if defined(SYS_sendfile64) &&                                                 \
+    (!defined(SYS_sendfile) || SYS_sendfile64 != SYS_sendfile)
+    case SYS_sendfile64: {
+        int out_fd = (int)va_arg(arguments, long int);
+        int in_fd = (int)va_arg(arguments, long int);
+        off64_t *offset = va_arg(arguments, void *);
+        size_t count = va_arg(arguments, unsigned long int);
+        result = sendfile64(out_fd, in_fd, offset, count);
+        break;
+    }
+#endif
 
     case SYS_pread64: {
         int descriptor = (int)va_arg(arguments, long int);

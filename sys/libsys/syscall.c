@@ -215,6 +215,17 @@ int aether_log_print(enum aether_log_level level, const char *message,
     return (int)aether_call6(AETHER_SYS_LOG_PRINT, (uint64_t)level,
                              (uintptr_t)message, length, 0, 0, 0);
 }
+int aether_log_record(const char *message, size_t length) {
+    return (int)aether_call6(AETHER_SYS_LOG_PRINT, AETHER_LOG_INFO,
+                             (uintptr_t)message, length, AETHER_LOG_RECORD_ONLY,
+                             0, 0);
+}
+int aether_log_stream(enum aether_log_level level, const char *message,
+                      size_t length) {
+    return (int)aether_call6(AETHER_SYS_LOG_PRINT, (uint64_t)level,
+                             (uintptr_t)message, length, AETHER_LOG_STREAM, 0,
+                             0);
+}
 _Noreturn void aether_log_panic(const char *message, size_t length) {
     (void)aether_call6(AETHER_SYS_LOG_PANIC, (uintptr_t)message, length, 0, 0,
                        0, 0);

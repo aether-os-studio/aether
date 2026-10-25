@@ -31,6 +31,7 @@ struct posix_descriptor {
     struct posix_descriptor *next;
     struct posix_descriptor *previous;
     struct posix_process *process;
+    struct posix_poll_target *poll;
     uint32_t number;
     uint32_t flags;
 };
@@ -73,6 +74,10 @@ struct posix_description {
     uint64_t inode;
     aether_handle_t channel;
     _Atomic uint32_t status;
+    struct posix_description *async_next;
+    int32_t async_owner;
+    uint32_t async_uid, async_euid, async_events;
+    uint64_t async_read_stamp, async_write_stamp;
     struct posix_descriptor *aliases;
     /* Descriptors, queued messages and pager entries holding this file. */
     _Atomic uint32_t references;
@@ -270,6 +275,7 @@ struct posix_request {
      * the answer it is waiting for will be written into it. */
     uint64_t file_window;
     uint64_t file_window_size;
+    aether_handle_t sendfile_memory;
 };
 
 struct posix_timer {
@@ -557,6 +563,10 @@ int posix_duplicate_fd(struct posix_process *process, uint32_t source,
 int posix_set_fd_flags(struct posix_process *process, uint32_t descriptor,
                        uint32_t flags);
 void posix_description_publish(struct posix_description *description);
+int posix_async_owner(struct posix_process *process,
+                      struct posix_description *description, bool setting,
+                      int32_t *owner);
+bool posix_async_poll(void);
 int posix_set_status(struct posix_process *process, uint32_t descriptor,
                      uint32_t status);
 int64_t posix_seek(struct posix_process *process, uint32_t descriptor,

@@ -1,7 +1,11 @@
 #include "device.h"
 #include <aether/string.h>
 
+#ifdef AETHER_SIMPLE_DISPLAY
+#include <gpu/simple/device.h>
+#else
 #include <gpu/virtio-gpu/device.h>
+#endif
 
 int display_device_open(struct display_device *device,
                         aether_handle_t authority,
@@ -11,7 +15,11 @@ int display_device_open(struct display_device *device,
     memset(device, 0, sizeof(*device));
     typedef int (*backend_open)(struct display_device *, aether_handle_t,
                                 const struct aether_device_info *);
+#ifdef AETHER_SIMPLE_DISPLAY
+    static const backend_open backends[] = {simple_display_open};
+#else
     static const backend_open backends[] = {virtio_display_open};
+#endif
     for (size_t index = 0; index < sizeof(backends) / sizeof(backends[0]);
          ++index) {
         int result = backends[index](device, authority, info);
@@ -31,6 +39,14 @@ void display_device_stop(struct display_device *device) {
         device->ops->stop(device->state);
         memset(device, 0, sizeof(*device));
     }
+}
+
+int display_device_boot_access(struct display_device *device, bool enable) {
+    if (device == NULL || device->ops == NULL)
+        return AETHER_CLOSED;
+    if (device->ops->boot_access == NULL)
+        return AETHER_NOT_SUPPORTED;
+    return device->ops->boot_access(device->state, enable);
 }
 
 int display_device_poll(struct display_device *device) {

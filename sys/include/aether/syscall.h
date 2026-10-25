@@ -89,7 +89,6 @@
 #define AETHER_SYS_FUTEX_WAIT 0x60
 #define AETHER_SYS_FUTEX_WAKE 0x61
 #define AETHER_SYS_FUTEX_WAIT_MANY 0x62
-#define AETHER_FUTEX_MAX_WAIT 64U
 
 /* Devices and DMA: 0x70-0x7f. */
 #define AETHER_SYS_DEVICE_OPEN 0x70
@@ -125,6 +124,10 @@ enum aether_log_level {
     AETHER_LOG_ERROR
 };
 
+#define AETHER_LOG_RECORD_ONLY 1U
+#define AETHER_LOG_STREAM 2U
+#define AETHER_LOG_LIMIT 1024U
+
 #define AETHER_MAP_OPTIONS_VERSION 1U
 /* Place the mapping at exactly `hint`, or fail. */
 #define AETHER_MAP_FIXED (1U << 0)
@@ -139,6 +142,8 @@ enum aether_log_level {
 /* With FIXED, replace any mappings in the range without exposing a free hole
  * to concurrent address allocation. Without this flag FIXED rejects overlap. */
 #define AETHER_MAP_REPLACE (1U << 3)
+/* Retain the memory object across clones; excludes PRIVATE and ANONYMOUS. */
+#define AETHER_MAP_SHARED (1U << 4)
 
 /* The argument structure both mapping calls are built from. */
 struct aether_map_options {
@@ -235,6 +240,9 @@ int64_t aether_thread_pointer(uint32_t operation, uint64_t pointer);
 int aether_sync_code(void);
 int aether_log_print(enum aether_log_level level, const char *message,
                      size_t length);
+int aether_log_record(const char *message, size_t length);
+int aether_log_stream(enum aether_log_level level, const char *message,
+                      size_t length);
 AETHER_NORETURN void aether_log_panic(const char *message, size_t length);
 int aether_memory_seal(aether_handle_t memory);
 int aether_futex_wait(const uint32_t *word, uint32_t expected,

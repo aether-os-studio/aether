@@ -13,6 +13,7 @@ file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf
 file /drivers/xhci.elf @sysroot/drivers/xhci.elf
 file /drivers/netserver.elf @sysroot/drivers/netserver.elf
 file /drivers/display.elf   @sysroot/drivers/display.elf
+file /drivers/simple.elf    @sysroot/drivers/simple.elf
 file /drivers/fbcon.elf     @sysroot/drivers/fbcon.elf
 file /drivers/ps2.elf       @sysroot/drivers/ps2.elf
 

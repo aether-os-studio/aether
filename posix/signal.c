@@ -647,6 +647,28 @@ static int send_signal(struct signal_session *source, int64_t pid,
     return sent ? AETHER_OK : result;
 }
 
+int posix_signal_io(int32_t owner, uint32_t uid, uint32_t euid, bool deliver) {
+    int result = AETHER_POSIX_NO_PROCESS;
+    for (size_t index = 0; index < posix_process_capacity; ++index) {
+        struct posix_process *process = signal_process(index);
+        if (process == NULL)
+            continue;
+        bool match = owner > 0 ? process->pid == (uint32_t)owner
+                               : process->pgid == (uint64_t)-(int64_t)owner;
+        if (match) {
+            result = AETHER_OK;
+            /* Use the credentials saved by F_SETOWN, even after its caller
+             * exits. */
+            if (deliver && (uid == 0 || euid == 0 || uid == process->uid ||
+                            uid == process->suid || euid == process->uid ||
+                            euid == process->suid))
+                (void)generate(process, 29, NULL, 0, AETHER_SIGNAL_FROM_KERNEL);
+        }
+        session_pool_put(&posix_process_pool, process);
+    }
+    return result;
+}
+
 void posix_signal_group(uint32_t group, unsigned int number) {
     if (group == 0 || number == 0 || number > AETHER_SIGNAL_LIMIT)
         return;
