@@ -868,6 +868,12 @@ static int message_transfer(int descriptor, void *buffer, size_t size,
 
 int __aether_fd_transfer(uint32_t operation, int descriptor, void *buffer,
                          size_t size, ssize_t *actual) {
+    return __aether_fd_transfer_at(operation, descriptor, buffer, size,
+                                   AETHER_POSIX_AT_DESCRIPTOR, actual);
+}
+
+int __aether_fd_transfer_at(uint32_t operation, int descriptor, void *buffer,
+                            size_t size, uint64_t position, ssize_t *actual) {
     if (buffer == NULL || actual == NULL)
         return EFAULT;
     if (descriptor < 0 || descriptor >= (int)AETHER_POSIX_FD_LIMIT)
@@ -900,7 +906,9 @@ int __aether_fd_transfer(uint32_t operation, int descriptor, void *buffer,
        view is where the descriptor's kind is kept, and this is the one place
        every read and write of every descriptor passes through. */
     if ((snapshot.status_flags & AETHER_POSIX_MESSAGE) != 0)
-        return message_transfer(descriptor, buffer, size, writing, actual);
+        return position == AETHER_POSIX_AT_DESCRIPTOR
+                   ? message_transfer(descriptor, buffer, size, writing, actual)
+                   : ESPIPE;
     size_t moved = 0;
     while (moved < size) {
         size_t count = size - moved;
@@ -912,7 +920,10 @@ int __aether_fd_transfer(uint32_t operation, int descriptor, void *buffer,
             .version = AETHER_POSIX_VERSION,
             .operation = operation,
             .arguments = {(uint64_t)(uint32_t)descriptor, snapshot.object,
-                          (uint64_t)count, AETHER_POSIX_AT_DESCRIPTOR}};
+                          (uint64_t)count,
+                          position == AETHER_POSIX_AT_DESCRIPTOR
+                              ? AETHER_POSIX_AT_DESCRIPTOR
+                              : position + moved}};
         error = __aether_posix_request(&control, scratch.memory, capacity, NULL,
                                        NULL);
         if (error != 0)

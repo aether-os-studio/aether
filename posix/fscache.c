@@ -160,3 +160,193 @@ void fs_metadata_invalidate(struct fs_metadata_cache *cache, uint32_t operation,
         break;
     }
 }
+
+/* Eight megabytes of pages. The table has twice as many places as there are
+ * pages, so a probe ends at an empty place soon. */
+#define DATA_PAGE_SIZE 4096U
+#define DATA_PAGES 2048U
+#define DATA_PLACES (2U * DATA_PAGES)
+
+struct fs_data_page {
+    uint64_t inode, index;
+    uint32_t slot;
+    /* How many bytes from the start of the page are known, zero for an empty
+     * place, and whether the file ends where they do. */
+    uint16_t length;
+    bool end;
+};
+
+static size_t data_place(uint64_t inode, uint64_t index) {
+    uint64_t key = (inode * UINT64_C(0x9e3779b97f4a7c15)) ^
+                   (index * UINT64_C(0xc2b2ae3d27d4eb4f));
+    return (size_t)(key >> 32) % DATA_PLACES;
+}
+
+static struct fs_data_page *data_find(struct fs_data_cache *cache,
+                                      uint64_t inode, uint64_t index) {
+    for (size_t probe = 0, place = data_place(inode, index);
+         probe < DATA_PLACES; ++probe, place = (place + 1) % DATA_PLACES) {
+        struct fs_data_page *page = &cache->pages[place];
+        if (page->length == 0)
+            return NULL;
+        if (page->inode == inode && page->index == index)
+            return page;
+    }
+    return NULL;
+}
+
+/* Take a page out of its place, moving up the ones after it that probed past
+ * it, so that a probe never stops at a hole its own page is beyond. */
+static void data_remove(struct fs_data_cache *cache,
+                        struct fs_data_page *page) {
+    size_t hole = (size_t)(page - cache->pages);
+    cache->slots[page->slot] = UINT32_MAX;
+    page->length = 0;
+    for (size_t place = (hole + 1) % DATA_PLACES;
+         cache->pages[place].length != 0; place = (place + 1) % DATA_PLACES) {
+        struct fs_data_page *next = &cache->pages[place];
+        size_t home = data_place(next->inode, next->index);
+        /* Whether the hole lies on the way from this page's home to it. */
+        bool passes = hole <= place ? home <= hole || home > place
+                                    : home <= hole && home > place;
+        if (!passes)
+            continue;
+        cache->pages[hole] = *next;
+        cache->slots[next->slot] = (uint32_t)hole;
+        next->length = 0;
+        hole = place;
+    }
+}
+
+static bool data_ready(struct fs_data_cache *cache) {
+    if (cache->memory != 0)
+        return true;
+    cache->pages = ucalloc(DATA_PLACES, sizeof(*cache->pages));
+    cache->slots = umalloc(DATA_PAGES * sizeof(*cache->slots));
+    int64_t memory =
+        cache->pages != NULL && cache->slots != NULL
+            ? aether_memory_create((size_t)DATA_PAGES * DATA_PAGE_SIZE,
+                                   AETHER_PROT_READ | AETHER_PROT_WRITE)
+            : AETHER_NO_MEMORY;
+    if (memory < 0) {
+        ufree(cache->pages);
+        ufree(cache->slots);
+        cache->pages = NULL;
+        cache->slots = NULL;
+        return false;
+    }
+    for (size_t slot = 0; slot < DATA_PAGES; ++slot)
+        cache->slots[slot] = UINT32_MAX;
+    cache->memory = (aether_handle_t)memory;
+    return true;
+}
+
+bool fs_data_read(struct fs_data_cache *cache, uint64_t inode, uint64_t offset,
+                  size_t length, aether_handle_t destination,
+                  uint64_t destination_offset, size_t *actual) {
+    *actual = 0;
+    if (cache->memory == 0)
+        return false;
+    /* Every page is looked up before anything is copied, so that a read only
+     * partly kept costs no copy at all. */
+    size_t copied = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        size_t done = 0;
+        while (done < length) {
+            uint64_t at = offset + done;
+            const struct fs_data_page *page =
+                data_find(cache, inode, at / DATA_PAGE_SIZE);
+            if (page == NULL)
+                return false;
+            size_t within = (size_t)(at % DATA_PAGE_SIZE);
+            size_t take = page->length > within ? page->length - within : 0;
+            size_t wanted = DATA_PAGE_SIZE - within;
+            if (wanted > length - done)
+                wanted = length - done;
+            /* Bytes past what is known are the service's to say, unless the
+             * file is known to end before them. */
+            if (take < wanted && !page->end)
+                return false;
+            if (take > wanted)
+                take = wanted;
+            if (pass == 1 && take != 0 &&
+                aether_memory_copy(
+                    cache->memory,
+                    (uint64_t)page->slot * DATA_PAGE_SIZE + within, destination,
+                    destination_offset + done, take) != AETHER_OK)
+                return false;
+            done += take;
+            /* The last page of the file ends the read wherever it ends. */
+            if (take < wanted)
+                break;
+        }
+        copied = done;
+    }
+    *actual = copied;
+    return true;
+}
+
+void fs_data_fill(struct fs_data_cache *cache, uint64_t inode, uint64_t offset,
+                  size_t requested, size_t received, aether_handle_t source,
+                  uint64_t source_offset) {
+    if (offset % DATA_PAGE_SIZE != 0 || received > requested ||
+        !data_ready(cache))
+        return;
+    for (size_t done = 0; done < received; done += DATA_PAGE_SIZE) {
+        size_t length =
+            received - done < DATA_PAGE_SIZE ? received - done : DATA_PAGE_SIZE;
+        /* A read that came back short found the end of the file; one that was
+         * given all it asked for says nothing about what lies past it. */
+        bool end = length < DATA_PAGE_SIZE && received < requested;
+        uint64_t index = (offset + done) / DATA_PAGE_SIZE;
+        struct fs_data_page *page = data_find(cache, inode, index);
+        /* What is already known of the page is not traded for less of it. */
+        if (page != NULL && (page->end || page->length > length))
+            continue;
+        if (page == NULL) {
+            uint32_t slot = cache->hand;
+            cache->hand = (cache->hand + 1) % DATA_PAGES;
+            if (cache->slots[slot] != UINT32_MAX)
+                data_remove(cache, &cache->pages[cache->slots[slot]]);
+            size_t place = data_place(inode, index);
+            while (cache->pages[place].length != 0)
+                place = (place + 1) % DATA_PLACES;
+            page = &cache->pages[place];
+            *page = (struct fs_data_page){
+                .inode = inode, .index = index, .slot = slot};
+            cache->slots[slot] = (uint32_t)place;
+        }
+        if (aether_memory_copy(source, source_offset + done, cache->memory,
+                               (uint64_t)page->slot * DATA_PAGE_SIZE,
+                               length) != AETHER_OK) {
+            page->length = 1; /* placeholder so the removal can probe it */
+            data_remove(cache, page);
+            return;
+        }
+        page->length = (uint16_t)length;
+        page->end = end;
+    }
+}
+
+void fs_data_forget(struct fs_data_cache *cache, uint64_t inode) {
+    if (cache->memory == 0)
+        return;
+    for (size_t place = 0; place < DATA_PLACES;) {
+        struct fs_data_page *page = &cache->pages[place];
+        /* A removal can move a later page into this place, so the place is
+         * looked at again rather than stepped past. */
+        if (page->length != 0 && page->inode == inode)
+            data_remove(cache, page);
+        else
+            ++place;
+    }
+}
+
+void fs_data_clear(struct fs_data_cache *cache) {
+    if (cache->memory == 0)
+        return;
+    for (size_t place = 0; place < DATA_PLACES; ++place)
+        cache->pages[place].length = 0;
+    for (size_t slot = 0; slot < DATA_PAGES; ++slot)
+        cache->slots[slot] = UINT32_MAX;
+}

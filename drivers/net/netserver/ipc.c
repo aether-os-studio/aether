@@ -2,6 +2,10 @@
 #include <aether/syscall.h>
 #include <aether/string.h>
 
+/* Payloads up to this size are copied rather than mapped: a copy of a few pages
+ * costs less than the page-table change and invalidation a mapping does. */
+#define NET_COPY_LIMIT (16U * 1024U)
+
 static void answer(struct net_service *service, struct net_client *client,
                    const struct aether_net_control *control, uint64_t cookie,
                    aether_handle_t capability) {
@@ -188,17 +192,17 @@ void net_process_request(struct net_service *service,
             goto respond;
         capacity = (size_t)completion->length;
         bool copied_send = control.operation == AETHER_NET_SEND &&
-                           control.length <= service->page_size &&
+                           control.length <= NET_COPY_LIMIT &&
                            control.length <= capacity;
         copied_receive = control.operation == AETHER_NET_RECEIVE &&
                          socket != NULL && socket->protocol == AETHER_NET_TCP &&
                          (control.flags & AETHER_NET_ERRQUEUE) == 0 &&
                          socket->received_bytes != 0 &&
-                         socket->received_bytes <= service->page_size &&
+                         socket->received_bytes <= NET_COPY_LIMIT &&
                          control.length <= capacity;
         if (copied_send || copied_receive) {
             if (service->transfer_bytes == NULL)
-                service->transfer_bytes = umalloc(service->page_size);
+                service->transfer_bytes = umalloc(NET_COPY_LIMIT);
             if (service->transfer_bytes != NULL) {
                 /* Small payloads avoid page-table changes and TLB shootdowns.
                  */
@@ -213,6 +217,8 @@ void net_process_request(struct net_service *service,
                         goto respond;
                 }
                 bytes = service->transfer_bytes;
+                if (capacity > NET_COPY_LIMIT)
+                    capacity = NET_COPY_LIMIT;
                 goto perform;
             }
             copied_receive = false;

@@ -1,7 +1,10 @@
 #include "netserver.h"
 #include <aether/lwip.h>
+
 static struct net_service *active_service;
+
 struct net_service *net_active_service(void) { return active_service; }
+
 int net_stack_init(struct net_service *service) {
     int result = aether_lwip_init();
     if (result != AETHER_OK)
@@ -9,6 +12,7 @@ int net_stack_init(struct net_service *service) {
     active_service = service;
     service->next_client = 1;
     service->next_socket = 1;
+    service->next_pair_port = 32768;
     return AETHER_OK;
 }
 

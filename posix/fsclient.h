@@ -56,6 +56,12 @@ bool posix_fsclient_owned_by(uint64_t cookie, uint64_t order);
 bool posix_fsclient_pending(uint64_t cookie);
 /* Whether the client is held for nothing: no call out and nothing collected. */
 bool posix_fsclient_idle(uint64_t cookie);
+/* Answer a read of a file on the mounted filesystem out of the bytes kept from
+ * earlier reads, into `memory` from its start, when the request `cookie` has
+ * asked the service nothing yet and every byte of the range is kept. */
+bool posix_fsclient_read_cached(uint64_t cookie, uint64_t identifier,
+                                uint64_t offset, aether_handle_t memory,
+                                size_t length, size_t *actual);
 /* Append at most POSIX_FSCLIENT_SESSIONS queues to the caller's wait set. */
 size_t posix_fsclient_observe(struct aether_queue_wait *wait);
 bool posix_fsclient_poll(void);

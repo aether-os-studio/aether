@@ -950,6 +950,13 @@ static int read_data_request(struct posix_process *process,
         return AETHER_INVALID;
     if ((description->entry.mode & 0170000U) == 0040000U)
         return AETHER_POSIX_IS_DIRECTORY;
+    /* A position named for this call alone is one only a file or a disk has,
+     * as it is for a seek: anything else is read where it is, and `pread` of
+     * it is answered ESPIPE rather than read. */
+    uint32_t type = description->entry.mode & 0170000U;
+    if (arguments[3] != AETHER_POSIX_AT_DESCRIPTOR && type != 0100000U &&
+        type != 0060000U)
+        return AETHER_POSIX_ILLEGAL_SEEK;
     if (count == 0)
         return AETHER_OK;
     uint64_t device = description->entry.device;
@@ -1038,8 +1045,14 @@ static int read_data_request(struct posix_process *process,
         /* A file whose bytes are in an image this server holds -- an initramfs
          * entry, or a file in a tmpfs -- has them here already, and a read of
          * one is a copy out of where they lie. */
-        result = posix_file_bytes(description, position, memory, 0,
-                                  (size_t)count, &actual);
+        if (description->filesystem == &posix_fsclient_filesystem &&
+            posix_fsclient_read_cached(process->request->identifier,
+                                       description->entry.identifier, position,
+                                       memory, (size_t)count, &actual))
+            result = AETHER_OK;
+        else
+            result = posix_file_bytes(description, position, memory, 0,
+                                      (size_t)count, &actual);
     }
     /* The bytes of an answer that is still to come are written into this window
      * as it arrives, so a read that has to wait keeps it. */

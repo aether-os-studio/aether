@@ -1170,7 +1170,22 @@ int posix_inet_message(struct posix_process *process,
                     control->arguments[3] |= AETHER_POSIX_MESSAGE_TRUNCATED;
                 }
             }
-        } else
+        } else if (!send && (flags & AETHER_POSIX_MESSAGE_NONBLOCK) != 0 &&
+                   (flags & (AETHER_POSIX_MESSAGE_PEEK |
+                             AETHER_POSIX_MESSAGE_ERRQUEUE)) == 0 &&
+                   description->socket->type == POSIX_SOCKET_STREAM &&
+                   description->socket->inet->connection == 1 &&
+                   description->socket->inet->error == 0 &&
+                   (description->socket->inet->ready &
+                    (AETHER_NET_READABLE | AETHER_NET_ERROR |
+                     AETHER_NET_HANGUP)) == 0)
+            /* A connected stream the service last called unreadable has
+             * nothing to give a read that will not wait: bytes that have
+             * arrived since are on their way here as an event, and that event
+             * is what wakes a poll for them, just as it would after the
+             * service had said so itself. */
+            result = AETHER_BUSY;
+        else
             result = request(description->socket->inet, &net, memory,
                              (size_t)completion->length,
                              AETHER_RIGHT_READ | AETHER_RIGHT_MAP |

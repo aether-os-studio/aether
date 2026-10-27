@@ -118,9 +118,11 @@ void cpu_handle_ipi(unsigned int interrupt) {
 }
 
 NORETURN void cpu_secondary_main(struct cpu *cpu) {
-    arch_cpu_set_current(cpu);
-    /* Before anything reads a segment base. */
+    /* Before anything reads a segment base, and before the base a parked
+     * user would leave there is written through the FSGSBASE instructions,
+     * which this processor has not permitted yet. */
     arch_cpu_secondary_init();
+    arch_cpu_set_current(cpu);
     arch_kernel_memory_activate();
     arch_thread_cpu_init();
     if (cpu->hardware_id != arch_cpu_id() || !arch_interrupt_cpu_init()) {

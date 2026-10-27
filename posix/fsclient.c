@@ -159,6 +159,7 @@ static struct fsclient clients[POSIX_FSCLIENT_SESSIONS];
  */
 static struct fsclient *bindings[POSIX_PROCESS_LIMIT + 3];
 static struct fs_metadata_cache metadata_cache;
+static struct fs_data_cache data_cache;
 static uint64_t cache_generation;
 static size_t mutations;
 
@@ -452,6 +453,18 @@ static bool mutating(uint32_t operation) {
     return operation >= AETHER_FS_CREATE && operation <= AETHER_FS_FLUSH;
 }
 
+/* What a change does to the bytes that are kept: a write or a truncation is a
+ * change to one file, and anything else -- a removal, which frees the inode for
+ * reuse, among them -- is let go of wholesale rather than reasoned about. */
+static void data_changed(uint32_t operation, uint64_t inode) {
+    if (!mutating(operation))
+        return;
+    if (operation == AETHER_FS_WRITE || operation == AETHER_FS_TRUNCATE)
+        fs_data_forget(&data_cache, inode);
+    else
+        fs_data_clear(&data_cache);
+}
+
 static void sent_call(struct fsclient *client, uint32_t operation) {
     client->cache_generation = cache_generation;
     client->inflight = true;
@@ -472,12 +485,14 @@ static void completed_call(struct fsclient *client) {
         ++cache_generation;
         fs_metadata_invalidate(&metadata_cache, answer->operation,
                                answer->inode);
+        data_changed(answer->operation, answer->inode);
     }
     client->inflight = false;
 }
 
 static bool drop_session(struct fsclient *client) {
     fs_metadata_clear(&metadata_cache);
+    fs_data_clear(&data_cache);
     bool waking = false;
     /* A call on the wire when the session went was never answered: it comes
      * out of the transcript to be run again, not read back as its answer. */
@@ -676,6 +691,15 @@ static bool poll_client(struct fsclient *client) {
             fs_metadata_put(&metadata_cache, answer->operation, answer->inode,
                             answer->name_length != 0 ? answer->name : NULL,
                             answer->status, &answer->reply.stat);
+        /* The bytes are kept under the rule the records are: only when nothing
+         * changed while the read was on the wire. */
+        if (answer->operation == AETHER_FS_READ &&
+            answer->status == AETHER_OK && mutations == 0 &&
+            client->cache_generation == cache_generation)
+            fs_data_fill(&data_cache, answer->inode, answer->offset,
+                         answer->length, answer->received, response_memory,
+                         client->transfer_memory != 0 ? client->transfer_offset
+                                                      : 0);
         if (client->serial) {
             /* The answer is on the slot and the caller is asleep on the word;
              * the bump is inside the same critical section as the answer, so a
@@ -997,6 +1021,7 @@ static int submit(struct fsclient *client, uint32_t operation, uint64_t inode,
         return cached_status;
     }
     fs_metadata_invalidate(&metadata_cache, operation, inode);
+    data_changed(operation, inode);
     if (client->session == 0 && mounted) {
         /* Mounted and its service not there: the call is frozen rather than
          * failed, and runs again once the service is. */
@@ -1116,6 +1141,25 @@ static bool tagged(uint64_t identifier) {
 
 static uint64_t inode_of(uint64_t identifier) {
     return identifier & FSCLIENT_INODE_MASK;
+}
+
+bool posix_fsclient_read_cached(uint64_t cookie, uint64_t identifier,
+                                uint64_t offset, aether_handle_t memory,
+                                size_t length, size_t *actual) {
+    if (!tagged(identifier))
+        return false;
+    ulock_lock(&lock);
+    /* Only at the end of what the request has asked so far: a request that is
+     * replaying its calls would find a call answered here missing from them.
+     * A read is the last call its request makes, so nothing is asked after it
+     * that a later replay could be thrown off by. */
+    struct fsclient *client = find_client(cookie);
+    bool fresh = client == NULL || (!client->inflight &&
+                                    client->replay == client->transcript_count);
+    bool kept = fresh && fs_data_read(&data_cache, inode_of(identifier), offset,
+                                      length, memory, 0, actual);
+    ulock_unlock(&lock);
+    return kept;
 }
 
 static uint32_t type_mode(uint16_t type) {

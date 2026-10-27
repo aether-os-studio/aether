@@ -14,8 +14,23 @@ struct thread;
 #define X86_MSR_FS_BASE UINT32_C(0xc0000100)
 #define X86_MSR_KERNEL_GS_BASE UINT32_C(0xc0000102)
 
-/* While in the kernel, SWAPGS parks the user base in this MSR. */
+/* FSGSBASE avoids MSR accesses on switches and syscalls. MSR interception
+ * depends on the hypervisor. False until CR4.FSGSBASE is enabled. */
+extern bool x86_fsgsbase;
+
+/* While in the kernel, SWAPGS parks the user base in this MSR. The parked
+ * base is reached by flipping to it; no interrupt may land in between, which
+ * the flags held for the flip keep true. */
 static inline uint64_t x86_user_gs_base(void) {
+    if (LIKELY(x86_fsgsbase)) {
+        uint64_t value;
+        __asm__ volatile(
+            "pushfq\n\tcli\n\tswapgs\n\trdgsbase %0\n\tswapgs\n\tpopfq"
+            : "=r"(value)
+            :
+            : "memory");
+        return value;
+    }
     uint32_t low, high;
     __asm__ volatile("rdmsr"
                      : "=a"(low), "=d"(high)
@@ -24,16 +39,20 @@ static inline uint64_t x86_user_gs_base(void) {
 }
 
 static inline void x86_user_gs_base_write(uint64_t value) {
+    if (LIKELY(x86_fsgsbase)) {
+        __asm__ volatile(
+            "pushfq\n\tcli\n\tswapgs\n\twrgsbase %0\n\tswapgs\n\tpopfq"
+            :
+            : "r"(value)
+            : "memory");
+        return;
+    }
     __asm__ volatile("wrmsr"
                      :
                      : "c"(X86_MSR_KERNEL_GS_BASE), "a"((uint32_t)value),
                        "d"((uint32_t)(value >> 32))
                      : "memory");
 }
-
-/* FSGSBASE avoids MSR accesses on switches and syscalls. MSR interception
- * depends on the hypervisor. False until CR4.FSGSBASE is enabled. */
-extern bool x86_fsgsbase;
 
 static inline uint64_t x86_gs_base(void) {
     if (LIKELY(x86_fsgsbase)) {

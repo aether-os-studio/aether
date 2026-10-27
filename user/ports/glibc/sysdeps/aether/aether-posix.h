@@ -153,6 +153,13 @@ aether_handle_t __aether_control_channel(void) attribute_hidden;
 int __aether_fd_transfer(uint32_t operation, int descriptor, void *buffer,
                          size_t size, ssize_t *actual) attribute_hidden;
 
+/* The same at a position named for this call alone, which the descriptor's own
+   is left at: `pread`, one request per bounded pass rather than a seek on
+   either side of a read. `AETHER_POSIX_AT_DESCRIPTOR` is the plain transfer. */
+int __aether_fd_transfer_at(uint32_t operation, int descriptor, void *buffer,
+                            size_t size, uint64_t position,
+                            ssize_t *actual) attribute_hidden;
+
 /* One request whose region is a blob of the caller's own bytes and nothing
    else: an address on its way to a socket, which the server reads and does not
    write back. The region ends where the blob does, which is how the server

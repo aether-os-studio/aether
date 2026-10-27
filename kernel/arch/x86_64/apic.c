@@ -1,6 +1,7 @@
 #include <arch/platform.h>
 #include <arch/io.h>
 #include <kernel/cpu.h>
+#include <kernel/log.h>
 
 #define IA32_APIC_BASE UINT32_C(0x1b)
 #define APIC_BASE_ENABLE (UINT64_C(1) << 11)
@@ -15,6 +16,7 @@
 #define APIC_LVT_LINT1 0x360
 #define APIC_LVT_ERROR 0x370
 #define APIC_ICR 0x300
+#define APIC_ICR_HIGH 0x310
 #define APIC_MASK (1U << 16)
 #define APIC_SPURIOUS_VECTOR 0xff
 #define APIC_TIMER_VECTOR 0x40
@@ -23,6 +25,9 @@
 
 static bool x2apic_available;
 static uint8_t *trampoline;
+/* The register page of the memory mapped mode; NULL selects the x2APIC
+ * model, where a register is a model specific register, not an offset. */
+static volatile uint32_t *apic_registers;
 
 extern const uint8_t x86_trampoline_start[], x86_trampoline_end[];
 extern const uint8_t x86_trampoline_cr3[], x86_trampoline_stack[];
@@ -44,18 +49,36 @@ static void msr_write(uint32_t msr, uint64_t value) {
 }
 
 void x86_apic_write(uint32_t offset, uint32_t value) {
-    msr_write(X2APIC_MSR(offset), value);
+    if (apic_registers != NULL)
+        apic_registers[offset / 4] = value;
+    else
+        msr_write(X2APIC_MSR(offset), value);
 }
 
 uint32_t x86_apic_read(uint32_t offset) {
+    if (apic_registers != NULL)
+        return apic_registers[offset / 4];
     return (uint32_t)msr_read(X2APIC_MSR(offset));
 }
 
+/* The command register is one register in the x2APIC model and two in the
+ * memory mapped one, where the destination is written before the command. */
+static void apic_command_write(uint64_t value) {
+    if (apic_registers != NULL) {
+        /* The destination sits in the top byte here, where the x2APIC model
+         * carries it in the whole high half. */
+        apic_registers[APIC_ICR_HIGH / 4] = (uint32_t)(value >> 32) << 24;
+        apic_registers[APIC_ICR / 4] = (uint32_t)value;
+        return;
+    }
+    msr_write(X2APIC_MSR(APIC_ICR), value);
+}
+
 bool arch_interrupt_cpu_init(void) {
-    if (!x2apic_available)
-        return false;
     uint64_t base = msr_read(IA32_APIC_BASE);
-    base |= APIC_BASE_ENABLE | APIC_BASE_X2APIC;
+    base |= APIC_BASE_ENABLE;
+    if (apic_registers == NULL)
+        base |= APIC_BASE_X2APIC;
     msr_write(IA32_APIC_BASE, base);
     x86_apic_write(APIC_SPURIOUS, (1U << 8) | APIC_SPURIOUS_VECTOR);
     x86_apic_write(APIC_LVT_TIMER, APIC_MASK | APIC_TIMER_VECTOR);
@@ -68,15 +91,38 @@ bool arch_interrupt_cpu_init(void) {
     return true;
 }
 
+/* The interrupt controller's register page, which the kernel's device memory
+ * mapping already covers. */
+static bool apic_page_find(const struct boot_device *controller) {
+    for (size_t resource = 0; resource < controller->resource_count; ++resource)
+        if (controller->resources[resource].type == BOOT_RESOURCE_MMIO &&
+            controller->resources[resource].size >= 0x400) {
+            apic_registers = (volatile uint32_t *)phys_to_virt(
+                controller->resources[resource].base);
+            return true;
+        }
+    return false;
+}
+
 bool arch_interrupt_init(const struct boot_info *info) {
-    if (boot_device_find(info, BOOT_DEVICE_INTERRUPT_CONTROLLER) == NULL)
+    const struct boot_device *controller =
+        boot_device_find(info, BOOT_DEVICE_INTERRUPT_CONTROLLER);
+    if (controller == NULL)
         return false;
     uint32_t eax = 1, ebx, ecx, edx;
     __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    /* The register model is preferred: measured cheaper than the memory
+     * mapped page under every hypervisor this kernel has run under. */
     x2apic_available = (ecx & (1U << 21)) != 0;
+    bool memory_mapped = !x2apic_available;
+    if (memory_mapped && !apic_page_find(controller)) {
+        if (!x2apic_available)
+            return false;
+        memory_mapped = false;
+    }
     size_t trampoline_size =
         (size_t)(x86_trampoline_end - x86_trampoline_start);
-    if (!x2apic_available || trampoline_size > PAGE_SIZE)
+    if (trampoline_size > PAGE_SIZE)
         return false;
     io_write8(0x21, 0xff);
     io_write8(0xa1, 0xff);
@@ -105,16 +151,14 @@ bool arch_interrupt_is_timer(uint32_t interrupt) {
 }
 
 bool arch_ipi_send(uint64_t identifier, unsigned int interrupt) {
-    if (!x2apic_available || identifier > UINT32_MAX || interrupt > IPI_STOP)
+    if (identifier > UINT32_MAX || interrupt > IPI_STOP)
         return false;
-    uint64_t value = identifier << 32 | (APIC_IPI_BASE + interrupt);
-    msr_write(X2APIC_MSR(APIC_ICR), value);
+    apic_command_write(identifier << 32 | (APIC_IPI_BASE + interrupt));
     return true;
 }
 
 int64_t arch_cpu_start(uint64_t identifier, struct cpu *cpu) {
-    if (!x2apic_available || trampoline == NULL || identifier > UINT32_MAX ||
-        cpu == NULL)
+    if (trampoline == NULL || identifier > UINT32_MAX || cpu == NULL)
         return -1;
     uintptr_t stack = cpu->stack_top;
     uintptr_t pointer = (uintptr_t)cpu;
@@ -128,21 +172,21 @@ int64_t arch_cpu_start(uint64_t identifier, struct cpu *cpu) {
     arch_barrier();
 
     uint64_t destination = identifier << 32;
-    msr_write(X2APIC_MSR(APIC_ICR), destination | UINT32_C(0x0000c500));
+    apic_command_write(destination | UINT32_C(0x0000c500));
     uint64_t deadline = arch_time_ns() + UINT64_C(10000000);
     while (arch_time_ns() < deadline)
         arch_relax();
-    msr_write(X2APIC_MSR(APIC_ICR), destination | UINT32_C(0x00008500));
+    apic_command_write(destination | UINT32_C(0x00008500));
     deadline = arch_time_ns() + UINT64_C(200000);
     while (arch_time_ns() < deadline)
         arch_relax();
     uint64_t startup =
         UINT32_C(0x00000600) | (uint32_t)(AP_TRAMPOLINE_BASE >> 12);
-    msr_write(X2APIC_MSR(APIC_ICR), destination | startup);
+    apic_command_write(destination | startup);
     deadline = arch_time_ns() + UINT64_C(200000);
     while (arch_time_ns() < deadline)
         arch_relax();
-    msr_write(X2APIC_MSR(APIC_ICR), destination | startup);
+    apic_command_write(destination | startup);
     return 0;
 }
 

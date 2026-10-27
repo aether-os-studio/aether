@@ -116,11 +116,13 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                 net_process_request(&service, &completion, capability);
             work = true;
         }
+        /* Timers run before the loopback drain: a delayed ACK or FIN a timer
+         * queues must not wait for a later wake, as the peer sleeps for it. */
+        sys_check_timeouts();
         netif_poll_all();
         for (struct net_interface *iface = service.interfaces; iface != NULL;
              iface = iface->next)
             net_device_kick(&iface->device);
-        sys_check_timeouts();
         if (net_service_poll(&service))
             work = true;
         for (struct net_interface *iface = service.interfaces; iface != NULL;

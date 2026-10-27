@@ -46,6 +46,8 @@ struct net_socket {
     struct net_socket *listener;
     struct net_socket *dirty_next;
     struct net_socket *dirty_previous;
+    /* The peer of a connection both of whose ends are in this service. */
+    struct net_socket *pair;
     struct net_client *client;
     uint64_t id;
     uint32_t protocol;
@@ -68,6 +70,8 @@ struct net_socket {
     uint32_t backlog;
     uint32_t pending;
     int error;
+    /* Addresses of a paired connection, which has no protocol control block. */
+    struct aether_net_address local_address, remote_address;
     bool listening;
     bool connecting;
     bool connected;
@@ -139,6 +143,7 @@ struct net_service {
     uintptr_t transfer_mapping;
     size_t transfer_size;
     void *transfer_bytes;
+    uint16_t next_pair_port;
 };
 
 int net_filter_install(struct net_socket *socket, const void *bytes,
