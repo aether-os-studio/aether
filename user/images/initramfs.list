@@ -11,6 +11,7 @@ file /drivers/dtb.elf       @sysroot/drivers/dtb.elf
 file /drivers/console.elf   @sysroot/drivers/console.elf
 file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf
 file /drivers/xhci.elf @sysroot/drivers/xhci.elf
+file /drivers/usbhid.elf @sysroot/drivers/usbhid.elf
 file /drivers/netserver.elf @sysroot/drivers/netserver.elf
 file /drivers/display.elf   @sysroot/drivers/display.elf
 file /drivers/simple.elf    @sysroot/drivers/simple.elf

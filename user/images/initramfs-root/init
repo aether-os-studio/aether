@@ -81,28 +81,41 @@ if cmdline_has ro; then
 	echo "init: mounting the root read-write; 'ro' is not supported yet"
 fi
 
-# The device node is published by the state server rather than made by the
-# kernel, and it is published late: the server starts the drivers as programs,
-if [ ! -e "$device" ]; then
-	waited=0
-	while [ ! -e "$device" ] && [ "$waited" -lt 100 ]; do
-		sleep 0.1
-		waited=$((waited + 1))
-	done
-fi
+# Mount a candidate root and keep it only if it holds a system.
+try_root() {
+	[ -e "$1" ] || return 1
+	mount -n -t "$roottype" "$1" "$newroot" 2>/dev/null || return 1
+	[ -d "$newroot/usr" ] && return 0
+	umount "$newroot"
+	return 1
+}
 
-# -n is what keeps mount(8) from writing a mount table of its own. That table
-# is /etc/mtab, and on this system it is not where the truth lives: the state
-if ! mount -n -t "$roottype" "$device" "$newroot"; then
-	echo "init: cannot mount $device on $newroot; the initramfs stays the root"
+# Nodes appear late: drivers are programs, and USB disks and their partitions
+# come after enumeration. The named root wins; any other disk or partition
+# holding a system is the fallback, as when the root is partition 2 on USB.
+root=
+rounds=0
+while [ -z "$root" ] && [ "$rounds" -lt 60 ]; do
+	if try_root "$device"; then
+		root=$device
+	elif [ -e "$device" ] || [ "$rounds" -ge 20 ]; then
+		# The named root has had 10 s to appear, or is there but no system.
+		for candidate in /dev/vd*; do
+			if [ "$candidate" != "$device" ] && try_root "$candidate"; then
+				root=$candidate
+				break
+			fi
+		done
+	fi
+	[ -n "$root" ] || sleep 0.5
+	rounds=$((rounds + 1))
+done
+if [ -z "$root" ]; then
+	echo "init: no root with /usr at $device or /dev/vd*; the initramfs stays the root"
 	exec "$@"
 fi
-
-# The mount is made, but that only says the filesystem answered. This is the
-# part that says it is the system this boot was meant to run: a root without
-if [ ! -d "$newroot/usr" ]; then
-	echo "init: $newroot is mounted but has no /usr; the initramfs stays the root"
-	exec "$@"
+if [ "$root" != "$device" ]; then
+	echo "init: $device is not a root; using $root"
 fi
 
 # Keep sysfs with the new root: udev resolves DEVPATH under /sys, and Weston

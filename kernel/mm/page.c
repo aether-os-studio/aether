@@ -272,19 +272,42 @@ bool page_take_initramfs(uint64_t base, size_t size) {
     return true;
 }
 
-void *page_alloc(unsigned int order) {
+/* The first free block of at least `order` whose low end, `size` long, ends at
+ * or below `end`; splitting keeps the low end, so that is the part handed out.
+ */
+static bool find_block(struct page_bank *bank, unsigned int order, uint64_t end,
+                       unsigned int *found, uint32_t *index) {
+    uint64_t size = (uint64_t)PAGE_SIZE << order;
+    if (bank->base >= end || end - bank->base < size)
+        return false;
+    for (unsigned int available = order; available <= PAGE_MAX_ORDER;
+         ++available) {
+        for (uint32_t candidate = bank->free[available];
+             candidate != PAGE_INDEX_NONE;
+             candidate = bank->pages[candidate].next) {
+            if ((uint64_t)candidate * PAGE_SIZE <= end - bank->base - size) {
+                *found = available;
+                *index = candidate;
+                return true;
+            }
+            /* Without a limit the head of the list always fits. */
+            if (end == UINT64_MAX)
+                break;
+        }
+    }
+    return false;
+}
+
+void *page_alloc_below(unsigned int order, uint64_t end) {
     if (!initialized || order > PAGE_MAX_ORDER)
         return NULL;
     uint64_t flags = spin_lock_irqsave(&page_lock);
     for (size_t bank_index = 0; bank_index < bank_count; ++bank_index) {
         struct page_bank *bank = &banks[bank_index];
-        unsigned int available = order;
-        while (available <= PAGE_MAX_ORDER &&
-               bank->free[available] == PAGE_INDEX_NONE)
-            ++available;
-        if (available > PAGE_MAX_ORDER)
+        unsigned int available;
+        uint32_t index;
+        if (!find_block(bank, order, end, &available, &index))
             continue;
-        uint32_t index = bank->free[available];
         list_remove(bank, index);
         while (available > order) {
             --available;
@@ -302,6 +325,10 @@ void *page_alloc(unsigned int order) {
     }
     spin_unlock_irqrestore(&page_lock, flags);
     return NULL;
+}
+
+void *page_alloc(unsigned int order) {
+    return page_alloc_below(order, UINT64_MAX);
 }
 
 static struct page_bank *allocation_bank(const void *allocation,

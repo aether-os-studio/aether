@@ -242,9 +242,9 @@ class FrameworkTests(unittest.TestCase):
             catalog.select(["check.toolchain"])
         self.assertIn("check_libc_expect :=", catalog.make_config())
 
-    def test_removed_architecture_is_rejected(self):
+    def test_unknown_architecture_is_rejected(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
-            runner.main(["run", "host", "--arch", "aarch64"])
+            runner.main(["run", "host", "--arch", "mips"])
         self.assertEqual(error.exception.code, 2)
 
     def test_console_is_only_a_stimulus(self):

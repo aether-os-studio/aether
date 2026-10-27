@@ -21,6 +21,14 @@ void usb_server_detach(struct usb_server *server, uint64_t id);
 int usb_server_poll(struct usb_server *server, int64_t now);
 void usb_server_stop(struct usb_server *server);
 
+struct usb_client_request {
+    uint64_t cookie;
+    uint32_t operation, length;
+    void (*complete)(void *context, int status, uint32_t actual);
+    void *context;
+};
+
+/* pending means any request is outstanding, at most one per endpoint. */
 struct usb_client {
     aether_handle_t queue, reply, session;
     uintptr_t mapping;
@@ -28,11 +36,10 @@ struct usb_client {
     struct usb_configuration configuration;
     uint64_t id, cookie;
     int64_t probe_at;
-    uint32_t operation, length;
+    uint32_t operation;
     uint8_t speed;
     bool pending;
-    void (*complete)(void *context, int status, uint32_t actual);
-    void *context;
+    struct usb_client_request requests[USB_SESSION_TRANSFERS];
 };
 
 int usb_client_open(struct usb_client *client, aether_handle_t endpoint);

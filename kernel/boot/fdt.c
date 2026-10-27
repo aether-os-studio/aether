@@ -20,7 +20,11 @@ struct scan_node {
     uint32_t interrupts_size;
     const uint8_t *ranges;
     uint32_t ranges_size;
+    const uint8_t *dma_ranges;
+    uint32_t dma_ranges_size;
     bool has_ranges;
+    bool pci_ssc;
+    uint8_t pci_max_speed;
     bool memory;
     bool cpu;
     bool disabled;
@@ -29,6 +33,10 @@ struct scan_node {
     bool use_hvc;
     bool chosen;
     bool cpu_bus;
+    bool bus_range;
+    uint8_t bus_first;
+    uint8_t bus_last;
+    uint16_t domain;
     uint8_t register_shift;
     uint8_t register_width;
 };
@@ -164,8 +172,43 @@ static int translate(const struct scan_node *nodes, size_t depth,
     return FDT_OK;
 }
 
-static int finish_node(const struct scan_node *nodes, size_t depth,
-                       struct boot_info *info) {
+/* A PCI node's `ranges` or `dma-ranges`: a three-cell bus address, a parent
+ * address, and a size. Outbound parent addresses go through the buses above. */
+static int pci_windows(const struct scan_node *nodes, size_t depth,
+                       const uint8_t *value, uint32_t size, bool outbound,
+                       struct boot_pci_window *windows, size_t *count) {
+    const struct scan_node *node = &nodes[depth - 1];
+    uint32_t cells =
+        node->address_cells + node->parent_address_cells + node->size_cells;
+    if (node->address_cells != 3 || node->size_cells == 0 ||
+        size % (cells * 4) != 0)
+        return FDT_INVALID;
+    for (uint32_t offset = 0; offset < size; offset += cells * 4) {
+        const uint8_t *entry = value + offset;
+        struct boot_pci_window window = {.flags = fdt_read_u32(entry)};
+        if (cells_read(entry + 4, 2, &window.pci) != 0 ||
+            cells_read(entry + 12, node->parent_address_cells, &window.cpu) !=
+                0 ||
+            cells_read(entry + 12 + node->parent_address_cells * 4,
+                       node->size_cells, &window.size) != 0)
+            return FDT_UNSUPPORTED;
+        if (window.size == 0 || window.pci > UINT64_MAX - window.size ||
+            window.cpu > UINT64_MAX - window.size)
+            return FDT_INVALID;
+        if (outbound) {
+            int result = translate(nodes, depth, &window.cpu, window.size);
+            if (result != 0)
+                return result;
+        }
+        /* Hosts name a handful; any past the table are left unused. */
+        if (*count < BOOT_MAX_PCI_WINDOWS)
+            windows[(*count)++] = window;
+    }
+    return FDT_OK;
+}
+
+static int finish_node(const struct fdt *tree, const struct scan_node *nodes,
+                       size_t depth, struct boot_info *info) {
     const struct scan_node *node = &nodes[depth - 1];
     if (node->disabled)
         return FDT_OK;
@@ -186,11 +229,27 @@ static int finish_node(const struct scan_node *nodes, size_t depth,
     }
     struct boot_device device = {0};
     bool is_device = true;
-    if (compatible(node, "arm,pl011") || compatible(node, "ns16550a") ||
-        compatible(node, "snps,dw-apb-uart"))
+    if (compatible(node, "arm,pl011")) {
+        /* The ACPI SPCR interface type, so both sources read the same. */
         device.kind = BOOT_DEVICE_SERIAL;
-    else if (compatible(node, "arm,gic-v3"))
+        device.identifier = 3;
+    } else if (compatible(node, "ns16550a") ||
+               compatible(node, "snps,dw-apb-uart"))
+        device.kind = BOOT_DEVICE_SERIAL;
+    else if (compatible(node, "arm,gic-v3")) {
         device.kind = BOOT_DEVICE_INTERRUPT_CONTROLLER;
+        device.identifier = 3;
+    } else if (compatible(node, "arm,cortex-a15-gic") ||
+               compatible(node, "arm,gic-400")) {
+        device.kind = BOOT_DEVICE_INTERRUPT_CONTROLLER;
+        device.identifier = 2;
+    } else if (tree->pci_hosts && compatible(node, "pci-host-ecam-generic"))
+        device.kind = BOOT_DEVICE_PCI_HOST;
+    else if (tree->pci_hosts && compatible(node, "brcm,bcm2711-pcie")) {
+        device.kind = BOOT_DEVICE_PCI_HOST;
+        device.pci_controller = BOOT_PCI_BRCMSTB;
+    } else if (compatible(node, "brcm,bcm2835-mbox"))
+        device.kind = BOOT_DEVICE_FIRMWARE_MAILBOX;
     else if (compatible(node, "arm,pl031") ||
              compatible(node, "google,goldfish-rtc"))
         device.kind = BOOT_DEVICE_RTC;
@@ -257,6 +316,35 @@ static int finish_node(const struct scan_node *nodes, size_t depth,
         device.interrupt_count = count;
         if (node->use_hvc)
             device.flags |= BOOT_DEVICE_POWER_HVC;
+        if (device.kind == BOOT_DEVICE_PCI_HOST) {
+            if (device.resource_count != 1)
+                return FDT_INVALID;
+            int result =
+                pci_windows(nodes, depth, node->ranges, node->ranges_size, true,
+                            device.pci_outbound, &device.pci_outbound_count);
+            if (result == FDT_OK)
+                result = pci_windows(
+                    nodes, depth, node->dma_ranges, node->dma_ranges_size,
+                    false, device.pci_inbound, &device.pci_inbound_count);
+            if (result != FDT_OK)
+                return result;
+            device.pci_max_speed = node->pci_max_speed;
+            if (node->pci_ssc)
+                device.flags |= BOOT_DEVICE_PCI_SSC;
+            /* Config space is not memory-mapped by bus here. */
+            uint64_t buses = device.pci_controller == BOOT_PCI_BRCMSTB
+                                 ? 256
+                                 : device.resources[0].size >> 20;
+            device.pci_segment = node->domain;
+            device.pci_bus = node->bus_range ? node->bus_first : 0;
+            device.pci_bus_end = node->bus_range
+                                     ? node->bus_last
+                                     : (uint8_t)(MIN(buses, UINT64_C(256)) - 1);
+            if (buses == 0 || device.pci_bus_end < device.pci_bus)
+                return FDT_INVALID;
+            /* The window starts at the first bus of the range. */
+            device.identifier = device.pci_bus;
+        }
         if (info->device_count == BOOT_MAX_DEVICES)
             return FDT_CAPACITY;
         info->devices[info->device_count++] = device;
@@ -302,8 +390,28 @@ static int set_property(struct scan_node *node, const char *name,
         node->has_ranges = true;
         node->ranges = value;
         node->ranges_size = size;
+    } else if (strcmp(name, "dma-ranges") == 0) {
+        node->dma_ranges = value;
+        node->dma_ranges_size = size;
+    } else if (strcmp(name, "brcm,enable-ssc") == 0) {
+        node->pci_ssc = true;
+    } else if (strcmp(name, "max-link-speed") == 0) {
+        if (size != 4 || fdt_read_u32(value) > 255)
+            return FDT_INVALID;
+        node->pci_max_speed = (uint8_t)fdt_read_u32(value);
     } else if (strcmp(name, "method") == 0) {
         node->use_hvc = property_is(value, size, "hvc");
+    } else if (strcmp(name, "bus-range") == 0) {
+        if (size != 8 || fdt_read_u32(value) > 255 ||
+            fdt_read_u32(value + 4) > 255)
+            return FDT_INVALID;
+        node->bus_range = true;
+        node->bus_first = (uint8_t)fdt_read_u32(value);
+        node->bus_last = (uint8_t)fdt_read_u32(value + 4);
+    } else if (strcmp(name, "linux,pci-domain") == 0) {
+        if (size != 4 || fdt_read_u32(value) > UINT16_MAX)
+            return FDT_INVALID;
+        node->domain = (uint16_t)fdt_read_u32(value);
     } else if (strcmp(name, "reg-shift") == 0) {
         if (size != 4 || fdt_read_u32(value) > 4)
             return FDT_UNSUPPORTED;
@@ -386,7 +494,7 @@ int fdt_scan(const struct fdt *tree, struct boot_info *info) {
         } else if (token == FDT_END_NODE) {
             if (depth == 0)
                 return FDT_INVALID;
-            int result = finish_node(nodes, depth, info);
+            int result = finish_node(tree, nodes, depth, info);
             if (result != 0)
                 return result;
             --depth;

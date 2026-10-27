@@ -21,6 +21,8 @@ struct fdt {
     uint32_t strings;
     uint32_t strings_size;
     uint32_t reservations;
+    /* Report generic ECAM hosts; only callers that scan PCI ask for them. */
+    bool pci_hosts;
 };
 
 uint32_t fdt_read_u32(const void *pointer);

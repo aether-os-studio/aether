@@ -73,6 +73,10 @@ int aether_dma_run(aether_handle_t memory, uint32_t index,
 int64_t aether_dma_create_runs(aether_handle_t device, size_t size);
 int64_t aether_device_open(aether_handle_t authority, uint32_t index);
 int aether_device_access(aether_handle_t device, bool enable);
+/* Read 1, 2 or 4 bytes of a catalog device's configuration space, such as a
+ * PCI function's, without opening it; the value, or a negative error. */
+int64_t aether_device_config(aether_handle_t authority, uint32_t index,
+                             uint32_t offset, uint32_t width);
 int64_t aether_dma_create(aether_handle_t device, size_t size);
 int aether_dma_info(aether_handle_t memory, struct aether_dma_info *info);
 int aether_dma_sync(aether_handle_t memory, size_t offset, size_t length,

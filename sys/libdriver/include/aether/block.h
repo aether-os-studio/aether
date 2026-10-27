@@ -41,5 +41,9 @@ int aether_block_decode(const struct aether_completion *completion,
                         struct aether_block_control *control);
 void aether_block_name(char name[48], const char *kind,
                        const uint8_t identifier[16], bool stable);
+/* A partition's identifier, derived from its disk's so clients can pair them.
+ * CONNECT and INFO answers carry its number in `sector`; 0 is a disk. */
+void aether_block_partition_identifier(uint8_t out[16], const uint8_t disk[16],
+                                       uint32_t number);
 
 #endif

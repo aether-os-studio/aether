@@ -97,6 +97,7 @@
 #define AETHER_SYS_DMA_INFO 0x73
 #define AETHER_SYS_DMA_RUN 0x74
 #define AETHER_SYS_DMA_SYNC 0x75
+#define AETHER_SYS_DEVICE_CONFIG 0x76
 
 /* Inline messages carry no capability. Send: channel, cookie, length, words[3].
  * Call: channel, queue, deadline, cookie, length, word. */

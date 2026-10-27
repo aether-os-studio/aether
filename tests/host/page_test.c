@@ -174,6 +174,21 @@ int main(void) {
     assert(large != NULL);
     assert((virt_to_phys(large) & ((PAGE_SIZE << 11) - 1)) == 0);
     assert(page_free(large));
+    /* A bound below all RAM fails; one at the first region stays inside it. */
+    uint64_t bound = TEST_PHYSICAL_BASE + 16 * 1024 * 1024;
+    assert(page_alloc_below(0, TEST_PHYSICAL_BASE) == NULL);
+    size_t below = 0;
+    for (void *block; (block = page_alloc_below(4, bound)) != NULL; ++below) {
+        assert(virt_to_phys(block) + (PAGE_SIZE << 4) <= bound);
+        allocations[below] = block;
+    }
+    assert(below > 0);
+    void *above = page_alloc(4);
+    assert(above != NULL && virt_to_phys(above) >= bound);
+    assert(page_free(above));
+    while (below != 0)
+        assert(page_free(allocations[--below]));
+    assert(page_available() == initial);
     free(allocations);
     free(test_memory);
     puts("PAGE TEST PASS: archive ownership, reservations, alignment, 8-thread "

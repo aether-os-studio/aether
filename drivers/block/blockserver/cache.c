@@ -17,6 +17,8 @@ struct cached_read {
     struct cache_entry *entry;
     uint64_t block, generation;
     uint32_t length;
+    /* A write; `stale` is a read issued during one, or an unaligned write. */
+    bool write, stale;
     uint8_t *bytes;
     void *context;
     block_device_complete complete;
@@ -28,6 +30,8 @@ struct block_cache {
     struct cached_read *head, *tail;
     size_t bytes;
     uint64_t generation;
+    /* Writes the device has not answered; a read may overtake one. */
+    size_t writing;
 };
 
 /* All access belongs to the block server's event loop. In particular cached
@@ -110,13 +114,19 @@ static void transfer_completed(void *context, int result, void *data,
                                uint32_t length) {
     struct cached_read *read = context;
     struct block_device *device = read->device;
+    /* Data is kept only if no write was submitted since; for a read, also
+     * none may have been in flight when it was issued. */
     if (!device->failed && result == AETHER_OK && data != NULL &&
-        length == read->length &&
+        length == read->length && !read->stale &&
         read->generation == device->cache->generation) {
         for (uint32_t offset = 0; offset < length;
              offset += BLOCK_CACHE_BLOCK_SIZE)
             remember(device, read->block + offset / BLOCK_CACHE_BLOCK_SIZE,
                      (const uint8_t *)data + offset);
+    }
+    if (read->write) {
+        --device->cache->writing;
+        ++device->cache->generation;
     }
     block_device_complete complete = read->complete;
     void *caller = read->context;
@@ -136,6 +146,36 @@ int block_cache_submit(struct block_device *device,
             (sector + length / 512U - 1) / (BLOCK_CACHE_BLOCK_SIZE / 512U);
         for (uint64_t block = first; block <= last; ++block)
             invalidate(cache, block);
+    }
+    if (operation == BLOCK_DEVICE_WRITE && cache == NULL &&
+        device->cache_limit != 0) {
+        cache = ucalloc(1, sizeof(*cache));
+        device->cache = cache;
+    }
+    /* Every write is counted while out, so no read races it into the cache. */
+    if (operation == BLOCK_DEVICE_WRITE && cache != NULL) {
+        struct cached_read *write = umalloc(sizeof(*write));
+        if (write == NULL)
+            return AETHER_BUSY;
+        bool aligned = length % BLOCK_CACHE_BLOCK_SIZE == 0 &&
+                       sector % (BLOCK_CACHE_BLOCK_SIZE / 512U) == 0 &&
+                       device->cache_limit != 0;
+        *write = (struct cached_read){.device = device,
+                                      .block = sector /
+                                               (BLOCK_CACHE_BLOCK_SIZE / 512U),
+                                      .length = length,
+                                      .write = true,
+                                      .stale = !aligned,
+                                      .generation = cache->generation,
+                                      .context = context,
+                                      .complete = complete};
+        int result = device->ops->submit(device->state, operation, sector, data,
+                                         length, write, transfer_completed);
+        if (result == AETHER_OK)
+            ++cache->writing;
+        else
+            ufree(write);
+        return result;
     }
     if ((operation != BLOCK_DEVICE_READ && operation != BLOCK_DEVICE_WRITE) ||
         length % BLOCK_CACHE_BLOCK_SIZE != 0 ||
@@ -159,6 +199,7 @@ int block_cache_submit(struct block_device *device,
                                  .entry = entry,
                                  .block = block,
                                  .length = length,
+                                 .stale = cache->writing != 0,
                                  .generation = cache->generation,
                                  .context = context,
                                  .complete = complete};

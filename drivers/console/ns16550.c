@@ -46,6 +46,8 @@ static void write_register(const struct serial_device *device, uint16_t offset,
 
 int serial_open(struct serial_device *device, aether_handle_t authority,
                 const struct aether_device_info *info, size_t page) {
+    if (info->kind == AETHER_DEVICE_PL011)
+        return pl011_open(device, authority, info, page);
     if (info->kind != AETHER_DEVICE_NS16550)
         return AETHER_NOT_SUPPORTED;
     if (info->resource == AETHER_DEVICE_RESOURCE_MMIO) {
@@ -118,6 +120,8 @@ void serial_close(struct serial_device *device) {
 }
 
 bool serial_read(struct serial_device *device, unsigned char *byte) {
+    if (device->pl011)
+        return pl011_read(device, byte);
     uint8_t status = read_register(device, UART_LINE_STATUS);
     if ((status & UART_LINE_DATA_READY) == 0)
         return false;
@@ -129,6 +133,8 @@ bool serial_read(struct serial_device *device, unsigned char *byte) {
 }
 
 bool serial_write(struct serial_device *device, unsigned char byte) {
+    if (device->pl011)
+        return pl011_write(device, byte);
     if ((read_register(device, UART_LINE_STATUS) & UART_LINE_TX_EMPTY) == 0)
         return false;
     write_register(device, UART_DATA, byte);
@@ -136,6 +142,8 @@ bool serial_write(struct serial_device *device, unsigned char byte) {
 }
 
 bool serial_idle(struct serial_device *device) {
+    if (device->pl011)
+        return pl011_idle(device);
     return (read_register(device, UART_LINE_STATUS) &
             (UART_LINE_TX_EMPTY | UART_LINE_TX_IDLE)) ==
            (UART_LINE_TX_EMPTY | UART_LINE_TX_IDLE);

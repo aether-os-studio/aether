@@ -22,16 +22,24 @@ struct usb_reply {
     int64_t deadline;
 };
 
+/* One transfer per endpoint: the host controller keeps a single one each. */
+struct usb_slot {
+    struct usb_session *session;
+    struct usb_transfer transfer;
+    uint64_t cookie;
+    bool inflight;
+};
+
 struct usb_session {
     struct usb_session *next;
     struct usb_service *service;
     aether_handle_t endpoint, reply;
-    uint64_t tag, id, cookie;
+    uint64_t tag, id;
     struct usb_dma buffer;
-    struct usb_transfer transfer;
+    struct usb_slot requests[USB_SESSION_TRANSFERS];
     struct usb_reply *responses, **tail;
-    bool inflight, closing;
-    unsigned int response_count;
+    bool closing;
+    unsigned int inflight, response_count;
     int64_t probe_at;
 };
 
@@ -69,25 +77,39 @@ static int respond(struct usb_session *session, struct usb_control control,
 }
 
 static void completed(struct usb_transfer *transfer, int status) {
-    struct usb_session *session = transfer->context;
-    session->inflight = false;
+    struct usb_slot *request = transfer->context;
+    struct usb_session *session = request->session;
+    request->inflight = false;
+    --session->inflight;
     (void)respond(session,
                   (struct usb_control){.operation = USB_TRANSFER,
                                        .status = status,
                                        .actual = transfer->actual},
-                  session->cookie, 0, 0);
+                  request->cookie, 0, 0);
+}
+
+static struct usb_slot *busy_endpoint(struct usb_session *session,
+                                      uint8_t endpoint) {
+    for (size_t i = 0; i < USB_SESSION_TRANSFERS; ++i)
+        if (session->requests[i].inflight &&
+            session->requests[i].transfer.endpoint == endpoint)
+            return &session->requests[i];
+    return NULL;
 }
 
 static int close_session(struct usb_session *session) {
-    if (session->inflight) {
+    for (size_t i = 0; i < USB_SESSION_TRANSFERS && session->inflight; ++i) {
+        struct usb_slot *request = &session->requests[i];
+        if (!request->inflight)
+            continue;
         int result = session->service->host->ops->cancel(
             session->service->host, session->service->device->address,
-            &session->transfer);
+            &request->transfer);
         if (result != AETHER_OK && result != AETHER_NOT_FOUND)
             return result;
-        if (session->inflight)
-            return AETHER_BUSY;
     }
+    if (session->inflight != 0)
+        return AETHER_BUSY;
     (void)aether_channel_close(session->endpoint);
     (void)aether_destroy_handle(session->endpoint);
     (void)aether_destroy_handle(session->reply);
@@ -144,6 +166,8 @@ static void connect_device(struct usb_server *server,
         return;
     }
     session->service = service;
+    for (size_t i = 0; i < USB_SESSION_TRANSFERS; ++i)
+        session->requests[i].session = session;
     session->id = service->device->id;
     session->reply = reply;
     session->tail = &session->responses;
@@ -158,18 +182,27 @@ static void process(struct usb_session *session,
                     struct usb_control control) {
     int result = AETHER_OK;
     struct usb_service *service = session->service;
+    struct usb_slot *request = NULL;
+    for (size_t i = 0; i < USB_SESSION_TRANSFERS; ++i)
+        if (session->requests[i].inflight &&
+            session->requests[i].cookie == completion->cookie)
+            request = &session->requests[i];
     if (service->device == NULL || session->closing)
         result = AETHER_CLOSED;
     else if (control.device != session->id || control.status != 0 ||
              control.actual != 0)
         result = AETHER_INVALID;
-    else if (control.operation == USB_CANCEL && session->inflight &&
-             completion->cookie == session->cookie) {
+    else if (control.operation == USB_CANCEL && request != NULL) {
         result = service->host->ops->cancel(
-            service->host, service->device->address, &session->transfer);
+            service->host, service->device->address, &request->transfer);
         if (result == AETHER_OK)
             return;
-    } else if (session->inflight) {
+    } else if (request != NULL ||
+               ((control.operation == USB_TRANSFER ||
+                 control.operation == USB_CLEAR_HALT)
+                    ? busy_endpoint(session, control.endpoint) != NULL
+                    : session->inflight != 0 &&
+                          control.operation != USB_CLOSE)) {
         result = AETHER_BUSY;
     } else if (control.operation == USB_BUFFER) {
         if (session->buffer.memory != 0 || control.length == 0 ||
@@ -200,7 +233,14 @@ static void process(struct usb_session *session,
             control.value = service->device->topology.speed;
         }
     } else if (control.operation == USB_TRANSFER) {
-        session->transfer = (struct usb_transfer){
+        for (size_t i = 0; i < USB_SESSION_TRANSFERS && request == NULL; ++i)
+            if (!session->requests[i].inflight)
+                request = &session->requests[i];
+        if (request == NULL) {
+            result = AETHER_BUSY;
+            goto reply;
+        }
+        request->transfer = (struct usb_transfer){
             .buffer = &session->buffer,
             .offset = (size_t)control.offset,
             .length = control.length,
@@ -214,7 +254,7 @@ static void process(struct usb_session *session,
                       .index = usb_get_le16(control.setup + 4),
                       .length = usb_get_le16(control.setup + 6)},
             .complete = completed,
-            .context = session};
+            .context = request};
         bool allowed = control.endpoint == 0 && control.type == USB_CONTROL;
         const struct usb_configuration *configuration =
             &service->device->configuration;
@@ -229,13 +269,15 @@ static void process(struct usb_session *session,
               control.setup[1] == USB_SET_INTERFACE)))
             result = AETHER_INVALID;
         else {
-            session->cookie = completion->cookie;
-            session->inflight = true;
+            request->cookie = completion->cookie;
+            request->inflight = true;
+            ++session->inflight;
             result = service->host->ops->submit(
-                service->host, service->device->address, &session->transfer);
+                service->host, service->device->address, &request->transfer);
             if (result == AETHER_OK)
                 return;
-            session->inflight = false;
+            request->inflight = false;
+            --session->inflight;
         }
     } else if (control.operation == USB_CLEAR_HALT) {
         result = service->host->ops->clear_halt != NULL
@@ -248,6 +290,7 @@ static void process(struct usb_session *session,
     } else {
         result = AETHER_NOT_SUPPORTED;
     }
+reply:
     control.status = result;
     (void)respond(session, control, completion->cookie, 0, 0);
 }

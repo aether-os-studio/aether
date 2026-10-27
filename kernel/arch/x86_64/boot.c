@@ -65,6 +65,30 @@ static uint64_t find_rsdp(void) {
     return 0;
 }
 
+/* Under UEFI the RSDP is in the system table GRUB passes in efi_info. */
+static uint64_t efi_rsdp(const uint8_t *parameters) {
+    static const uint8_t acpi20[16] = {0x71, 0xe8, 0x68, 0x88, 0xf1, 0xe4,
+                                       0xd3, 0x11, 0xbc, 0x22, 0x00, 0x80,
+                                       0xc7, 0x3c, 0x88, 0x81};
+    if (memcmp(parameters + 0x1c0, "EL64", 4) != 0)
+        return 0;
+    uint64_t table =
+        (uint64_t)read32(parameters + 0x1d8) << 32 | read32(parameters + 0x1c4);
+    if (!range_valid(table, 120, PHYSICAL_LIMIT))
+        return 0;
+    const uint8_t *system = phys_to_virt(table);
+    uint64_t count = read64(system + 104);
+    uint64_t entries = read64(system + 112);
+    if (count > 1024 || !range_valid(entries, count * 24, PHYSICAL_LIMIT))
+        return 0;
+    const uint8_t *entry = phys_to_virt(entries);
+    for (uint64_t index = 0; index < count; ++index, entry += 24) {
+        if (memcmp(entry, acpi20, sizeof(acpi20)) == 0)
+            return read64(entry + 16);
+    }
+    return 0;
+}
+
 static bool add_legacy_device(struct boot_info *info,
                               enum boot_device_kind kind,
                               enum boot_resource_type type, uint64_t base,
@@ -172,6 +196,8 @@ bool arch_boot_info(const void *argument, uint64_t boot_level,
     }
 
     uint64_t rsdp = read64(parameters + 0x70);
+    if (rsdp == 0)
+        rsdp = efi_rsdp(parameters);
     if (rsdp == 0)
         rsdp = find_rsdp();
     struct acpi_mapper mapper = {.map = acpi_map};

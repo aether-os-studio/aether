@@ -39,6 +39,9 @@ pkgs.mkShell {
     pkgs.gcc
     pkgs.pkgsCross.riscv64.stdenv.cc
     pkgs.pkgsCross.riscv32.stdenv.cc
+    pkgs.pkgsCross.aarch64-multiplatform.stdenv.cc
+    pkgs.mtools
+    pkgs.dosfstools
     pkgs.expat
     pkgs.meson
     pkgs.ninja

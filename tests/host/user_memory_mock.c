@@ -1,4 +1,5 @@
 #include <arch/pagetable.h>
+#include <kernel/device.h>
 #include <kernel/spinlock.h>
 
 unsigned int riscv_pt_levels = 3;
@@ -18,6 +19,12 @@ void arch_address_space_init(void *root) { (void)root; }
  * no device could be registered against. */
 bool arch_mmu_map_device(uint64_t physical, uint64_t size) {
     return range_valid(physical, size, DEVICE_LIMIT);
+}
+
+/* Weak: tests that link kernel/resource/device.c get the real one. */
+__attribute__((weak)) bool device_write_combine(const struct memory *memory) {
+    (void)memory;
+    return false;
 }
 
 uint16_t arch_asid_alloc(void) {

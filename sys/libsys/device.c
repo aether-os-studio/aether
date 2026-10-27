@@ -8,6 +8,11 @@ int aether_device_access(aether_handle_t device, bool enable) {
     return (int)aether_call6(AETHER_SYS_DEVICE_ACCESS, device, enable, 0, 0, 0,
                              0);
 }
+int64_t aether_device_config(aether_handle_t authority, uint32_t index,
+                             uint32_t offset, uint32_t width) {
+    return aether_call6(AETHER_SYS_DEVICE_CONFIG, authority, index, offset,
+                        width, 0, 0);
+}
 int64_t aether_dma_create(aether_handle_t device, size_t size) {
     return aether_call6(AETHER_SYS_DMA_CREATE, device, size, 0, 0, 0, 0);
 }

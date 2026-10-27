@@ -21,6 +21,9 @@ bool posix_inputclient_owns(uint64_t device);
  * rather than the history of a device that has been running all boot. */
 #define POSIX_INPUT_POSITION_NEW (~(uint64_t)0)
 
+/* Not an event type: asks posix_inputclient_bits for the property bits. */
+#define POSIX_INPUT_PROPERTIES 0xffU
+
 /* Where a reader that is opening `device` starts, written through `position`:
  * the here and now, so that what it is owed is what happens from here. */
 bool posix_inputclient_position(uint64_t device, uint64_t *position);

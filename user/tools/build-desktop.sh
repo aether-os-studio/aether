@@ -10,10 +10,18 @@ aether_require_builtins
 : "${AETHER_BUILD:?}"
 : "${AETHER_SYSROOT:?}"
 : "${DESTDIR:?}"
-[ "$AETHER_ARCH" = x86_64 ] || {
-    echo 'build-desktop: distribution dependencies currently require x86_64' >&2
-    exit 1
-}
+case "$AETHER_ARCH" in
+    x86_64)
+        cpu_family=x86_64 machine_args="'-mno-red-zone', '-march=x86-64', '-mtune=generic'"
+        loader=/lib/ld-linux-x86-64.so.2 ;;
+    aarch64)
+        cpu_family=aarch64 machine_args="'-march=armv8-a', '-mtune=generic'"
+        loader=/lib/ld-linux-aarch64.so.1 ;;
+    *)
+        echo "build-desktop: no distribution dependencies for $AETHER_ARCH" >&2
+        exit 1 ;;
+esac
+export cpu_family machine_args loader
 component=${1:?expected umbriel or noctalia-greeter}
 case "$component" in
     umbriel) options='-Dtests=disabled -Dtest_ipc=disabled -Djemalloc=disabled' ;;
@@ -34,11 +42,16 @@ fi
 
 # These are development files as well as runtime libraries. fetch-distro
 # excludes Linux's glibc, preserving the port installed by our prerequisite.
+# A fresh tree has none of these until the image step, which runs later.
+# gcc brings C++ headers that match the distribution's libstdc++.
 if [ ! -f "$AETHER_SYSROOT/usr/lib/pkgconfig/wlroots-0.20.pc" ] ||
+   [ ! -f "$AETHER_SYSROOT/usr/lib/pkgconfig/librsvg-2.0.pc" ] ||
+   [ ! -f "$AETHER_SYSROOT/usr/lib/pkgconfig/epoxy.pc" ] ||
+   [ ! -d "$AETHER_SYSROOT/usr/include/c++" ] ||
    [ ! -f "$AETHER_SYSROOT/usr/include/stb/stb_image_resize2.h" ]; then
-    python3 "$tools_dir/fetch-distro.py" --root "$AETHER_SYSROOT" \
+    python3 "$tools_dir/fetch-distro.py" --arch "$AETHER_ARCH" --root "$AETHER_SYSROOT" \
         --sysroot "$AETHER_SYSROOT" --cache "$AETHER_SYSROOT/../distro-cache" \
-        wlroots0.20 tomlplusplus nlohmann-json stb
+        wlroots0.20 tomlplusplus nlohmann-json stb librsvg libepoxy gcc
 fi
 scanner="$tools_dir/../../build/host/bin/wayland-scanner"
 if [ ! -x "$scanner" ]; then
@@ -69,16 +82,22 @@ flags = [f'--target={os.environ["AETHER_TRIPLE"]}', f'--sysroot={root}',
 # The sysroot's own include directory is named outright: a compiler that does
 # not search it -- a wrapper that replaces the system include paths with its
 # own -- cannot find the headers of the distribution it is building against.
+# Prefer the distribution's C++ headers: they must match its libstdc++.
+cxx_flags = []
+for headers in sorted(Path(root, 'usr/include/c++').glob('[0-9]*')):
+    machine = [p.parent.parent for p in headers.glob('*/bits/c++config.h')]
+    cxx_flags = ['-nostdinc++', f'-isystem{headers}'] + \
+        [f'-isystem{m}' for m in machine] + [f'-isystem{headers}/backward']
 Path(cross).write_text(f'''[binaries]
 c = {repr([os.environ['AETHER_CC']] + flags)}
-cpp = {repr([os.environ['AETHER_CXX']] + flags)}
+cpp = {repr([os.environ['AETHER_CXX']] + cxx_flags + flags)}
 pkg-config = ['pkg-config', '--define-variable=prefix={root}/usr']
 wayland-scanner = '{scanner}'
 
 [host_machine]
 system = 'linux'
-cpu_family = 'x86_64'
-cpu = 'x86_64'
+cpu_family = '{os.environ['cpu_family']}'
+cpu = '{os.environ['cpu_family']}'
 endian = 'little'
 
 [properties]
@@ -88,10 +107,10 @@ pkg_config_libdir = ['{root}/usr/lib/pkgconfig', '{root}/usr/share/pkgconfig']
 [built-in options]
 # Override upstream release builds using -march=native: the build host's
 # optional instruction set is not the target kernel's userspace ABI.
-c_args = ['-mno-red-zone', '-march=x86-64', '-mtune=generic']
-cpp_args = ['-mno-red-zone', '-march=x86-64', '-mtune=generic']
-c_link_args = ['-Wl,--dynamic-linker=/lib/ld-linux-x86-64.so.2', '-Wl,-z,max-page-size=4096']
-cpp_link_args = ['-Wl,--dynamic-linker=/lib/ld-linux-x86-64.so.2', '-Wl,-z,max-page-size=4096']
+c_args = [{os.environ['machine_args']}]
+cpp_args = [{os.environ['machine_args']}]
+c_link_args = ['-Wl,--dynamic-linker={os.environ['loader']}', '-Wl,-z,max-page-size=4096']
+cpp_link_args = ['-Wl,--dynamic-linker={os.environ['loader']}', '-Wl,-z,max-page-size=4096']
 ''')
 PY
 unset PKG_CONFIG_PATH PKG_CONFIG_SYSROOT_DIR

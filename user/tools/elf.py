@@ -18,6 +18,7 @@ import struct
 
 INTERPRETERS = {
     "x86_64": "ld-linux-x86-64.so.2",
+    "aarch64": "ld-linux-aarch64.so.1",
     "riscv32": "ld-linux-riscv32-ilp32d.so.1",
     "riscv64": "ld-linux-riscv64-lp64d.so.1",
 }

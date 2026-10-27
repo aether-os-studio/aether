@@ -18,8 +18,8 @@ DISK ?= $(if $(filter 1,$(WITH_USER)),$(USER_ROOTFS))
 # The self-test build has no userland of its own; its payload is linked in.
 WITH_USER ?= $(if $(filter release,$(MODE)),1,0)
 
-ifeq ($(filter $(ARCH),x86_64 riscv64 riscv32),)
-$(error Unsupported ARCH '$(ARCH)', use x86_64, riscv64 or riscv32)
+ifeq ($(filter $(ARCH),x86_64 aarch64 riscv64 riscv32),)
+$(error Unsupported ARCH '$(ARCH)', use x86_64, aarch64, riscv64 or riscv32)
 endif
 
 ifeq ($(filter $(MODE),release selftest),)

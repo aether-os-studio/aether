@@ -8,7 +8,8 @@ static size_t position;
 static const char strings[] =
     "#address-cells\0#size-cells\0device_"
     "type\0reg\0compatible\0status\0ranges\0timebase-frequency\0"
-    "linux,initrd-start\0linux,initrd-end\0bootargs\0reg-shift\0reg-io-width\0";
+    "linux,initrd-start\0linux,initrd-end\0bootargs\0reg-shift\0reg-io-width\0"
+    "dma-ranges\0brcm,enable-ssc\0max-link-speed\0";
 
 static void write32(size_t offset, uint32_t value) {
     blob[offset] = (uint8_t)(value >> 24);
@@ -281,12 +282,75 @@ static void board_boot_properties(void) {
     }
 }
 
+/* The BCM2711 layout: PCIe and mailbox under `scb` and `soc` buses. */
+static void bcm2711_pcie(void) {
+    start_tree();
+    begin("scb");
+    property_cells("#address-cells", (uint32_t[]){2}, 1);
+    property_cells("#size-cells", (uint32_t[]){1}, 1);
+    property_cells("ranges",
+                   (uint32_t[]){0, 0x7c000000, 0, 0xfc000000, 0x03800000, 6, 0,
+                                6, 0, 0x40000000},
+                   10);
+    begin("pcie@7d500000");
+    property("compatible", "brcm,bcm2711-pcie", sizeof("brcm,bcm2711-pcie"));
+    property_cells("reg", (uint32_t[]){0, 0x7d500000, 0x9310}, 3);
+    property_cells("#address-cells", (uint32_t[]){3}, 1);
+    property_cells("#size-cells", (uint32_t[]){2}, 1);
+    property_cells("ranges",
+                   (uint32_t[]){0x02000000, 0, 0xc0000000, 6, 0, 0, 0x40000000},
+                   7);
+    property_cells("dma-ranges",
+                   (uint32_t[]){0x02000000, 0, 0, 0, 0, 0, 0xc0000000}, 7);
+    property("brcm,enable-ssc", "", 0);
+    property_cells("max-link-speed", (uint32_t[]){2}, 1);
+    word(2);
+    word(2);
+    begin("soc");
+    property_cells("#address-cells", (uint32_t[]){1}, 1);
+    property_cells("#size-cells", (uint32_t[]){1}, 1);
+    property_cells("ranges", (uint32_t[]){0x7e000000, 0, 0xfe000000, 0x1800000},
+                   4);
+    begin("mailbox@7e00b880");
+    property("compatible", "brcm,bcm2835-mbox", sizeof("brcm,bcm2835-mbox"));
+    property_cells("reg", (uint32_t[]){0x7e00b880, 0x40}, 2);
+    word(2);
+    word(2);
+    size_t size = end_tree();
+    struct fdt tree;
+    struct boot_info info;
+    assert(fdt_open(&tree, blob, size) == FDT_OK);
+    assert(fdt_scan(&tree, &info) == FDT_OK);
+    assert(info.device_count == 1);
+    assert(info.devices[0].kind == BOOT_DEVICE_FIRMWARE_MAILBOX);
+    assert(info.devices[0].resources[0].base == 0xfe00b880);
+    assert(fdt_open(&tree, blob, size) == FDT_OK);
+    tree.pci_hosts = true;
+    assert(fdt_scan(&tree, &info) == FDT_OK);
+    assert(info.device_count == 2);
+    const struct boot_device *host = &info.devices[0];
+    assert(host->kind == BOOT_DEVICE_PCI_HOST);
+    assert(host->pci_controller == BOOT_PCI_BRCMSTB);
+    assert(host->resources[0].base == 0xfd500000);
+    assert(host->pci_bus == 0 && host->pci_bus_end == 255);
+    assert((host->flags & BOOT_DEVICE_PCI_SSC) != 0);
+    assert(host->pci_max_speed == 2);
+    assert(host->pci_outbound_count == 1);
+    assert(host->pci_outbound[0].pci == 0xc0000000);
+    assert(host->pci_outbound[0].cpu == UINT64_C(0x600000000));
+    assert(host->pci_outbound[0].size == 0x40000000);
+    assert(host->pci_inbound_count == 1);
+    assert(host->pci_inbound[0].pci == 0 && host->pci_inbound[0].cpu == 0);
+    assert(host->pci_inbound[0].size == 0xc0000000);
+}
+
 int main(int argc, char **argv) {
     valid_tree();
     cpu_topology();
     malformed_tree();
     riscv_platform();
     board_boot_properties();
+    bcm2711_pcie();
     if (argc > 1) {
         FILE *file = fopen(argv[1], "rb");
         assert(file != NULL);

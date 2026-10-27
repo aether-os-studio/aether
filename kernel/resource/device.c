@@ -14,6 +14,8 @@ struct device_dma_domain {
     void *context;
     struct memory *allocations;
     size_t limit;
+    /* Pages must end at or below this physical address; 0 is no bound. */
+    uint64_t physical_end;
     size_t bytes;
     size_t users;
     bool resetting;
@@ -58,6 +60,12 @@ device_dma_domain_create(size_t limit, const struct device_dma_ops *ops,
     return domain;
 }
 
+void device_dma_domain_bound(struct device_dma_domain *domain,
+                             uint64_t physical_end) {
+    if (discovering && domain != NULL)
+        domain->physical_end = physical_end;
+}
+
 int device_register(const struct device_descriptor *descriptor) {
     if (!discovering)
         return AETHER_BUSY;
@@ -66,7 +74,7 @@ int device_register(const struct device_descriptor *descriptor) {
          ~(descriptor->info.kind == AETHER_DEVICE_NS16550
                ? AETHER_DEVICE_SERIAL_SHIFT_MASK | AETHER_DEVICE_SERIAL_WIDTH32
                : 0U)) != 0 ||
-        (descriptor->flags & ~DEVICE_EXCLUSIVE) != 0 ||
+        (descriptor->flags & ~(DEVICE_EXCLUSIVE | DEVICE_WRITE_COMBINE)) != 0 ||
         (descriptor->dma_domain != NULL &&
          (descriptor->ops == NULL || descriptor->ops->quiesce == NULL ||
           descriptor->ops->resume == NULL)) ||
@@ -155,7 +163,7 @@ int device_init(const struct boot_info *boot) {
                      .kind = AETHER_DEVICE_FRAMEBUFFER,
                      .resource = AETHER_DEVICE_RESOURCE_MMIO},
             .protections = AETHER_PROT_READ | AETHER_PROT_WRITE,
-            .flags = DEVICE_EXCLUSIVE,
+            .flags = DEVICE_EXCLUSIVE | DEVICE_WRITE_COMBINE,
         };
         result = device_register(&framebuffer);
     }
@@ -358,9 +366,23 @@ int device_access(struct memory *memory, bool enable) {
                                  enable);
 }
 
+/* Probing reads config space through the authority, without opening the
+ * device: opening one would start it. */
+int device_config_read(struct memory *authority, uint32_t index,
+                       uint32_t offset, uint32_t width, uint32_t *value) {
+    if (authority == NULL || authority->kind != MEMORY_DEVICE_AUTHORITY)
+        return AETHER_DENIED;
+    if (!published || index >= device_count)
+        return AETHER_NOT_FOUND;
+    const struct device_descriptor *descriptor = &devices[index]->descriptor;
+    if (descriptor->ops == NULL || descriptor->ops->config_read == NULL)
+        return AETHER_NOT_SUPPORTED;
+    return descriptor->ops->config_read(descriptor, offset, width, value);
+}
+
 /* Take the pages a DMA object is made of, in as many runs as it takes. */
-static bool dma_fill_pages(struct memory *memory, size_t pages,
-                           bool one_block) {
+static bool dma_fill_pages(struct memory *memory, size_t pages, bool one_block,
+                           uint64_t end) {
     size_t filled = 0;
     size_t runs = 0;
     while (filled < pages) {
@@ -371,7 +393,7 @@ static bool dma_fill_pages(struct memory *memory, size_t pages,
             ++order;
         void *block = NULL;
         while (block == NULL) {
-            block = page_alloc(order);
+            block = page_alloc_below(order, end);
             /* A block that has to be the whole object is not split into smaller
              * ones: a caller that needs the memory in one range has asked for
              * something a machine either has or has not. */
@@ -453,7 +475,9 @@ static struct memory *dma_create(struct memory *device, size_t size,
     memory->pages = heap_alloc(pages * sizeof(*memory->pages));
     memory->dma_runs = heap_alloc(pages * sizeof(*memory->dma_runs));
     if (memory->pages == NULL || memory->dma_runs == NULL ||
-        !dma_fill_pages(memory, pages, one_block)) {
+        !dma_fill_pages(memory, pages, one_block,
+                        domain->physical_end != 0 ? domain->physical_end
+                                                  : UINT64_MAX)) {
         dma_release_pages(memory->pages, memory->dma_runs,
                           memory->dma_run_count);
         (void)heap_free(memory->dma_runs);
@@ -549,4 +573,9 @@ int device_dma_sync(struct memory *memory, size_t offset, size_t length,
         start += (size_t)run / PAGE_SIZE;
     }
     return AETHER_OK;
+}
+
+bool device_write_combine(const struct memory *memory) {
+    return memory->kind == MEMORY_DEVICE && memory->device != NULL &&
+           (memory->device->descriptor.flags & DEVICE_WRITE_COMBINE) != 0;
 }

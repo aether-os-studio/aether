@@ -31,10 +31,11 @@
 #define INPUT_REPLY_QUEUE 8U
 #define INPUT_ANSWERS_PER_PASS 8U
 
-/* The cookies the answers are told apart by. */
-#define INPUT_LOOKUP_COOKIE UINT64_C(1)
-#define INPUT_COUNT_COOKIE UINT64_C(2)
-#define INPUT_DESCRIBE_COOKIE UINT64_C(16)
+/* The cookies the answers are told apart by; each names its service. */
+#define INPUT_LOOKUP_COOKIE UINT64_C(0x100)
+#define INPUT_COUNT_COOKIE UINT64_C(0x200)
+#define INPUT_DESCRIBE_COOKIE UINT64_C(0x10000)
+#define INPUT_REMOTE_LIMIT 0x100U
 /* Where the cookies made for reads begin, so that they cannot collide with
  * the three above however long the machine runs. */
 #define INPUT_DRAIN_COOKIE_BASE (UINT64_C(1) << 32)
@@ -49,8 +50,13 @@
 #define INPUT_DRAIN_EVENTS                                                     \
     (INPUT_DRAIN_BYTES / sizeof(struct aether_input_event))
 
-/* The name the service answers to. */
-static const char input_service[] = "input/0";
+/* The services asked for devices: PS/2 is input/0, USB HID input/1. */
+#define INPUT_SERVICE_LIMIT 4U
+static const char *const input_services[INPUT_SERVICE_LIMIT] = {
+    "input/0", "input/1", "input/2", "input/3"};
+
+/* How often a ready service is asked again whether devices were added. */
+#define INPUT_RECOUNT_INTERVAL UINT64_C(1000000000)
 
 enum inputclient_phase {
     /* Nothing has been asked yet, and the clock is being waited on before the
@@ -74,6 +80,9 @@ struct input_device {
     struct session_link link;
     /* Whether the node is there. */
     bool published;
+    /* The service it came from, and its number there. */
+    uint8_t source;
+    uint32_t remote;
     struct aether_input_device description;
 };
 
@@ -102,16 +111,22 @@ static const struct input_device *device_of(size_t index) {
     return device;
 }
 
+/* One input service, and how far the walk of its devices has got. */
+struct input_source {
+    aether_handle_t endpoint;
+    enum inputclient_phase phase;
+    uint32_t describing;
+    uint32_t devices_wanted;
+    uint64_t lookup_deadline;
+    uint64_t recount_deadline;
+};
+
 static aether_handle_t bus;
-static aether_handle_t endpoint;
 static aether_handle_t queue;
 static aether_handle_t reply;
 static uintptr_t queue_mapping;
 static uint32_t page_size;
-static enum inputclient_phase phase;
-static uint32_t describing;
-static uint32_t devices_wanted;
-static uint64_t lookup_deadline;
+static struct input_source sources[INPUT_SERVICE_LIMIT];
 
 /* One read of one device, and its answer once it lands. */
 enum input_read_state {
@@ -127,8 +142,7 @@ struct input_read {
     /* The wire the question went out on, which is what the answer is matched
      * back to it by. */
     uint64_t wire;
-    /* The device as the driver numbers it, which is what the request names and
-     * the index this slot sits at. */
+    /* The device as this client numbers it, which is the slot's index. */
     uint32_t device;
     /* When the answer stops being worth waiting for. See
      * `INPUT_ANSWER_TIMEOUT`. */
@@ -306,38 +320,50 @@ static int take_description(const struct aether_completion *completion,
     return aether_unmap(0, (uint64_t)window, size);
 }
 
-/* Ask about the device after the one just answered, or stop when there are no
- * more. */
-static int ask_next(void) {
-    if (describing >= devices_wanted || describing >= INPUT_DEVICE_LIMIT) {
-        phase = INPUT_READY;
+/* Ask a service about its next undescribed device, or rest when none is. */
+static int ask_next(uint32_t index) {
+    struct input_source *source = &sources[index];
+    if (source->describing >= source->devices_wanted ||
+        source->describing >= INPUT_REMOTE_LIMIT) {
+        source->phase = INPUT_READY;
+        source->recount_deadline = now_ns() + INPUT_RECOUNT_INTERVAL;
         return AETHER_OK;
     }
-    int result =
-        aether_input_request(endpoint, reply, AETHER_INPUT_DESCRIBE, describing,
-                             0, INPUT_DESCRIBE_COOKIE + describing);
-    if (result != AETHER_OK)
+    int result = aether_input_request(
+        source->endpoint, reply, AETHER_INPUT_DESCRIBE, source->describing, 0,
+        INPUT_DESCRIBE_COOKIE + index * INPUT_REMOTE_LIMIT +
+            source->describing);
+    if (result != AETHER_OK) {
+        source->phase = INPUT_READY;
         return result;
-    phase = INPUT_DESCRIBING;
+    }
+    source->phase = INPUT_DESCRIBING;
     return AETHER_OK;
 }
 
-/* An answer to the describe that was asked about device `describing`. */
-static void described(const struct aether_completion *completion,
+/* An answer to the describe a service was asked about its next device. */
+static void described(uint32_t index,
+                      const struct aether_completion *completion,
                       aether_handle_t memory) {
+    struct input_source *source = &sources[index];
     size_t id = 0;
     struct input_device *device = session_pool_acquire(&device_pool, &id);
-    if (device == NULL)
+    if (device == NULL) {
+        source->phase = INPUT_READY;
         return;
+    }
     if (take_description(completion, memory, &device->description) !=
         AETHER_OK) {
         session_pool_release(&device_pool, device);
+        source->phase = INPUT_READY;
         return;
     }
+    device->source = (uint8_t)index;
+    device->remote = source->describing;
     device->published = true;
     publish((uint32_t)id);
-    ++describing;
-    (void)ask_next();
+    ++source->describing;
+    (void)ask_next(index);
 }
 
 /* A read of the service's, answered. */
@@ -360,38 +386,45 @@ static void answered(const struct aether_completion *completion,
             (void)aether_destroy_handle(memory);
         return;
     }
-    if (completion->cookie == INPUT_COUNT_COOKIE) {
-        if (phase != INPUT_COUNTING) {
-            if (memory != 0)
-                (void)aether_destroy_handle(memory);
-            return;
-        }
-        devices_wanted =
-            control.status == AETHER_OK ? (uint32_t)control.length : 0U;
-        if (devices_wanted > INPUT_DEVICE_LIMIT)
-            devices_wanted = INPUT_DEVICE_LIMIT;
-        describing = 0;
+    if (completion->cookie >= INPUT_COUNT_COOKIE &&
+        completion->cookie < INPUT_COUNT_COOKIE + INPUT_SERVICE_LIMIT) {
+        uint32_t index = (uint32_t)(completion->cookie - INPUT_COUNT_COOKIE);
+        struct input_source *source = &sources[index];
         if (memory != 0)
             (void)aether_destroy_handle(memory);
-        (void)ask_next();
+        if (source->phase != INPUT_COUNTING)
+            return;
+        /* Devices only ever join a service, so the walk resumes. */
+        uint32_t wanted =
+            control.status == AETHER_OK ? (uint32_t)control.length : 0U;
+        source->devices_wanted =
+            wanted > source->describing ? wanted : source->describing;
+        (void)ask_next(index);
         return;
     }
     if (completion->cookie >= INPUT_DESCRIBE_COOKIE &&
-        completion->cookie < INPUT_DESCRIBE_COOKIE + INPUT_DEVICE_LIMIT) {
-        uint64_t index = completion->cookie - INPUT_DESCRIBE_COOKIE;
-        if (phase != INPUT_DESCRIBING || index != describing ||
+        completion->cookie <
+            INPUT_DESCRIBE_COOKIE + INPUT_SERVICE_LIMIT * INPUT_REMOTE_LIMIT) {
+        uint64_t offset = completion->cookie - INPUT_DESCRIBE_COOKIE;
+        uint32_t index = (uint32_t)(offset / INPUT_REMOTE_LIMIT);
+        struct input_source *source = &sources[index];
+        if (source->phase != INPUT_DESCRIBING ||
+            offset % INPUT_REMOTE_LIMIT != source->describing ||
             control.status != AETHER_OK) {
             if (memory != 0)
                 (void)aether_destroy_handle(memory);
+            if (source->phase == INPUT_DESCRIBING)
+                source->phase = INPUT_READY;
             return;
         }
-        described(completion, memory);
+        described(index, completion, memory);
         return;
     }
     for (uint32_t index = 0; index < INPUT_DEVICE_LIMIT; ++index) {
         struct input_read *read = &reads[index];
+        const struct input_device *device = device_of(index);
         if (read->state != INPUT_READ_OUT || read->wire != completion->cookie ||
-            read->device != control.device)
+            device == NULL || device->remote != control.device)
             continue;
         /* The only read this client puts to the driver is its own, so an answer
          * that matches a slot is a drain and nothing else. */
@@ -482,8 +515,7 @@ static bool any_waiting(void);
 static void drain_devices(void) {
     if (read_busy())
         return;
-    size_t count = device_pool.live_count;
-    if (count == 0 || endpoint == 0)
+    if (device_pool.live_count == 0)
         return;
     uint64_t now = now_ns();
     if (now < pending_deadline)
@@ -492,12 +524,25 @@ static void drain_devices(void) {
     if (!any_waiting() && now >= pending_wanted_until)
         return;
     pending_deadline = now + INPUT_DRAIN_INTERVAL;
-    uint32_t id = pending_next % (uint32_t)count;
+    /* Ids can have holes once a service goes, so the next live one is found. */
+    const struct input_device *device = NULL;
+    uint32_t id = 0;
+    for (uint32_t step = 0; step < INPUT_DEVICE_LIMIT && device == NULL;
+         ++step) {
+        id = (pending_next + step) % INPUT_DEVICE_LIMIT;
+        device = device_of(id);
+        if (device != NULL &&
+            (!device->published || sources[device->source].endpoint == 0))
+            device = NULL;
+    }
+    if (device == NULL)
+        return;
     pending_next = id + 1U;
     struct input_read *read = &reads[id];
     read->device = id;
     read->wire = INPUT_DRAIN_COOKIE_BASE + id;
-    int result = aether_input_request(endpoint, reply, AETHER_INPUT_READ, id,
+    int result = aether_input_request(sources[device->source].endpoint, reply,
+                                      AETHER_INPUT_READ, device->remote,
                                       INPUT_DRAIN_EVENTS, read->wire);
     if (result != AETHER_OK)
         return;
@@ -513,30 +558,29 @@ static bool any_waiting(void) {
     return false;
 }
 
-/* The service the devices came from is gone: every device it described is let
- * go of, and the walk starts again for a service that comes back. */
-static void service_lost(void) {
-    for (;;) {
+/* A service is gone: the devices it described are let go of, and the walk
+ * starts again for a service that comes back. */
+static void service_lost(uint32_t index) {
+    for (uint32_t id = 0; id < INPUT_DEVICE_LIMIT; ++id) {
         ulock_lock(&device_pool.lock);
-        struct input_device *device = (struct input_device *)device_pool.live;
-        size_t id = device != NULL ? device->link.id : 0;
+        struct input_device *device =
+            (struct input_device *)session_pool_find_locked(&device_pool, id);
         ulock_unlock(&device_pool.lock);
-        if (device == NULL)
-            break;
+        if (device == NULL || device->source != index)
+            continue;
         session_pool_release(&device_pool, device);
         reads[id] = (struct input_read){0};
         char name[16];
-        node_name((uint32_t)id, name);
+        node_name(id, name);
         posix_nodes_devtmpfs_unpublish(name);
     }
-    (void)aether_destroy_handle(endpoint);
-    endpoint = 0;
-    describing = 0;
-    devices_wanted = 0;
+    struct input_source *source = &sources[index];
+    (void)aether_destroy_handle(source->endpoint);
     /* Asked about on the interval, not at once: the bus goes on naming the
      * service until its next sweep reads the name as unanswered. */
-    lookup_deadline = now_ns() + INPUT_RETRY_INTERVAL;
-    phase = INPUT_IDLE;
+    *source = (struct input_source){.phase = INPUT_IDLE,
+                                    .lookup_deadline =
+                                        now_ns() + INPUT_RETRY_INTERVAL};
     const char message[] = "input: the input service is gone";
     (void)aether_log_print(AETHER_LOG_INFO, message, sizeof(message) - 1);
 }
@@ -550,34 +594,45 @@ int posix_inputclient_start(aether_handle_t endpoint_handle, uint32_t page) {
         if (!open_ends())
             return AETHER_LIMIT;
     }
-    /* The service that described the devices is gone: nothing that came from
-     * it is a device any more. */
-    if (endpoint != 0 && aether_channel_status(endpoint) != AETHER_OK)
-        service_lost();
+    uint64_t now = now_ns();
+    for (uint32_t index = 0; index < INPUT_SERVICE_LIMIT; ++index) {
+        struct input_source *source = &sources[index];
+        /* The service that described these devices is gone: nothing that came
+         * from it is a device any more. */
+        if (source->endpoint != 0 &&
+            aether_channel_status(source->endpoint) != AETHER_OK)
+            service_lost(index);
+    }
     /* A question whose answer never came is given up on here, and the device it
      * was about is left as though nothing had been asked. */
-    if (endpoint != 0) {
-        uint64_t now = now_ns();
-        for (uint32_t index = 0; index < INPUT_DEVICE_LIMIT; ++index) {
-            struct input_read *read = &reads[index];
-            if (read->state != INPUT_READ_OUT || now < read->deadline)
-                continue;
-            read->state = INPUT_READ_NONE;
-            read->stalled = false;
-        }
+    for (uint32_t index = 0; index < INPUT_DEVICE_LIMIT; ++index) {
+        struct input_read *read = &reads[index];
+        if (read->state != INPUT_READ_OUT || now < read->deadline)
+            continue;
+        read->state = INPUT_READ_NONE;
+        read->stalled = false;
     }
-    if (phase == INPUT_READY)
-        drain_devices();
-    if (phase != INPUT_IDLE)
-        return AETHER_OK;
-    uint64_t now = now_ns();
-    if (now < lookup_deadline)
-        return AETHER_OK;
-    lookup_deadline = now + INPUT_RETRY_INTERVAL;
-    int result = ambus_lookup(bus, reply, input_service, INPUT_LOOKUP_COOKIE);
-    if (result != AETHER_OK)
-        return result;
-    phase = INPUT_RESOLVING;
+    drain_devices();
+    for (uint32_t index = 0; index < INPUT_SERVICE_LIMIT; ++index) {
+        struct input_source *source = &sources[index];
+        if (source->phase == INPUT_READY && now >= source->recount_deadline) {
+            /* Hotplugged devices are found by asking for the count again. */
+            source->recount_deadline = now + INPUT_RECOUNT_INTERVAL;
+            if (aether_input_request(source->endpoint, reply,
+                                     AETHER_INPUT_COUNT, 0, 0,
+                                     INPUT_COUNT_COOKIE + index) == AETHER_OK)
+                source->phase = INPUT_COUNTING;
+            continue;
+        }
+        if (source->phase != INPUT_IDLE || now < source->lookup_deadline)
+            continue;
+        source->lookup_deadline = now + INPUT_RETRY_INTERVAL;
+        int result = ambus_lookup(bus, reply, input_services[index],
+                                  INPUT_LOOKUP_COOKIE + index);
+        if (result != AETHER_OK)
+            return result;
+        source->phase = INPUT_RESOLVING;
+    }
     return AETHER_OK;
 }
 
@@ -597,19 +652,23 @@ bool posix_inputclient_poll(void) {
         /* The lookup's answer is the one that carries a channel: what the bus
          * names is the service, and the channel to it is what every request
          * afterwards goes out on. */
-        if (phase == INPUT_RESOLVING &&
-            completion.cookie == INPUT_LOOKUP_COOKIE) {
+        uint32_t index = (uint32_t)(completion.cookie - INPUT_LOOKUP_COOKIE);
+        if (completion.cookie >= INPUT_LOOKUP_COOKIE &&
+            index < INPUT_SERVICE_LIMIT &&
+            sources[index].phase == INPUT_RESOLVING) {
+            struct input_source *source = &sources[index];
             struct ambus_control control;
             if (memory != 0 && completion.flags == AETHER_COMPLETION_CHANNEL &&
                 ambus_decode(&completion, &control) == AETHER_OK &&
                 control.operation == AMBUS_LOOKUP &&
                 control.status == AETHER_OK &&
                 aether_channel_status(memory) == AETHER_OK) {
-                endpoint = memory;
-                int asked =
-                    aether_input_request(endpoint, reply, AETHER_INPUT_COUNT, 0,
-                                         0, INPUT_COUNT_COOKIE);
-                phase = asked == AETHER_OK ? INPUT_COUNTING : INPUT_IDLE;
+                source->endpoint = memory;
+                int asked = aether_input_request(source->endpoint, reply,
+                                                 AETHER_INPUT_COUNT, 0, 0,
+                                                 INPUT_COUNT_COOKIE + index);
+                source->phase =
+                    asked == AETHER_OK ? INPUT_COUNTING : INPUT_IDLE;
                 continue;
             }
             /* Nothing answers to that name yet, so the walk stays where it is:
@@ -618,7 +677,7 @@ bool posix_inputclient_poll(void) {
              * names whose service has stopped answering is the same thing. */
             if (memory != 0)
                 (void)aether_destroy_handle(memory);
-            phase = INPUT_IDLE;
+            source->phase = INPUT_IDLE;
             continue;
         }
         answered(&completion, memory);
@@ -702,8 +761,6 @@ static const struct aether_input_device *described_device(uint64_t device) {
 const uint32_t *posix_inputclient_bits(uint64_t device, uint32_t type,
                                        size_t *words) {
     *words = 0;
-    if (endpoint == 0)
-        return NULL;
     const struct aether_input_device *found = described_device(device);
     if (found == NULL)
         return NULL;
@@ -711,13 +768,17 @@ const uint32_t *posix_inputclient_bits(uint64_t device, uint32_t type,
         *words = AETHER_INPUT_WORDS(AETHER_INPUT_EV_BITS);
         return found->evbits;
     }
+    if (type == POSIX_INPUT_PROPERTIES) {
+        *words = AETHER_INPUT_WORDS(AETHER_INPUT_PROP_BITS);
+        return found->propbits;
+    }
     return bitmap_of(found, type, words);
 }
 
 int posix_inputclient_ioctl(uint64_t device, uint64_t request, uint8_t *answer,
                             size_t room, size_t *actual) {
     *actual = 0;
-    if (endpoint == 0 || !posix_inputclient_owns(device))
+    if (!posix_inputclient_owns(device))
         return AETHER_POSIX_NO_DEVICE;
     uint32_t type = (uint32_t)((request >> AETHER_INPUT_IOCTL_TYPE_SHIFT) &
                                AETHER_INPUT_IOCTL_NUMBER_MASK);
@@ -768,10 +829,24 @@ int posix_inputclient_ioctl(uint64_t device, uint64_t request, uint8_t *answer,
         return AETHER_OK;
     }
     case AETHER_INPUT_IOCTL_PROPERTIES:
-        /* The properties are the kernel's notes about a device that its
-         * capabilities do not say -- that a pointer is a pointer, that a
-         * touchpad is not a mouse. */
-        return AETHER_INVALID;
+        /* The kernel's notes a capability cannot say: that a touchpad is not a
+         * mouse, that a touchscreen is direct. */
+        *actual = copy_bits(answer, room, described->propbits,
+                            AETHER_INPUT_WORDS(AETHER_INPUT_PROP_BITS));
+        return AETHER_OK;
+    case AETHER_INPUT_IOCTL_MT_SLOTS: {
+        /* The caller names the axis in the first word; no contact is held. */
+        if (room < sizeof(int32_t))
+            return AETHER_INVALID;
+        int32_t code;
+        memcpy(&code, answer, sizeof(code));
+        int32_t rest = code == 0x39 ? -1 : 0;
+        for (size_t at = sizeof(code); at + sizeof(rest) <= room;
+             at += sizeof(rest))
+            memcpy(answer + at, &rest, sizeof(rest));
+        *actual = room;
+        return AETHER_OK;
+    }
     case AETHER_INPUT_IOCTL_KEY_STATE:
     case AETHER_INPUT_IOCTL_LED_STATE:
     case AETHER_INPUT_IOCTL_SND_STATE:
@@ -807,17 +882,29 @@ int posix_inputclient_ioctl(uint64_t device, uint64_t request, uint8_t *answer,
         *actual = copy_bits(answer, room, bits, words);
         return AETHER_OK;
     }
-    /* Everything else -- the repeat settings, the key codes a device maps, the
-     * slots of a multi-touch device, the range of one absolute axis, and the
-     * requests that would tell a device to do something rather than ask it what
-     * it is -- is a question this device cannot be asked. */
+    if (number >= AETHER_INPUT_IOCTL_ABS_BASE &&
+        number < AETHER_INPUT_IOCTL_ABS_BASE + AETHER_INPUT_ABS_BITS) {
+        /* EVIOCGABS: the range the driver gave for an axis it has. */
+        uint32_t axis = number - AETHER_INPUT_IOCTL_ABS_BASE;
+        if ((described->absbits[axis / 32U] & (1U << (axis % 32U))) == 0)
+            return AETHER_INVALID;
+        size_t used = room < sizeof(described->abs[axis])
+                          ? room
+                          : sizeof(described->abs[axis]);
+        memcpy(answer, &described->abs[axis], used);
+        *actual = used;
+        return AETHER_OK;
+    }
+    /* Everything else -- the repeat settings, the key codes a device maps, and
+     * the requests that would tell a device to do something rather than ask it
+     * what it is -- is a question this device cannot be asked. */
     return AETHER_POSIX_NOT_TERMINAL;
 }
 
 int posix_inputclient_read(uint64_t device, bool wait, uint64_t *position,
                            uint8_t *bytes, size_t count, size_t *actual) {
     *actual = 0;
-    if (endpoint == 0 || !posix_inputclient_owns(device))
+    if (!posix_inputclient_owns(device))
         return AETHER_POSIX_NO_DEVICE;
     uint32_t id = (uint32_t)(AETHER_DEVICE_MINOR(device) - INPUT_EVENT_FIRST);
     if (id >= INPUT_DEVICE_LIMIT)

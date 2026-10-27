@@ -1,6 +1,7 @@
 #include "device.h"
 #include "cache.h"
 #include "fs.h"
+#include "partition.h"
 #include <aether/ambus.h>
 #include <aether/block.h>
 #include <aether/boot.h>
@@ -22,6 +23,11 @@ struct block_service {
     aether_handle_t bus;
     char name[AMBUS_NAME_SIZE], alias[AMBUS_NAME_SIZE], source[AMBUS_NAME_SIZE];
     struct block_device block;
+    /* The disk a partition is on; NULL for a disk. */
+    struct block_service *disk;
+    bool scanning, scanned, split;
+    size_t partition_count;
+    struct partition_entry partitions[PARTITION_LIMIT];
     aether_handle_t queue;
     aether_handle_t channel;
     uintptr_t mapping;
@@ -91,6 +97,7 @@ static void respond(struct connection *connection, int result,
             (connection->service->block.info.flush ? AETHER_BLOCK_CAN_FLUSH
                                                    : 0U),
         .max_transfer = connection->service->block.info.max_transfer,
+        .sector = connection->service->block.info.partition,
         .depth = 1};
     if (connection->service->block.info.stable)
         control.flags |= AETHER_BLOCK_IDENTIFIED;
@@ -365,6 +372,12 @@ static int publish(struct block_service *service, aether_handle_t bus) {
 }
 
 static void remove_service(struct block_service *service) {
+    for (struct block_service *other = services; other != NULL;
+         other = other->next)
+        if (other->disk == service) {
+            partition_detach(&other->block);
+            other->disk = NULL;
+        }
     if (service->published) {
         (void)ambus_unregister(service->bus, service->channel, service->name,
                                0);
@@ -395,6 +408,59 @@ static void remove_service(struct block_service *service) {
     ufree(service);
 }
 
+static void scanned(void *context, int result, void *data, uint32_t length) {
+    struct block_service *service = context;
+    service->scanning = false;
+    service->scanned = true;
+    if (result == AETHER_OK)
+        service->partition_count =
+            partition_parse(data, length, service->block.info.sectors,
+                            service->partitions, PARTITION_LIMIT);
+}
+
+/* Read a published disk's partition table once, then serve each partition. */
+static int scan_partitions(struct block_service *service) {
+    if (service->disk != NULL || service->block.info.partition != 0 ||
+        service->scanning || service->split)
+        return AETHER_OK;
+    if (!service->scanned) {
+        uint64_t length = PARTITION_SCAN_BYTES;
+        if (length > service->block.info.max_transfer)
+            length = service->block.info.max_transfer & ~UINT64_C(511);
+        if (length > service->block.info.sectors * 512U)
+            length = service->block.info.sectors * 512U;
+        int result =
+            length == 0
+                ? AETHER_OK
+                : block_device_submit(&service->block, BLOCK_DEVICE_READ, 0,
+                                      NULL, (uint32_t)length, service, scanned);
+        /* A table that cannot be read is a disk without partitions. */
+        service->scanning = result == AETHER_OK && length != 0;
+        service->scanned = !service->scanning;
+        return AETHER_OK;
+    }
+    for (size_t index = 0; index < service->partition_count; ++index) {
+        struct block_service *partition = ucalloc(1, sizeof(*partition));
+        if (partition == NULL)
+            return AETHER_NO_MEMORY;
+        int result = partition_open(&partition->block, &service->block,
+                                    &service->partitions[index]);
+        if (result != AETHER_OK) {
+            ufree(partition);
+            return result;
+        }
+        partition->disk = service;
+        partition->next = services;
+        services = partition;
+    }
+    if (service->partition_count != 0) {
+        const char message[] = "blockserver: partitions found";
+        (void)aether_log_print(AETHER_LOG_INFO, message, sizeof(message) - 1U);
+    }
+    service->split = true;
+    return AETHER_OK;
+}
+
 struct discovery {
     aether_handle_t queue, reply, bus;
     uintptr_t mapping;
@@ -403,6 +469,11 @@ struct discovery {
     int64_t retry_at, deadline;
     bool pending;
 };
+
+/* Devices that are not mass storage, so their sessions are left alone. */
+#define USB_IGNORED_LIMIT 64U
+static char usb_ignored[USB_IGNORED_LIMIT][AMBUS_NAME_SIZE];
+static size_t usb_ignored_count;
 
 static int discover_usb(struct discovery *discovery, int64_t now) {
     if (!discovery->pending && now >= discovery->retry_at) {
@@ -437,6 +508,9 @@ static int discover_usb(struct discovery *discovery, int64_t now) {
                      service = service->next)
                     known |= memcmp(service->source, control.name,
                                     AMBUS_NAME_SIZE) == 0;
+                for (size_t i = 0; i < usb_ignored_count; ++i)
+                    known |= memcmp(usb_ignored[i], control.name,
+                                    AMBUS_NAME_SIZE) == 0;
                 result = AETHER_OK;
                 if (!known) {
                     struct block_service *service =
@@ -452,6 +526,10 @@ static int discover_usb(struct discovery *discovery, int64_t now) {
                         services = service;
                     } else {
                         ufree(service);
+                        if (result == AETHER_NOT_FOUND &&
+                            usb_ignored_count < USB_IGNORED_LIMIT)
+                            memcpy(usb_ignored[usb_ignored_count++],
+                                   control.name, AMBUS_NAME_SIZE);
                     }
                 }
                 if (result != AETHER_NO_MEMORY)
@@ -552,7 +630,8 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             result = block_device_poll(&service->block);
             if (result == AETHER_OK && !service->published) {
                 result = block_device_ready(&service->block);
-                if (result == AETHER_OK)
+                /* A partition's identifier is derived from its disk's. */
+                if (result == AETHER_OK && service->block.info.partition == 0)
                     result = block_device_identify(&service->identity,
                                                    &service->block);
                 if (result == AETHER_OK)
@@ -562,6 +641,8 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             }
             if (result == AETHER_OK && service->published)
                 result = poll_endpoint(service, (uint64_t)service->index + 1U);
+            if (result == AETHER_OK && service->registered)
+                result = scan_partitions(service);
             if (result == AETHER_OK && service->registered &&
                 !service->alias_sent) {
                 result = ambus_register(service->bus, service->channel,

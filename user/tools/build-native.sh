@@ -197,7 +197,7 @@ liblwip)
 	mkdir -p "$DESTDIR/usr/share/licenses/aether-lwip"
 	cp "$AETHER_SOURCE/COPYING" "$DESTDIR/usr/share/licenses/aether-lwip/"
 	;;
-init | ambus | dtb | console | blockserver | netserver | display | simple | fbcon | ps2 | posixd | xhci)
+init | ambus | dtb | console | blockserver | netserver | display | simple | fbcon | ps2 | posixd | xhci | usbhid)
 	pool_add assemble "$root/sys/libsys/arch/$AETHER_ARCH/start.S" "$crt"
 	pool_drain
 
@@ -223,7 +223,8 @@ init | ambus | dtb | console | blockserver | netserver | display | simple | fbco
 		;;
 	console)
 		objects=$(compile_tree "$root/drivers/console/main.c" \
-			"$root/drivers/console/terminal.c" "$root/drivers/console/ns16550.c")
+			"$root/drivers/console/terminal.c" "$root/drivers/console/ns16550.c" \
+			"$root/drivers/console/pl011.c")
 		libraries="$AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/console.elf"
 		destination=/drivers/console.elf
@@ -270,6 +271,12 @@ init | ambus | dtb | console | blockserver | netserver | display | simple | fbco
 		libraries="$AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/ps2.elf"
 		destination=/drivers/ps2.elf
+		;;
+	usbhid)
+		objects=$(compile_tree "$root/drivers/input/usbhid/*.c")
+		libraries="$AETHER_LIBDIR/libusb.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
+		program="$objects_dir/usbhid.elf"
+		destination=/drivers/usbhid.elf
 		;;
 	xhci)
 		objects=$(compile_tree "$root/drivers/usb/controllers/xhci/*.c")

@@ -162,6 +162,19 @@ packages:
           AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "xhci"]
+  # USB HID class driver: keyboards, mice, tablets and touch on any xHCI.
+  - name: aether-usbhid
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libusb"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "usbhid"]
   - name: aether-virtio-blk
     architecture: "@OPTION:arch@"
     from_source: drivers

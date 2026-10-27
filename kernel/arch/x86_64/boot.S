@@ -49,15 +49,9 @@
     jmp 1b
 .org 0x0a00
 
-.section .text.boot32, "ax"
-.code32
-.global startup_32
-.type startup_32, @function
-startup_32:
-    cli
-    cld
-    movl %esi, %ebp
-
+/* Identity and high mappings of all physical memory in 2 MiB pages. The
+ * same bytes run in 32- and 64-bit mode, so both entries share them. */
+.macro build_page_tables
     movl $boot_pml4, %edi
     xorl %eax, %eax
     movl $((2 + X86_BOOT_PD_COUNT) * 4096 / 4), %ecx
@@ -89,6 +83,18 @@ startup_32:
     adcl $0, %edx
     addl $8, %edi
     loop 1b
+.endm
+
+.section .text.boot32, "ax"
+.code32
+.global startup_32
+.type startup_32, @function
+startup_32:
+    cli
+    cld
+    movl %esi, %ebp
+
+    build_page_tables
 
     lgdt boot_gdt_pointer
     movl %cr4, %eax
@@ -105,6 +111,32 @@ startup_32:
     movl %eax, %cr0
     ljmpl $0x08, $startup_64
 .size startup_32, .-startup_32
+
+/* The 64-bit boot protocol entry UEFI GRUB uses: long mode, %rsi the boot
+ * parameters. Our own page tables and GDT replace the firmware's. */
+.org 0x200
+.code64
+.type startup_64_efi, @function
+startup_64_efi:
+    cli
+    cld
+    movl %esi, %ebp
+    build_page_tables
+    lgdt boot_gdt_pointer64
+    movl $0xc0000080, %ecx
+    rdmsr
+    orl $(1 << 11), %eax
+    wrmsr
+    movl $boot_pml4, %eax
+    movq %rax, %cr3
+    movq %cr0, %rax
+    orl $(1 << 16), %eax
+    movq %rax, %cr0
+    pushq $0x08
+    movl $startup_64, %eax
+    pushq %rax
+    lretq
+.size startup_64_efi, .-startup_64_efi
 
 .section .text.boot64, "ax"
 .code64
@@ -129,6 +161,9 @@ boot_gdt_end:
 boot_gdt_pointer:
     .word boot_gdt_end - boot_gdt - 1
     .long boot_gdt
+boot_gdt_pointer64:
+    .word boot_gdt_end - boot_gdt - 1
+    .quad boot_gdt
 
 .balign 4096
 boot_pml4:

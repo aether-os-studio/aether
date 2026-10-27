@@ -48,7 +48,9 @@ static inline uint32_t arch_pt_protections(arch_pte_t entry) {
            ((entry & RISCV_PTE_EXECUTE) != 0 ? AETHER_PROT_EXECUTE : 0U);
 }
 static inline arch_pte_t arch_pt_device_page(const void *page,
-                                             uint32_t protections) {
+                                             uint32_t protections,
+                                             bool write_combine) {
+    (void)write_combine;
     return arch_pt_page(page, protections);
 }
 static inline void arch_pt_store(arch_pte_t *entry, arch_pte_t value) {

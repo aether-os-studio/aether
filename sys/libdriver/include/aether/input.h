@@ -3,7 +3,7 @@
 
 #include <aether/ipc.h>
 
-#define AETHER_INPUT_VERSION 0x494e0002U
+#define AETHER_INPUT_VERSION 0x494e0003U
 
 /* The names a device answers to. */
 #define AETHER_INPUT_NAME_MAX 80U
@@ -20,6 +20,7 @@
 #define AETHER_INPUT_LED_BITS 0x10U
 #define AETHER_INPUT_SND_BITS 0x08U
 #define AETHER_INPUT_FF_BITS 0x80U
+#define AETHER_INPUT_PROP_BITS 0x20U
 
 /* A bitmap is carried in whole 32-bit words, so the count is the bits rounded
  * up: a device with 17 switch codes needs one word for 16 of them and a second
@@ -38,6 +39,11 @@
 #define AETHER_INPUT_EV_SND 0x12U
 #define AETHER_INPUT_EV_REP 0x14U
 #define AETHER_INPUT_EV_FF 0x15U
+
+/* evdev's struct input_absinfo: one absolute axis's range. */
+struct aether_input_absinfo {
+    int32_t value, minimum, maximum, fuzz, flat, resolution;
+};
 
 /* What a device is, and what it can report. */
 struct aether_input_device {
@@ -59,6 +65,9 @@ struct aether_input_device {
     uint32_t ledbits[AETHER_INPUT_WORDS(AETHER_INPUT_LED_BITS)];
     uint32_t sndbits[AETHER_INPUT_WORDS(AETHER_INPUT_SND_BITS)];
     uint32_t ffbits[AETHER_INPUT_WORDS(AETHER_INPUT_FF_BITS)];
+    /* INPUT_PROP_* bits, and the range of every axis absbits names. */
+    uint32_t propbits[AETHER_INPUT_WORDS(AETHER_INPUT_PROP_BITS)];
+    struct aether_input_absinfo abs[AETHER_INPUT_ABS_BITS];
 };
 
 /* One thing that happened, in evdev's own struct: a timestamp and a

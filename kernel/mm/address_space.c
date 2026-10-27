@@ -1,5 +1,6 @@
 #include <kernel/address_space.h>
 #include <kernel/clone.h>
+#include <kernel/device.h>
 #include <kernel/heap.h>
 #include <kernel/page.h>
 #include <kernel/spinlock.h>
@@ -82,7 +83,8 @@ static arch_pte_t memory_entry(struct address_space *space,
         if ((protections & AETHER_PROT_EXECUTE) != 0)
             arch_user_sync_code(page);
         entry = memory->kind == MEMORY_DEVICE
-                    ? arch_pt_device_page(page, protections)
+                    ? arch_pt_device_page(page, protections,
+                                          device_write_combine(memory))
                     : arch_pt_page(page, protections);
     }
     spin_unlock_irqrestore(&memory->lock, flags);

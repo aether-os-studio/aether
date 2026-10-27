@@ -17,6 +17,7 @@ struct block_device_info {
     bool readonly, flush;
     bool stable;
     uint8_t identifier[16];
+    uint32_t partition; /* 1-based for a partition, 0 for a whole disk. */
 };
 
 /* Completion data contains the transferred bytes until the callback returns. */

@@ -50,6 +50,12 @@ struct block_device {
     bool readonly, stable;
     uint8_t identifier[16];
     char service[AMBUS_NAME_SIZE];
+    /* 0 for a disk; a disk's place among disks names it. */
+    uint32_t partition;
+    size_t disk_number;
+    bool numbered;
+    /* The devtmpfs node published for it, empty while it has none. */
+    char node[AMBUS_NAME_SIZE];
 };
 
 /* One transfer, from the call that starts it to the call that takes its answer.
@@ -143,10 +149,32 @@ static bool device_live(size_t index) {
     return live;
 }
 
-static void node_name(char *name, size_t index) {
+static size_t next_disk;
+
+/* A disk is vd<letters> in the order disks were found; a partition is its
+ * disk's name and number, as vda2. False while the disk is not known yet. */
+static bool node_name(char *name, const struct block_device *device) {
+    const struct block_device *disk = device;
+    if (device->partition != 0) {
+        disk = NULL;
+        for (size_t index = 0; index < device_pool.live_count && disk == NULL;
+             ++index) {
+            const struct block_device *candidate = device_of(index);
+            uint8_t derived[16];
+            if (candidate == NULL || candidate->partition != 0 ||
+                !candidate->numbered)
+                continue;
+            aether_block_partition_identifier(derived, candidate->identifier,
+                                              device->partition);
+            if (memcmp(derived, device->identifier, 16) == 0)
+                disk = candidate;
+        }
+        if (disk == NULL)
+            return false;
+    }
     memcpy(name, "vd", 2);
     char digits[16];
-    size_t count = 0, at = 2;
+    size_t count = 0, at = 2, index = disk->disk_number;
     do {
         digits[count++] = (char)('a' + index % 26U);
         if (index < 26U)
@@ -155,7 +183,24 @@ static void node_name(char *name, size_t index) {
     } while (count < sizeof(digits));
     while (count != 0)
         name[at++] = digits[--count];
+    for (uint32_t value = device->partition; value != 0; value /= 10U)
+        digits[count++] = (char)('0' + value % 10U);
+    while (count != 0)
+        name[at++] = digits[--count];
     name[at] = 0;
+    return true;
+}
+
+static void publish_node(struct block_device *device, size_t number) {
+    struct posix_device node = {
+        .mode = 0060666U,
+        .device = AETHER_DEVICE(AETHER_MAJOR_BLOCK, (uint32_t)number),
+        .size = device->sectors * BLOCK_SECTOR,
+        .subsystem = "block"};
+    if (device->node[0] != 0 || !node_name(node.name, device))
+        return;
+    if (posix_nodes_devtmpfs_publish(&node) == AETHER_OK)
+        memcpy(device->node, node.name, sizeof(device->node));
 }
 
 static void identity_node(char *name, const struct block_device *device) {
@@ -307,13 +352,24 @@ static void record(struct block_device *device, size_t number,
     device->readonly = (control->flags & AETHER_BLOCK_READONLY) != 0;
     if (device->max_transfer < BLOCK_SECTOR)
         device->max_transfer = BLOCK_SECTOR;
+    device->partition = (uint32_t)control->sector;
+    if (device->partition == 0 && !device->numbered) {
+        device->disk_number = next_disk++;
+        device->numbered = true;
+    }
+    publish_node(device, number);
+    /* Partitions found before their disk are named now. */
+    if (device->partition == 0)
+        for (size_t index = 0; index < device_pool.live_count; ++index) {
+            struct block_device *other = device_at(index);
+            if (other != NULL && other->partition != 0 && other->session != 0)
+                publish_node(other, index);
+        }
     struct posix_device node = {
         .mode = 0060666U,
         .device = AETHER_DEVICE(AETHER_MAJOR_BLOCK, (uint32_t)number),
         .size = control->sectors * BLOCK_SECTOR,
         .subsystem = "block"};
-    node_name(node.name, number);
-    (void)posix_nodes_devtmpfs_publish(&node);
     if (device->stable) {
         identity_node(node.name, device);
         (void)posix_nodes_devtmpfs_publish(&node);
@@ -399,8 +455,10 @@ static void lost(size_t index) {
     device->endpoint = 0;
     ulock_unlock(&device_pool.lock);
     char node[AMBUS_NAME_SIZE];
-    node_name(node, index);
-    posix_nodes_devtmpfs_unpublish(node);
+    if (device->node[0] != 0) {
+        posix_nodes_devtmpfs_unpublish(device->node);
+        device->node[0] = 0;
+    }
     if (device->stable) {
         identity_node(node, device);
         posix_nodes_devtmpfs_unpublish(node);

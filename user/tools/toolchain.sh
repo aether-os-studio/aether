@@ -24,6 +24,13 @@ riscv64)
     AETHER_BARE_CFLAGS="-march=rv64gc -mabi=lp64d -mcmodel=medany -msmall-data-limit=0 -mno-relax"
     AETHER_SYSTEM_CFLAGS="-march=rv64gc -mabi=lp64d -mcmodel=medany"
     ;;
+aarch64)
+    AETHER_TRIPLE=aarch64-unknown-linux-gnu
+    AETHER_BARE_TRIPLE=aarch64-none-elf
+    # Outlined atomics need libgcc's helpers, which bare components lack.
+    AETHER_BARE_CFLAGS="-mno-outline-atomics"
+    AETHER_SYSTEM_CFLAGS=""
+    ;;
 x86_64)
     AETHER_TRIPLE=x86_64-unknown-linux-gnu
     AETHER_BARE_TRIPLE=x86_64-none-elf

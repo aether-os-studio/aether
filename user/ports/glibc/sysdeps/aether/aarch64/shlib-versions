@@ -1,0 +1,4 @@
+# The loader's name on arm64, and the version every symbol starts at; both
+# are Linux's, so a distribution's binaries load unchanged.
+DEFAULT			GLIBC_2.17
+ld=ld-linux-aarch64.so.1

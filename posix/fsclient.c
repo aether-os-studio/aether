@@ -40,6 +40,10 @@
  * answering at all. */
 #define FSCLIENT_CALL_TIMEOUT UINT64_C(2000000000)
 
+/* How long a mount waits for its filesystem; a device without one never has
+ * it, and holding the one mount slot would block every other device. */
+#define FSCLIENT_MOUNT_TIMEOUT UINT64_C(5000000000)
+
 /* The session cookie and the ones the bus lookups carry live below the range
  * the service calls use, so that a reply can be told apart by its cookie alone
  * before its control is read. */
@@ -111,6 +115,10 @@ static uint32_t wanted_device;
 /* What the mount was asked to be. */
 static uint32_t wanted_flags;
 static _Atomic bool wanted;
+static uint64_t wanted_deadline;
+/* A mount given up on, answered NOT_FOUND once when its request comes back. */
+static _Atomic bool abandoned;
+static char abandoned_service[POSIX_FSCLIENT_SERVICE_MAX];
 
 /* The byte functions this build of the C library carries, and nothing else: two
  * strings are the same when they are as long as each other and the bytes agree.
@@ -265,6 +273,11 @@ static int request_mount(aether_handle_t bus, const char *bus_name,
             return AETHER_BUSY;
         return posix_vfs_bind_mount(wanted_path, path);
     }
+    if (abandoned) {
+        abandoned = false;
+        if (same(abandoned_service, bus_name))
+            return AETHER_NOT_FOUND;
+    }
     size_t length = strlen(bus_name);
     if (length == 0 || length >= sizeof(wanted_service))
         return AETHER_INVALID;
@@ -285,6 +298,8 @@ static int request_mount(aether_handle_t bus, const char *bus_name,
     int result = posix_vfs_name_add(&mount_names, path);
     if (result != AETHER_OK)
         return result;
+    wanted_deadline =
+        (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + FSCLIENT_MOUNT_TIMEOUT;
     wanted = true;
     return start_mount(bus);
 }
@@ -340,6 +355,23 @@ static int start_client(struct fsclient *client, aether_handle_t bus) {
     return AETHER_BUSY;
 }
 
+/* Give up a mount whose filesystem never answered, so another can be asked. */
+static void abandon(void) {
+    ulock_lock(&lock);
+    for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index)
+        if (clients[index].state != FSCLIENT_READY) {
+            release(&clients[index]);
+            clients[index].state = FSCLIENT_IDLE;
+            clients[index].retry_at = 0;
+        }
+    ulock_unlock(&lock);
+    (void)posix_vfs_name_remove(&mount_names, wanted_path);
+    memcpy(abandoned_service, wanted_service, sizeof(abandoned_service));
+    wanted_service[0] = 0;
+    abandoned = true;
+    wanted = false;
+}
+
 static int start_mount(aether_handle_t bus) {
     for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index)
         (void)start_client(&clients[index], bus);
@@ -350,8 +382,12 @@ static int start_mount(aether_handle_t bus) {
     for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index)
         ready |= clients[index].state == FSCLIENT_READY;
     ulock_unlock(&lock);
-    if (!ready)
-        return AETHER_BUSY;
+    if (!ready) {
+        if ((uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) < wanted_deadline)
+            return AETHER_BUSY;
+        abandon();
+        return AETHER_NOT_FOUND;
+    }
     int result =
         posix_vfs_mount(wanted_path, &posix_fsclient_filesystem, NULL,
                         &(struct posix_mount_origin){.source = wanted_source,
@@ -378,7 +414,8 @@ int posix_fsclient_request(aether_handle_t bus, const char *bus_name,
     return result;
 }
 
-bool posix_fsclient_ready(void) { return mounted; }
+/* Mounted, or given up on: either way a parked mount has its answer. */
+bool posix_fsclient_ready(void) { return mounted || abandoned; }
 
 bool posix_fsclient_frozen(void) {
     ulock_lock(&lock);

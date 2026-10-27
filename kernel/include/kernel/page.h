@@ -9,6 +9,8 @@ bool page_init(const struct boot_info *info, struct boot_region kernel_image);
 /* Transfer the exclusive boot archive once; each page is freed separately. */
 bool page_take_initramfs(uint64_t base, size_t size);
 void *page_alloc(unsigned int order);
+/* A block that lies wholly below the physical address `end`. */
+void *page_alloc_below(unsigned int order, uint64_t end);
 bool page_free(void *allocation);
 /* References to order-zero pages, used by private COW memory objects. */
 bool page_retain(void *allocation);

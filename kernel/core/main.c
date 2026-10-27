@@ -50,6 +50,8 @@ NORETURN void kernel_main(const void *dtb, uint64_t boot_level) {
         if (result != AETHER_OK)
             log_printf(LOG_ERROR, "initial userspace startup failed: %d",
                        result);
+    } else {
+        log_printf(LOG_WARN, "no initramfs: nothing to start");
     }
     cpu_idle();
 }

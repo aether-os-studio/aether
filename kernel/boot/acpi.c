@@ -110,6 +110,8 @@ static int parse_madt(struct acpi_context *context, const uint8_t *table,
     if (local_address != 0 && add_resource(local, BOOT_RESOURCE_MMIO,
                                            local_address, 0x1000, 0) != ACPI_OK)
         return ACPI_INVALID;
+    /* GICv2: the distributor, then the boot interface's CPU registers. */
+    uint64_t distributor = 0, cpu_interface = 0;
     size_t offset = 44;
     while (offset < length) {
         if (length - offset < 2)
@@ -152,9 +154,30 @@ static int parse_madt(struct acpi_context *context, const uint8_t *table,
             if ((read32(entry + 8) & 1) != 0 &&
                 add_cpu(context, read32(entry + 4)) != ACPI_OK)
                 return ACPI_INVALID;
+        } else if (kind == 0x0b) {
+            if (entry_length < 76)
+                return ACPI_INVALID;
+            if ((read32(entry + 12) & 1) != 0) {
+                if (add_cpu(context, read64(entry + 68)) != ACPI_OK)
+                    return ACPI_INVALID;
+                if (cpu_interface == 0)
+                    cpu_interface = read64(entry + 32);
+            }
+        } else if (kind == 0x0c) {
+            if (entry_length < 24)
+                return ACPI_INVALID;
+            distributor = read64(entry + 8);
+            local->identifier = entry[20];
         }
         offset += entry_length;
     }
+    if (distributor != 0 &&
+        (add_resource(local, BOOT_RESOURCE_MMIO, distributor, 0x1000, 0) !=
+             ACPI_OK ||
+         (cpu_interface != 0 &&
+          add_resource(local, BOOT_RESOURCE_MMIO, cpu_interface, 0x2000, 0) !=
+              ACPI_OK)))
+        return ACPI_INVALID;
     return ACPI_OK;
 }
 
@@ -170,6 +193,30 @@ static int parse_hpet(struct acpi_context *context, const uint8_t *table,
     if (device == NULL)
         return ACPI_CAPACITY;
     return add_resource(device, type, address, 0x400, 0);
+}
+
+/* The four architected timer PPIs, in the order a device tree lists them. */
+static int parse_gtdt(struct acpi_context *context, const uint8_t *table,
+                      size_t length) {
+    if (length < 80)
+        return ACPI_TRUNCATED;
+    struct boot_device *device = add_device(context, BOOT_DEVICE_TIMER);
+    if (device == NULL)
+        return ACPI_CAPACITY;
+    static const uint8_t offsets[] = {48, 56, 64, 72};
+    for (size_t index = 0; index < ARRAY_SIZE(offsets); ++index) {
+        uint32_t interrupt = read32(table + offsets[index]);
+        if (interrupt == 0)
+            continue;
+        if (interrupt < 16 || interrupt >= 32)
+            return ACPI_INVALID;
+        device->interrupts[index] =
+            (struct boot_interrupt){.number = interrupt - 16,
+                                    .flags = read32(table + offsets[index] + 4),
+                                    .type = 1};
+    }
+    device->interrupt_count = ARRAY_SIZE(offsets);
+    return ACPI_OK;
 }
 
 static int parse_spcr(struct acpi_context *context, const uint8_t *table,
@@ -313,6 +360,14 @@ static int parse_fadt(struct acpi_context *context, const uint8_t *table,
             context->info->power.reset_value = table[128];
         }
     }
+    /* ARM_BOOT_ARCH: PSCI_COMPLIANT and PSCI_USE_HVC. */
+    if (length >= 131 && (read16(table + 129) & 1) != 0) {
+        struct boot_device *device = add_device(context, BOOT_DEVICE_POWER);
+        if (device == NULL)
+            return ACPI_CAPACITY;
+        if ((read16(table + 129) & 2) != 0)
+            device->flags |= BOOT_DEVICE_POWER_HVC;
+    }
     if (length >= 220) {
         enum boot_resource_type type;
         uint64_t address;
@@ -340,6 +395,8 @@ static int parse_table(struct acpi_context *context, const uint8_t *table,
         return parse_madt(context, table, length);
     if (signature_is(table, "HPET"))
         return parse_hpet(context, table, length);
+    if (signature_is(table, "GTDT"))
+        return parse_gtdt(context, table, length);
     if (signature_is(table, "SPCR"))
         return parse_spcr(context, table, length);
     if (signature_is(table, "MCFG"))

@@ -8,12 +8,18 @@ struct boot_info;
 struct device_descriptor;
 
 #define DEVICE_EXCLUSIVE 1U
+/* Map as write-combining memory where the architecture can: pixels, not
+ * registers. */
+#define DEVICE_WRITE_COMBINE 2U
 
 /* What the kernel can do to a device without knowing what it is. */
 struct device_ops {
     bool (*present)(const struct device_descriptor *descriptor);
     bool (*quiesce)(const struct device_descriptor *descriptor);
     bool (*resume)(const struct device_descriptor *descriptor);
+    /* Optional: read the device's configuration space, for its driver. */
+    int (*config_read)(const struct device_descriptor *descriptor,
+                       uint32_t offset, uint32_t width, uint32_t *value);
 };
 
 struct device_dma_ops {
@@ -44,6 +50,9 @@ size_t device_dma_budget(void);
 struct device_dma_domain *
 device_dma_domain_create(size_t limit, const struct device_dma_ops *ops,
                          void *context);
+/* Keep the domain's DMA pages below `physical_end`, for windowed buses. */
+void device_dma_domain_bound(struct device_dma_domain *domain,
+                             uint64_t physical_end);
 int device_register(const struct device_descriptor *descriptor);
 
 int device_init(const struct boot_info *boot);
@@ -65,5 +74,8 @@ struct memory *device_dma_create_runs(struct memory *device, size_t size,
 int device_dma_sync(struct memory *memory, size_t offset, size_t length,
                     uint32_t direction);
 int device_access(struct memory *memory, bool enable);
+int device_config_read(struct memory *authority, uint32_t index,
+                       uint32_t offset, uint32_t width, uint32_t *value);
+bool device_write_combine(const struct memory *memory);
 
 #endif

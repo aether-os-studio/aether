@@ -3,7 +3,8 @@
     "serial": {
       "sources": [
         "tests/host/serial_test.c",
-        "drivers/console/ns16550.c"
+        "drivers/console/ns16550.c",
+        "drivers/console/pl011.c"
       ],
       "includes": [
         "sys/include",
@@ -32,7 +33,8 @@
         "kernel/lib/string.c"
       ],
       "includes": [
-        "kernel/include"
+        "kernel/include",
+        "sys/include"
       ]
     },
     "page": {
@@ -406,6 +408,19 @@
         "drivers"
       ]
     },
+    "block_partition": {
+      "sources": [
+        "tests/host/block_partition_test.c",
+        "drivers/block/blockserver/partition.c",
+        "sys/libdriver/block.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include",
+        "drivers"
+      ]
+    },
     "ambus_registry": {
       "sources": [
         "tests/host/ambus_registry_test.c",
@@ -428,6 +443,19 @@
         "sys/libnative/include",
         "sys/libdriver/include",
         "drivers/usb/include",
+        "drivers"
+      ]
+    },
+    "usbhid": {
+      "sources": [
+        "tests/host/usbhid_test.c",
+        "drivers/input/usbhid/hid.c",
+        "drivers/input/usbhid/hidinput.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include",
         "drivers"
       ]
     }
@@ -3127,6 +3155,9 @@
   "platforms": {
     "x86_64": {
       "loader": "ld-linux-x86-64.so.2"
+    },
+    "aarch64": {
+      "loader": "ld-linux-aarch64.so.1"
     },
     "riscv32": {
       "loader": "ld-linux-riscv32-ilp32d.so.1",

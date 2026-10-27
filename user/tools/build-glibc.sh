@@ -85,6 +85,27 @@ case "$AETHER_ARCH" in
                 "$AETHER_SOURCE/sysdeps/aether/riscv/sys/$header"
         done
         ;;
+    aarch64)
+        machine_sysdeps=aarch64
+        # Linux's arm64 directory is off the search path; take the headers and
+        # the CPU feature probe the machine directory expects from it.
+        linux_aarch64="$AETHER_SOURCE/sysdeps/unix/sysv/linux/aarch64"
+        mkdir -p "$AETHER_SOURCE/sysdeps/aether/aarch64/sys" \
+            "$AETHER_SOURCE/sysdeps/aether/aarch64/bits"
+        for header in sys/ucontext.h sys/user.h bits/hwcap.h bits/procfs.h; do
+            cp "$linux_aarch64/$header" \
+                "$AETHER_SOURCE/sysdeps/aether/aarch64/$header"
+        done
+        # ucontext.h takes its register types from Linux's generic procfs.h.
+        for header in sys/procfs.h bits/procfs-id.h bits/procfs-prregset.h \
+            bits/procfs-extra.h; do
+            cp "$linux_aarch64/../$header" \
+                "$AETHER_SOURCE/sysdeps/aether/aarch64/$header"
+        done
+        for file in cpu-features.c dl-procinfo.c dl-procruntime.c; do
+            cp "$linux_aarch64/$file" "$AETHER_SOURCE/sysdeps/aether/aarch64/$file"
+        done
+        ;;
     *) machine_sysdeps="$AETHER_ARCH" ;;
 esac
 mkdir -p "$AETHER_SOURCE/sysdeps/aether/$machine_sysdeps"

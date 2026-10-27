@@ -727,6 +727,22 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
         }
         return result;
     }
+    case AETHER_SYS_DEVICE_CONFIG: {
+        if (arguments[1] > UINT32_MAX || arguments[2] > UINT32_MAX ||
+            arguments[3] > UINT32_MAX || arguments[4] != 0 || arguments[5] != 0)
+            return AETHER_INVALID;
+        struct resource *resource;
+        int result =
+            lookup(arguments[0], AETHER_MEMORY, AETHER_RIGHT_MANAGE, &resource);
+        if (result != AETHER_OK)
+            return result;
+        uint32_t value = 0;
+        result = device_config_read(
+            (struct memory *)resource, (uint32_t)arguments[1],
+            (uint32_t)arguments[2], (uint32_t)arguments[3], &value);
+        resource_put(resource);
+        return result == AETHER_OK ? (int64_t)value : result;
+    }
     case AETHER_SYS_GET_KERNEL_INFO:
         if (arguments[4] != 0 || arguments[5] != 0)
             return AETHER_INVALID;

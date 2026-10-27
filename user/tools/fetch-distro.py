@@ -68,6 +68,8 @@ DEFAULT_REPOS = ("core", "extra")
 DISTRO_TARGETS = {
     "x86_64": (DEFAULT_MIRROR, "{repo}/os/{arch}"),
     "riscv64": ("https://mirror.iscas.ac.cn/archriscv/repo", "{repo}"),
+    # Arch Linux ARM; its redirector sends some regions to dead mirrors.
+    "aarch64": ("http://fl.us.mirror.archlinuxarm.org", "{arch}/{repo}"),
 }
 
 # Arch's BusyBox is a static Linux binary and cannot use Aether's libc.
@@ -76,6 +78,7 @@ BUSYBOX_REPOSITORY = "https://deb.debian.org/debian/pool/main/b/busybox"
 BUSYBOX_VERSION = "1.37.0-6+b9"
 BUSYBOX_PACKAGES = {
     "riscv64": ("riscv64", "abf119e3d97531fa9aafd9186613ea7fe9bc3f6e64e2b6f05eb8fe7ebdd23492"),
+    "aarch64": ("arm64", "38bc174119c9f1f07073d1dc28464b672eb0a1402fdee3022198e3138420e3a0"),
     "x86_64": ("amd64", "b88c3b899e16bf64347d63235128df9efbcf1f964e4841bc9b37d7856bed35bf"),
 }
 
@@ -540,6 +543,9 @@ def unpack(path, root, written, ownership=None, directory_modes=None,
     if path.suffix == ".deb":
         payload = subprocess.check_output(["llvm-ar", "p", str(path), "data.tar.xz"])
         archive = tarfile.open(fileobj=io.BytesIO(payload), mode="r:xz")
+    elif path.name.endswith(".pkg.tar.xz"):
+        # Arch Linux ARM still compresses its packages with xz.
+        archive = tarfile.open(path, "r:xz")
     else:
         archive = tarfile.open(path, "r:zst")
     with archive:
@@ -727,7 +733,9 @@ def install(options, runtime=None):
     entries = []
     for repo in repos:
         url = repository_url(options, repo, f"{repo}.db")
-        entries += read_repo(fetch(url, cache, f"{repo}.db", options.timeout), repo)
+        # Keyed by architecture: one cache can serve several targets.
+        cached = f"{options.arch}-{repo}.db"
+        entries += read_repo(fetch(url, cache, cached, options.timeout), repo)
     by_name, by_provide = index(entries)
     if "busybox" in options.packages:
         by_name["busybox"] = busybox_package(options.arch)

@@ -1,0 +1,99 @@
+# The distribution's packages for aarch64.
+#
+
+# The base: the directory layout, the time zone data, the protocol and service
+# names, and the certificate authorities
+filesystem
+linux-api-headers
+iana-etc
+tzdata
+ca-certificates-mozilla
+
+# The shell, and the tools a shell script reaches for. This is the group a
+# person notices the absence of: `grep` and `sed` are in every script, and a
+busybox
+bash
+coreutils
+util-linux
+findutils
+grep
+sed
+gawk
+diffutils
+less
+which
+procps-ng
+psmisc
+file
+tar
+gzip
+bzip2
+xz
+zstd
+lz4
+kmod
+e2fsprogs
+dosfstools
+iputils
+iperf3
+curl
+shadow
+kbd
+
+# The service manager and the bus. The released rootfs boots systemd, and the
+# checks that start a session instead run the same programs -- udev is a
+systemd
+dbus
+dbus-broker
+networkmanager
+# These are optional runtime objects shipped by iproute2/libnewt (arpd and
+# whiptcl).  Keep the complete distribution closure self-contained even
+db
+tcl
+# Python's optional _tkinter module needs Tk as well as Tcl.
+tk
+
+# The compositor and the graphics stack under it. `mesa-utils` is the package
+# the Mesa demos moved to upstream: `eglinfo` and `es2gears_wayland`, the two
+weston
+noctalia
+alacritty
+xorg-xwayland
+xorg-xmessage
+wlroots0.20
+nlohmann-json
+tomlplusplus
+stb
+greetd
+mesa
+mesa-utils
+mesa-demos
+libdrm
+libinput
+libxkbcommon
+wayland
+wayland-protocols
+libdecor
+libglvnd
+xkeyboard-config
+hwdata
+gsettings-desktop-schemas
+# ALARM omits this dependency, which carries the schemas' enums.
+gsettings-system-schemas
+# Some useful apps
+nginx
+apache
+firefox
+binutils
+gcc
+vim
+
+# Drawing: Cairo and Pango through GLib, the font backend they draw text with,
+# and the font files themselves. The compositor's own frames are drawn with
+cairo
+pango
+glib2
+pixman
+fontconfig
+freetype2
+ttf-dejavu

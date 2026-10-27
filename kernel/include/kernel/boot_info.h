@@ -84,10 +84,37 @@ enum boot_device_kind {
     BOOT_DEVICE_VIRTIO_MMIO,
     BOOT_DEVICE_PCI_HOST,
     BOOT_DEVICE_PCI_FUNCTION,
+    /* The VideoCore property mailbox of Broadcom SoCs. */
+    BOOT_DEVICE_FIRMWARE_MAILBOX,
     BOOT_DEVICE_OTHER
 };
 
 #define BOOT_DEVICE_POWER_HVC UINT32_C(1)
+/* PCI host flags: spread-spectrum clocking wanted on the link. */
+#define BOOT_DEVICE_PCI_SSC UINT32_C(2)
+
+/* Which register interface a PCI host speaks. */
+enum boot_pci_controller {
+    BOOT_PCI_ECAM,
+    BOOT_PCI_BRCMSTB,
+};
+
+#define BOOT_MAX_PCI_WINDOWS 4
+
+/* PCI space bits of a window, as the high cell of a DT PCI address. */
+#define BOOT_PCI_WINDOW_IO UINT32_C(0x01000000)
+#define BOOT_PCI_WINDOW_MEMORY32 UINT32_C(0x02000000)
+#define BOOT_PCI_WINDOW_MEMORY64 UINT32_C(0x03000000)
+#define BOOT_PCI_WINDOW_SPACE UINT32_C(0x03000000)
+#define BOOT_PCI_WINDOW_PREFETCH UINT32_C(0x40000000)
+
+/* `pci` on the bus side is `cpu` on the processor side. */
+struct boot_pci_window {
+    uint32_t flags;
+    uint64_t pci;
+    uint64_t cpu;
+    uint64_t size;
+};
 
 struct boot_device {
     enum boot_device_kind kind;
@@ -107,6 +134,14 @@ struct boot_device {
     uint16_t pci_vendor;
     uint16_t pci_device;
     uint32_t pci_class;
+    enum boot_pci_controller pci_controller;
+    /* 0 leaves the link speed to the hardware. */
+    uint8_t pci_max_speed;
+    /* Processor-to-bus windows, then bus-to-memory windows. */
+    struct boot_pci_window pci_outbound[BOOT_MAX_PCI_WINDOWS];
+    size_t pci_outbound_count;
+    struct boot_pci_window pci_inbound[BOOT_MAX_PCI_WINDOWS];
+    size_t pci_inbound_count;
 };
 
 struct boot_info {

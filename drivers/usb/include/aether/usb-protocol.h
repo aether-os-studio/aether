@@ -6,6 +6,8 @@
 
 #define USB_PROTOCOL_VERSION 0x55530001U
 #define USB_PROTOCOL_DEPTH 16U
+/* Transfers a session may have in flight, each on its own endpoint. */
+#define USB_SESSION_TRANSFERS 8U
 #define USB_DEVICE_CLASS_MSC 8U
 
 enum usb_operation {

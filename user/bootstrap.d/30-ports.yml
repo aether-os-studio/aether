@@ -2,7 +2,7 @@
 #
 packages:
   - name: umbriel
-    labels: [x86_64-only]
+    labels: [desktop-only]
     architecture: "@OPTION:arch@"
     from_source: umbriel
     pkgs_required: ["glibc"]
@@ -16,7 +16,7 @@ packages:
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-desktop.sh", "umbriel"]
   - name: noctalia-greeter
-    labels: [x86_64-only]
+    labels: [desktop-only]
     architecture: "@OPTION:arch@"
     from_source: noctalia-greeter
     pkgs_required: ["glibc"]

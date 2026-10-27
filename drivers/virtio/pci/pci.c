@@ -4,9 +4,7 @@
 #include <aether/io.h>
 #include <aether/syscall.h>
 
-#define PCI_FUNCTION_SIZE UINT64_C(0x1000)
-#define PCI_DEVICE_SIZE (8 * PCI_FUNCTION_SIZE)
-#define PCI_BUS_SIZE (32 * PCI_DEVICE_SIZE)
+#define PCI_HEADER_SIZE 256U
 
 #define PCI_DEVICE 0x02
 #define PCI_STATUS 0x06
@@ -51,22 +49,31 @@ struct pci_region {
     bool found;
 };
 
-static uint8_t read8(volatile uint8_t *config, size_t offset) {
-    uint8_t value = config[offset];
-    aether_io_barrier();
-    return value;
+/* Reads from a snapshot of the config header, which is little-endian. */
+static uint8_t read8(const uint8_t *config, size_t offset) {
+    return offset < PCI_HEADER_SIZE ? config[offset] : 0xffU;
 }
 
-static uint16_t read16(volatile uint8_t *config, size_t offset) {
-    uint16_t value = *(volatile uint16_t *)(config + offset);
-    aether_io_barrier();
-    return value;
+static uint16_t read16(const uint8_t *config, size_t offset) {
+    return (uint16_t)(read8(config, offset) | read8(config, offset + 1) << 8);
 }
 
-static uint32_t read32(volatile uint8_t *config, size_t offset) {
-    uint32_t value = *(volatile uint32_t *)(config + offset);
-    aether_io_barrier();
-    return value;
+static uint32_t read32(const uint8_t *config, size_t offset) {
+    return (uint32_t)read16(config, offset) |
+           (uint32_t)read16(config, offset + 2) << 16;
+}
+
+/* The header comes through the kernel, whatever the host bridge is. */
+static int snapshot(aether_handle_t authority, uint32_t index,
+                    uint8_t *config) {
+    for (uint32_t offset = 0; offset < PCI_HEADER_SIZE; offset += 4) {
+        int64_t value = aether_device_config(authority, index, offset, 4);
+        if (value < 0)
+            return (int)value;
+        for (uint32_t byte = 0; byte < 4; ++byte)
+            config[offset + byte] = (uint8_t)((uint64_t)value >> (byte * 8));
+    }
+    return AETHER_OK;
 }
 
 static uint8_t common_read8(struct virtio_transport *transport, size_t offset) {
@@ -199,24 +206,7 @@ static const struct virtio_transport_ops pci_ops = {
     .acknowledge = acknowledge,
 };
 
-static int host_for(uint16_t segment, struct aether_device_info *out) {
-    for (uint64_t offset = 0;; offset += sizeof(struct aether_device_info)) {
-        struct aether_device_info candidate;
-        int64_t copied = aether_get_kernel_info(AETHER_INFO_DEVICES, offset,
-                                                &candidate, sizeof(candidate));
-        if (copied == 0)
-            return AETHER_NOT_FOUND;
-        if (copied != (int64_t)sizeof(candidate))
-            return AETHER_INVALID;
-        if (candidate.kind == AETHER_DEVICE_PCI_HOST &&
-            candidate.pci_segment == segment) {
-            *out = candidate;
-            return AETHER_OK;
-        }
-    }
-}
-
-static bool find_region(volatile uint8_t *config, uint8_t wanted,
+static bool find_region(const uint8_t *config, uint8_t wanted,
                         struct pci_region *out) {
     if ((read16(config, PCI_STATUS) & PCI_STATUS_CAPABILITIES) == 0)
         return false;
@@ -299,30 +289,10 @@ int virtio_pci_open(struct virtio_transport *transport,
         (int64_t)sizeof(kernel))
         return AETHER_INVALID;
     uint64_t page = kernel.page_size;
-    struct aether_device_info host;
-    int result = host_for(info->pci_segment, &host);
+    uint8_t config[PCI_HEADER_SIZE];
+    int result = snapshot(authority, info->index, config);
     if (result != AETHER_OK)
         return result;
-    int64_t ecam = aether_device_open(authority, host.index);
-    if (ecam < 0)
-        return (int)ecam;
-    size_t prefix = (size_t)(host.address & (page - 1U));
-    uint64_t slot = (uint64_t)(info->pci_bus - host.pci_bus) * PCI_BUS_SIZE +
-                    (uint64_t)info->pci_slot * PCI_DEVICE_SIZE +
-                    (uint64_t)info->pci_function * PCI_FUNCTION_SIZE;
-    size_t size = (prefix + (size_t)PCI_FUNCTION_SIZE + (size_t)page - 1U) &
-                  ~((size_t)page - 1U);
-    if (slot > host.size || size > host.size - slot) {
-        (void)aether_destroy_handle((uint64_t)ecam);
-        return AETHER_INVALID;
-    }
-    int64_t mapped =
-        aether_map_any(0, (uint64_t)ecam, slot, size, AETHER_PROT_READ);
-    if (mapped < 0) {
-        (void)aether_destroy_handle((uint64_t)ecam);
-        return (int)mapped;
-    }
-    volatile uint8_t *config = (volatile uint8_t *)((uintptr_t)mapped + prefix);
     struct pci_region common = {0};
     struct pci_region notify = {0};
     struct pci_region isr = {0};
@@ -403,8 +373,6 @@ int virtio_pci_open(struct virtio_transport *transport,
     transport->pci_subsystem_vendor = info->pci_subsystem_vendor;
     transport->pci_subsystem_device = info->pci_subsystem_device;
 release:
-    (void)aether_unmap(0, (uint64_t)mapped, size);
-    (void)aether_destroy_handle((uint64_t)ecam);
     if (result != AETHER_OK) {
         virtio_transport_close(transport);
         return result;

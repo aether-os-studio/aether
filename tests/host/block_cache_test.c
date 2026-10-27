@@ -47,7 +47,7 @@ struct disk {
     unsigned char bytes[16384];
     struct io *head, *tail;
     unsigned int reads;
-    bool reject, fail_write;
+    bool reject, fail_write, reverse;
 };
 
 static int submit(void *state, enum block_device_operation operation,
@@ -78,6 +78,17 @@ static int poll(void *state) {
     struct disk *disk = state;
     struct io *io = disk->head;
     disk->head = disk->tail = NULL;
+    /* A device may answer out of order: a read can overtake a write. */
+    if (disk->reverse) {
+        struct io *reversed = NULL;
+        while (io != NULL) {
+            struct io *next = io->next;
+            io->next = reversed;
+            reversed = io;
+            io = next;
+        }
+        io = reversed;
+    }
     while (io != NULL) {
         struct io *next = io->next;
         if (io->operation == BLOCK_DEVICE_READ)
@@ -263,6 +274,20 @@ int main(void) {
     assert(disk.reads == reads + 3);
     assert(block_device_poll(&device) == AETHER_OK);
     assert(second.bytes[0] == disk.bytes[0] && second.bytes[0] != data[0]);
+    /* A read that overtakes an in-flight write sees old data and is not kept,
+     * or a later read-modify-write would undo the write. */
+    memset(data, 0x66, sizeof(data));
+    disk.reverse = true;
+    write = (struct result){0};
+    assert(block_device_submit(&device, BLOCK_DEVICE_WRITE, 0, data, 4096,
+                               &write, completed) == AETHER_OK);
+    read_block(&device, 0, &second);
+    assert(block_device_poll(&device) == AETHER_OK);
+    assert(write.calls == 1 && second.calls == 1 && second.bytes[0] != 0x66);
+    disk.reverse = false;
+    read_block(&device, 0, &second);
+    assert(block_device_poll(&device) == AETHER_OK);
+    assert(second.calls == 1 && second.bytes[0] == 0x66);
     block_device_stop(&device);
     assert(allocations == 0);
     puts("block cache: hits, partial writes, LRU, stale reads, OOM and stop "

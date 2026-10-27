@@ -141,7 +141,7 @@ $(LIBC_STAMP): FORCE
 # provides is only for the architectures that unpack no distribution.
 comma := ,
 USER_BANNED_LABELS := \
-	$(if $(filter-out x86_64,$(ARCH)),x86_64-only$(if $(wildcard user/arch/$(ARCH)/distro.list),$(comma))) \
+	$(if $(filter-out x86_64 aarch64,$(ARCH)),desktop-only$(if $(wildcard user/arch/$(ARCH)/distro.list),$(comma))) \
 	$(if $(wildcard user/arch/$(ARCH)/distro.list),no-distro-only)
 $(USER_SITE): FORCE
 	@mkdir -p $(USER_BUILD)

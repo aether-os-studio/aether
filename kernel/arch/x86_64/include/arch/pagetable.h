@@ -43,7 +43,9 @@ static inline uint32_t arch_pt_protections(arch_pte_t entry) {
 }
 
 static inline uint64_t arch_pt_device_page(const void *page,
-                                           uint32_t protections) {
+                                           uint32_t protections,
+                                           bool write_combine) {
+    (void)write_combine;
     return arch_pt_page(page, protections) | (UINT64_C(1) << 3) |
            (UINT64_C(1) << 4);
 }

@@ -650,6 +650,11 @@ static void sysfs_device_add(uint8_t owner, uint32_t minor, const char *device,
                                   minor, type))
             return;
     }
+    /* INPUT_PROP_*, which udev reads to tell touchscreens from touchpads. */
+    char properties[SYSFS_NAME_MAX];
+    sysfs_device_path(owner, device, "/properties", properties);
+    (void)sysfs_capability_add(SYSFS_CAPABILITY, properties, 0100444U, owner,
+                               minor, POSIX_INPUT_PROPERTIES);
 }
 
 /* Work out the names again when the machine's devices have changed. */

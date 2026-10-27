@@ -16,6 +16,7 @@ jobs="${AETHER_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 # Map the target architecture to Linux's headers_install name.
 case "$AETHER_ARCH" in
     x86_64) kernel_arch=x86 ;;
+    aarch64) kernel_arch=arm64 ;;
     riscv32 | riscv64) kernel_arch=riscv ;;
     *)
         echo "build-linux-headers.sh: no kernel architecture for '$AETHER_ARCH'" >&2

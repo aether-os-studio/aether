@@ -17,12 +17,21 @@ ARCH_USER_CFLAGS := --target=x86_64-none-elf -mno-red-zone -fPIC
 ARCH_LIBC_BUILTINS ?= $(shell path="$$(x86_64-linux-gnu-gcc -print-file-name=libgcc.a 2>/dev/null)"; if ! test -f "$$path"; then path="$$( $(HOSTCC) -print-file-name=libgcc.a 2>/dev/null)"; fi; test -f "$$path" && printf '%s' "$$path")
 
 QEMU ?= qemu-system-x86_64
+QEMU_SHARE := $(dir $(shell command -v $(QEMU) 2>/dev/null))../share/qemu
+QEMU_FIRMWARE ?= $(firstword $(wildcard $(QEMU_SHARE)/edk2-x86_64-code.fd) /usr/share/OVMF/OVMF_CODE.fd)
+QEMU_FIRMWARE_VARS ?= $(firstword $(wildcard $(QEMU_SHARE)/edk2-i386-vars.fd) /usr/share/OVMF/OVMF_VARS.fd)
+# OVMF keeps its variables in the second flash; each build gets its own copy.
+QEMU_UEFI_FLAGS = -drive if=pflash,format=raw,unit=0,readonly=on,file=$(QEMU_FIRMWARE) \
+	-drive if=pflash,format=raw,unit=1,file=$(BUILD)/efi-vars.fd
 ifneq ($(KVM),0)
-QEMU_MACHINE_FLAGS = -machine q35,accel=kvm -cpu host,migratable=off
+QEMU_MACHINE_FLAGS = -machine q35,accel=kvm -cpu host,migratable=off $(QEMU_UEFI_FLAGS)
 else
-QEMU_MACHINE_FLAGS = -machine q35,accel=tcg -cpu max
+QEMU_MACHINE_FLAGS = -machine q35,accel=tcg -cpu max $(QEMU_UEFI_FLAGS)
 endif
-QEMU_BOOT_FLAGS = -cdrom $(BUILD)/aether.iso -boot d
+ARCH_BOOT_DEPS := $(BUILD)/efi-vars.fd
+# On an AHCI port, which the kernel has no driver for: the rootfs stays vda.
+QEMU_BOOT_FLAGS = -drive if=none,id=aether-boot,file=$(BUILD)/aether.img,format=raw,snapshot=on \
+	-device ide-hd,drive=aether-boot,bootindex=0
 # q35 is a PCI machine: its virtio devices sit behind a PCI transport, not on
 # a virtio-mmio bus, so the disk is a virtio-blk-pci function the driver has to
 QEMU_DISK_FLAGS = -drive if=none,id=aether-disk,file="$(DISK)",format=raw \
@@ -42,13 +51,23 @@ QEMU_GPU_GL_LARGE = -vga none \
 QEMU_GPU_GL_WINDOW = -vga none -device virtio-gpu-gl-pci -display sdl,gl=on
 QEMU_BOOT_COMMAND :=
 QEMU_BOOT_COMMAND_INITRD :=
-# The words the kernel is given. GRUB is the bootloader here and the ISO rule
+# The words the kernel is given. GRUB is the bootloader here and the image rule
 # copies the entry below verbatim, so the line is read out of that file rather
 AETHER_BOOTARGS := $(shell sed -n 's/^[[:space:]]*linux[[:space:]][^[:space:]]*[[:space:]]*//p' kernel/arch/x86_64/grub.cfg)
 CONSOLE_BACKEND := drivers/console/ns16550.c
-ARCH_ALL := $(BUILD)/aether.iso
-GRUB_MKRESCUE ?= grub-mkrescue
-XORRISO ?= xorriso
+ARCH_ALL := $(BUILD)/aether.img
+# A distribution's GRUB is often BIOS only; build x86_64-efi here.
+GRUB_EFI_PREFIX ?= build/host/grub-x86_64-efi
+GRUB_MKIMAGE ?= $(GRUB_EFI_PREFIX)/bin/grub-mkimage
+BOOT_IMAGE_EXTRA ?=
+
+$(GRUB_MKIMAGE): user/tools/build-grub-efi.sh
+	AETHER_GRUB_PREFIX=$(abspath $(GRUB_EFI_PREFIX)) sh user/tools/build-grub-efi.sh x86_64
+
+$(BUILD)/efi-vars.fd:
+	@mkdir -p $(dir $@)
+	cp $(QEMU_FIRMWARE_VARS) $@
+	chmod u+w $@
 
 # INITRAMFS is resolved after mk/userland.mk defines its default path.
 .SECONDEXPANSION:
@@ -58,14 +77,7 @@ $(BUILD)/boot-configuration: FORCE
 	@cmp -s $@.tmp $@ || cp $@.tmp $@
 	@$(RM) $@.tmp
 
-$(BUILD)/aether.iso: $(KERNEL_IMAGE) $(BUILD)/boot-configuration $(if $(filter 1,$(WITH_USER)),$$(INITRAMFS)) kernel/arch/x86_64/grub.cfg
-	@command -v "$(GRUB_MKRESCUE)" >/dev/null 2>&1 || { echo 'Set GRUB_MKRESCUE=/path/to/grub-mkrescue' >&2; exit 1; }
-	@command -v "$(XORRISO)" >/dev/null 2>&1 || { echo 'Set XORRISO=/path/to/xorriso' >&2; exit 1; }
-	$(RM) -r $(BUILD)/iso
-	@mkdir -p $(BUILD)/iso/boot/grub
-	cp $(KERNEL_IMAGE) $(BUILD)/iso/boot/aether
-	cp kernel/arch/x86_64/grub.cfg $(BUILD)/iso/boot/grub/grub.cfg
-	$(if $(filter 1,$(WITH_USER)),cp $(INITRAMFS) $(BUILD)/iso/boot/initramfs.cpio,)
-	$(GRUB_MKRESCUE) --xorriso=$(XORRISO) -o $@ $(BUILD)/iso
+$(BUILD)/aether.img: $(KERNEL_IMAGE) $(BUILD)/boot-configuration $(if $(filter 1,$(WITH_USER)),$$(INITRAMFS)) kernel/arch/x86_64/grub.cfg user/tools/make-boot-image.sh $(GRUB_MKIMAGE)
+	sh user/tools/make-boot-image.sh x86_64-efi $@ $(GRUB_MKIMAGE) $(GRUB_EFI_PREFIX)/lib/grub/x86_64-efi kernel/arch/x86_64/grub.cfg $(KERNEL_IMAGE) '$(if $(filter 1,$(WITH_USER)),$(INITRAMFS))' '$(BOOT_IMAGE_EXTRA)'
 
-ARCH_CHECK_BOOT_IMAGE = $(BUILD)/aether.iso
+ARCH_CHECK_BOOT_IMAGE = $(BUILD)/aether.img
