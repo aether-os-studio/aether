@@ -13,6 +13,8 @@
 #define PORT_RW ((1U << 9) | (3U << 14) | (7U << 25))
 #define PORT_CHANGES (0x7fU << 17)
 #define TIMEOUT_NS INT64_C(1000000000)
+/* Some AMD controllers take seconds to come out of reset (Linux allows 10). */
+#define RESET_TIMEOUT_NS INT64_C(10000000000)
 #define TRB_CHAIN (1U << 4)
 #define TRB_IOC (1U << 5)
 #define TRB_ISP (1U << 2)
@@ -20,9 +22,9 @@
 static int poll_events(struct xhci *xhci, int64_t now);
 static int clear_halt(struct usb_host *host, uint8_t slot, uint8_t address);
 
-static int wait_bits(struct xhci *xhci, uint32_t offset, uint32_t mask,
-                     uint32_t value) {
-    int64_t deadline = aether_clock(AETHER_CLOCK_MONOTONIC) + TIMEOUT_NS;
+static int wait_bits_for(struct xhci *xhci, uint32_t offset, uint32_t mask,
+                         uint32_t value, int64_t timeout) {
+    int64_t deadline = aether_clock(AETHER_CLOCK_MONOTONIC) + timeout;
     do {
         uint32_t current = xhci_read(xhci, offset);
         if (current == UINT32_MAX)
@@ -32,6 +34,17 @@ static int wait_bits(struct xhci *xhci, uint32_t offset, uint32_t mask,
         (void)aether_yield();
     } while (aether_clock(AETHER_CLOCK_MONOTONIC) < deadline);
     return AETHER_TIMED_OUT;
+}
+
+static int wait_bits(struct xhci *xhci, uint32_t offset, uint32_t mask,
+                     uint32_t value) {
+    return wait_bits_for(xhci, offset, mask, value, TIMEOUT_NS);
+}
+
+static void wait_ns(int64_t ns) {
+    int64_t deadline = aether_clock(AETHER_CLOCK_MONOTONIC) + ns;
+    while (aether_clock(AETHER_CLOCK_MONOTONIC) < deadline)
+        (void)aether_yield();
 }
 
 static int halt(struct xhci *xhci) {
@@ -446,7 +459,7 @@ static int submit(struct usb_host *host, uint8_t slot,
                 .parameter = encoded,
                 .status = 8,
                 .control =
-                    2U << 10 | 1U << 6 | TRB_CHAIN |
+                    2U << 10 | 1U << 6 |
                     (transfer->length == 0 ? 0 : (input ? 3U : 2U) << 16)});
     }
     uint32_t remaining = transfer->length;
@@ -460,15 +473,18 @@ static int submit(struct usb_host *host, uint8_t slot,
         if (packets > 31)
             packets = 31;
         bool control = transfer->type == USB_CONTROL;
+        /* Setup, data and status are separate TDs: only data TRBs chain, and
+         * only to each other. The status TRB alone interrupts. */
         (void)xhci_ring_append(
             &endpoint->ring, &batch,
             (struct xhci_trb){
                 .parameter = address,
                 .status = take | packets << 17,
-                .control =
-                    (control && i == 0 ? 3U : 1U) << 10 | TRB_ISP |
-                    (control && input && i == 0 ? 1U << 16 : 0) |
-                    (control || i + 1U < data_trbs ? TRB_CHAIN : TRB_IOC)});
+                .control = (control && i == 0 ? 3U : 1U) << 10 | TRB_ISP |
+                           (control && input && i == 0 ? 1U << 16 : 0) |
+                           (i + 1U < data_trbs ? TRB_CHAIN
+                            : control          ? 0
+                                               : TRB_IOC)});
         address += take;
         remaining -= take;
         first_length = 65536;
@@ -567,6 +583,22 @@ static int clear_halt(struct usb_host *host, uint8_t slot, uint8_t address) {
     return result;
 }
 
+/* Bytes moved by a bulk or interrupt TD that ended short in its TRB `trb`:
+ * the TRBs before it in full, and this one less its residue. */
+static uint32_t short_actual(const struct usb_transfer *transfer,
+                             unsigned int trb, uint32_t residue) {
+    uint64_t address = transfer->buffer->address + transfer->offset;
+    uint32_t first = 65536U - (uint32_t)(address & 65535U);
+    uint64_t before = trb == 0 ? 0 : first + (uint64_t)(trb - 1U) * 65536U;
+    if (before >= transfer->length)
+        return transfer->length;
+    uint32_t size = transfer->length - (uint32_t)before;
+    uint32_t limit = trb == 0 ? first : 65536U;
+    if (size > limit)
+        size = limit;
+    return (uint32_t)before + (residue < size ? size - residue : 0);
+}
+
 static int transfer_event(struct xhci *xhci, const struct xhci_trb *event) {
     uint8_t slot = (uint8_t)(event->control >> 24);
     uint8_t id = (uint8_t)((event->control >> 16) & 31U);
@@ -581,8 +613,15 @@ static int transfer_event(struct xhci *xhci, const struct xhci_trb *event) {
     int index = xhci_ring_index(&endpoint->ring, event->parameter);
     uint32_t residue = event->status & 0xffffffU;
     uint8_t code = (uint8_t)(event->status >> 24);
-    if (index < 0 || residue > transfer->length ||
-        ((unsigned int)index + 255U - endpoint->first) % 255U >= endpoint->trbs)
+    if (index < 0)
+        return AETHER_FAULT;
+    unsigned int position =
+        ((unsigned int)index + 255U - endpoint->first) % 255U;
+    /* Some controllers follow a short packet with an event for the TD's last
+     * TRB (Linux's XHCI_SPURIOUS_SUCCESS); by then that TD is finished. */
+    if (position >= endpoint->trbs)
+        return AETHER_OK;
+    if (residue > transfer->length)
         return AETHER_FAULT;
     if (code == 26 || code == 27 || code == 28)
         return AETHER_OK;
@@ -593,6 +632,10 @@ static int transfer_event(struct xhci *xhci, const struct xhci_trb *event) {
         endpoint->actual = actual;
         return AETHER_OK;
     }
+    /* A short packet ends a bulk TD early: the controller goes on to the next
+     * TD, and the residue is only this TRB's. */
+    if (code == 13 && transfer->type != USB_CONTROL && index != endpoint->last)
+        actual = short_actual(transfer, position, residue);
     if (code == 1 && index != endpoint->last)
         return AETHER_FAULT;
     if (endpoint->short_packet)
@@ -719,17 +762,25 @@ static int extended_capabilities(struct xhci *xhci, uint32_t capabilities) {
         if (id == 1) {
             xhci_write(xhci, offset, header | 1U << 24);
             int result = wait_bits(xhci, offset, 1U << 16, 0);
-            if (result != AETHER_OK)
+            /* Firmware that never lets go loses the controller anyway, as on
+             * Linux: otherwise USB stays dead. */
+            if (result == AETHER_TIMED_OUT) {
+                xhci_write(xhci, offset,
+                           (xhci_read(xhci, offset) & ~(1U << 16)) | 1U << 24);
+                xhci->forced_handoff = true;
+            } else if (result != AETHER_OK) {
                 return result;
+            }
             xhci_write(xhci, offset + 4U, 0xe0000000U);
         } else if (id == 2) {
             uint32_t ports = xhci_read(xhci, offset + 8U);
-            uint8_t first = (uint8_t)ports;
-            uint8_t count = (uint8_t)(ports >> 8);
-            if (first == 0 || (unsigned int)first + count >
-                                  (unsigned int)xhci->host.ports + 1U)
-                return AETHER_INVALID;
-            for (unsigned int port = first; port < (unsigned int)first + count;
+            unsigned int first = (uint8_t)ports;
+            unsigned int end = first + (uint8_t)(ports >> 8);
+            /* Ranges past MaxPorts are firmware bugs: keep the ports that
+             * exist. */
+            if (end > (unsigned int)xhci->host.ports + 1U)
+                end = (unsigned int)xhci->host.ports + 1U;
+            for (unsigned int port = first == 0 ? end : first; port < end;
                  ++port) {
                 xhci->port_major[port] = (uint8_t)(header >> 24);
                 xhci->slot_type[port] =
@@ -747,6 +798,7 @@ static int extended_capabilities(struct xhci *xhci, uint32_t capabilities) {
 int xhci_start(struct xhci *xhci) {
     xhci->host.ops = &operations;
     xhci->host.state = xhci;
+    xhci->step = "capabilities";
     uint32_t version = xhci_read(xhci, 0);
     xhci->operational = version & 0xffU;
     uint32_t parameters = xhci_read(xhci, 4);
@@ -771,19 +823,27 @@ int xhci_start(struct xhci *xhci) {
     if (xhci->devices == NULL || xhci->port_major == NULL ||
         xhci->slot_type == NULL)
         return AETHER_NO_MEMORY;
+    xhci->step = "BIOS handoff";
     int result = extended_capabilities(xhci, capabilities);
     if (result != AETHER_OK)
         return result;
+    xhci->step = "halt";
     result = halt(xhci);
     if (result != AETHER_OK)
         return result;
+    xhci->step = "reset";
     xhci_write(xhci, xhci->operational + OP_COMMAND, 2);
-    result = wait_bits(xhci, xhci->operational + OP_COMMAND, 2, 0);
+    /* Intel controllers can hang if touched within 1 ms of a reset (Linux). */
+    wait_ns(INT64_C(1000000));
+    result = wait_bits_for(xhci, xhci->operational + OP_COMMAND, 2, 0,
+                           RESET_TIMEOUT_NS);
     if (result == AETHER_OK)
-        result = wait_bits(xhci, xhci->operational + OP_STATUS, 1U << 11, 0);
+        result = wait_bits_for(xhci, xhci->operational + OP_STATUS, 1U << 11, 0,
+                               RESET_TIMEOUT_NS);
     if (result != AETHER_OK ||
         (xhci_read(xhci, xhci->operational + OP_PAGESIZE) & 1U) == 0)
         return result != AETHER_OK ? result : AETHER_NOT_SUPPORTED;
+    xhci->step = "memory";
     result = usb_dma_create(&xhci->host, 16384, &xhci->core);
     if (result != AETHER_OK)
         return result;
@@ -836,6 +896,7 @@ int xhci_start(struct xhci *xhci) {
         uint32_t offset = xhci->operational + OP_PORTS + port * 16U;
         xhci_write(xhci, offset, (xhci_read(xhci, offset) & PORT_RW) | 1U << 9);
     }
+    xhci->step = "run";
     xhci_write(xhci, xhci->operational + OP_COMMAND, 1);
     xhci->halted = false;
     return wait_bits(xhci, xhci->operational + OP_STATUS, 1, 0);

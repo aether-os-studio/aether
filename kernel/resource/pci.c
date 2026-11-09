@@ -112,10 +112,42 @@ static int pci_config(const struct device_descriptor *descriptor,
                : AETHER_NOT_FOUND;
 }
 
+/* BARs, bridge windows and the ROM are the kernel's: it placed them. */
+static bool pci_register_owned(struct pci_controller *controller,
+                               struct pci_location at, uint32_t offset,
+                               uint32_t width) {
+    bool bridge = (read8(controller, at, PCI_HEADER_TYPE) &
+                   (uint8_t)~PCI_HEADER_MULTIFUNCTION) == PCI_HEADER_BRIDGE;
+    uint32_t owned_end = bridge ? PCI_CAPABILITIES : PCI_SUBSYSTEM - 4U;
+    uint32_t rom = bridge ? 0x38U : 0x30U;
+    uint32_t end = offset + width;
+    return (offset < owned_end && end > PCI_BAR_FIRST) ||
+           (offset < rom + 4U && end > rom);
+}
+
+static int pci_config_store(const struct device_descriptor *descriptor,
+                            uint32_t offset, uint32_t width, uint32_t value) {
+    if ((width != 1 && width != 2 && width != 4) || offset >= PCI_CONFIG_SIZE ||
+        offset % width != 0 ||
+        (width < 4 && value >= (UINT32_C(1) << (width * 8))))
+        return AETHER_INVALID;
+    struct pci_controller *controller = descriptor->context;
+    struct pci_location at = location_of(descriptor);
+    if (pci_register_owned(controller, at, offset, width))
+        return AETHER_DENIED;
+    if (at.bus < controller->bus_first || at.bus > controller->bus_last)
+        return AETHER_NOT_FOUND;
+    return controller->ops->write(controller, at.bus, at.slot, at.function,
+                                  (uint16_t)offset, (uint8_t)width, value)
+               ? AETHER_OK
+               : AETHER_NOT_FOUND;
+}
+
 static const struct device_ops pci_ops = {.present = pci_present,
                                           .quiesce = pci_quiesce,
                                           .resume = pci_resume,
-                                          .config_read = pci_config};
+                                          .config_read = pci_config,
+                                          .config_write = pci_config_store};
 
 /* No IOMMU: a device sees physical addresses, coherently with the caches. */
 static int direct_dma_map(void *context, uint64_t physical, size_t size,

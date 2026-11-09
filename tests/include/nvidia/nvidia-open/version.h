@@ -1,0 +1,1 @@
+#define AETHER_NVIDIA_VERSION "test"

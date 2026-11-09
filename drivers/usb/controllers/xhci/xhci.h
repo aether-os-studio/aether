@@ -38,8 +38,10 @@ struct xhci {
     uint64_t command_pointer;
     int64_t deadline, health_at;
     uint32_t pending;
-    bool command_pending, failed, halted;
+    bool command_pending, failed, halted, forced_handoff;
     struct xhci_device **devices;
+    /* What xhci_start was doing when it returned. */
+    const char *step;
 };
 
 static inline uint32_t xhci_read(struct xhci *xhci, uint32_t offset) {

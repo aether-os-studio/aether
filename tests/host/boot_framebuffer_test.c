@@ -3,8 +3,8 @@
 
 #include "../../kernel/arch/x86_64/boot.c"
 
-enum acpi_result acpi_scan(const struct acpi_mapper *mapper, uint64_t rsdp,
-                           struct boot_info *info) {
+int acpi_scan(const struct acpi_mapper *mapper, uint64_t rsdp,
+              struct boot_info *info) {
     (void)mapper;
     (void)rsdp;
     (void)info;
@@ -44,6 +44,31 @@ int main(void) {
     info = (struct boot_info){0};
     assert(read_framebuffer(parameters, &info));
     assert(info.framebuffer.address == UINT64_C(0x1e0000000));
+    /* An Alder Lake laptop's panel: the iGPU's GOP is in BAR 2 at 256 GiB, far
+     * above the direct map, and is a device window with no RAM to reserve. */
+    write32(parameters, 0x18, 0);
+    write32(parameters, 0x3a, 0x40);
+    info = (struct boot_info){0};
+    assert(read_framebuffer(parameters, &info));
+    assert(info.framebuffer.address == UINT64_C(0x4000000000));
+    assert(aether_framebuffer_valid(&info.framebuffer));
+    assert(info.reserved_count == 0);
+    /* One that straddles the top of the RAM window reserves what is inside. */
+    write32(parameters, 0x18, (uint32_t)(PHYSICAL_LIMIT - 4096));
+    write32(parameters, 0x3a, (uint32_t)((PHYSICAL_LIMIT - 4096) >> 32));
+    info = (struct boot_info){0};
+    assert(read_framebuffer(parameters, &info));
+    assert(info.reserved_count == 1 &&
+           info.reserved[0].base == PHYSICAL_LIMIT - 4096 &&
+           info.reserved[0].size == 4096);
+    /* Past what a page table can map, it is not a framebuffer at all. */
+    write32(parameters, 0x18, 0);
+    write32(parameters, 0x3a, (uint32_t)(DEVICE_LIMIT >> 32));
+    info = (struct boot_info){0};
+    assert(read_framebuffer(parameters, &info));
+    assert(info.framebuffer.size == 0 && info.reserved_count == 0);
+    write32(parameters, 0x18, 0xe0000000);
+    write32(parameters, 0x3a, 1);
     for (unsigned int failure = 0; failure < 4; ++failure) {
         uint8_t invalid[64];
         memcpy(invalid, parameters, sizeof(invalid));

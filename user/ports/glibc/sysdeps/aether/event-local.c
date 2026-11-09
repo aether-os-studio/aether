@@ -24,6 +24,7 @@
 #include <aether/posix.h>
 #include <aether/syscall.h>
 
+#include "aether-cdev.h"
 #include "aether-card.h"
 #include "aether-libc.h"
 #include "event-local.h"
@@ -359,6 +360,8 @@ void __aether_epoll_fork(void) {
 int __aether_local_poll(int descriptor, int writing, int *ready) {
     /* A card is readable when it has a flip the program has not been told
        about, which is the question a compositor's event loop is asking. */
+    if (__aether_cdev_poll(descriptor, writing, ready))
+        return 1;
     if (__aether_card_poll(descriptor, writing, ready)) {
         __aether_poll_fallback();
         return 1;
@@ -433,7 +436,8 @@ int __aether_local_read(int descriptor, void *buffer, size_t size,
                         ssize_t *actual, int *error) {
     /* The events a card reports are read off its connection, which is in this
        address space, so a read of one is not a request either. */
-    if (__aether_card_read(descriptor, buffer, size, actual, error))
+    if (__aether_cdev_read(descriptor, buffer, size, actual, error) ||
+        __aether_card_read(descriptor, buffer, size, actual, error))
         return 1;
     /* An epoll set is not readable, and being told so is the same answer Linux
        gives. */

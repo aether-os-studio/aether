@@ -29,6 +29,7 @@
 #define BUS_SOCKET RUNTIME_DIR "/bus"
 #define BUS_ADDRESS "unix:path=" BUS_SOCKET
 #define SYSTEM_BUS_SOCKET "/run/dbus/system_bus_socket"
+#define DRM_CARD "/dev/dri/card0"
 #define WAYLAND_SOCKET RUNTIME_DIR "/wayland-0"
 #define WAYLAND_DISPLAY_NAME "wayland-0"
 #define XWAYLAND_DISPLAY_NAME ":0"
@@ -43,6 +44,8 @@
 
 /* How long a step waits for the one under it, in tenths of a second. */
 #define UDEV_BOUND_TENTHS 100
+/* A GPU driver is a program of its own, and NVIDIA's boots firmware first. */
+#define DRM_BOUND_TENTHS 600
 #define COMPOSITOR_BOUND_TENTHS 1200
 
 /* Every step below announces itself, and the announcements are not decoration:
@@ -100,6 +103,24 @@ static bool socket_is_there(const char *path) {
 static bool wait_for_socket(const char *path, int tenths) {
     for (int waited = 0; waited < tenths; ++waited) {
         if (socket_is_there(path))
+            return true;
+        (void)usleep(100000);
+    }
+    return false;
+}
+
+/* Whether the card every compositor here renders on has been published. */
+static bool card_is_there(void) {
+    struct stat status;
+    if (stat(DRM_CARD, &status) != 0)
+        return false;
+    return S_ISCHR(status.st_mode);
+}
+
+/* Wait for the card, in tenths of a second. False when it did not appear. */
+static bool wait_for_card(int tenths) {
+    for (int waited = 0; waited < tenths; ++waited) {
+        if (card_is_there())
             return true;
         (void)usleep(100000);
     }
@@ -335,6 +356,22 @@ int main(int argc, char **argv) {
     }
     char shell_option[64];
     (void)snprintf(shell_option, sizeof(shell_option), "--shell=%s", shell);
+
+    /* The boot does not wait for drivers, so a slow card can arrive after this
+     * point. A machine without one fails below, as it always did, only later:
+     * nothing tells "still starting" from "not there". */
+    if (!card_is_there()) {
+        say("waiting for the graphics card");
+        if (wait_for_card(DRM_BOUND_TENTHS)) {
+            /* The compositor finds the card through udev, not by its path. */
+            char *const settle[] = {(char *)UDEV_ADMIN, (char *)"settle",
+                                    (char *)"--timeout=20", NULL};
+            if (!run(settle))
+                say("the udev daemon did not work through the card");
+        } else {
+            say("no graphics card appeared");
+        }
+    }
 
     say("starting the compositor");
     char *const weston[] = {(char *)COMPOSITOR,

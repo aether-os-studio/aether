@@ -36,3 +36,28 @@ int aether_dma_sync(aether_handle_t memory, size_t offset, size_t length,
     return (int)aether_call6(AETHER_SYS_DMA_SYNC, memory, offset, length,
                              direction, 0, 0);
 }
+
+int64_t aether_pci_read(aether_handle_t device, uint32_t offset,
+                        uint32_t width) {
+    return aether_call6(AETHER_SYS_DEVICE_PCI_CONFIG, device, offset, width, 0,
+                        0, 0);
+}
+
+int aether_pci_write(aether_handle_t device, uint32_t offset, uint32_t width,
+                     uint32_t value) {
+    return (int)aether_call6(AETHER_SYS_DEVICE_PCI_CONFIG, device, offset,
+                             width, value, 1, 0);
+}
+
+int aether_dma_physical_run(aether_handle_t memory, uint32_t index,
+                            struct aether_dma_run *run) {
+    return (int)aether_call6(AETHER_SYS_DMA_RUN, memory, index, (uintptr_t)run,
+                             1, 0, 0);
+}
+
+int64_t aether_device_slice(aether_handle_t memory, uint64_t offset,
+                            uint64_t length, uint32_t protections,
+                            uint32_t cache) {
+    return aether_call6(AETHER_SYS_DEVICE_SLICE, memory, offset, length,
+                        protections, cache, 0);
+}

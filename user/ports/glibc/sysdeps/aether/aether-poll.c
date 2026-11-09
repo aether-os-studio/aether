@@ -37,6 +37,7 @@
 #include <aether/syscall.h>
 #include <aether/umalloc.h>
 
+#include "aether-cdev.h"
 #include "aether-libc.h"
 #include "aether-poll.h"
 #include "aether-posix.h"
@@ -177,7 +178,8 @@ uint32_t __aether_poll_watch_ready(struct aether_poll_watch *watch,
 }
 
 int __aether_poll_watched(int descriptor) {
-    if (descriptor < 0 || descriptor >= (int)AETHER_POSIX_FD_LIMIT)
+    if (descriptor < 0 || descriptor >= (int)AETHER_POSIX_FD_LIMIT ||
+        __aether_cdev_known(descriptor))
         return 0;
     struct aether_posix_snapshot snapshot;
     if (__aether_posix_state((uint32_t)descriptor, &snapshot) != 0)

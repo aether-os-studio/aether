@@ -20,6 +20,9 @@ struct device_ops {
     /* Optional: read the device's configuration space, for its driver. */
     int (*config_read)(const struct device_descriptor *descriptor,
                        uint32_t offset, uint32_t width, uint32_t *value);
+    /* Optional: write it; the bus refuses registers the kernel owns. */
+    int (*config_write)(const struct device_descriptor *descriptor,
+                        uint32_t offset, uint32_t width, uint32_t value);
 };
 
 struct device_dma_ops {
@@ -76,6 +79,15 @@ int device_dma_sync(struct memory *memory, size_t offset, size_t length,
 int device_access(struct memory *memory, bool enable);
 int device_config_read(struct memory *authority, uint32_t index,
                        uint32_t offset, uint32_t width, uint32_t *value);
+/* Config space of a function through one of its opened BARs. */
+int device_config_access(struct memory *memory, uint32_t offset, uint32_t width,
+                         uint32_t *value, bool write);
+/* One run of a DMA object, by device or by physical address. */
+int device_dma_run(struct memory *memory, uint32_t index, bool physical,
+                   struct aether_dma_run *run);
+/* A page range of device or DMA memory, shareable without the rest of it. */
+struct memory *device_slice(struct memory *source, size_t offset, size_t length,
+                            uint32_t protections, uint32_t cache, int *error);
 bool device_write_combine(const struct memory *memory);
 
 #endif

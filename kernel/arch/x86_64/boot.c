@@ -125,10 +125,16 @@ static bool read_framebuffer(const uint8_t *parameters,
     if ((read32(parameters + 0x36) & 2U) != 0)
         fb.address |= (uint64_t)read32(parameters + 0x3a) << 32;
     fb.size = (uint64_t)fb.stride * fb.height;
+    /* A device window, not RAM: a GPU's aperture is often far above the direct
+     * map, as on hybrid laptops whose panel scans out of a 64-bit BAR. */
     if (!aether_framebuffer_valid(&fb) ||
-        !range_valid(fb.address, fb.size, PHYSICAL_LIMIT))
+        !range_valid(fb.address, fb.size, DEVICE_LIMIT))
         return true;
-    if (!add_region(info->reserved, &info->reserved_count, fb.address, fb.size))
+    /* The reservation keeps the allocator off pixels firmware put in RAM, and
+     * only the RAM window can hold such pages. */
+    if (fb.address < PHYSICAL_LIMIT &&
+        !add_region(info->reserved, &info->reserved_count, fb.address,
+                    MIN(fb.size, PHYSICAL_LIMIT - fb.address)))
         return false;
     info->framebuffer = fb;
     return true;

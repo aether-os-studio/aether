@@ -82,4 +82,24 @@ int aether_dma_info(aether_handle_t memory, struct aether_dma_info *info);
 int aether_dma_sync(aether_handle_t memory, size_t offset, size_t length,
                     uint32_t direction);
 
+/* Config space through an opened BAR of the function; writes need MANAGE. */
+int64_t aether_pci_read(aether_handle_t device, uint32_t offset,
+                        uint32_t width);
+int aether_pci_write(aether_handle_t device, uint32_t offset, uint32_t width,
+                     uint32_t value);
+/* A run by CPU physical address rather than device address (MANAGE). */
+int aether_dma_physical_run(aether_handle_t memory, uint32_t index,
+                            struct aether_dma_run *run);
+
+/* How a slice of memory is mapped by whoever is handed it. */
+#define AETHER_SLICE_DEFAULT 0U
+#define AETHER_SLICE_UNCACHED 1U
+#define AETHER_SLICE_WRITE_COMBINE 2U
+
+/* A page-aligned window of device or DMA memory that can be handed to
+ * another program without the rest of the object. */
+int64_t aether_device_slice(aether_handle_t memory, uint64_t offset,
+                            uint64_t length, uint32_t protections,
+                            uint32_t cache);
+
 #endif

@@ -87,6 +87,7 @@ packages:
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-session.sh"]
   - name: aether-console
+    labels: [config-CONSOLE]
     architecture: "@OPTION:arch@"
     from_source: drivers
     pkgs_required: ["aether-libdriver"]
@@ -99,6 +100,7 @@ packages:
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "console"]
   - name: aether-dtb
+    labels: [config-DTB]
     architecture: "@OPTION:arch@"
     from_source: drivers
     pkgs_required: ["aether-libdriver"]
@@ -151,6 +153,7 @@ packages:
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "libusb"]
   - name: aether-xhci
+    labels: [config-XHCI]
     architecture: "@OPTION:arch@"
     from_source: drivers
     pkgs_required: ["aether-libusb"]
@@ -164,6 +167,7 @@ packages:
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "xhci"]
   # USB HID class driver: keyboards, mice, tablets and touch on any xHCI.
   - name: aether-usbhid
+    labels: [config-USBHID]
     architecture: "@OPTION:arch@"
     from_source: drivers
     pkgs_required: ["aether-libusb"]
@@ -188,6 +192,7 @@ packages:
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "virtio-blk"]
   - name: aether-blockserver
+    labels: [config-BLOCKSERVER]
     architecture: "@OPTION:arch@"
     from_source: drivers
     pkgs_required: ["aether-libdriver", "aether-libnative", "aether-virtio-blk", "aether-libusb"]
@@ -212,6 +217,7 @@ packages:
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "virtio-net"]
   - name: aether-netserver
+    labels: [config-NETSERVER]
     architecture: "@OPTION:arch@"
     from_source: drivers
     pkgs_required: ["aether-libdriver", "aether-libnative", "aether-virtio-net", "aether-lwip"]
@@ -235,7 +241,22 @@ packages:
           AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "virtio-gpu"]
+  # Its RM and NVKMS libraries are NVIDIA's own, built by the ports.
+  - name: aether-nvidia-open
+    labels: [x86_64-only, config-NVIDIA_OPEN]
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libdriver", "aether-libnative", "open-gpu-kernel-modules", "nvidia-crypto", "nvidia-firmware"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "nvidia"]
   - name: aether-simple
+    labels: [config-SIMPLE]
     architecture: "@OPTION:arch@"
     from_source: drivers
     pkgs_required: ["aether-libdriver", "aether-libnative"]
@@ -248,6 +269,7 @@ packages:
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "simple"]
   - name: aether-display
+    labels: [config-DISPLAY]
     architecture: "@OPTION:arch@"
     from_source: drivers
     pkgs_required: ["aether-libdriver", "aether-virtio-gpu", "aether-libnative"]
@@ -260,6 +282,7 @@ packages:
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "display"]
   - name: aether-fbcon
+    labels: [config-FBCON]
     architecture: "@OPTION:arch@"
     from_source: drivers
     pkgs_required: ["aether-libdriver", "aether-libnative"]
@@ -274,6 +297,7 @@ packages:
   # The PS/2 controller, which is the machine's own keyboard and mouse rather
   # than anything on a bus. Only x86 machines have an i8042; on any other the
   - name: aether-ps2
+    labels: [config-PS2]
     architecture: "@OPTION:arch@"
     from_source: drivers
     pkgs_required: ["aether-libdriver"]

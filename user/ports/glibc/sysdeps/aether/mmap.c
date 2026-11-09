@@ -53,6 +53,7 @@
 #include <aether/posix.h>
 #include <aether/syscall.h>
 
+#include "aether-cdev.h"
 #include "aether-card.h"
 #include "aether-libc.h"
 #include "aether-posix.h"
@@ -136,8 +137,6 @@ static int shared_memory(int fd, void *addr, size_t len, int prot, int flags,
     if (!flags_understood(flags) ||
         (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0)
         return EINVAL;
-    if ((prot & PROT_EXEC) != 0)
-        return ENOTSUP;
     if ((offset & (off_t)(AETHER_PAGE_SIZE - 1)) != 0)
         return EINVAL;
     aether_handle_t memory = 0;
@@ -149,6 +148,13 @@ static int shared_memory(int fd, void *addr, size_t len, int prot, int flags,
     if (error != 0)
         /* Filesystem regular files are handled by the pager below. */
         return error;
+    /* Memory that cannot run code is left to the copy below; a memfd's own
+       memory is mapped as itself, so a JIT's writable view is what runs. */
+    if ((prot & PROT_EXEC) != 0 &&
+        (maximum_access & AETHER_PROT_EXECUTE) == 0) {
+        (void)aether_destroy_handle(memory);
+        return ENOTSUP;
+    }
     if (len > SIZE_MAX - (AETHER_PAGE_SIZE - 1)) {
         (void)aether_destroy_handle(memory);
         return ENOMEM;
@@ -156,16 +162,12 @@ static int shared_memory(int fd, void *addr, size_t len, int prot, int flags,
     const size_t length =
         (len + AETHER_PAGE_SIZE - 1) & ~(AETHER_PAGE_SIZE - 1);
     /* What there is to map: the file's length rounded up to whole pages, and
-       no more than the object has room for. An executable window would have to
-       be sealed, and sealing is a promise about the object rather than about
-       this mapping -- it would leave the memfd unwritable for every program
-       that shares it -- so it is refused. */
+       no more than the object has room for. */
     uint64_t end =
         (used + AETHER_PAGE_SIZE - 1) & ~(uint64_t)(AETHER_PAGE_SIZE - 1);
     if (end > capacity)
         end = capacity;
-    if ((prot & PROT_EXEC) != 0 || (uint64_t)offset >= end ||
-        (uint64_t)length > end - (uint64_t)offset) {
+    if ((uint64_t)offset >= end || (uint64_t)length > end - (uint64_t)offset) {
         (void)aether_destroy_handle(memory);
         return ENOTSUP;
     }
@@ -237,6 +239,9 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
     if ((flags & MAP_ANONYMOUS) == 0 && fd >= 0) {
         void *pixels = NULL;
         int card = 0;
+        if (__aether_cdev_map(fd, addr, len, prot, flags, (uint64_t)offset,
+                              &pixels, &card))
+            return card == 0 ? pixels : failed(card);
         if (__aether_card_map(fd, (uint64_t)offset, len, &pixels, &card))
             return card == 0 ? pixels : failed(card);
     }

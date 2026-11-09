@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <aether/syscall.h>
 #include <aether/usb-bus.h>
 
 extern size_t usb_test_allocations;
@@ -14,6 +15,15 @@ static uint64_t last_id;
 static bool malformed, stalled, reset_fails, address_fails;
 static int poll_result;
 static int64_t now;
+static unsigned int errors;
+
+int aether_log_print(enum aether_log_level level, const char *message,
+                     size_t length) {
+    assert(message != NULL && length != 0 && message[length - 1] != '\n');
+    if (level == AETHER_LOG_ERROR)
+        ++errors;
+    return AETHER_OK;
+}
 
 static const uint8_t identity[] = {18,   1,    0,    2, 0, 0, 0, 64, 0x34,
                                    0x12, 0x78, 0x56, 0, 1, 0, 0, 0,  1};
@@ -176,7 +186,7 @@ int main(void) {
     ticks(&bus, 5);
     assert(attached == 0 && allocated == 0);
     notice_retries = 2;
-    ticks(&bus, 9);
+    ticks(&bus, 13);
     assert(notice_retries == 0);
     assert(attached == 1 && allocated == 1);
     uint64_t first_id = last_id;
@@ -186,16 +196,16 @@ int main(void) {
            usb_bus_find(&bus, first_id) == NULL);
 
     ports[1].connected = true;
-    ticks(&bus, 12);
+    ticks(&bus, 16);
     assert(attached == 2 && last_id > first_id);
     ports[1].changed = true;
-    ticks(&bus, 12);
+    ticks(&bus, 16);
     assert(attached == 3 && detached == 2);
 
     ports[2] =
         (struct usb_port_status){.connected = true, .speed = USB_SPEED_HIGH};
     stalled = true;
-    ticks(&bus, 6);
+    ticks(&bus, 10);
     assert(pending[2] != NULL && allocated == 2);
     ports[2].connected = false;
     ticks(&bus, 1);
@@ -204,7 +214,7 @@ int main(void) {
 
     malformed = true;
     ports[2].connected = true;
-    ticks(&bus, 12);
+    ticks(&bus, 16);
     assert(allocated == 1 && attached == 3);
     malformed = false;
     ticks(&bus, 60);
@@ -214,8 +224,11 @@ int main(void) {
     ticks(&bus, 1);
     stalled = true;
     ports[2].connected = true;
+    unsigned int logged = errors;
     ticks(&bus, 160);
     assert(allocated == 1 && pending[2] == NULL);
+    /* One report per connection, however often setup is retried. */
+    assert(errors == logged + 1);
     stalled = false;
     reset_fails = true;
     ticks(&bus, 110);
@@ -225,6 +238,7 @@ int main(void) {
     ticks(&bus, 110);
     assert(allocated == 1);
     address_fails = false;
+    assert(errors == logged + 1);
     ticks(&bus, 60);
     assert(attached == 5);
     poll_result = AETHER_FAULT;

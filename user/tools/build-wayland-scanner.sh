@@ -21,11 +21,21 @@ if [ -x "$output/bin/wayland-scanner" ]; then
 	exit 0
 fi
 
-if [ ! -f "$src/$name.tar.xz" ]; then
-	echo "build-wayland-scanner.sh: $src/$name.tar.xz is missing" >&2
-	echo "  fetch it from $url" >&2
-	echo "  and check it: sha256sum $name.tar.xz  ($digest)" >&2
-	exit 1
+# A download that failed part-way can leave an empty or truncated file behind,
+# so the file is trusted only once its digest matches; otherwise fetch it again.
+mkdir -p "$src"
+if ! echo "$digest  $src/$name.tar.xz" | sha256sum -c --status 2>/dev/null; then
+	rm -f "$src/$name.tar.xz"
+	echo "build-wayland-scanner.sh: downloading $url$name.tar.xz"
+	if ! curl -fL --retry 3 -o "$src/$name.tar.xz.part" "$url$name.tar.xz" ||
+	   ! echo "$digest  $src/$name.tar.xz.part" | sha256sum -c --status; then
+		rm -f "$src/$name.tar.xz.part"
+		echo "build-wayland-scanner.sh: could not fetch $name.tar.xz" >&2
+		echo "  fetch it from $url" >&2
+		echo "  and check it: sha256sum $name.tar.xz  ($digest)" >&2
+		exit 1
+	fi
+	mv "$src/$name.tar.xz.part" "$src/$name.tar.xz"
 fi
 
 # The scanner is linked against expat, which is a host library and is what

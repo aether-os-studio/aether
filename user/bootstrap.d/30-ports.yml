@@ -1,6 +1,60 @@
 # Third-party packages.
 #
 packages:
+  - name: nvidia-crypto
+    labels: [x86_64-only, config-NVIDIA_OPEN]
+    architecture: "@OPTION:arch@"
+    from_source: libspdm
+    sources_required: ["mbedtls", "open-gpu-kernel-modules"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_MBEDTLS_SOURCE: "@SOURCE_ROOT@/sources/mbedtls"
+          AETHER_NVIDIA_SOURCE: "@SOURCE_ROOT@/sources/open-gpu-kernel-modules"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-nvidia-crypto.sh"]
+  - name: nvidia-firmware
+    labels: [x86_64-only, config-NVIDIA_OPEN]
+    architecture: "@OPTION:arch@"
+    from_source: nvidia-firmware
+    pkgs_required: ["open-gpu-kernel-modules"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_NVIDIA_SDK: "@SYSROOT_DIR@/usr/include/nvidia-open"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-nvidia-firmware.sh"]
+  # The same driver release's prebuilt userspace, for 3D on the DRM card.
+  - name: nvidia-userspace
+    labels: [x86_64-only, config-NVIDIA_USERSPACE]
+    architecture: "@OPTION:arch@"
+    from_source: nvidia-firmware
+    pkgs_required: ["open-gpu-kernel-modules"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_NVIDIA_SDK: "@SYSROOT_DIR@/usr/include/nvidia-open"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-nvidia-userspace.sh"]
+  - name: open-gpu-kernel-modules
+    labels: [x86_64-only, config-NVIDIA_OPEN]
+    architecture: "@OPTION:arch@"
+    from_source: open-gpu-kernel-modules
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-nvidia-open.sh"]
   - name: umbriel
     labels: [desktop-only]
     architecture: "@OPTION:arch@"

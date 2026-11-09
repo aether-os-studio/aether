@@ -65,7 +65,8 @@ static void completed(struct usb_transfer *transfer, int status) {
 int main(void) {
     uint32_t registers[256] = {0};
     struct xhci_endpoint endpoint = {.type = USB_BULK, .packet = 512};
-    struct xhci_endpoint *endpoints[32] = {[3] = &endpoint};
+    struct xhci_endpoint ep0 = {.type = USB_CONTROL, .packet = 64};
+    struct xhci_endpoint *endpoints[32] = {[1] = &ep0, [3] = &endpoint};
     struct xhci_device device = {.endpoints = endpoints};
     struct xhci_device *devices[2] = {NULL, &device};
     struct xhci xhci = {.registers = (void *)registers,
@@ -78,6 +79,8 @@ int main(void) {
     running = &xhci;
     assert(usb_dma_create(&xhci.host, 16384, &xhci.core) == AETHER_OK);
     assert(usb_dma_create(&xhci.host, 4096, &endpoint.dma) == AETHER_OK);
+    assert(usb_dma_create(&xhci.host, 4096, &ep0.dma) == AETHER_OK);
+    xhci_ring_init(&ep0.ring, (void *)ep0.dma.mapping, 0x40000);
     xhci_ring_init(&endpoint.ring, (void *)endpoint.dma.mapping, 0x10000);
     xhci_ring_init(&xhci.commands, (void *)(xhci.core.mapping + 4096), 0x20000);
     struct usb_dma buffer = {.memory = 1, .size = USB_MAX_TRANSFER};
@@ -117,6 +120,51 @@ int main(void) {
                transfer.actual == transfer.length);
     }
     assert(completions == 1000);
+    /* Setup, data and status are three TDs: no chain across stages, and only
+     * the status TRB interrupts. */
+    struct usb_transfer control = {
+        .buffer = &buffer,
+        .type = USB_CONTROL,
+        .length = 8192,
+        .timeout_ms = 10,
+        .flags = USB_SHORT_OK,
+        .setup = {.request_type = USB_DIR_IN, .request = 6, .length = 8192},
+        .complete = completed};
+    buffer.address = 0x3f000;
+    assert(submit(&xhci.host, 1, &control) == AETHER_OK && ep0.trbs == 4);
+    const struct xhci_trb *trbs = ep0.ring.trbs + ep0.first;
+    assert(XHCI_TRB_TYPE(trbs[0].control) == 2 &&
+           (trbs[0].control & (TRB_CHAIN | TRB_IOC)) == 0);
+    assert(XHCI_TRB_TYPE(trbs[1].control) == 3 &&
+           (trbs[1].control & (TRB_CHAIN | TRB_IOC)) == TRB_CHAIN);
+    assert(XHCI_TRB_TYPE(trbs[2].control) == 1 &&
+           (trbs[2].control & (TRB_CHAIN | TRB_IOC)) == 0);
+    assert(XHCI_TRB_TYPE(trbs[3].control) == 4 &&
+           (trbs[3].control & (TRB_CHAIN | TRB_IOC)) == TRB_IOC);
+    assert(cancel(&xhci.host, 1, &control) == AETHER_OK);
+    /* Short in the first of two TRBs: the TD ends there, and the event some
+     * controllers then send for its last TRB is not taken for the next TD. */
+    buffer.address = 0x3f000;
+    transfer.length = 8192;
+    transfer.flags = USB_SHORT_OK;
+    assert(submit(&xhci.host, 1, &transfer) == AETHER_OK && endpoint.trbs == 2);
+    uint16_t stale = endpoint.last;
+    struct xhci_trb short_event = {.parameter = endpoint.ring.address +
+                                                (uint64_t)endpoint.first * 16U,
+                                   .status = 13U << 24 | 1000U,
+                                   .control = 1U << 24 | 3U << 16};
+    assert(transfer_event(&xhci, &short_event) == AETHER_OK);
+    assert(completed_status == AETHER_OK && transfer.actual == 4096 - 1000);
+    transfer.length = 512;
+    assert(submit(&xhci.host, 1, &transfer) == AETHER_OK);
+    struct xhci_trb spurious = {.parameter = endpoint.ring.address +
+                                             (uint64_t)stale * 16U,
+                                .status = 1U << 24,
+                                .control = 1U << 24 | 3U << 16};
+    assert(transfer_event(&xhci, &spurious) == AETHER_OK && xhci.pending == 1);
+    assert(cancel(&xhci.host, 1, &transfer) == AETHER_OK);
+    transfer.flags = 0;
+    completions = 1000;
     assert(submit(&xhci.host, 1, &transfer) == AETHER_OK);
     assert(cancel(&xhci.host, 1, &transfer) == AETHER_OK);
     assert(xhci.pending == 0 && completed_status == AETHER_INTERRUPTED);
@@ -135,6 +183,7 @@ int main(void) {
     now = xhci.health_at;
     assert(poll(&xhci.host) == AETHER_FAULT && xhci.failed);
     usb_dma_destroy(&endpoint.dma);
+    usb_dma_destroy(&ep0.dma);
     usb_dma_destroy(&xhci.core);
     puts("xhci controller: DMA boundaries, multi-TRB wrap, completion, cancel, "
          "deadlines, sync failure and health polling passed");

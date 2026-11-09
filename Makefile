@@ -26,6 +26,10 @@ ifeq ($(filter $(MODE),release selftest),)
 $(error Unsupported MODE '$(MODE)', use release or selftest)
 endif
 
+# The driver selection; a missing file means every default in Kconfig.
+CONFIG ?= .config
+KCONFIG := $(PYTHON) tools/kconfig.py --arch $(ARCH) --config $(CONFIG)
+
 KERNEL_IMAGE ?= $(BUILD)/Image
 ARCH_ALL ?=
 ARCH_BOOT_DEPS ?=
@@ -54,6 +58,13 @@ QEMU_FLAGS += $(QEMU_DISK_FLAGS)
 endif
 
 .PHONY: all clean run run-gpu run-interactive FORCE
+.PHONY: menuconfig defconfig olddefconfig savedefconfig showconfig
+menuconfig defconfig olddefconfig savedefconfig:
+	@$(KCONFIG) $@
+
+showconfig:
+	@$(KCONFIG) show
+
 all: $(KERNEL_IMAGE) $(ARCH_ALL)
 
 ifeq ($(WITH_USER),1)

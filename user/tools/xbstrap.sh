@@ -41,6 +41,10 @@ EOF
     : >"$metadata/RECORD"
 fi
 
+if ! grep -q '_util.try_mkdir(src.source_dir)' "$package/xbstrap/base.py"; then
+    patch -s -d "$package" -p1 <"$tools_dir/../patches/xbstrap/0001-Create-raw-source-directories.patch"
+fi
+
 interpreter=python3
 if ! python3 -c 'import colorama, jsonschema, yaml, zstandard' 2>/dev/null; then
     python_version="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"

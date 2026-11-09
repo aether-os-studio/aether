@@ -17,3 +17,10 @@ which makes its kernel less prone to deadlocks and crashes, greatly improving st
 ## Supported Software
 
 Programs supported on Aether include [noctalia](https://github.com/noctalia-dev/noctalia), [umbriel](https://github.com/noctalia-dev/umbriel), GNU Coreutils, Bash and others
+
+## Configuring the build
+
+Which drivers are built and put into the initramfs is chosen with Kconfig:
+`make menuconfig` writes `.config` (`make defconfig`, `make olddefconfig`,
+`make savedefconfig` and `make showconfig` work as on Linux, and
+`CONFIG=path/to/file` selects another file).

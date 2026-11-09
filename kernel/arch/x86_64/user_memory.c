@@ -5,6 +5,8 @@
 #include <kernel/spinlock.h>
 
 #define PCID_COUNT 4096
+#define IA32_PAT UINT32_C(0x277)
+#define PAT_VALUE UINT64_C(0x0007040600070106)
 
 static struct spinlock pcid_lock;
 static uint64_t allocated_pcids[PCID_COUNT / 64];
@@ -101,6 +103,12 @@ void arch_user_memory_init(void) {
 }
 
 void arch_user_memory_cpu_init(void) {
+    /* The reset value with entry 1 turned from write-through, which no mapping
+     * uses, into write-combining. Every CPU has to agree on it. */
+    __asm__ volatile("wrmsr"
+                     : /* no outputs */
+                     : "c"(IA32_PAT), "a"((uint32_t)PAT_VALUE),
+                       "d"((uint32_t)(PAT_VALUE >> 32)));
     if (!pcid_enabled)
         return;
     uint64_t control;

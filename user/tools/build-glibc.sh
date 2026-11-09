@@ -50,7 +50,7 @@ cp "$repo_root/sys/libposix/client.c" \
 
 # The driver libraries the posix client and the card library reach through:
 # `client.c` calls `ambus_resolve`, resolving walks the bus and its addresses,
-for name in ambus.c resolve.c display.c; do
+for name in ambus.c resolve.c display.c cdev.c; do
 	cp "$repo_root/sys/libdriver/$name" \
 		"$AETHER_SOURCE/sysdeps/aether/libdriver-$name"
 done

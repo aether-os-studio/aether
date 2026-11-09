@@ -3,6 +3,7 @@
 #include "blockclient.h"
 #include "credential.h"
 #include "exec.h"
+#include "cdevclient.h"
 #include "drmclient.h"
 #include "fsclient.h"
 #include "inotify.h"
@@ -1167,6 +1168,12 @@ bool posix_files_device_ready(struct posix_process *process,
     *hangup = 0;
     const struct posix_description *description =
         process->descriptors[descriptor].description;
+    /* A memfd is always ready, as a file is on Linux; so is a dma-buf, whose
+     * fences are never pending here. */
+    if (description != NULL && description->kind == POSIX_DESCRIPTION_MEMFD) {
+        *ready = 1;
+        return true;
+    }
     if (description == NULL || !description->file)
         return false;
     /* A descriptor that names a process is ready in one direction and only when
@@ -2488,6 +2495,7 @@ int posix_file_request(struct posix_process *process,
                 }
             } else if (!posix_nodes_self_served(entry.device) &&
                        !posix_drmclient_owns(entry.device) &&
+                       !posix_cdevclient_owns(entry.device) &&
                        !posix_inputclient_owns(entry.device)) {
                 return AETHER_POSIX_NO_DEVICE;
             } else {

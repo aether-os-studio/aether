@@ -8,4 +8,20 @@ void aether_io_write8(uint16_t port, uint8_t value) {
     (void)port;
     (void)value;
 }
+uint16_t aether_io_read16(uint16_t port) {
+    (void)port;
+    return UINT16_MAX;
+}
+uint32_t aether_io_read32(uint16_t port) {
+    (void)port;
+    return UINT32_MAX;
+}
+void aether_io_write16(uint16_t port, uint16_t value) {
+    (void)port;
+    (void)value;
+}
+void aether_io_write32(uint16_t port, uint32_t value) {
+    (void)port;
+    (void)value;
+}
 void aether_io_barrier(void) { __asm__ volatile("dmb sy" ::: "memory"); }

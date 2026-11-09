@@ -6,6 +6,7 @@
 #include <aether/posix.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
+#include <aether/thread.h>
 #include <aether/umalloc.h>
 
 /* What an entry is. */
@@ -452,7 +453,7 @@ static size_t proc_stat_line(char *bytes, size_t capacity, size_t offset,
     const struct posix_process *process = posix_find(pid);
     if (process == NULL)
         return 0;
-    char text[80 + POSIX_COMM_LENGTH];
+    char text[240 + POSIX_COMM_LENGTH];
     size_t at = 0;
     at += proc_digits(text + at, pid, false);
     text[at++] = ' ';
@@ -462,18 +463,31 @@ static size_t proc_stat_line(char *bytes, size_t capacity, size_t offset,
     at += length;
     text[at++] = ')';
     text[at++] = ' ';
-    /* The character Linux would report: a process that has been stopped and not
-     * yet reaped is a zombie, and one that is stopped by a signal is stopped.
-     */
-    text[at++] = process->state == AETHER_POSIX_ZOMBIE
-                     ? 'Z'
-                     : (process->stopped ? 'T' : 'R');
+    /* The character Linux would report: a zombie, a stopped process, or the
+     * main thread sleeping or running, as the kernel keeps it. */
+    struct aether_thread_info info = {0};
+    bool known = process->state != AETHER_POSIX_ZOMBIE &&
+                 aether_thread_info(process->thread, &info) == AETHER_OK;
+    text[at++] = process->state == AETHER_POSIX_ZOMBIE ? 'Z'
+                 : process->stopped                    ? 'T'
+                 : known && info.state != AETHER_THREAD_RUNNING &&
+                         info.state != AETHER_THREAD_READY
+                     ? 'S'
+                     : 'R';
     text[at++] = ' ';
     at += proc_digits(text + at, process->ppid, false);
     text[at++] = ' ';
     at += proc_digits(text + at, process->pgid, false);
     text[at++] = ' ';
     at += proc_digits(text + at, process->sid, false);
+    /* tty_nr through cmajflt, then utime in Linux's 1/100 s; stime stays 0
+     * because the kernel does not split the two. */
+    static const char unknown[] = " 0 0 0 0 0 0 0 ";
+    memcpy(text + at, unknown, sizeof(unknown) - 1U);
+    at += sizeof(unknown) - 1U;
+    at += proc_digits(text + at, info.runtime_ns / UINT64_C(10000000), false);
+    text[at++] = ' ';
+    text[at++] = '0';
     text[at++] = '\n';
     return proc_window(text, at, bytes, capacity, offset);
 }

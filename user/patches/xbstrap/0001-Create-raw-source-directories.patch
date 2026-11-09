@@ -1,0 +1,11 @@
+diff --git a/xbstrap/base.py b/xbstrap/base.py
+--- a/xbstrap/base.py
++++ b/xbstrap/base.py
+@@ -3016,6 +3016,7 @@ def checkout_src(cfg, src, settings):
+             args.append(source["branch"])
+         subprocess.check_call(args, cwd=src.source_dir)
+     elif "url" in source:
+         if src.source_archive_format == "raw" and "filename" in source:
++            _util.try_mkdir(src.source_dir)
+             shutil.copyfile(
+                 src.source_archive_file, os.path.join(src.sub_dir, src.name, source["filename"])

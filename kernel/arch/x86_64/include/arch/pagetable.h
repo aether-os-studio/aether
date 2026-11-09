@@ -45,9 +45,10 @@ static inline uint32_t arch_pt_protections(arch_pte_t entry) {
 static inline uint64_t arch_pt_device_page(const void *page,
                                            uint32_t protections,
                                            bool write_combine) {
-    (void)write_combine;
+    /* PWT alone selects PAT entry 1, which is write-combining: see
+     * arch_user_memory_cpu_init. PWT and PCD together are uncached. */
     return arch_pt_page(page, protections) | (UINT64_C(1) << 3) |
-           (UINT64_C(1) << 4);
+           (write_combine ? 0 : UINT64_C(1) << 4);
 }
 
 static inline void arch_pt_store(arch_pte_t *entry, arch_pte_t value) {

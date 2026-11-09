@@ -11,9 +11,17 @@ static unsigned int calls, host_clears;
 static int status;
 static uint32_t returned;
 static int submission;
+static unsigned int logged;
 
 void *ucalloc(size_t count, size_t size) { return calloc(count, size); }
 void ufree(void *data) { free(data); }
+int aether_log_print(enum aether_log_level level, const char *message,
+                     size_t length) {
+    assert(level == AETHER_LOG_ERROR && message != NULL && length != 0 &&
+           message[length - 1] != '\n');
+    ++logged;
+    return AETHER_OK;
+}
 int64_t aether_clock(enum aether_clock kind) {
     (void)kind;
     return 0;
@@ -79,8 +87,10 @@ static void start_read(struct msc *msc) {
            AETHER_OK);
     assert(msc->phase == CBW && issued.endpoint == 2 && issued.length == 31);
     const uint8_t *cbw = (void *)msc->client.buffer.mapping;
-    assert(usb_get_le32(cbw) == 0x43425355 && cbw[15] == 0x88 &&
-           cbw[12] == USB_DIR_IN);
+    /* READ(10) for a block and count that fit, as Linux sends USB disks. */
+    assert(usb_get_le32(cbw) == 0x43425355 && cbw[14] == 10 &&
+           cbw[15] == 0x28 && cbw[12] == USB_DIR_IN && be32(cbw + 17) == 8 &&
+           cbw[22] == 0 && cbw[23] == 1);
     assert(submit(msc, BLOCK_DEVICE_READ, 8, NULL, 512, NULL, done) ==
            AETHER_BUSY);
     event(msc, AETHER_OK, 31);
@@ -152,6 +162,47 @@ int main(void) {
     csw(&msc, msc.tag, 0, 0);
     event(&msc, AETHER_OK, 13);
     assert(status == AETHER_OK && returned == MSC_TRANSFER);
+    /* Past 2^32 blocks only READ(16) can address the disk. */
+    assert(submit(&msc, BLOCK_DEVICE_READ, UINT64_C(1) << 33, NULL, 512, NULL,
+                  done) == AETHER_OK);
+    assert(buffer[14] == 16 && buffer[15] == 0x88 && be32(buffer + 17) == 2 &&
+           be32(buffer + 21) == 0 && be32(buffer + 25) == 1);
+    event(&msc, AETHER_OK, 31);
+    event(&msc, AETHER_OK, 512);
+    csw(&msc, msc.tag, 0, 0);
+    event(&msc, AETHER_OK, 13);
+    assert(status == AETHER_OK && returned == 512);
+    /* A residue that disagrees with what arrived is not an error. */
+    start_read(&msc);
+    event(&msc, AETHER_OK, 512);
+    csw(&msc, msc.tag, 77, 0);
+    event(&msc, AETHER_OK, 13);
+    assert(status == AETHER_OK && returned == 512 && msc.phase == CSW);
+    /* An optional probe step that times out is skipped, not fatal. */
+    msc.ready = false;
+    msc.probe = MODE_SENSE;
+    msc.failure = AETHER_OK;
+    msc.block->info.readonly = false;
+    assert(command_done(&msc, AETHER_TIMED_OUT) == AETHER_OK && msc.ready &&
+           msc.failure == AETHER_OK && !msc.block->info.readonly);
+    /* So is a short MODE SENSE reply. */
+    msc.ready = false;
+    msc.probe = MODE_SENSE;
+    msc.actual = 2;
+    assert(command_done(&msc, AETHER_OK) == AETHER_OK && msc.ready);
+    /* A required step that fails is reported once. */
+    msc.ready = false;
+    msc.probe = CAPACITY10;
+    msc.complete = NULL;
+    finish(&msc, AETHER_FAULT);
+    assert(logged == 1 && msc.failure == AETHER_FAULT);
+    /* Get Max LUN failing is taken as one LUN. */
+    msc.failure = AETHER_OK;
+    msc.probe = INQUIRY;
+    msc.phase = MAX_LUN;
+    msc.result = AETHER_TIMED_OUT;
+    assert(advance(&msc) == AETHER_OK && msc.phase == CBW &&
+           buffer[15] == 0x12);
     free(buffer);
     puts("USB MSC: BOT commands, backpressure, stalls, CSW tags, reset "
          "recovery, optional sense and capacity validation passed");

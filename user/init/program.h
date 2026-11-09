@@ -7,6 +7,8 @@
 
 /* The program the configuration starts first is the boot's reason for existing: the machine exists to run it, and once it is gone there is nothing left to supervise. */
 uint32_t init_program_bootstrap_pid(void);
+/* Its wait status, as waitpid reports it, once it has been reaped. */
+uint64_t init_program_bootstrap_status(void);
 
 int init_standard_streams(const struct aether_bootstrap *bootstrap,
                           aether_handle_t bus, const char *path, size_t page);

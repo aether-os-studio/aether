@@ -10,8 +10,10 @@
 #include <aether/umalloc.h>
 #include <stdbool.h>
 
-#define MAX_COLUMNS 256U
-#define MAX_ROWS 128U
+/* Up to 8K in 8x8 cells: a smaller cap leaves the screen's bottom rows, where
+ * the newest line belongs, out of the console (1080p needs 135 rows). */
+#define MAX_COLUMNS 960U
+#define MAX_ROWS 540U
 #define REPLY_QUEUE_CAPACITY 8U
 /* How much of a burst is drawn at once. */
 #define DRAIN_LIMIT 4096U
@@ -766,8 +768,13 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         aether_handle_t endpoint = next_display(&simple);
         if (endpoint != 0) {
             if (console.session == 0 || (console.simple && !simple)) {
-                if (switch_display(endpoint, simple) != AETHER_OK)
-                    bus.lookup_main = bus.lookup_simple = true;
+                int switched = switch_display(endpoint, simple);
+                /* A display with no console surface (nvidia-drm) is not
+                 * asked again until the bus says something changed. */
+                if (switched != AETHER_OK) {
+                    bus.lookup_simple = true;
+                    bus.lookup_main = switched != AETHER_NOT_SUPPORTED;
+                }
             } else {
                 (void)aether_destroy_handle(endpoint);
             }

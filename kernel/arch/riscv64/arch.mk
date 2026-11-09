@@ -51,4 +51,4 @@ QEMU_DISK_FLAGS = -global virtio-mmio.force-legacy=false \
 QEMU_NET = -netdev user,id=net0 -device virtio-net-device,netdev=net0
 QEMU_GPU_DEFAULT = -global virtio-mmio.force-legacy=false -device virtio-gpu-device
 QEMU_GPU_GL_WINDOW = $(QEMU_GPU_DEFAULT)
-AETHER_BOOTARGS ?= root=/dev/vda rw console=ttyS0
+AETHER_BOOTARGS ?= init=/usr/lib/systemd/systemd console=ttyS0

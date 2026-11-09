@@ -604,6 +604,17 @@ int arch_device_discover(const struct boot_info *boot) {
     return AETHER_OK;
 }
 
+/* The last level's entry, from the same walk the hardware does. */
+static uint64_t leaf_entry(struct address_space *space, uint64_t address) {
+    const uint64_t *table = address_space_root(space);
+    for (unsigned int level = 0; level + 1 < ARCH_PT_LEVELS; ++level) {
+        uint64_t entry = table[arch_pt_index(address, level)];
+        assert((entry & 1) != 0);
+        table = phys_to_virt(entry & UINT64_C(0x000ffffffffff000));
+    }
+    return table[arch_pt_index(address, ARCH_PT_LEVELS - 1)];
+}
+
 static void device_domains(const struct boot_info *boot) {
     assert(device_init(boot) == AETHER_OK);
     assert(device_init(boot) == AETHER_BUSY);
@@ -636,6 +647,34 @@ static void device_domains(const struct boot_info *boot) {
     struct memory *dma = device_dma_create(opened[0], PAGE_SIZE, &error);
     assert(dma != NULL && error == AETHER_OK);
     assert(dma->dma_address == dma->physical + UINT64_C(0x100000000));
+    /* DMA memory is RAM, and a slice that asks for it uncached has to get what
+     * it asked for: a device reading past the caches sees nothing otherwise. */
+    struct address_space *dma_space = address_space_create();
+    assert(dma_space != NULL);
+    const uint32_t dma_caches[] = {AETHER_SLICE_DEFAULT, AETHER_SLICE_UNCACHED,
+                                   AETHER_SLICE_WRITE_COMBINE};
+    for (size_t index = 0; index < 3; ++index) {
+        struct memory *slice = device_slice(dma, 0, PAGE_SIZE, READ_WRITE,
+                                            dma_caches[index], &error);
+        assert(slice != NULL && error == AETHER_OK);
+        uint64_t address = TEST_VA + index * PAGE_SIZE;
+        assert(address_space_map(dma_space, address, slice, 0, PAGE_SIZE,
+                                 READ_WRITE) == AETHER_OK);
+        bool parked = false;
+        assert(address_space_demand(dma_space, address, true, READ_WRITE,
+                                    &parked) == AETHER_OK);
+        const uint64_t uncached = UINT64_C(1) << 3 | UINT64_C(1) << 4;
+        const uint64_t combined = UINT64_C(1) << 3;
+        assert((leaf_entry(dma_space, address) & uncached) ==
+               (dma_caches[index] == AETHER_SLICE_DEFAULT         ? 0
+                : dma_caches[index] == AETHER_SLICE_WRITE_COMBINE ? combined
+                                                                  : uncached));
+        assert(device_write_combine(slice) ==
+               (dma_caches[index] == AETHER_SLICE_WRITE_COMBINE));
+        resource_put(&slice->resource);
+    }
+    resource_put(address_space_resource(dma_space));
+    drain();
     /* An allocation goes when the program holding it lets go, and that is what
      * gives its bytes back to the domain. */
     resource_put(&dma->resource);

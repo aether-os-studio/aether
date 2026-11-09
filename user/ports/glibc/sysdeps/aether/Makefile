@@ -455,7 +455,8 @@ sysdep_routines += lowlevel thread-exit aether-posix aether-stream aether-poll a
 	aether-terminal aether-console capability unshare setns adjtimex \
 	name_to_handle_at \
 	splice personality mount-api quota klog sysinfo clone fallocate mincore \
-	prlimit memfd_create process_vm_readv process_vm_writev
+	prlimit memfd_create process_vm_readv process_vm_writev \
+	xstat-compat
 # `memfd_create` is the second of the two names nothing else asks for: glibc's
 # Linux answer to it is a stub generated from `syscalls.list`, which this port
 # does not read, so the entry point exists only if this file names it.
@@ -522,6 +523,11 @@ ifeq ($(subdir),misc)
 sysdep_routines += libnative-hashmap libnative-umalloc libnative-lock \
 	libdrmdrv-card libdrmdrv-drmdrv libdrmdrv-drmioctl \
 	aether-card
+endif
+
+# Devices whose driver is a server on the bus; see `aether-cdev.h`.
+ifeq ($(subdir),misc)
+sysdep_routines += libdriver-cdev aether-cdev
 endif
 
 # The table of windows this library has on shared memory, and the reason it

@@ -342,7 +342,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         if (wait_service) {
             int64_t endpoint =
                 ambus_resolve(bus_channel, path,
-                              optional ? UINT64_C(100000000) :
+                              optional ? UINT64_C(2000000000) :
                                          UINT64_C(5000000000));
             if (endpoint < 0) {
                 if (!optional) {
@@ -450,10 +450,18 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         }
         /* The bootstrap program is the first one this configuration started, and the machine exists to run it: when it exits there is nothing left to supervise, so init powers the machine off. */
         if (reaped != 0 && reaped == init_program_bootstrap_pid()) {
-            const char message[] =
-                "init: bootstrap program exited; powering off";
-            (void)aether_log_print(AETHER_LOG_INFO, message,
-                                   sizeof(message) - 1);
+            char message[SERVICE_MESSAGE_LIMIT];
+            size_t at = 0;
+            append(message, &at,
+                   "init: bootstrap program exited with wait status ");
+            append_number(message, &at, init_program_bootstrap_status());
+            append(message, &at, "; powering off");
+            (void)aether_log_print(AETHER_LOG_INFO, message, at);
+            /* Long enough for the console to show why the machine went off. */
+            (void)aether_wait_queues(
+                NULL, 0,
+                (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
+                    UINT64_C(5000000000));
             aether_system_shutdown();
         }
         if (failed)

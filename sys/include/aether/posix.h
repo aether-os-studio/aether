@@ -462,7 +462,8 @@ struct aether_posix_itimerspec {
 /* What a memfd may be asked, in `arguments[1]` of AETHER_POSIX_MEMFD. */
 #define AETHER_POSIX_MEMFD_MEMORY 0U
 /* Shared memory of either a memfd or a tmpfs regular file. arguments[2]
- * requests write access; the response reports maximum mapping access there. */
+ * requests write access; the response reports maximum mapping access there,
+ * and arguments[3] is 1 when the memory may also be mapped executable. */
 #define AETHER_POSIX_FILE_MEMORY 1U
 #define AETHER_POSIX_MEMFD_ADD_SEALS 1033U
 #define AETHER_POSIX_MEMFD_GET_SEALS 1034U

@@ -38,6 +38,7 @@
 
 #include <aether/posix.h>
 
+#include "aether-cdev.h"
 #include "aether-card.h"
 #include "aether-posix.h"
 #include "event-local.h"
@@ -86,6 +87,8 @@ int __dup3(int fd, int fd2, int flags) {
        wait on a number the card table has never heard of. */
     if (error == 0)
         __aether_card_dup(fd, fd2);
+    if (error == 0)
+        __aether_cdev_dup(fd, fd2);
     return error == 0 ? fd2 : __aether_finish(error);
 }
 

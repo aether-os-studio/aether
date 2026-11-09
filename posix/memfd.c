@@ -61,9 +61,10 @@ int posix_memfd_create(struct posix_process *process,
         return result;
     if (unmapped != AETHER_OK)
         return unmapped;
-    int64_t object =
-        aether_memory_create(MEMFD_CAPACITY_MINIMUM * (size_t)page_size,
-                             AETHER_PROT_READ | AETHER_PROT_WRITE);
+    /* Executable too: a JIT maps a memfd twice, to write and to run. */
+    int64_t object = aether_memory_create(
+        MEMFD_CAPACITY_MINIMUM * (size_t)page_size,
+        AETHER_PROT_READ | AETHER_PROT_WRITE | AETHER_PROT_EXECUTE);
     if (object < 0)
         return (int)object;
     uint64_t flags = arguments[0];
@@ -172,6 +173,11 @@ int posix_memfd_request(struct posix_process *process,
         }
         if (arguments[2] != 0 && (access & AETHER_PROT_WRITE) == 0)
             return AETHER_POSIX_PERMISSION;
+        /* Only memfd_create's own memory was made executable. */
+        bool executable = description->kind == POSIX_DESCRIPTION_MEMFD &&
+                          description->memfd->lease == NULL;
+        if (executable)
+            rights |= AETHER_RIGHT_EXECUTE;
         process->request->response.memory = memory;
         process->request->response.offset = 0;
         process->request->response.length = capacity;
@@ -179,6 +185,7 @@ int posix_memfd_request(struct posix_process *process,
         arguments[0] = capacity;
         arguments[1] = used;
         arguments[2] = access;
+        arguments[3] = executable ? 1U : 0U;
         return AETHER_OK;
     }
     if (description->kind != POSIX_DESCRIPTION_MEMFD)

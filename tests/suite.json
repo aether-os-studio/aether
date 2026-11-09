@@ -360,6 +360,7 @@
         "tests/host/usb_bus_test.c",
         "drivers/usb/libusb/descriptor.c",
         "drivers/usb/libusb/bus.c",
+        "sys/libnative/format.c",
         "tests/host/usb_alloc_mock.c",
         "drivers/usb/libusb/hub.c"
       ],
@@ -436,7 +437,8 @@
     "usb_msc": {
       "sources": [
         "tests/host/usb_msc_test.c",
-        "drivers/usb/libusb/descriptor.c"
+        "drivers/usb/libusb/descriptor.c",
+        "sys/libnative/format.c"
       ],
       "includes": [
         "sys/include",
@@ -458,6 +460,158 @@
         "sys/libdriver/include",
         "drivers"
       ]
+    },
+    "nvidia_adapter": {
+      "sources": [
+        "tests/host/nvidia_adapter_test.c"
+      ],
+      "includes": [
+        "tests/include/nvidia",
+        "sys/include",
+        "sys/libnative/include"
+      ]
+    },
+    "nvidia_console": {
+      "sources": [
+        "tests/host/nvidia_console_test.c",
+        "sys/libdriver/display.c"
+      ],
+      "includes": [
+        "tests/include/nvidia",
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include",
+        "drivers/libcdev/include"
+      ]
+    },
+    "nvidia_rm": {
+      "sources": [
+        "tests/host/nvidia_rm_test.c"
+      ],
+      "includes": [
+        "tests/include/nvidia",
+        "sys/include",
+        "sys/libnative/include"
+      ]
+    },
+    "nvidia_registry": {
+      "sources": [
+        "tests/host/nvidia_registry_test.c"
+      ],
+      "includes": [
+        "tests/include/nvidia",
+        "sys/include",
+        "sys/libnative/include"
+      ]
+    },
+    "nvidia_copy": {
+      "sources": [
+        "tests/host/nvidia_copy_test.c"
+      ],
+      "includes": [
+        "tests/include/nvidia",
+        "sys/include",
+        "sys/libnative/include",
+        "drivers/libcdev/include",
+        "sys/libdriver/include"
+      ]
+    },
+    "nvidia_kms": {
+      "sources": [
+        "tests/host/nvidia_kms_test.c",
+        "sys/libsys/string.c"
+      ],
+      "includes": [
+        "tests/include/nvidia",
+        "sys/include",
+        "sys/libnative/include"
+      ]
+    },
+    "nvidia_log": {
+      "sources": [
+        "tests/host/nvidia_log_test.c",
+        "sys/libnative/format.c"
+      ],
+      "includes": [
+        "tests/include/nvidia",
+        "sys/include",
+        "sys/libnative/include"
+      ]
+    },
+    "nvidia_firmware": {
+      "sources": [
+        "tests/host/nvidia_firmware_test.c"
+      ],
+      "includes": [
+        "tests/include/nvidia",
+        "sys/include",
+        "sys/libnative/include"
+      ]
+    },
+    "nvidia_async": {
+      "sources": [
+        "tests/host/nvidia_async_test.c",
+        "sys/libnative/lock.c"
+      ],
+      "includes": [
+        "tests/include/nvidia",
+        "sys/include",
+        "sys/libnative/include",
+        "drivers/libcdev/include",
+        "sys/libdriver/include"
+      ]
+    },
+    "nvidia_sync": {
+      "sources": [
+        "tests/host/nvidia_sync_test.c",
+        "sys/libnative/lock.c",
+        "sys/libnative/format.c"
+      ],
+      "includes": [
+        "tests/include/nvidia",
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include"
+      ]
+    },
+    "nvidia_bus": {
+      "sources": [
+        "tests/host/nvidia_bus_test.c",
+        "drivers/gpu/nvidia-open/bus.c"
+      ],
+      "includes": [
+        "tests/include/nvidia",
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include",
+        "drivers"
+      ]
+    },
+    "nvidia_os": {
+      "sources": [
+        "tests/host/nvidia_os_test.c"
+      ],
+      "includes": [
+        "tests/include/nvidia",
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include",
+        "drivers/libcdev/include"
+      ]
+    },
+    "nvidia_memory": {
+      "sources": [
+        "tests/host/nvidia_memory_test.c"
+      ],
+      "includes": [
+        "tests/include/nvidia",
+        "sys/include",
+        "sys/libnative/include"
+      ]
+    },
+    "nvidia_crypto": {
+      "python": "tests/host/checks.py",
+      "class": "NvidiaCrypto"
     }
   },
   "kernel": [

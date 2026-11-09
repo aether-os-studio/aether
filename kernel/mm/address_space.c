@@ -82,10 +82,13 @@ static arch_pte_t memory_entry(struct address_space *space,
             memory->writable_translations = true;
         if ((protections & AETHER_PROT_EXECUTE) != 0)
             arch_user_sync_code(page);
-        entry = memory->kind == MEMORY_DEVICE
-                    ? arch_pt_device_page(page, protections,
-                                          device_write_combine(memory))
-                    : arch_pt_page(page, protections);
+        /* A slice can ask DMA memory, which is RAM, for an uncached mapping. */
+        bool device = memory->kind == MEMORY_DEVICE ||
+                      (memory->slice_source != NULL &&
+                       memory->slice_cache != AETHER_SLICE_DEFAULT);
+        entry = device ? arch_pt_device_page(page, protections,
+                                             device_write_combine(memory))
+                       : arch_pt_page(page, protections);
     }
     spin_unlock_irqrestore(&memory->lock, flags);
     return entry;

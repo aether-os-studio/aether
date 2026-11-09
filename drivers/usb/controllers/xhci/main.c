@@ -1,5 +1,6 @@
 #include "xhci.h"
 #include <aether/boot.h>
+#include <aether/format.h>
 #include <aether/info.h>
 #include <aether/ipc.h>
 #include <aether/syscall.h>
@@ -10,12 +11,19 @@
 struct controller {
     struct xhci xhci;
     struct usb_bus root;
+    struct aether_device_info info;
     uint32_t index;
     struct controller *next;
 };
 
 static uint64_t device_ids;
 static struct usb_server server;
+/* Controllers already reported: a retry each second stays quiet. */
+struct reported {
+    uint32_t index[16];
+    size_t count;
+};
+static struct reported failed, started;
 
 static char *decimal(char *end, uint64_t value) {
     char digits[20];
@@ -49,6 +57,29 @@ static int notice(void *context, struct usb_bus_device *device, bool attached) {
     return AETHER_OK;
 }
 
+static void report(const struct aether_device_info *info, const char *text,
+                   int code) {
+    char line[128];
+    int length = usnprintf(line, sizeof(line), "xhci: %s (%02x:%02x.%x", text,
+                           info->pci_bus, info->pci_slot, info->pci_function);
+    if (length > 0 && (size_t)length < sizeof(line))
+        length += usnprintf(line + length, sizeof(line) - (size_t)length,
+                            code != 0 ? ", error %d)" : ")", code);
+    if (length > 0)
+        (void)aether_log_print(
+            code != 0 ? AETHER_LOG_ERROR : AETHER_LOG_INFO, line,
+            (size_t)length < sizeof(line) ? (size_t)length : sizeof(line) - 1);
+}
+
+static bool first_report(struct reported *list, uint32_t index) {
+    for (size_t i = 0; i < list->count; ++i)
+        if (list->index[i] == index)
+            return false;
+    if (list->count < sizeof(list->index) / sizeof(list->index[0]))
+        list->index[list->count++] = index;
+    return true;
+}
+
 static void discover(struct controller **controllers,
                      aether_handle_t authority) {
     for (uint64_t offset = 0;; offset += sizeof(struct aether_device_info)) {
@@ -68,6 +99,8 @@ static void discover(struct controller **controllers,
             return;
         int result = xhci_pci_open(&controller->xhci, authority, &info);
         if (result != AETHER_OK) {
+            if (result != AETHER_NOT_FOUND && first_report(&failed, info.index))
+                report(&info, "cannot open the controller", result);
             ufree(controller);
             continue;
         }
@@ -75,7 +108,15 @@ static void discover(struct controller **controllers,
         if (result == AETHER_OK)
             result = usb_bus_start(&controller->root, &controller->xhci.host,
                                    notice, controller);
+        bool quiet = result != AETHER_OK && !first_report(&failed, info.index);
+        if (controller->xhci.forced_handoff && !quiet)
+            report(&info, "firmware kept the controller; taken over", 0);
         if (result != AETHER_OK) {
+            char text[48];
+            usnprintf(text, sizeof(text), "start failed at %s",
+                      controller->xhci.step);
+            if (!quiet)
+                report(&info, text, result);
             if (xhci_stop(&controller->xhci) == AETHER_OK) {
                 ufree(controller);
                 continue;
@@ -83,9 +124,13 @@ static void discover(struct controller **controllers,
             controller->xhci.failed = true;
         } else {
             controller->root.ids = &device_ids;
-            const char ready[] = "xhci: controller ready";
-            (void)aether_log_print(AETHER_LOG_INFO, ready, sizeof(ready) - 1U);
+            char text[48];
+            usnprintf(text, sizeof(text), "controller ready, %u ports",
+                      (unsigned int)controller->xhci.host.ports);
+            if (first_report(&started, info.index))
+                report(&info, text, 0);
         }
+        controller->info = info;
         controller->index = info.index;
         controller->next = *controllers;
         *controllers = controller;
@@ -113,6 +158,9 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                          ? AETHER_CLOSED
                          : usb_bus_poll(&controller->root, now);
             if (result != AETHER_OK) {
+                if (!controller->xhci.failed &&
+                    first_report(&failed, controller->index))
+                    report(&controller->info, "controller stopped", result);
                 controller->xhci.failed = true;
                 if (usb_bus_stop(&controller->root) == AETHER_OK &&
                     xhci_stop(&controller->xhci) == AETHER_OK) {

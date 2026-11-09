@@ -2,21 +2,25 @@
 tree /                     @repo/user/images/initramfs-root 0755
 link /etc/mtab             /proc/self/mounts
 dir /mnt                   0755
+template /etc/aether/boot.conf @repo/user/images/boot.conf 0644
 
 # Keep every native server and driver available before rootfs is mounted.
 file /sbin/init.elf         @sysroot/sbin/init.elf
 file /sbin/ambus.elf        @sysroot/sbin/ambus.elf
 file /sbin/posix.elf        @sysroot/sbin/posix.elf
-file /drivers/dtb.elf       @sysroot/drivers/dtb.elf
-file /drivers/console.elf   @sysroot/drivers/console.elf
-file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf
-file /drivers/xhci.elf @sysroot/drivers/xhci.elf
-file /drivers/usbhid.elf @sysroot/drivers/usbhid.elf
-file /drivers/netserver.elf @sysroot/drivers/netserver.elf
-file /drivers/display.elf   @sysroot/drivers/display.elf
-file /drivers/simple.elf    @sysroot/drivers/simple.elf
-file /drivers/fbcon.elf     @sysroot/drivers/fbcon.elf
-file /drivers/ps2.elf       @sysroot/drivers/ps2.elf
+config DTB         file /drivers/dtb.elf @sysroot/drivers/dtb.elf
+config CONSOLE     file /drivers/console.elf @sysroot/drivers/console.elf
+config BLOCKSERVER file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf
+config XHCI        file /drivers/xhci.elf @sysroot/drivers/xhci.elf
+config USBHID      file /drivers/usbhid.elf @sysroot/drivers/usbhid.elf
+config NETSERVER   file /drivers/netserver.elf @sysroot/drivers/netserver.elf
+config DISPLAY     file /drivers/display.elf @sysroot/drivers/display.elf
+config SIMPLE      file /drivers/simple.elf @sysroot/drivers/simple.elf
+config FBCON       file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf
+config PS2         file /drivers/ps2.elf @sysroot/drivers/ps2.elf
+# NVIDIA's server reads its GSP firmware out of this archive.
+config NVIDIA_OPEN file /drivers/nvidia.elf @sysroot/drivers/nvidia.elf
+config NVIDIA_OPEN tree /lib/firmware/nvidia @sysroot/lib/firmware/nvidia
 
 # Boot/recovery tools share one executable.
 file /bin/busybox          @sysroot/usr/bin/busybox

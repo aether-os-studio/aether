@@ -5,6 +5,7 @@
 
 enum usb_device_state {
     USB_DEVICE_EMPTY,
+    USB_DEVICE_ADDRESSED,
     USB_DEVICE_HEAD,
     USB_DEVICE_IDENTITY,
     USB_DEVICE_CONFIG_HEAD,
@@ -31,7 +32,7 @@ struct usb_bus_device {
 struct usb_bus_port {
     int64_t deadline;
     uint8_t state;
-    bool connected;
+    bool connected, reported;
     struct usb_bus_device *device;
 };
 

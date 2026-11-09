@@ -1,13 +1,21 @@
 #include "msc.h"
 #include <block/blockserver/cache.h>
 #include <aether/block.h>
+#include <aether/format.h>
 #include <aether/string.h>
+#include <aether/syscall.h>
 #include <aether/umalloc.h>
 #include <aether/usb-service.h>
 
 #define DATA_OFFSET 4096U
 #define MSC_TRANSFER AETHER_BLOCK_MAX_TRANSFER
 #define COMMAND_FAILED (-67)
+/* Linux's usb-storage times out SCSI I/O after 30 s; the probe stays short so
+ * a device that hangs on an optional query is not waited on for long. */
+#define PROBE_TIMEOUT_MS 5000U
+#define IO_TIMEOUT_MS 30000U
+/* Becoming ready after a reset takes some drives several seconds. */
+#define READY_RETRIES 100U
 
 enum phase {
     MAX_LUN,
@@ -92,7 +100,8 @@ static int transfer(struct msc *msc, uint8_t phase) {
                                    .complete = transfer_done,
                                    .context = msc,
                                    .type = USB_BULK,
-                                   .timeout_ms = 3000,
+                                   .timeout_ms = msc->ready ? IO_TIMEOUT_MS
+                                                            : PROBE_TIMEOUT_MS,
                                    .flags = USB_SHORT_OK};
     if (phase == CBW) {
         request.endpoint = msc->output;
@@ -115,6 +124,7 @@ static int transfer(struct msc *msc, uint8_t phase) {
             transferred, msc);
     } else {
         request.type = USB_CONTROL;
+        request.timeout_ms = PROBE_TIMEOUT_MS;
         if (phase == DEVICE_ID || phase == LANG_ID || phase == SERIAL_ID) {
             request.offset = DATA_OFFSET;
             request.length = phase == DEVICE_ID ? 18 : 255;
@@ -173,6 +183,17 @@ static int command(struct msc *msc, const uint8_t *cdb, uint8_t size,
     return result;
 }
 
+static void report(const struct msc *msc, int result) {
+    char line[96];
+    int length =
+        usnprintf(line, sizeof(line), "usb-msc: probe step %u failed (%d)",
+                  (unsigned int)msc->probe, result);
+    if (length > 0)
+        (void)aether_log_print(
+            AETHER_LOG_ERROR, line,
+            (size_t)length < sizeof(line) ? (size_t)length : sizeof(line) - 1);
+}
+
 static void finish(struct msc *msc, int result) {
     msc->command = false;
     msc->done = false;
@@ -184,6 +205,7 @@ static void finish(struct msc *msc, int result) {
                  (void *)(msc->client.buffer.mapping + DATA_OFFSET),
                  result == AETHER_OK ? msc->request_length : 0);
     } else if (result != AETHER_OK) {
+        report(msc, result);
         msc->failure = result;
     }
 }
@@ -242,6 +264,19 @@ static int probe(struct msc *msc) {
     return command(msc, cdb, size, length, true);
 }
 
+/* Identifiers and the write-protect bit are nice to have. Linux does not even
+ * ask a USB disk for VPD pages, since many answer them badly or not at all. */
+static bool optional_step(const struct msc *msc) {
+    return !msc->ready &&
+           (msc->probe == DEVICE_IDENTIFIERS || msc->probe == UNIT_SERIAL ||
+            msc->probe == MODE_SENSE);
+}
+
+static int skip_step(struct msc *msc) {
+    ++msc->probe;
+    return msc->probe == TEST_READY ? transfer(msc, DEVICE_ID) : probe(msc);
+}
+
 static int command_done(struct msc *msc, int result) {
     uint8_t *data = (void *)(msc->client.buffer.mapping + DATA_OFFSET);
     msc->command = false;
@@ -249,18 +284,13 @@ static int command_done(struct msc *msc, int result) {
         msc->sense = false;
         uint8_t key = msc->actual >= 3 ? data[2] & 15U : 0;
         if (!msc->ready && result == AETHER_OK && (key == 6 || key == 2) &&
-            msc->retries++ < 10) {
+            msc->retries++ < READY_RETRIES) {
             msc->retry_at =
                 aether_clock(AETHER_CLOCK_MONOTONIC) + INT64_C(100000000);
             return AETHER_OK;
         }
-        if (!msc->ready && result == AETHER_OK && key == 5 &&
-            (msc->probe == DEVICE_IDENTIFIERS || msc->probe == UNIT_SERIAL ||
-             msc->probe == MODE_SENSE)) {
-            ++msc->probe;
-            return msc->probe == TEST_READY ? transfer(msc, DEVICE_ID)
-                                            : probe(msc);
-        }
+        if (result != AETHER_CLOSED && optional_step(msc))
+            return skip_step(msc);
         if (key == 7)
             msc->block->info.readonly = true;
         finish(msc, AETHER_FAULT);
@@ -271,6 +301,8 @@ static int command_done(struct msc *msc, int result) {
         msc->sense = true;
         return command(msc, sense, sizeof(sense), 18, true);
     }
+    if (result != AETHER_OK && result != AETHER_CLOSED && optional_step(msc))
+        return skip_step(msc);
     if (result != AETHER_OK || msc->ready) {
         if (result == AETHER_OK && msc->actual != msc->length)
             result = AETHER_FAULT;
@@ -279,8 +311,11 @@ static int command_done(struct msc *msc, int result) {
     }
     switch (msc->probe) {
     case INQUIRY:
-        if (msc->actual < 36 || (data[0] & 31U) != 0)
+        /* Fewer than 36 bytes is short but usable, as Linux takes it. */
+        if (msc->actual < 5 || (data[0] & 31U) != 0)
             return AETHER_NOT_SUPPORTED;
+        if (msc->actual < 36)
+            memset(data + msc->actual, 0, 36U - msc->actual);
         memcpy(msc->vendor, data + 8, sizeof(msc->vendor));
         break;
     case DEVICE_IDENTIFIERS:
@@ -351,9 +386,8 @@ static int command_done(struct msc *msc, int result) {
                           be32(data + 8));
         break;
     case MODE_SENSE:
-        if (msc->actual < 4)
-            return AETHER_FAULT;
-        msc->block->info.readonly = (data[2] & 0x80U) != 0;
+        if (msc->actual >= 4)
+            msc->block->info.readonly = (data[2] & 0x80U) != 0;
         break;
     default:
         break;
@@ -406,8 +440,9 @@ static int advance(struct msc *msc) {
         return probe(msc);
     }
 
+    /* Many single-LUN devices fail Get Max LUN; Linux then assumes LUN 0. */
     if (msc->phase == MAX_LUN) {
-        if (msc->result != AETHER_OK && msc->result != USB_STALL)
+        if (msc->result == AETHER_CLOSED)
             return msc->result;
         return probe(msc);
     }
@@ -429,12 +464,10 @@ static int advance(struct msc *msc) {
         return transfer(msc, CSW);
     case CSW: {
         const uint8_t *csw = (void *)(msc->client.buffer.mapping + 32);
-        uint32_t residue = usb_get_le32(csw + 8);
+        /* The residue is not checked against what arrived: many devices
+         * report 0 after a short reply, and Linux trusts the bytes. */
         if (usb_get_le32(csw) != 0x53425355 ||
-            usb_get_le32(csw + 4) != msc->tag || residue > msc->length ||
-            csw[12] > 1)
-            return recover(msc, AETHER_FAULT);
-        if (csw[12] == 0 && residue != msc->length - msc->actual)
+            usb_get_le32(csw + 4) != msc->tag || csw[12] > 1)
             return recover(msc, AETHER_FAULT);
         return command_done(msc, csw[12] != 0 ? COMMAND_FAILED : AETHER_OK);
     }
@@ -505,9 +538,21 @@ static int submit(void *state, enum block_device_operation operation,
             length % msc->physical_block != 0 ||
             sector % (msc->physical_block / 512U) != 0)
             return AETHER_INVALID;
-        cdb[0] = operation == BLOCK_DEVICE_READ ? 0x88 : 0x8a;
-        put_be64(cdb + 2, sector / (msc->physical_block / 512U));
-        put_be32(cdb + 10, length / msc->physical_block);
+        uint64_t block = sector / (msc->physical_block / 512U);
+        uint32_t count = length / msc->physical_block;
+        /* The 10-byte forms where they reach, as Linux sends USB disks: some
+         * do not implement READ(16) and WRITE(16). */
+        if (block + count - 1U <= UINT32_MAX && count <= UINT16_MAX) {
+            cdb[0] = operation == BLOCK_DEVICE_READ ? 0x28 : 0x2a;
+            put_be32(cdb + 2, (uint32_t)block);
+            cdb[7] = (uint8_t)(count >> 8);
+            cdb[8] = (uint8_t)count;
+            size = 10;
+        } else {
+            cdb[0] = operation == BLOCK_DEVICE_READ ? 0x88 : 0x8a;
+            put_be64(cdb + 2, block);
+            put_be32(cdb + 10, count);
+        }
         if (operation == BLOCK_DEVICE_WRITE)
             memcpy((void *)(msc->client.buffer.mapping + DATA_OFFSET), data,
                    length);

@@ -50,6 +50,7 @@
 
 #include "aether-console.h"
 #include "aether-card.h"
+#include "aether-cdev.h"
 #include "aether-libc.h"
 #include "aether-posix.h"
 #include "aether-stream.h"
@@ -225,7 +226,7 @@ int __aether_fd_stamp(int descriptor, uint64_t *stamp, uint64_t *write_stamp) {
     /* Classify local descriptors without polling signals or nested sets twice.
      */
     if (__aether_local_for(descriptor) != NULL ||
-        __aether_card_known(descriptor))
+        __aether_card_known(descriptor) || __aether_cdev_known(descriptor))
         return 0;
     if (descriptor < 0 || descriptor >= (int)AETHER_POSIX_FD_LIMIT)
         return EBADF;
@@ -1590,6 +1591,17 @@ int __aether_open_at(int directory, const char *path, int flags, mode_t mode,
     if (control.arguments[0] >= AETHER_POSIX_FD_LIMIT)
         return EPROTO;
     *descriptor = (int)control.arguments[0];
+    /* A node a driver on the bus serves is opened there too. */
+    error = __aether_cdev_open(*descriptor, control.arguments[1],
+                               (uint32_t)control.arguments[3], flags);
+    if (error != 0) {
+        struct aether_posix_control closing = {
+            .version = AETHER_POSIX_VERSION,
+            .operation = AETHER_POSIX_FD_CLOSE,
+            .arguments = {(uint64_t)(uint32_t)*descriptor}};
+        (void)__aether_posix_request(&closing, 0, 0, NULL, NULL);
+        return error;
+    }
     return 0;
 }
 
@@ -1975,7 +1987,8 @@ int __aether_file_memory(int descriptor, int writable, aether_handle_t *memory,
     *memory = handle;
     *used = control.arguments[1];
     *capacity = control.arguments[0];
-    *access = (uint32_t)control.arguments[2];
+    *access = (uint32_t)control.arguments[2] |
+              (control.arguments[3] == 1 ? AETHER_PROT_EXECUTE : 0U);
     return 0;
 }
 

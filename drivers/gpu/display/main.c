@@ -1632,10 +1632,15 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         log_text(AETHER_LOG_ERROR, bare, sizeof(bare) - 1);
         return AETHER_INVALID;
     }
-    /* A machine with no GPU is a machine this driver has nothing to do on. */
+    /* A machine without this driver's device is one it has nothing to do on;
+     * other GPUs have drivers of their own. */
     int result = bring_up(bootstrap);
     if (result == AETHER_NOT_FOUND) {
-        static const char absent[] = "display: no GPU on this machine\n";
+#ifdef AETHER_SIMPLE_DISPLAY
+        static const char absent[] = "simple: no boot framebuffer\n";
+#else
+        static const char absent[] = "display: no virtio-gpu device\n";
+#endif
         log_text(AETHER_LOG_INFO, absent, sizeof(absent) - 1);
         return AETHER_OK;
     }

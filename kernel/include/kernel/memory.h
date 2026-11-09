@@ -63,6 +63,9 @@ struct memory {
     struct dma_run *dma_runs;
     size_t dma_run_count;
     uint64_t physical;
+    /* A slice borrows its pages from this object and holds it open. */
+    struct memory *slice_source;
+    uint32_t slice_cache;
     struct memory *dma_next;
     struct channel *pager;
     uint64_t pager_cookie;

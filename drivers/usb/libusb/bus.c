@@ -1,19 +1,52 @@
+#include <aether/format.h>
 #include <aether/string.h>
+#include <aether/syscall.h>
 #include <aether/umalloc.h>
 #include <aether/usb-bus.h>
 
 #define DEBOUNCE_NS INT64_C(100000000)
 #define RESET_NS INT64_C(1000000000)
 #define SCAN_NS INT64_C(20000000)
+/* Reset recovery and SET_ADDRESS settle times, as long as Linux's: many
+ * devices ignore requests that come sooner than the spec's 10 and 2 ms. */
+#define RECOVERY_NS INT64_C(50000000)
+#define ADDRESS_NS INT64_C(10000000)
 #define REQUEST_NS INT64_C(3000000000)
 
 enum port_state {
     PORT_IDLE,
     PORT_DEBOUNCE,
     PORT_RESET,
+    PORT_SETTLE,
     PORT_ACTIVE,
     PORT_RETRY
 };
+
+static void report(const struct usb_bus *bus, unsigned int port,
+                   const char *text, int code) {
+    char line[96];
+    int length =
+        bus->upstream != NULL
+            ? usnprintf(line, sizeof(line), "usb: hub %llu port %u: %s",
+                        (unsigned long long)bus->upstream->id, port, text)
+            : usnprintf(line, sizeof(line), "usb: port %u: %s", port, text);
+    if (length > 0 && code != 0 && (size_t)length < sizeof(line))
+        length += usnprintf(line + length, sizeof(line) - (size_t)length,
+                            " (%d)", code);
+    if (length > 0)
+        (void)aether_log_print(
+            code != 0 ? AETHER_LOG_ERROR : AETHER_LOG_INFO, line,
+            (size_t)length < sizeof(line) ? (size_t)length : sizeof(line) - 1);
+}
+
+/* Once per connection: a device that keeps failing retries every second. */
+static void report_failure(struct usb_bus *bus, unsigned int port,
+                           const char *text, int code) {
+    if (bus->ports[port].reported)
+        return;
+    bus->ports[port].reported = true;
+    report(bus, port, text, code);
+}
 
 static void complete(struct usb_transfer *transfer, int status) {
     struct usb_bus_device *device = transfer->context;
@@ -108,16 +141,22 @@ static int add_device(struct usb_bus *bus, uint8_t port, uint8_t speed,
     if (result == AETHER_OK)
         result = usb_dma_create(bus->host, USB_MAX_CONFIGURATION,
                                 &device->descriptors);
-    if (result == AETHER_OK)
-        result = request(bus, device, USB_DEVICE_HEAD, USB_GET_DESCRIPTOR,
-                         USB_DESC_DEVICE << 8, 8, now);
-    if (result != AETHER_OK)
+    if (result != AETHER_OK) {
         (void)remove_device(bus, device);
-    return result;
+        return result;
+    }
+    device->state = USB_DEVICE_ADDRESSED;
+    device->deadline = now + ADDRESS_NS;
+    return AETHER_OK;
 }
 
 static int advance(struct usb_bus *bus, struct usb_bus_device *device,
                    int64_t now) {
+    if (device->state == USB_DEVICE_ADDRESSED)
+        return now < device->deadline
+                   ? AETHER_OK
+                   : request(bus, device, USB_DEVICE_HEAD, USB_GET_DESCRIPTOR,
+                             USB_DESC_DEVICE << 8, 8, now);
     if (!device->done)
         return now >= device->deadline ? AETHER_TIMED_OUT : AETHER_OK;
     if (device->result != AETHER_OK)
@@ -260,6 +299,7 @@ int usb_bus_poll(struct usb_bus *bus, int64_t now) {
             if (!status.connected)
                 continue;
             if (!state->connected) {
+                report(bus, port, "device connected", 0);
                 *state = (struct usb_bus_port){.connected = true,
                                                .state = PORT_DEBOUNCE,
                                                .deadline = now + DEBOUNCE_NS};
@@ -268,9 +308,13 @@ int usb_bus_poll(struct usb_bus *bus, int64_t now) {
                 continue;
             if (state->state == PORT_DEBOUNCE || state->state == PORT_RETRY) {
                 result = bus->host->ops->port_reset(bus->host, port);
+                if (result != AETHER_OK)
+                    report_failure(bus, port, "port reset failed", result);
                 state->state = result == AETHER_OK ? PORT_RESET : PORT_RETRY;
                 state->deadline = now + RESET_NS;
             } else if (state->state == PORT_RESET) {
+                report_failure(bus, port, "port not enabled after reset",
+                               AETHER_TIMED_OUT);
                 state->state = PORT_RETRY;
                 state->deadline = now + RESET_NS;
             }
@@ -278,12 +322,24 @@ int usb_bus_poll(struct usb_bus *bus, int64_t now) {
     }
     for (unsigned int i = 1; i <= bus->host->ports; ++i) {
         struct usb_bus_port *state = &bus->ports[i];
-        if (state->state != PORT_RESET)
+        if (state->state != PORT_RESET && state->state != PORT_SETTLE)
             continue;
         struct usb_port_status status;
         result = bus->host->ops->port_status(bus->host, (uint8_t)i, &status);
-        if (result == AETHER_OK && status.connected && status.enabled) {
+        if (result != AETHER_OK || !status.connected || !status.enabled) {
+            if (state->state == PORT_SETTLE) {
+                state->state = PORT_RETRY;
+                state->deadline = now + RESET_NS;
+            }
+            continue;
+        }
+        if (state->state == PORT_RESET) {
+            state->state = PORT_SETTLE;
+            state->deadline = now + RECOVERY_NS;
+        } else if (now >= state->deadline) {
             result = add_device(bus, (uint8_t)i, status.speed, now);
+            if (result != AETHER_OK)
+                report_failure(bus, i, "cannot address the device", result);
             state->state = result == AETHER_OK ? PORT_ACTIVE : PORT_RETRY;
             state->deadline = now + RESET_NS;
         }
@@ -309,6 +365,20 @@ int usb_bus_poll(struct usb_bus *bus, int64_t now) {
             result = advance(bus, device, now);
         }
         if (result != AETHER_OK) {
+            static const char *const steps[] = {
+                [USB_DEVICE_EMPTY] = "setup failed",
+                [USB_DEVICE_ADDRESSED] = "setup failed",
+                [USB_DEVICE_HEAD] = "device descriptor head failed",
+                [USB_DEVICE_IDENTITY] = "device descriptor failed",
+                [USB_DEVICE_CONFIG_HEAD] = "configuration head failed",
+                [USB_DEVICE_CONFIG] = "configuration failed",
+                [USB_DEVICE_SET_CONFIG] = "set configuration failed",
+                [USB_DEVICE_READY] = "hub or driver start failed"};
+            report_failure(
+                bus, i,
+                steps[device->state <= USB_DEVICE_READY ? device->state
+                                                        : USB_DEVICE_EMPTY],
+                result);
             struct usb_bus_port *port = &bus->ports[i];
             result = remove_device(bus, device);
             if (result != AETHER_OK)

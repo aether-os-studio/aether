@@ -50,6 +50,7 @@
 #include <aether/posix.h>
 #include <aether/terminal.h>
 
+#include "aether-cdev.h"
 #include "aether-card.h"
 #include "aether-posix.h"
 #include "aether-stream.h"
@@ -321,6 +322,11 @@ int __ioctl(int fd, unsigned long int request, ...) {
         return error == 0 ? 0 : __aether_finish(error);
     }
 
+    /* A driver on the bus answers its own descriptors. */
+    int64_t value = 0;
+    if (__aether_cdev_ioctl(fd, request, argument, &value))
+        return value >= 0 ? (int)value : __aether_finish((int)-value);
+
     /* A card this program has already asked something of is answered here,
        without a request at all: the library holds the connection and the
        descriptor is all it needs to find it. */
@@ -410,6 +416,10 @@ int __ioctl(int fd, unsigned long int request, ...) {
            the first request on a card that has to find that out, and the
            device number is what says so -- a request carries pointers, so the
            server's refusal is not an answer that could be worked around. */
+        /* A driver's descriptor inherited across exec or fork. */
+        if (error == ENOTTY && __aether_cdev_adopt(fd) &&
+            __aether_cdev_ioctl(fd, request, argument, &value))
+            return value >= 0 ? (int)value : __aether_finish((int)-value);
         if (error == ENOTTY && _IOC_SIZE(request) != 0) {
             uint32_t number = 0;
             if (__aether_card_number(fd, &number))

@@ -58,6 +58,7 @@
 #include <aether/posix.h>
 #include <aether/syscall.h>
 
+#include "aether-cdev.h"
 #include "aether-card.h"
 #include "aether-libc.h"
 #include "aether-posix.h"
@@ -290,6 +291,7 @@ int __libc_fcntl64(int fd, int command, ...) {
            about it by this and by nothing else. See `dup3.c`. */
         copy = (int)control.arguments[0];
         __aether_card_dup(fd, copy);
+        __aether_cdev_dup(fd, copy);
         return copy;
     }
     default:

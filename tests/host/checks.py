@@ -1125,5 +1125,66 @@ class PackageImages(unittest.TestCase):
                 package_roots(base, software)
 
 
+class NvidiaCrypto(unittest.TestCase):
+    def test_native_crypto(self):
+        root = Path(__file__).resolve().parents[2]
+        sources = root / "user/sources"
+        for name in ("mbedtls", "libspdm", "open-gpu-kernel-modules"):
+            if not (sources / name).is_dir():
+                self.skipTest(f"missing {name}; check out the nvidia-crypto sources")
+        with tempfile.TemporaryDirectory(prefix="aether-nvidia-crypto-") as temporary:
+            directory = Path(temporary)
+            environment = dict(
+                os.environ, AETHER_ARCH="x86_64", AETHER_SOURCE=str(sources / "libspdm"),
+                AETHER_MBEDTLS_SOURCE=str(sources / "mbedtls"),
+                AETHER_NVIDIA_SOURCE=str(sources / "open-gpu-kernel-modules"),
+                AETHER_BUILD=str(directory / "build"), DESTDIR=str(directory / "package"),
+            )
+
+            def step(arguments):
+                result = subprocess.run(arguments, cwd=directory, env=environment,
+                                        text=True, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, timeout=90)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                return result.stdout
+
+            step([str(root / "user/tools/build-nvidia-crypto.sh")])
+            sdk = sources / "open-gpu-kernel-modules/src"
+            spdm = sdk / "nvidia/src/libraries/libspdm"
+            configuration = directory / "configuration"
+            configuration.mkdir()
+            shutil.copy(root / "drivers/gpu/nvidia-open/crypto/include/nvidia-crypto-config.h",
+                        configuration)
+            includes = [root / "sys/include", root / "sys/libnative/include",
+                        sdk / "common/sdk/nvidia/inc", sdk / "common/inc",
+                        spdm / "nvidia", spdm / "3.5.0/include",
+                        spdm / "3.5.0/include/hal", spdm / "3.5.0/os_stub/include",
+                        directory / "package/usr/include/nvidia-crypto", configuration]
+            step([os.environ.get("HOSTCC", "cc"), "-std=c11", "-O1", "-g",
+                  "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                  '-DMBEDTLS_CONFIG_FILE="nvidia-crypto-config.h"',
+                  "-DLIBSPDM_CONFIG=<nvspdm_rmconfig.h>",
+                  *["-I" + str(path) for path in includes],
+                  str(root / "tests/host/nvidia_crypto_test.c"),
+                  str(root / "sys/libnative/format.c"),
+                  str(directory / "package/usr/lib/libnvidia-crypto.a"),
+                  "-o", str(directory / "test")])
+            step(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                  "ec_paramgen_curve:secp384r1", "-nodes", "-keyout", "root.key",
+                  "-out", "root.pem", "-days", "2", "-subj", "/CN=Test Root",
+                  "-addext", "basicConstraints=critical,CA:TRUE"])
+            step(["openssl", "req", "-new", "-newkey", "ec", "-pkeyopt",
+                  "ec_paramgen_curve:secp384r1", "-nodes", "-keyout", "leaf.key",
+                  "-out", "leaf.csr", "-subj", "/CN=GPU"])
+            step(["openssl", "x509", "-req", "-in", "leaf.csr", "-CA", "root.pem",
+                  "-CAkey", "root.key", "-CAcreateserial", "-days", "1", "-out", "leaf.pem"])
+            for name in ("root", "leaf"):
+                step(["openssl", "x509", "-in", name + ".pem", "-outform", "DER",
+                      "-out", name + ".der"])
+            step(["openssl", "pkey", "-in", "leaf.key", "-pubout", "-outform", "DER",
+                  "-out", "public.der"])
+            print(step([str(directory / "test"), "root.der", "leaf.der", "public.der"]), end="")
+
+
 if __name__ == "__main__":
     unittest.main()

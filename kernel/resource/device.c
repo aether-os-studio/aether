@@ -433,6 +433,7 @@ static struct memory *dma_create(struct memory *device, size_t size,
                                  bool one_block, int *error) {
     *error = AETHER_DENIED;
     if (device->kind != MEMORY_DEVICE || device->device == NULL ||
+        device->slice_source != NULL ||
         device->device->descriptor.dma_domain == NULL)
         return NULL;
     struct device_dma_domain *domain = device->device->descriptor.dma_domain;
@@ -576,6 +577,112 @@ int device_dma_sync(struct memory *memory, size_t offset, size_t length,
 }
 
 bool device_write_combine(const struct memory *memory) {
-    return memory->kind == MEMORY_DEVICE && memory->device != NULL &&
-           (memory->device->descriptor.flags & DEVICE_WRITE_COMBINE) != 0;
+    if (memory->slice_source != NULL &&
+        memory->slice_cache != AETHER_SLICE_DEFAULT)
+        return memory->slice_cache == AETHER_SLICE_WRITE_COMBINE;
+    if (memory->kind != MEMORY_DEVICE || memory->device == NULL)
+        return false;
+    return (memory->device->descriptor.flags & DEVICE_WRITE_COMBINE) != 0;
+}
+
+int device_config_access(struct memory *memory, uint32_t offset, uint32_t width,
+                         uint32_t *value, bool write) {
+    if (memory == NULL || memory->kind != MEMORY_DEVICE ||
+        memory->device == NULL || memory->slice_source != NULL)
+        return AETHER_WRONG_TYPE;
+    struct device *device = memory->device;
+    const struct device_descriptor *descriptor = &device->descriptor;
+    if (descriptor->info.kind != AETHER_DEVICE_PCI_BAR ||
+        descriptor->ops == NULL)
+        return AETHER_NOT_SUPPORTED;
+    if (write ? descriptor->ops->config_write == NULL
+              : descriptor->ops->config_read == NULL)
+        return AETHER_NOT_SUPPORTED;
+    struct spinlock *lock = device_lock(device);
+    uint64_t flags = spin_lock_irqsave(lock);
+    struct device_dma_domain *domain = descriptor->dma_domain;
+    int result;
+    if (domain != NULL && (domain->resetting || domain->quarantined))
+        result = domain->quarantined ? AETHER_CLOSED : AETHER_BUSY;
+    else if (write)
+        result =
+            descriptor->ops->config_write(descriptor, offset, width, *value);
+    else
+        result = descriptor->ops->config_read(descriptor, offset, width, value);
+    spin_unlock_irqrestore(lock, flags);
+    return result;
+}
+
+int device_dma_run(struct memory *memory, uint32_t index, bool physical,
+                   struct aether_dma_run *run) {
+    if (memory->kind != MEMORY_DMA)
+        return AETHER_WRONG_TYPE;
+    if (index >= memory->dma_run_count)
+        return AETHER_NOT_FOUND;
+    run->length = memory->dma_runs[index].length;
+    if (!physical) {
+        run->address = memory->dma_runs[index].address;
+        return AETHER_OK;
+    }
+    /* Runs are laid end to end over the pages array. */
+    size_t start = 0;
+    for (uint32_t before = 0; before < index; ++before)
+        start += (size_t)(memory->dma_runs[before].length / PAGE_SIZE);
+    run->address = virt_to_phys(memory->pages[start]);
+    return AETHER_OK;
+}
+
+static void slice_destroy(struct resource *resource) {
+    struct memory *memory = (struct memory *)resource;
+    (void)heap_free(memory->pages);
+    resource_put(&memory->slice_source->resource);
+}
+
+static const struct resource_ops slice_ops = {.destroy = slice_destroy};
+
+struct memory *device_slice(struct memory *source, size_t offset, size_t length,
+                            uint32_t protections, uint32_t cache, int *error) {
+    *error = AETHER_WRONG_TYPE;
+    if (source->kind != MEMORY_DEVICE && source->kind != MEMORY_DMA)
+        return NULL;
+    *error = AETHER_INVALID;
+    if (length == 0 || offset % PAGE_SIZE != 0 || length % PAGE_SIZE != 0 ||
+        !range_valid(offset, length, source->size) ||
+        cache > AETHER_SLICE_WRITE_COMBINE ||
+        (protections & ~source->protections) != 0 ||
+        (protections & AETHER_PROT_EXECUTE) != 0)
+        return NULL;
+    /* Slices of slices borrow from the object that owns the pages. */
+    struct memory *owner =
+        source->slice_source != NULL ? source->slice_source : source;
+    *error = AETHER_NO_MEMORY;
+    struct memory *memory = heap_alloc(sizeof(*memory));
+    if (memory == NULL)
+        return NULL;
+    memset(memory, 0, sizeof(*memory));
+    memory->pages = heap_alloc(length / PAGE_SIZE * sizeof(*memory->pages));
+    if (memory->pages == NULL) {
+        (void)heap_free(memory);
+        return NULL;
+    }
+    uint64_t flags = spin_lock_irqsave(&source->lock);
+    for (size_t page = 0; page < length / PAGE_SIZE; ++page)
+        memory->pages[page] = source->pages[offset / PAGE_SIZE + page];
+    spin_unlock_irqrestore(&source->lock, flags);
+    memory->size = length;
+    memory->kind = source->kind;
+    memory->device = source->kind == MEMORY_DEVICE ? source->device : NULL;
+    memory->physical = virt_to_phys(memory->pages[0]);
+    memory->protections = protections;
+    memory->slice_cache = cache;
+    if (!resource_get(&owner->resource)) {
+        (void)heap_free(memory->pages);
+        (void)heap_free(memory);
+        *error = AETHER_LIMIT;
+        return NULL;
+    }
+    memory->slice_source = owner;
+    resource_init(&memory->resource, AETHER_MEMORY, &slice_ops);
+    *error = AETHER_OK;
+    return memory;
 }

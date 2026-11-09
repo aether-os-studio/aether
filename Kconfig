@@ -1,0 +1,92 @@
+# Which drivers are built and which go into the images.
+# Edit with `make menuconfig`; without a .config every default applies.
+
+mainmenu "Aether configuration"
+
+menu "Platform services"
+
+config DTB
+	bool "Device tree platform service"
+	default y
+	help
+	  Publishes the devices a firmware device tree describes on the bus.
+
+config CONSOLE
+	bool "Serial console (NS16550, PL011)"
+	default y
+	help
+	  The serial console the kernel log and the boot shell use.
+
+endmenu
+
+menu "Storage and network"
+
+config BLOCKSERVER
+	bool "Block server (virtio-blk, USB mass storage, ext2)"
+	default y
+	help
+	  Serves block devices and the ext2 root filesystem.
+
+config NETSERVER
+	bool "Network server (virtio-net, lwIP)"
+	default y
+	help
+	  The network stack and its virtio-net backend.
+
+endmenu
+
+menu "Graphics"
+
+config SIMPLE
+	bool "Firmware framebuffer display"
+	default y
+	help
+	  Drives the framebuffer the boot firmware left behind.
+
+config DISPLAY
+	bool "virtio-gpu display"
+	default y
+	help
+	  The display service over a virtio-gpu device.
+
+config FBCON
+	bool "Framebuffer console"
+	depends on SIMPLE
+	default y
+	help
+	  A text console drawn on the firmware framebuffer.
+
+config NVIDIA_OPEN
+	bool "NVIDIA open GPU driver (RM, NVKMS, DRM)"
+	depends on ARCH_X86_64
+	default n
+	help
+	  NVIDIA's open kernel modules as a native server, with their GSP
+	  firmware in the initramfs. Turing and newer GPUs only.
+
+config NVIDIA_USERSPACE
+	bool "NVIDIA OpenGL, EGL, GBM and Vulkan libraries"
+	depends on NVIDIA_OPEN
+	default y
+	help
+	  The proprietary userspace from the matching driver release, in
+	  the root filesystem; needed for 3D acceleration on NVIDIA GPUs.
+
+endmenu
+
+menu "Input"
+
+config PS2
+	bool "PS/2 keyboard and mouse"
+	default y
+
+config XHCI
+	bool "USB host controller (xHCI)"
+	default y
+
+config USBHID
+	bool "USB keyboards and mice"
+	depends on XHCI
+	default y
+
+endmenu

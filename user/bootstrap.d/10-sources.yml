@@ -36,6 +36,31 @@ sources:
     extract_path: lwip-STABLE-2_2_1_RELEASE
     patch-path-strip: 1
     checksum: sha256:ce0b7461c0ad9602c376f0bf07c5eb7253b48c7bf66f011c6bf3e2a96731c539
+  - name: libspdm
+    subdir: sources
+    url: https://codeload.github.com/DMTF/libspdm/tar.gz/refs/tags/3.5.0
+    format: tar.gz
+    extract_path: libspdm-3.5.0
+    checksum: sha256:7b8a556be64120bab9c321964e67b90f5e6adb59abf3992c5c7937f37a4e7c8f
+  - name: mbedtls
+    subdir: sources
+    url: https://codeload.github.com/Mbed-TLS/mbedtls/tar.gz/refs/tags/v3.6.7
+    format: tar.gz
+    extract_path: mbedtls-3.6.7
+    checksum: sha256:7312b70b067b6a271961c8d36c3b8f9ba3e86fe6b26f18af13cd70430ee52ed1
+  - name: nvidia-firmware
+    subdir: sources
+    url: https://download.nvidia.com/XFree86/Linux-x86_64/615.78.08/NVIDIA-Linux-x86_64-615.78.08.run
+    format: raw
+    filename: driver.run
+    checksum: sha256:3e3f6dddc2ee767a08185300af7be3cb286ece76698d2dde3524599782d07ffe
+  - name: open-gpu-kernel-modules
+    subdir: sources
+    url: https://codeload.github.com/NVIDIA/open-gpu-kernel-modules/tar.gz/refs/tags/615.78.08
+    format: tar.gz
+    extract_path: open-gpu-kernel-modules-615.78.08
+    patch-path-strip: 1
+    checksum: sha256:eac0ecd52facab28ad2963cf7e03ae8d2289d596ad590c703b5f72d65899e2bf
   - name: umbriel
     subdir: sources
     url: https://codeload.github.com/noctalia-dev/umbriel/tar.gz/b8fc2cf74fe1dec6de8a99108cafd49d3d0c4bed

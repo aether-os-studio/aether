@@ -1,0 +1,28 @@
+From: Aether <aether@localhost>
+Date: Fri, 23 Oct 2026 12:00:00 +0800
+Subject: [PATCH] Run RM CPU detection in userspace
+
+CR4 is privileged. Like Managarm, select scalar RM paths in the native driver.
+
+---
+ src/nvidia/arch/nvalloc/unix/src/asm/x86/nv_rdcr.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/nvidia/arch/nvalloc/unix/src/asm/x86/nv_rdcr.c b/src/nvidia/arch/nvalloc/unix/src/asm/x86/nv_rdcr.c
+--- a/src/nvidia/arch/nvalloc/unix/src/asm/x86/nv_rdcr.c
++++ b/src/nvidia/arch/nvalloc/unix/src/asm/x86/nv_rdcr.c
+@@ -29,9 +29,14 @@
+ 
+ NvU32 osNv_rdcr4(void)
+ {
++#if defined(__aether__)
++    /* RM runs in userspace; conservatively disable SIMD dispatch. */
++    return 0;
++#else
+     NvU64 val;
+     asm volatile ("movq %%cr4,%0" : "=r" (val));
+     return (NvU32)val;
++#endif
+ }
+ 
+ #endif

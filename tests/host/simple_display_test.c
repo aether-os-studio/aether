@@ -126,7 +126,8 @@ static void failures(void) {
 
 static uint32_t pixel_at(size_t x, size_t y) {
     unsigned int bytes = (framebuffer.bits_per_pixel + 7U) / 8U;
-    const uint8_t *pixel = boot_pixels + 3 + y * framebuffer.stride + x * bytes;
+    const uint8_t *pixel = boot_pixels + (framebuffer.address & 4095U) +
+                           y * framebuffer.stride + x * bytes;
     uint32_t value = 0;
     for (unsigned int byte = 0; byte < bytes; ++byte)
         value |= (uint32_t)pixel[byte] << (byte * 8U);
@@ -134,6 +135,7 @@ static uint32_t pixel_at(size_t x, size_t y) {
 }
 
 static void drawing(uint32_t red, uint32_t green, uint32_t blue) {
+    size_t origin = framebuffer.address & 4095U;
     memset(boot_pixels, 0xa5, sizeof(boot_pixels));
     backing[0] = 0xff0000;
     backing[1] = 0x00ff00;
@@ -166,8 +168,12 @@ static void drawing(uint32_t red, uint32_t green, uint32_t blue) {
     assert(pixel_at(0, 0) == red && pixel_at(1, 0) == green &&
            pixel_at(2, 0) == blue);
     assert(pixel_at(1, 1) == 0 && pixel_at(2, 1) == red);
-    assert(boot_pixels[0] == 0xa5 && boot_pixels[2] == 0xa5);
-    assert(boot_pixels[3 + framebuffer.stride - 1] == 0xa5);
+    /* The rest of the screen is blank rather than whatever was left on it. */
+    assert(pixel_at(3, 0) == 0 && pixel_at(4, 1) == 0);
+    assert(pixel_at(0, 2) == 0 && pixel_at(4, 3) == 0);
+    if (origin != 0)
+        assert(boot_pixels[origin - 1] == 0xa5);
+    assert(boot_pixels[origin + framebuffer.stride - 1] == 0xa5);
     assert(completions == 0 && ops->pending(state));
     assert(ops->poll(state) == AETHER_OK && completions == 2);
     assert(!ops->pending(state));
@@ -186,9 +192,22 @@ static void drawing(uint32_t red, uint32_t green, uint32_t blue) {
     backing[1] ^= 0x00ffffffU;
     assert(ops->flush(state, 1, &crop, NULL, NULL) == AETHER_OK);
     assert(pixel_at(0, 0) == previous);
+    /* Whoever had the screen meanwhile left their own pixels on it. */
+    memset(boot_pixels + origin + 3U * framebuffer.stride, 0x5a,
+           framebuffer.stride);
     assert(ops->boot_access(state, true) == AETHER_OK);
     assert(pixel_at(0, 0) != previous);
+    assert(pixel_at(0, 3) == 0);
     assert(ops->boot_access(state, true) == AETHER_OK);
+    /* A console that arrives during a suspension, however late, is on the
+     * screen as soon as the suspension ends. */
+    assert(ops->boot_access(state, false) == AETHER_OK);
+    memset(boot_pixels + origin, 0x5a, 4U * framebuffer.stride);
+    uint32_t stale = pixel_at(0, 0);
+    assert(ops->scanout(state, 0, 1, &full, NULL, NULL) == AETHER_OK);
+    assert(pixel_at(0, 0) == stale && pixel_at(4, 3) == stale);
+    assert(ops->boot_access(state, true) == AETHER_OK);
+    assert(pixel_at(0, 0) == blue && pixel_at(4, 3) == 0);
     struct display_rect invalid = {UINT32_MAX, 0, 3, 2};
     assert(ops->flush(state, 1, &invalid, NULL, NULL) == AETHER_INVALID);
     fail_alloc = true;
@@ -230,6 +249,9 @@ int main(void) {
     };
     failures();
     drawing(0xff0000, 0xff00, 0xff);
+    framebuffer.address = 0xe0000000;
+    drawing(0xff0000, 0xff00, 0xff);
+    framebuffer.address = 0xe0000003;
     framebuffer.bits_per_pixel = 24;
     drawing(0xff0000, 0xff00, 0xff);
     framebuffer.bits_per_pixel = 16;

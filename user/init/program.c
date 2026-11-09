@@ -21,6 +21,8 @@ static size_t program_count;
 /* The first program the configuration started, or zero while there has been
  * none. See init_program_bootstrap_pid. */
 static uint32_t bootstrap_pid;
+/* Its wait status, once it has been reaped. */
+static uint64_t bootstrap_status;
 static bool streams_ready;
 static char environment[ENVIRONMENT_LIMIT][CONFIGURATION_TEXT_LIMIT];
 static uint32_t environment_count;
@@ -238,6 +240,8 @@ int init_program_start(const char *command, bool session) {
 
 uint32_t init_program_bootstrap_pid(void) { return bootstrap_pid; }
 
+uint64_t init_program_bootstrap_status(void) { return bootstrap_status; }
+
 bool init_programs_pending(void) { return program_count != 0; }
 
 int init_program_poll(bool *failed, bool *session_failed, uint32_t *reaped) {
@@ -276,8 +280,10 @@ int init_program_poll(bool *failed, bool *session_failed, uint32_t *reaped) {
             }
         }
         /* The first POSIX program is the boot's reason for existing; once it is gone the caller stops the machine, so there is no point reaping whatever else has finished in the same pass. */
-        if (bootstrap_pid != 0 && pid == bootstrap_pid)
+        if (bootstrap_pid != 0 && pid == bootstrap_pid) {
+            bootstrap_status = control.arguments[1];
             return AETHER_OK;
+        }
     }
     return AETHER_OK;
 }

@@ -38,9 +38,13 @@ written there after the package has stopped installing it -- and the program
 that asks for it stops loading. The interpreter is not one of them: a program
 names it by absolute path in its own header rather than by name, so it is
 placed at that path by a ``file`` line of its own.
+
+A line prefixed ``config NAME`` (or ``!NAME``) is kept only as Kconfig says;
+``template DEST SRC [MODE]`` is a ``file`` whose own such lines are filtered.
 """
 
 import argparse
+import atexit
 import os
 from pathlib import Path
 import re
@@ -55,6 +59,8 @@ import elf  # noqa: E402
 from package_tree import fingerprint, image_path, merge_tree, package_roots
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+import kconfig  # noqa: E402
 
 # A fixed timestamp keeps the initramfs byte-identical across builds.
 EPOCH = 1000000000
@@ -167,8 +173,49 @@ def resolve_source(specification, roots):
     raise ManifestError(f"unsupported source '{specification}' (expected one of {known})")
 
 
-def parse_manifest(path, roots, arch="x86_64"):
+def configured(fields, number, config):
+    """The directive's fields, or None when its `config` gate is closed."""
+    if fields[0] != "config":
+        return fields
+    if len(fields) < 3:
+        raise ManifestError(f"incomplete configuration gate on line {number}")
+    try:
+        return fields[2:] if kconfig.selects(fields[1], config) else None
+    except kconfig.ConfigError as error:
+        raise ManifestError(f"line {number}: {error}") from None
+
+
+_generated = None
+
+
+def render_template(source, config):
+    """Write `source` with its closed `config` lines dropped; return the copy."""
+    global _generated
+    if _generated is None:
+        _generated = Path(tempfile.mkdtemp(prefix="mkimage-"))
+        atexit.register(shutil.rmtree, _generated, True)
+    lines = []
+    for number, raw in enumerate(source.read_text().splitlines(), start=1):
+        fields = raw.split(None, 2)
+        if fields and fields[0] == "config":
+            if len(fields) < 3:
+                raise ManifestError(f"{source}:{number}: incomplete configuration gate")
+            try:
+                if not kconfig.selects(fields[1], config):
+                    continue
+            except kconfig.ConfigError as error:
+                raise ManifestError(f"{source}:{number}: {error}") from None
+            raw = fields[2]
+        lines.append(raw)
+    output = _generated / f"{len(list(_generated.iterdir()))}-{source.name}"
+    output.write_text("\n".join(lines) + "\n")
+    return output
+
+
+def parse_manifest(path, roots, arch="x86_64", config=None):
     """Return a list of (kind, destination, payload, mode) tuples."""
+    if config is None:
+        config = kconfig.values_for(arch)
     entries = []
     content = path.read_text().replace("{loader}", elf.INTERPRETERS[arch])
     for number, raw in enumerate(content.splitlines(), start=1):
@@ -176,6 +223,15 @@ def parse_manifest(path, roots, arch="x86_64"):
         if not line:
             continue
         fields = line.split()
+        if fields[0] == "arch":
+            if len(fields) < 3 or fields[1] not in elf.INTERPRETERS:
+                raise ManifestError(f"invalid architecture on line {number}")
+            if fields[1] != arch:
+                continue
+            fields = fields[2:]
+        fields = configured(fields, number, config)
+        if fields is None:
+            continue
         kind = fields[0]
         try:
             if kind == "dir" and len(fields) == 3:
@@ -187,6 +243,10 @@ def parse_manifest(path, roots, arch="x86_64"):
                 entries.append(
                     (kind, destination, resolve_source(source, roots), mode)
                 )
+            elif kind == "template" and len(fields) in (3, 4):
+                mode = int(fields[3], 8) if len(fields) == 4 else 0o644
+                source = render_template(resolve_source(fields[2], roots), config)
+                entries.append(("file", fields[1], source, mode))
             elif kind == "tree" and len(fields) in (2, 3, 4):
                 destination = fields[1]
                 source = resolve_source(fields[2], roots)
@@ -502,7 +562,11 @@ def build_initramfs(entries, output, strip="llvm-strip"):
         stage(entries, root)
         # Non-runtime symbols are never loaded, but every archive byte occupies RAM.
         # Strip only these staged copies, retaining symbols in the build tree.
+        firmware = root / "lib/firmware"
         for path in sorted(root.rglob("*")):
+            # Firmware may be ELF too, but its sections are the device's to read.
+            if firmware in path.parents:
+                continue
             if path.is_file() and not path.is_symlink() and elf.is_elf(path):
                 subprocess.run([strip, "--strip-unneeded", str(path)], check=True)
         records = {}
@@ -674,6 +738,8 @@ def main():
         help="the tree unpacked from a distribution, reachable as @dist",
     )
     parser.add_argument("--arch", choices=elf.INTERPRETERS, default="x86_64")
+    parser.add_argument("--config", type=Path,
+                        help="the resolved Kconfig options (default: every default)")
     parser.add_argument("--block-size", type=int, default=1024)
     parser.add_argument(
         "--minimum-blocks",
@@ -715,7 +781,11 @@ def main():
         roots["@build"] = options.build_root.resolve()
     if options.dist_root is not None:
         roots["@dist"] = options.dist_root.resolve()
-    entries = parse_manifest(options.manifest, roots, options.arch)
+    try:
+        config = kconfig.values_for(options.arch, options.config)
+    except kconfig.ConfigError as error:
+        parser.error(str(error))
+    entries = parse_manifest(options.manifest, roots, options.arch, config)
     package_trees = []
     if options.runtime_root is not None:
         if not options.runtime_root.is_dir():
@@ -732,7 +802,7 @@ def main():
                      options.mkfs, options.debugfs, options.schema_compiler,
                      options.strip, options.mime_database, options.hwdb_compiler,
                      options.sysusers, options.journalctl)).encode()
-    settings += options.manifest.read_bytes()
+    settings += options.manifest.read_bytes() + repr(sorted(config.items())).encode()
     for script in ('mkimage.py', 'package_tree.py', 'elf.py'):
         settings += Path(__file__).with_name(script).read_bytes()
     signature = fingerprint(entries, package_trees, settings) if options.state else None

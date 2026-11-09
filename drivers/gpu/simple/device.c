@@ -186,6 +186,32 @@ static uint32_t channel(uint32_t value, uint8_t size, uint8_t shift) {
     return ((value * ((UINT32_C(1) << size) - 1U) + 127U) / 255U) << shift;
 }
 
+/* One store where the pixel allows it: a framebuffer is slow to write, and each
+ * store of a mapping that does not combine them is a transaction on the bus. */
+static void put_pixel(volatile uint8_t *destination, unsigned int bytes,
+                      uint32_t native) {
+    if (bytes == 4U && ((uintptr_t)destination & 3U) == 0) {
+        *(volatile uint32_t *)(volatile void *)destination = native;
+        return;
+    }
+    for (unsigned int byte = 0; byte < bytes; ++byte)
+        destination[byte] = (uint8_t)(native >> (byte * 8U));
+}
+
+/* A frame can be smaller than the screen, and what is around it is otherwise
+ * whatever was there last: the pattern of the self-check, or the firmware's. */
+static void blank_margins(struct simple_display *state) {
+    const struct display_rect *view = &state->viewport;
+    unsigned int bytes = (state->fb.bits_per_pixel + 7U) / 8U;
+    for (uint32_t row = 0; row < state->fb.height; ++row) {
+        volatile uint8_t *line = state->pixels + (size_t)row * state->fb.stride;
+        for (uint32_t column = row < view->height ? view->width : 0;
+             column < state->fb.width; ++column)
+            put_pixel(line + (size_t)column * bytes, bytes, 0);
+    }
+    atomic_thread_fence(memory_order_seq_cst);
+}
+
 static void copy_rect(struct simple_display *state,
                       const struct display_rect *rect) {
     if (state->suspended)
@@ -217,9 +243,8 @@ static void copy_rect(struct simple_display *state,
                 channel(red, state->fb.red_size, state->fb.red_shift) |
                 channel(green, state->fb.green_size, state->fb.green_shift) |
                 channel(blue, state->fb.blue_size, state->fb.blue_shift);
-            for (unsigned int byte = 0; byte < bytes; ++byte)
-                destination[(size_t)(column - view->x) * bytes + byte] =
-                    (uint8_t)(native >> (byte * 8U));
+            put_pixel(destination + (size_t)(column - view->x) * bytes, bytes,
+                      native);
         }
     }
     atomic_thread_fence(memory_order_seq_cst);
@@ -252,6 +277,8 @@ static int simple_scanout(void *opaque, uint32_t output, uint32_t id,
     state->scanout = surface;
     if (surface != NULL) {
         state->viewport = *rect;
+        if (!state->suspended)
+            blank_margins(state);
         copy_rect(state, rect);
     }
     return AETHER_OK;
@@ -275,8 +302,10 @@ static int simple_boot_access(void *opaque, bool enable) {
     bool suspended = !enable;
     if (state->suspended != suspended) {
         state->suspended = suspended;
-        if (enable && state->scanout != NULL && state->scanout->pixels != 0)
+        if (enable && state->scanout != NULL && state->scanout->pixels != 0) {
+            blank_margins(state);
             copy_rect(state, &state->viewport);
+        }
     }
     return AETHER_OK;
 }

@@ -32,6 +32,7 @@
 
 #include <aether/posix.h>
 
+#include "aether-cdev.h"
 #include "aether-card.h"
 #include "aether-posix.h"
 #include "event-local.h"
@@ -64,6 +65,7 @@ int __close(int fd) {
        which is the count inside the library's table. */
     if (error == 0) {
         __aether_card_close(fd);
+        __aether_cdev_close(fd);
         __aether_epoll_forget(fd);
     }
     return __aether_finish(error);

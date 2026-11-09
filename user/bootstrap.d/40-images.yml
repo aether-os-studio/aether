@@ -1,18 +1,11 @@
-# The two userland images.
-#
+# The two userland images. The drivers they carry are the configured ones,
+# which `make` installs before either task runs; see Kconfig.
 tasks:
   - name: initramfs
     containerless: true
     pkgs_required:
       - aether-init
       - aether-ambus
-      - aether-dtb
-      - aether-console
-      - aether-blockserver
-      - aether-netserver
-      - aether-display
-      - aether-simple
-      - aether-fbcon
       - aether-posixd
       - glibc
     args:
@@ -26,18 +19,13 @@ tasks:
       - "@SOURCE_ROOT@/@OPTION:initramfs_manifest@"
       - --sysroot
       - "@SYSROOT_DIR@"
+      - --config
+      - "@BUILD_ROOT@/aether.config"
   - name: rootfs
     containerless: true
     pkgs_required:
       - aether-init
       - aether-ambus
-      - aether-dtb
-      - aether-console
-      - aether-blockserver
-      - aether-netserver
-      - aether-display
-      - aether-simple
-      - aether-fbcon
       - aether-posixd
       - glibc
     args:
@@ -51,6 +39,8 @@ tasks:
       - "@SOURCE_ROOT@/images/rootfs.list"
       - --sysroot
       - "@SYSROOT_DIR@"
+      - --config
+      - "@BUILD_ROOT@/aether.config"
       - --block-size
       - "4096"
       - --minimum-blocks

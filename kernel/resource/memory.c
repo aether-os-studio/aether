@@ -215,13 +215,12 @@ void memory_mapping_release(struct memory *memory, unsigned int pages,
     resource_put_many(&memory->resource, pages);
 }
 
+/* An object may be both writable and executable: a JIT writes code through one
+ * shared mapping and runs it through another, as Linux allows. */
 bool memory_protections_valid(uint32_t protections) {
     const uint32_t valid =
         AETHER_PROT_READ | AETHER_PROT_WRITE | AETHER_PROT_EXECUTE;
-    return (protections & ~valid) == 0 &&
-           (protections & AETHER_PROT_READ) != 0 &&
-           (protections & (AETHER_PROT_WRITE | AETHER_PROT_EXECUTE)) !=
-               (AETHER_PROT_WRITE | AETHER_PROT_EXECUTE);
+    return (protections & ~valid) == 0 && (protections & AETHER_PROT_READ) != 0;
 }
 
 struct memory *memory_create(size_t size, uint32_t protections) {

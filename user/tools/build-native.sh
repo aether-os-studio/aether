@@ -197,7 +197,7 @@ liblwip)
 	mkdir -p "$DESTDIR/usr/share/licenses/aether-lwip"
 	cp "$AETHER_SOURCE/COPYING" "$DESTDIR/usr/share/licenses/aether-lwip/"
 	;;
-init | ambus | dtb | console | blockserver | netserver | display | simple | fbcon | ps2 | posixd | xhci | usbhid)
+init | ambus | dtb | console | blockserver | netserver | display | simple | fbcon | ps2 | posixd | xhci | usbhid | nvidia)
 	pool_add assemble "$root/sys/libsys/arch/$AETHER_ARCH/start.S" "$crt"
 	pool_drain
 
@@ -283,6 +283,29 @@ init | ambus | dtb | console | blockserver | netserver | display | simple | fbco
 		libraries="$AETHER_LIBDIR/libusb.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/xhci.elf"
 		destination=/drivers/xhci.elf
+		;;
+	nvidia)
+		# RM and NVKMS come prebuilt from the ports, with their SDK headers.
+		sdk="$AETHER_LIBDIR/../include/nvidia-open/src"
+		CPPFLAGS="$CPPFLAGS -I$AETHER_LIBDIR/../include -I$root/drivers/libcdev/include \
+-DNV_UNIX -D__aether__ -DNVRM -DNV_KERNEL_INTERFACE_LAYER \
+-isystem $sdk/common/sdk/nvidia/inc -isystem $sdk/common/inc \
+-isystem $sdk/nvidia/arch/nvalloc/unix/include \
+-isystem $sdk/nvidia/arch/nvalloc/common/inc \
+-isystem $sdk/nvidia-modeset/os-interface/include \
+-isystem $sdk/nvidia-modeset/kapi/interface \
+-isystem $sdk/nvidia-modeset/interface \
+-isystem $sdk/common/unix/common/inc \
+-isystem $sdk/common/nvlink/interface -isystem $sdk/common/nvswitch/interface \
+-isystem $sdk/nvidia/interface -isystem $sdk/nvidia/inc/kernel"
+		objects=$(compile_tree "$root/drivers/gpu/nvidia-open/*.c" \
+			"$root/drivers/libcdev/*.c")
+		libraries="--whole-archive $AETHER_LIBDIR/libnvidia-open-rm.a \
+$AETHER_LIBDIR/libnvidia-open-modeset.a --no-whole-archive \
+$AETHER_LIBDIR/libnvidia-crypto.a $AETHER_LIBDIR/libnative.a \
+$AETHER_LIBDIR/libdriver.a $libraries"
+		program="$objects_dir/nvidia.elf"
+		destination=/drivers/nvidia.elf
 		;;
 	posixd)
 		# The POSIX server grows tables and shares them between threads.

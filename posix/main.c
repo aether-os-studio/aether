@@ -1,6 +1,7 @@
 #include "inet.h"
 #include "state.h"
 #include "blockclient.h"
+#include "cdevclient.h"
 #include "drmclient.h"
 #include "dmabuf.h"
 #include "cgroupfs.h"
@@ -112,7 +113,7 @@ static void worker_done(size_t slot) {
 }
 
 /* Driver completions are handled independently of request dispatch. */
-#define POSIX_SERVICE_QUEUES (10U + POSIX_FSCLIENT_SESSIONS - 1U)
+#define POSIX_SERVICE_QUEUES (11U + POSIX_FSCLIENT_SESSIONS - 1U)
 #define POSIX_SERVICE_INTERVAL UINT64_C(1000000)
 
 static struct aether_archive archive;
@@ -2365,6 +2366,7 @@ static void service_main(void) {
         (void)posix_fsclient_start(boot->endpoint);
         (void)posix_blockclient_start(boot->endpoint);
         (void)posix_drmclient_start(boot->endpoint);
+        (void)posix_cdevclient_start(boot->endpoint, page_size);
         (void)posix_inputclient_start(boot->endpoint, page_size);
         struct aether_queue_wait observed[POSIX_SERVICE_QUEUES];
         size_t count = 3;
@@ -2393,6 +2395,8 @@ static void service_main(void) {
             posix_blockclient_observe(&observed[count++]);
         if (posix_drmclient_watching())
             posix_drmclient_observe(&observed[count++]);
+        if (posix_cdevclient_watching())
+            posix_cdevclient_observe(&observed[count++]);
         if (posix_inputclient_watching())
             posix_inputclient_observe(&observed[count++]);
         bool work = posix_pager_serve();
@@ -2402,6 +2406,7 @@ static void service_main(void) {
         work = posix_fsclient_poll() || work;
         work = posix_blockclient_poll() || work;
         work = posix_drmclient_poll() || work;
+        work = posix_cdevclient_poll() || work;
         work = posix_inputclient_poll() || work;
         work = posix_async_poll() || work;
         posix_terminal_flush();

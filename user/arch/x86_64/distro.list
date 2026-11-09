@@ -75,6 +75,9 @@ wayland
 wayland-protocols
 libdecor
 libglvnd
+# The Vulkan loader, for an ICD such as NVIDIA's; `vulkaninfo` and `vkcube`.
+vulkan-icd-loader
+vulkan-tools
 xkeyboard-config
 hwdata
 gsettings-desktop-schemas

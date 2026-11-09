@@ -645,7 +645,7 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
         if (number == AETHER_SYS_DMA_SYNC) {
             shaped = arguments[4] == 0 && arguments[5] == 0;
         } else if (number == AETHER_SYS_DMA_RUN) {
-            shaped = arguments[1] <= UINT32_MAX && arguments[3] == 0 &&
+            shaped = arguments[1] <= UINT32_MAX && arguments[3] <= 1 &&
                      arguments[4] == 0 && arguments[5] == 0;
         } else if (number == AETHER_SYS_DMA_CREATE) {
             shaped = arguments[2] <= AETHER_DMA_ANY_RUNS && arguments[3] == 0 &&
@@ -656,10 +656,11 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
         }
         if (!shaped)
             return AETHER_INVALID;
-        uint32_t rights =
-            (number == AETHER_SYS_DMA_INFO || number == AETHER_SYS_DMA_RUN)
-                ? AETHER_RIGHT_INSPECT
-                : AETHER_RIGHT_MANAGE;
+        /* Physical addresses are for the driver, not a holder of a copy. */
+        uint32_t rights = (number == AETHER_SYS_DMA_INFO ||
+                           (number == AETHER_SYS_DMA_RUN && arguments[3] == 0))
+                              ? AETHER_RIGHT_INSPECT
+                              : AETHER_RIGHT_MANAGE;
         struct resource *resource;
         int64_t result = lookup(arguments[0], AETHER_MEMORY, rights, &resource);
         if (result != AETHER_OK)
@@ -682,10 +683,14 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
             }
             result = created != NULL ? install(&created->resource) : error;
         } else if (number == AETHER_SYS_DMA_INFO) {
-            if (memory->kind != MEMORY_DMA) {
+            if (memory->kind != MEMORY_DMA && memory->slice_source == NULL) {
                 result = AETHER_WRONG_TYPE;
             } else {
-                struct aether_dma_info info = {memory->dma_address,
+                /* A slice answers its first page's CPU address, which is what
+                 * two holders of one slice can compare. */
+                struct aether_dma_info info = {memory->slice_source != NULL
+                                                   ? memory->physical
+                                                   : memory->dma_address,
                                                memory->size};
                 result = copy_out(arguments[1], &info, sizeof(info));
             }
@@ -693,16 +698,11 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
             /* A run is asked for by position and the walk ends when one is not
              * there, which is the shape a caller wants: it does not have to be
              * told how many there are to read them all. */
-            if (memory->kind != MEMORY_DMA) {
-                result = AETHER_WRONG_TYPE;
-            } else if (arguments[1] >= memory->dma_run_count) {
-                result = AETHER_NOT_FOUND;
-            } else {
-                struct aether_dma_run run = {
-                    memory->dma_runs[arguments[1]].address,
-                    memory->dma_runs[arguments[1]].length};
+            struct aether_dma_run run;
+            result = device_dma_run(memory, (uint32_t)arguments[1],
+                                    arguments[3] != 0, &run);
+            if (result == AETHER_OK)
                 result = copy_out(arguments[2], &run, sizeof(run));
-            }
         } else {
             result = arguments[3] > UINT32_MAX
                          ? AETHER_INVALID
@@ -742,6 +742,43 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
             (uint32_t)arguments[2], (uint32_t)arguments[3], &value);
         resource_put(resource);
         return result == AETHER_OK ? (int64_t)value : result;
+    }
+    case AETHER_SYS_DEVICE_PCI_CONFIG: {
+        if (arguments[1] > UINT32_MAX || arguments[2] > UINT32_MAX ||
+            arguments[3] > UINT32_MAX || arguments[4] > 1 ||
+            arguments[5] != 0 || (arguments[4] == 0 && arguments[3] != 0))
+            return AETHER_INVALID;
+        bool write = arguments[4] != 0;
+        struct resource *resource;
+        int result =
+            lookup(arguments[0], AETHER_MEMORY,
+                   write ? AETHER_RIGHT_MANAGE : AETHER_RIGHT_READ, &resource);
+        if (result != AETHER_OK)
+            return result;
+        uint32_t value = (uint32_t)arguments[3];
+        result = device_config_access((struct memory *)resource,
+                                      (uint32_t)arguments[1],
+                                      (uint32_t)arguments[2], &value, write);
+        resource_put(resource);
+        return result == AETHER_OK && !write ? (int64_t)value : result;
+    }
+    case AETHER_SYS_DEVICE_SLICE: {
+        if (arguments[1] > USER_LIMIT || arguments[2] > USER_LIMIT ||
+            arguments[3] > UINT32_MAX || arguments[4] > UINT32_MAX ||
+            arguments[5] != 0)
+            return AETHER_INVALID;
+        struct resource *resource;
+        int result =
+            lookup(arguments[0], AETHER_MEMORY, AETHER_RIGHT_MANAGE, &resource);
+        if (result != AETHER_OK)
+            return result;
+        int error = AETHER_INVALID;
+        struct memory *slice =
+            device_slice((struct memory *)resource, (size_t)arguments[1],
+                         (size_t)arguments[2], (uint32_t)arguments[3],
+                         (uint32_t)arguments[4], &error);
+        resource_put(resource);
+        return slice != NULL ? install(&slice->resource) : error;
     }
     case AETHER_SYS_GET_KERNEL_INFO:
         if (arguments[4] != 0 || arguments[5] != 0)

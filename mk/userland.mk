@@ -43,7 +43,8 @@ OVERLAY_INPUTS := user/ports user/patches user/tools/toolchain.sh \
 	$(filter-out user/tools/build-native.sh,$(wildcard user/tools/build-*.sh)) \
 	sys/include/aether sys/libdriver/include/aether \
 	sys/libsys sys/libdriver sys/libnative sys/libposix/client.c \
-	drivers/gpu/libdrmdrv \
+	drivers/gpu/libdrmdrv drivers/gpu/nvidia-open/upstream.mk \
+	drivers/gpu/nvidia-open/crypto \
 	user/bootstrap.d/10-sources.yml user/bootstrap.d/30-ports.yml
 
 # The one part of the overlay that is the C library's own: the sysdeps laid
@@ -140,10 +141,24 @@ $(LIBC_STAMP): FORCE
 # A package of another machine's is useless here, and one a distribution
 # provides is only for the architectures that unpack no distribution.
 comma := ,
-USER_BANNED_LABELS := \
-	$(if $(filter-out x86_64 aarch64,$(ARCH)),desktop-only$(if $(wildcard user/arch/$(ARCH)/distro.list),$(comma))) \
-	$(if $(wildcard user/arch/$(ARCH)/distro.list),no-distro-only)
-$(USER_SITE): FORCE
+empty :=
+space := $(empty) $(empty)
+# An option switched off in the configuration bans its `config-NAME` label.
+USER_CONFIG_LABELS := $(shell $(KCONFIG) labels)
+ifneq ($(.SHELLSTATUS),0)
+$(error tools/kconfig.py cannot read $(CONFIG))
+endif
+USER_BANNED_LABELS := $(subst $(space),$(comma),$(strip \
+	$(if $(filter-out x86_64 aarch64,$(ARCH)),desktop-only) \
+	$(if $(filter-out x86_64,$(ARCH)),x86_64-only) \
+	$(if $(wildcard user/arch/$(ARCH)/distro.list),no-distro-only) \
+	$(USER_CONFIG_LABELS)))
+# The images read the resolved options from here, rewritten only on change.
+USER_CONFIG := $(USER_BUILD)/aether.config
+$(USER_CONFIG): FORCE
+	@$(KCONFIG) resolve -o $@
+
+$(USER_SITE): FORCE $(USER_CONFIG)
 	@mkdir -p $(USER_BUILD)
 	@printf 'define_options:\n  arch: %s\n  initramfs_manifest: %s\nlabels:\n  ban: [%s]\n' \
 		'$(ARCH)' '$(USER_INITRAMFS_MANIFEST)' \

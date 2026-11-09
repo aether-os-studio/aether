@@ -18,6 +18,24 @@ static int match_class(aether_handle_t authority,
     return AETHER_OK;
 }
 
+/* Intel 7- to 9-series PCHs boot with USB 2 routed to EHCI and SuperSpeed
+ * off. There is no EHCI driver: take every port the masks allow, as Linux does.
+ */
+static void route_intel_ports(aether_handle_t device,
+                              const struct aether_device_info *info) {
+    uint16_t id = info->pci_device;
+    if (info->pci_vendor != 0x8086U ||
+        (id != 0x1e31U && id != 0x8c31U && id != 0x9c31U && id != 0x8cb1U &&
+         id != 0x9cb1U))
+        return;
+    int64_t mask = aether_pci_read(device, 0xdc, 4);
+    if (mask >= 0)
+        (void)aether_pci_write(device, 0xd8, 4, (uint32_t)mask);
+    mask = aether_pci_read(device, 0xd4, 4);
+    if (mask >= 0)
+        (void)aether_pci_write(device, 0xd0, 4, (uint32_t)mask);
+}
+
 int xhci_pci_open(struct xhci *xhci, aether_handle_t authority,
                   const struct aether_device_info *info) {
     if (info == NULL || info->kind != AETHER_DEVICE_PCI_BAR ||
@@ -34,6 +52,7 @@ int xhci_pci_open(struct xhci *xhci, aether_handle_t authority,
     if (handle < 0)
         return (int)handle;
     xhci->host.device = (aether_handle_t)handle;
+    route_intel_ports(xhci->host.device, info);
     xhci->host.coherent = (info->flags & AETHER_DEVICE_DMA_COHERENT) != 0;
     xhci->host.state = xhci;
     size_t size = ((size_t)info->size + prefix + 4095U) & ~(size_t)4095U;

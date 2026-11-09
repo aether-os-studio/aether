@@ -26,6 +26,7 @@
 
 #include "clone3.h"
 #include "aether-libc.h"
+#include "aether-cdev.h"
 #include "aether-console.h"
 #include "aether-posix.h"
 #include "signal-session.h"
@@ -192,6 +193,7 @@ pid_t __aether_clone_child(aether_handle_t endpoint,
        shape: what it is made of is a queue and a reply channel of a thread of
        the parent's. See `aether-console.c`. */
     __aether_console_fork_child();
+    __aether_cdev_fork_child();
     return tid;
 }
 
