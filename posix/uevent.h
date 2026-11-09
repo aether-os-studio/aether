@@ -1,6 +1,7 @@
 #ifndef POSIX_UEVENT_H
 #define POSIX_UEVENT_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -14,6 +15,8 @@ struct posix_socket;
 int posix_uevent_network(uint32_t index, const char *action,
                          struct posix_socket *socket);
 void posix_uevent_publish(const struct posix_device *device);
+/* A network link came or went: announce it to the machine's listeners. */
+void posix_uevent_link(bool removed, uint32_t index, const char *name);
 
 /* Every device the machine already has, to one socket that has just asked. */
 void posix_uevent_replay(struct posix_socket *socket);

@@ -256,6 +256,9 @@ int __aether_file_sync(int descriptor, uint64_t offset,
                        size_t length) attribute_hidden;
 int __aether_memfd_seals(int descriptor, uint32_t command, uint32_t seals,
                          uint32_t *result) attribute_hidden;
+/* A close-on-exec memfd whose reads at its position answer ENODATA, which is
+   what an emulated mount context is read through. */
+int __aether_fs_context_create(const char *name) attribute_hidden;
 
 /* The directory entries a descriptor is standing on. `used` answers with how
    many bytes of `buffer` were written, which is at most `size`; a count of

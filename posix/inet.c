@@ -1,6 +1,7 @@
 #include "inet.h"
 #include "credential.h"
 #include "poll-state.h"
+#include "uevent.h"
 #include <aether/ambus.h>
 #include <aether/cpu.h>
 #include <aether/hashmap.h>
@@ -76,6 +77,17 @@ static aether_handle_t bus, queue, reply, session;
 static uintptr_t mapping;
 static uint32_t page_size;
 static uint64_t next_cookie = 1;
+static uint64_t interfaces_refresh;
+/* Links that came or went, kept for posix_inet_poll to announce: the event
+ * arrives under the lock, and announcing one asks the network service. */
+#define LINK_CHANGES 16U
+struct link_change {
+    bool removed;
+    uint32_t index;
+    char name[16];
+};
+static struct link_change link_changes[LINK_CHANGES];
+static size_t link_changes_used;
 struct net_call {
     struct net_call *next;
     struct aether_net_control *control;
@@ -191,6 +203,9 @@ reply_state(const struct aether_net_control *control) {
     return NULL;
 }
 
+static void link_event(const struct aether_net_control *control,
+                       const struct aether_completion *completion,
+                       aether_handle_t memory);
 static int receive_reply(void) {
     struct aether_completion completion;
     aether_handle_t capability = 0;
@@ -203,7 +218,10 @@ static int receive_reply(void) {
         memcpy(&response, completion.control, sizeof(response));
         if (response.version == AETHER_NET_VERSION) {
             if (completion.cookie == 0 &&
-                response.operation == AETHER_NET_EVENT)
+                response.operation == AETHER_NET_EVENT && response.socket == 0)
+                link_event(&response, &completion, capability);
+            else if (completion.cookie == 0 &&
+                     response.operation == AETHER_NET_EVENT)
                 event(&response);
             else
                 for (struct net_call *call = calls; call != NULL;
@@ -401,18 +419,17 @@ static struct posix_inet_socket *adopt(uint64_t id, uint32_t ready) {
 size_t posix_inet_interfaces(struct aether_net_interface **interfaces) {
     static struct aether_net_interface *snapshot;
     static size_t count;
-    static uint64_t next_refresh;
     ulock_lock(&lock);
     uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
-    if (now >= next_refresh) {
-        next_refresh = now + UINT64_C(250000000);
+    if (now >= interfaces_refresh) {
+        interfaces_refresh = now + UINT64_C(250000000);
         struct aether_net_control control = {.operation =
                                                  AETHER_NET_INTERFACES};
         int result = connect_service_timeout(UINT64_C(10000000));
         if (result == AETHER_OK)
             result = request(NULL, &control, 0, 0, 0);
         if (result != AETHER_OK)
-            next_refresh = now + UINT64_C(1000000000);
+            interfaces_refresh = now + UINT64_C(1000000000);
         size_t needed = control.length;
         if (result == AETHER_OK && needed != 0 &&
             needed <= AETHER_NET_TRANSFER_MAX &&
@@ -878,8 +895,15 @@ bool posix_inet_poll(void) {
                 work = true;
         }
     }
+    struct link_change changes[LINK_CHANGES];
+    size_t count = link_changes_used;
+    memcpy(changes, link_changes, count * sizeof(changes[0]));
+    link_changes_used = 0;
     ulock_unlock(&lock);
-    return work;
+    for (size_t index = 0; index < count; ++index)
+        posix_uevent_link(changes[index].removed, changes[index].index,
+                          changes[index].name);
+    return work || count != 0;
 }
 /* Route queries are control traffic, so they own a reply buffer. Application
    packet data continues to use the caller's capability directly. */
@@ -904,6 +928,41 @@ static int route_enqueue(struct posix_inet_socket *socket, const void *bytes,
     return AETHER_OK;
 }
 
+/* The rtnetlink group a sequence-zero notification goes to, or 0. */
+static uint32_t route_group(const uint8_t *message, uint32_t size) {
+    uint16_t type;
+    memcpy(&type, message + 4, 2);
+    bool inet6 = size > 16 && message[16] == 10;
+    switch (type) {
+    case 16: /* RTM_NEWLINK */
+    case 17: /* RTM_DELLINK */
+        return 1;
+    case 20: /* RTM_NEWADDR */
+    case 21: /* RTM_DELADDR */
+        return inet6 ? 9U : 5U;
+    case 24: /* RTM_NEWROUTE */
+    case 25: /* RTM_DELROUTE */
+        return inet6 ? 11U : 7U;
+    default:
+        return 0;
+    }
+}
+
+static void route_notify(const uint8_t *message, uint32_t size,
+                         uint32_t group) {
+    uint32_t mask = 1U << (group - 1U);
+    for (struct posix_inet_socket *socket = route_sockets; socket != NULL;
+         socket = socket->route_next)
+        if (socket->protocol == 0 && (socket->groups & mask) != 0) {
+            int result = route_enqueue(socket, message, size);
+            if (result != AETHER_OK) {
+                socket->error = result;
+                socket->ready |= AETHER_NET_ERROR;
+                posix_poll_publish(&socket->poll, socket->ready);
+            }
+        }
+}
+
 static int route_response(struct posix_inet_socket *sender,
                           const uint8_t *bytes, size_t length, bool mutating) {
     if (!mutating)
@@ -912,33 +971,13 @@ static int route_response(struct posix_inet_socket *sender,
         if (length - offset < 16)
             return AETHER_INVALID;
         uint32_t size, sequence;
-        uint16_t type;
         memcpy(&size, bytes + offset, 4);
-        memcpy(&type, bytes + offset + 4, 2);
         memcpy(&sequence, bytes + offset + 8, 4);
         if (size < 16 || size > length - offset)
             return AETHER_INVALID;
-        if (sequence == 0 && sender->protocol == 0 &&
-            (type == 16 || type == 20 || type == 21 || type == 24 ||
-             type == 25)) {
-            uint32_t group =
-                type == 16
-                    ? 1U
-                    : ((type == 20 || type == 21)
-                           ? (size > 16 && bytes[offset + 16] == 10 ? 9U : 5U)
-                           : (size > 16 && bytes[offset + 16] == 10 ? 11U
-                                                                    : 7U));
-            uint32_t mask = 1U << (group - 1U);
-            for (struct posix_inet_socket *socket = route_sockets;
-                 socket != NULL; socket = socket->route_next)
-                if (socket->protocol == 0 && (socket->groups & mask) != 0) {
-                    int result = route_enqueue(socket, bytes + offset, size);
-                    if (result != AETHER_OK) {
-                        socket->error = result;
-                        socket->ready |= AETHER_NET_ERROR;
-                        posix_poll_publish(&socket->poll, socket->ready);
-                    }
-                }
+        uint32_t group = route_group(bytes + offset, size);
+        if (sequence == 0 && sender->protocol == 0 && group != 0) {
+            route_notify(bytes + offset, size, group);
         } else {
             int result = route_enqueue(sender, bytes + offset, size);
             if (result != AETHER_OK)
@@ -947,6 +986,75 @@ static int route_response(struct posix_inet_socket *sender,
         offset += (size + 3U) & ~(size_t)3U;
     }
     return AETHER_OK;
+}
+
+/* A link that came (every flag changed, as Linux reports a new one) or went is
+ * queued for a uevent; a carrier change is not. */
+static void queue_link_change(const uint8_t *message, uint32_t size) {
+    uint16_t type;
+    uint32_t index, change;
+    memcpy(&type, message + 4, sizeof(type));
+    if ((type != 16 && type != 17) || size < 32) /* RTM_NEWLINK, DELLINK */
+        return;
+    memcpy(&index, message + 20, sizeof(index));
+    memcpy(&change, message + 28, sizeof(change));
+    interfaces_refresh = 0;
+    if (type == 16 && change != 0xffffffffU)
+        return;
+    struct link_change entry = {.removed = type == 17, .index = index};
+    for (uint32_t offset = 32; offset + 4U <= size;) {
+        uint16_t length, kind;
+        memcpy(&length, message + offset, sizeof(length));
+        memcpy(&kind, message + offset + 2, sizeof(kind));
+        if (length < 4 || length > size - offset)
+            break;
+        if (kind == 3) { /* IFLA_IFNAME */
+            size_t name = length - 4U < sizeof(entry.name) - 1U
+                              ? length - 4U
+                              : sizeof(entry.name) - 1U;
+            memcpy(entry.name, message + offset + 4, name);
+        }
+        offset += (length + 3U) & ~3U;
+    }
+    if (entry.name[0] == 0)
+        return;
+    /* A full queue drops its oldest, which only a burst of hotplug fills. */
+    if (link_changes_used == LINK_CHANGES) {
+        memmove(link_changes, link_changes + 1,
+                (LINK_CHANGES - 1U) * sizeof(link_changes[0]));
+        --link_changes_used;
+    }
+    link_changes[link_changes_used++] = entry;
+}
+
+/* The network service announces interfaces coming and going in an event for
+ * socket 0, its rtnetlink messages in the memory it carries. */
+static void link_event(const struct aether_net_control *control,
+                       const struct aether_completion *completion,
+                       aether_handle_t memory) {
+    size_t length = control->length;
+    if (memory == 0 || completion->flags != AETHER_COMPLETION_MEMORY ||
+        length < 16 || length > completion->length || length > 4096)
+        return;
+    uint8_t *bytes = umalloc(length);
+    if (bytes == NULL)
+        return;
+    if (aether_memory_read(memory, completion->offset, bytes, length) ==
+        AETHER_OK)
+        for (size_t offset = 0; length - offset >= 16;) {
+            uint32_t size;
+            memcpy(&size, bytes + offset, 4);
+            if (size < 16 || size > length - offset)
+                break;
+            uint32_t group = route_group(bytes + offset, size);
+            if (group != 0)
+                route_notify(bytes + offset, size, group);
+            queue_link_change(bytes + offset, size);
+            offset += (size + 3U) & ~(size_t)3U;
+            if (offset > length)
+                break;
+        }
+    ufree(bytes);
 }
 
 static int route_message(struct posix_inet_socket *socket,

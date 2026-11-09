@@ -31,6 +31,8 @@ struct net_device_ops {
                             void *callback_context);
     void (*release_rx)(void *context, uint16_t slot);
     void (*get_info)(void *context, struct net_device_info *info);
+    /* Optional: AETHER_BUSY while a device opened in the background starts. */
+    int (*ready)(void *context);
     void (*stop)(void *context);
     void (*destroy)(void *context);
 };
@@ -60,6 +62,7 @@ void net_device_set_rx_callback(struct net_device *device,
 void net_device_release_rx(struct net_device *device, uint16_t slot);
 void net_device_get_info(const struct net_device *device,
                          struct net_device_info *info);
+int net_device_ready(const struct net_device *device);
 void net_device_stop(struct net_device *device);
 
 #endif

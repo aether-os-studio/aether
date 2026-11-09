@@ -1,0 +1,21 @@
+[
+  {
+    "after": "networkmanager-hotplug: plug the adapter in",
+    "delay": 0.5,
+    "execute": "device_add",
+    "arguments": {
+      "driver": "usb-net",
+      "id": "rndis",
+      "netdev": "usbnet",
+      "bus": "xhci.0",
+      "port": "1"
+    }
+  },
+  {
+    "after": "networkmanager-hotplug: pull the adapter out",
+    "execute": "device_del",
+    "arguments": {
+      "id": "rndis"
+    }
+  }
+]

@@ -28,10 +28,12 @@ config BLOCKSERVER
 	  Serves block devices and the ext2 root filesystem.
 
 config NETSERVER
-	bool "Network server (virtio-net, lwIP)"
+	bool "Network server (virtio-net, USB RNDIS, lwIP)"
 	default y
 	help
-	  The network stack and its virtio-net backend.
+	  The network stack with its virtio-net backend and, given a USB
+	  host controller, hotplugged RNDIS network devices such as a
+	  phone sharing its connection.
 
 endmenu
 

@@ -949,6 +949,12 @@ static int read_data_request(struct posix_process *process,
      * mistake, and Linux answers EINVAL for it. */
     if (description->kind == POSIX_DESCRIPTION_PIDFD)
         return AETHER_INVALID;
+    /* A mount context is read for its messages, and none are ever queued;
+     * libmount reads until -1 and would spin on 0. */
+    if (description->kind == POSIX_DESCRIPTION_MEMFD &&
+        description->memfd->fs_context &&
+        arguments[3] == AETHER_POSIX_AT_DESCRIPTOR)
+        return AETHER_POSIX_NO_DATA;
     if ((description->entry.mode & 0170000U) == 0040000U)
         return AETHER_POSIX_IS_DIRECTORY;
     /* A position named for this call alone is one only a file or a disk has,

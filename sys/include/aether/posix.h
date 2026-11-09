@@ -236,7 +236,9 @@ enum aether_posix_error {
     AETHER_POSIX_ADDRESS_NOT_AVAILABLE,
     /* An option a socket does not have, which is not AETHER_NOT_SUPPORTED: the
        call is one this system has, and the caller asked the wrong question. */
-    AETHER_POSIX_NO_OPTION
+    AETHER_POSIX_NO_OPTION,
+    /* A read of a mount context with no messages queued: ENODATA. */
+    AETHER_POSIX_NO_DATA
 };
 
 /* Which direction a connected socket is to stop using. */
@@ -481,6 +483,9 @@ struct aether_posix_itimerspec {
 /* MEMFD_ADOPT only: retain the display resource while the file description
  * exists. The second argument is the exporting DRM node's minor number. */
 #define AETHER_POSIX_MFD_DMABUF 4U
+/* MEMFD_CREATE only: the file backs an emulated mount context, and a read at
+ * the descriptor's position answers ENODATA, as Linux's empty one does. */
+#define AETHER_POSIX_MFD_FS_CONTEXT 8U
 
 /* Which of the three questions a flock is. */
 #define AETHER_POSIX_LOCK_SH 1U

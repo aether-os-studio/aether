@@ -13,6 +13,10 @@
 /* Mount sysfs at `path`. `origin` is what the table will report the mount as;
  * `NULL` takes the name the filesystem calls itself. */
 int posix_sysfs_network_path(uint32_t index, char *path, size_t capacity);
+/* Rebuild the network entries on the next look, for a link that came. */
+void posix_sysfs_network_changed(void);
+/* Remove a link's entries, answering the device path it had. */
+int posix_sysfs_network_forget(const char *name, char *path, size_t capacity);
 int posix_sysfs_mount(const char *path,
                       const struct posix_mount_origin *origin);
 

@@ -114,7 +114,7 @@ static void attribute(struct writer *writer, uint16_t type, const void *bytes,
     memset(writer->bytes + writer->used + attr.length, 0, padding);
     writer->used += aligned(attr.length);
 }
-static void name_of(const struct netif *netif, char name[6]) {
+void net_netif_name(const struct netif *netif, char name[6]) {
     memset(name, 0, 6);
     name[0] = netif->name[0];
     name[1] = netif->name[1];
@@ -138,18 +138,18 @@ static uint8_t prefix_length(uint32_t network_mask) {
     return length;
 }
 static void link_info(struct writer *writer, const struct nl_header *request,
-                      struct netif *netif) {
+                      struct netif *netif, uint16_t type, uint32_t change) {
     char name[6];
-    name_of(netif, name);
+    net_netif_name(netif, name);
     bool loopback = name[0] == 'l' && name[1] == 'o';
     struct nl_link info = {.family = 0,
                            .type = loopback ? 772 : 1,
                            .index = netif_get_index(netif),
-                           .change = 0,
+                           .change = change,
                            .flags = (loopback ? 8U : 0x1002U) |
                                     (netif_is_up(netif) ? 1U : 0U) |
                                     (netif_is_link_up(netif) ? 0x10040U : 0U)};
-    begin(writer, request, RTM_NEWLINK);
+    begin(writer, request, type);
     append(writer, &info, sizeof(info));
     attribute(writer, 3, name, strlen(name) + 1); /* IFLA_IFNAME */
     uint32_t mtu = netif->mtu;
@@ -200,7 +200,7 @@ static void address_info(struct writer *writer, const struct nl_header *request,
             uint32_t broadcast = ip | ~netif_ip4_netmask(netif)->addr;
             attribute(writer, 4, &broadcast, sizeof(broadcast));
             char name[6];
-            name_of(netif, name);
+            net_netif_name(netif, name);
             attribute(writer, 3, name, strlen(name) + 1);
             uint32_t cache[4] = {UINT32_MAX, UINT32_MAX, 0, 0};
             attribute(writer, 6, cache, sizeof(cache));
@@ -325,7 +325,7 @@ static int apply_link_request(const uint8_t *payload, size_t length) {
             struct netif *candidate;
             NETIF_FOREACH(candidate) {
                 char name[6];
-                name_of(candidate, name);
+                net_netif_name(candidate, name);
                 if (requested_length == strlen(name) + 1 &&
                     memcmp(requested_name, name, requested_length) == 0) {
                     netif = candidate;
@@ -627,6 +627,19 @@ static bool generic_family_request(struct writer *writer,
     return true;
 }
 
+/* The unsolicited message rtnetlink sends its link group when an interface
+ * comes, goes or changes carrier. Like Linux, a new or removed link reports
+ * every flag as changed; a carrier change reports RUNNING and LOWER_UP. */
+size_t net_link_message(struct netif *netif, enum net_link_event event,
+                        void *bytes, size_t capacity) {
+    struct writer writer = {.bytes = bytes, .capacity = capacity};
+    struct nl_header notification = {0};
+    link_info(&writer, &notification, netif,
+              event == NET_LINK_REMOVED ? RTM_DELLINK : RTM_NEWLINK,
+              event == NET_LINK_CHANGED ? 0x10040U : 0xffffffffU);
+    return writer.failed ? 0 : writer.used;
+}
+
 int net_route_request(struct net_service *service, void *bytes, size_t capacity,
                       size_t request_size, uint32_t protocol, uint32_t port,
                       size_t *response_size) {
@@ -723,7 +736,8 @@ int net_route_request(struct net_service *service, void *bytes, size_t capacity,
                     memcpy(&link, payload, sizeof(link));
                     struct netif *netif = netif_by_index(link.index);
                     if (netif != NULL)
-                        link_info(&writer, &notification, netif);
+                        link_info(&writer, &notification, netif, RTM_NEWLINK,
+                                  0);
                 } else {
                     begin(&writer, &notification, request.type);
                     append(&writer, payload, payload_length);
@@ -744,7 +758,7 @@ int net_route_request(struct net_service *service, void *bytes, size_t capacity,
                 if (wanted != 0 && wanted != netif_get_index(netif))
                     continue;
                 if (request.type == RTM_GETLINK)
-                    link_info(&writer, &request, netif);
+                    link_info(&writer, &request, netif, RTM_NEWLINK, 0);
                 else if (request.type == RTM_GETADDR)
                     address_info(&writer, &request, netif, family);
                 else

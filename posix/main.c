@@ -1862,8 +1862,9 @@ static void dispatch(struct posix_request *request,
         /* The name is the request's memory and the two flags are the whole of
          * the arguments, so a bit that is not one of them is a request this
          * does not know how to answer. */
-        if (arguments[0] >
-            (AETHER_POSIX_MFD_CLOEXEC | AETHER_POSIX_MFD_ALLOW_SEALING))
+        if ((arguments[0] & ~(uint64_t)(AETHER_POSIX_MFD_CLOEXEC |
+                                        AETHER_POSIX_MFD_ALLOW_SEALING |
+                                        AETHER_POSIX_MFD_FS_CONTEXT)) != 0)
             break;
         result = posix_memfd_create(process, &control, capability, completion);
         break;

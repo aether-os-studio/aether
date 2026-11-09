@@ -124,7 +124,7 @@ int __fsopen(const char *fs_name, unsigned int flags) {
     int error = copy_text(context.type, sizeof(context.type), fs_name);
     if (error != 0)
         return __aether_finish(error);
-    int fd = memfd_create("aether-mount-context", MFD_CLOEXEC);
+    int fd = __aether_fs_context_create("aether-mount-context");
     if (fd < 0)
         return -1;
     if (context_write(fd, &context) < 0) {

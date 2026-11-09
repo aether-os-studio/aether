@@ -1,4 +1,5 @@
 #include "netserver.h"
+#include <aether/format.h>
 #include <aether/syscall.h>
 #include <aether/string.h>
 #include <lwip/etharp.h>
@@ -72,7 +73,17 @@ err_t net_output_frame(struct netif *netif, struct pbuf *packet) {
 
 static void free_rx(struct pbuf *buffer) {
     struct net_rx_packet *packet = (struct net_rx_packet *)buffer;
-    net_device_release_rx(&packet->iface->device, packet->slot);
+    struct net_interface *iface = packet->iface;
+    net_device_release_rx(&iface->device, packet->slot);
+    /* A removed interface lives until lwIP gives back its last frame. */
+    if (iface->retired && iface->device.ops == NULL) {
+        struct net_interface **link = &net_active_service()->retired;
+        while (*link != NULL && *link != iface)
+            link = &(*link)->next;
+        if (*link != NULL)
+            *link = iface->next;
+        ufree(iface);
+    }
 }
 
 static void input_frame(void *context, const void *bytes, uint32_t length,
@@ -118,6 +129,16 @@ rejected:
     net_device_release_rx(&iface->device, slot);
 }
 
+static void announce(struct netif *netif, const char *event) {
+    char name[6], line[64];
+    net_netif_name(netif, name);
+    int length = usnprintf(line, sizeof(line), "net: %s %s", name, event);
+    if (length > 0)
+        (void)aether_log_print(
+            AETHER_LOG_INFO, line,
+            (size_t)length < sizeof(line) ? (size_t)length : sizeof(line) - 1);
+}
+
 static err_t init_interface(struct netif *netif) {
     struct net_interface *iface = netif->state;
     struct net_device_info info;
@@ -152,7 +173,7 @@ int net_interface_start(struct net_service *service,
     net_device_get_info(&iface->device, &info);
     if (info.link_up)
         netif_set_link_up(&iface->netif);
-    if (service->interfaces == NULL)
+    if (service->interfaces == NULL || netif_default == NULL)
         netif_set_default(&iface->netif);
     err_t result =
         service->standalone_dhcp ? dhcp_start(&iface->netif) : ERR_OK;
@@ -164,12 +185,20 @@ int net_interface_start(struct net_service *service,
         dhcp6_enable_stateless(&iface->netif);
     iface->next = service->interfaces;
     service->interfaces = iface;
+    if (iface->source[0] != 0) {
+        announce(&iface->netif, "attached");
+        net_link_notify(service, &iface->netif, NET_LINK_ADDED);
+    }
     return AETHER_OK;
 }
 
-void net_interface_poll(struct net_interface *iface) {
-    if (!iface->device.failed && net_device_poll(&iface->device) != AETHER_OK) {
-        netif_set_link_down(&iface->netif);
+void net_interface_poll(struct net_service *service,
+                        struct net_interface *iface) {
+    if (!iface->device.failed && net_device_poll(&iface->device) != AETHER_OK &&
+        iface->source[0] != 0) {
+        /* A hotplugged device that fails is gone, or comes back afresh. */
+        net_interface_remove(service, iface);
+        return;
     }
     while (iface->tx_head != NULL && !iface->device.failed) {
         struct net_tx_packet *packet = iface->tx_head;
@@ -188,6 +217,26 @@ void net_interface_poll(struct net_interface *iface) {
         ufree(packet);
     }
     net_device_kick(&iface->device);
+    struct net_device_info info;
+    net_device_get_info(&iface->device, &info);
+    bool up = info.link_up && !iface->device.failed;
+    if (up != netif_is_link_up(&iface->netif)) {
+        if (up)
+            netif_set_link_up(&iface->netif);
+        else
+            netif_set_link_down(&iface->netif);
+        net_link_notify(service, &iface->netif, NET_LINK_CHANGED);
+    }
+    uint32_t address = netif_ip4_addr(&iface->netif)->addr;
+    if (address != iface->announced) {
+        iface->announced = address;
+        const uint8_t *octets = (const uint8_t *)&address;
+        char event[32];
+        if (address != 0 &&
+            usnprintf(event, sizeof(event), "address %u.%u.%u.%u", octets[0],
+                      octets[1], octets[2], octets[3]) > 0)
+            announce(&iface->netif, event);
+    }
 }
 
 void net_interface_stop(struct net_interface *iface) {
@@ -202,4 +251,26 @@ void net_interface_stop(struct net_interface *iface) {
         pbuf_free(packet->buffer);
         ufree(packet);
     }
+}
+
+void net_interface_remove(struct net_service *service,
+                          struct net_interface *iface) {
+    struct net_interface **link = &service->interfaces;
+    while (*link != NULL && *link != iface)
+        link = &(*link)->next;
+    if (*link != NULL)
+        *link = iface->next;
+    announce(&iface->netif, "removed");
+    /* The notice names the interface, so it goes before lwIP forgets it. */
+    net_link_notify(service, &iface->netif, NET_LINK_REMOVED);
+    net_interface_stop(iface);
+    if (netif_default == NULL && service->interfaces != NULL)
+        netif_set_default(&service->interfaces->netif);
+    if (iface->device.ops == NULL) {
+        ufree(iface);
+        return;
+    }
+    iface->retired = true;
+    iface->next = service->retired;
+    service->retired = iface;
 }

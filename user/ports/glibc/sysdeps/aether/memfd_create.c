@@ -19,24 +19,11 @@
 
 #include "aether-posix.h"
 
-int memfd_create(const char *name, unsigned int flags) {
-    /* Linux's two flags and no others. A flag this does not know is refused
-       rather than dropped, because answering as though it had been honoured
-       would be a lie about what the caller is holding -- and the refusal is
-       `EINVAL`, which is Linux's own for a flag it does not know and the one
-       callers are written for. weston is the one that shows it: it asks for
-       `MFD_NOEXEC_SEAL` beside the two, and an `EINVAL` makes it ask again
-       without it, while an `ENOSYS` sent it to a temporary file instead. */
-    if ((flags & ~(unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING)) != 0)
-        return __aether_finish(EINVAL);
-
+static int create(const char *name, uint64_t flags) {
     struct aether_posix_control control = {
         .version = AETHER_POSIX_VERSION,
         .operation = AETHER_POSIX_MEMFD_CREATE,
-        .arguments = {
-            ((flags & MFD_CLOEXEC) != 0 ? AETHER_POSIX_MFD_CLOEXEC : 0) |
-            ((flags & MFD_ALLOW_SEALING) != 0 ? AETHER_POSIX_MFD_ALLOW_SEALING
-                                              : 0)}};
+        .arguments = {flags}};
     struct aether_completion details;
     aether_handle_t file = 0;
     int error = __aether_path_request(&control, name, &details, &file);
@@ -49,4 +36,25 @@ int memfd_create(const char *name, unsigned int flags) {
     if (control.arguments[0] >= AETHER_POSIX_FD_LIMIT)
         return __aether_finish(EPROTO);
     return (int)control.arguments[0];
+}
+
+int memfd_create(const char *name, unsigned int flags) {
+    /* Linux's two flags and no others. A flag this does not know is refused
+       rather than dropped, because answering as though it had been honoured
+       would be a lie about what the caller is holding -- and the refusal is
+       `EINVAL`, which is Linux's own for a flag it does not know and the one
+       callers are written for. weston is the one that shows it: it asks for
+       `MFD_NOEXEC_SEAL` beside the two, and an `EINVAL` makes it ask again
+       without it, while an `ENOSYS` sent it to a temporary file instead. */
+    if ((flags & ~(unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING)) != 0)
+        return __aether_finish(EINVAL);
+    return create(name,
+                  ((flags & MFD_CLOEXEC) != 0 ? AETHER_POSIX_MFD_CLOEXEC : 0) |
+                      ((flags & MFD_ALLOW_SEALING) != 0
+                           ? AETHER_POSIX_MFD_ALLOW_SEALING
+                           : 0));
+}
+
+int __aether_fs_context_create(const char *name) {
+    return create(name, AETHER_POSIX_MFD_CLOEXEC | AETHER_POSIX_MFD_FS_CONTEXT);
 }

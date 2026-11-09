@@ -229,6 +229,34 @@ int posix_uevent_action(uint64_t device, const char *action) {
     return search.result;
 }
 
+/* A net device's event, by the name and place it has or had. */
+static void network_record(const char *word, const char *path, const char *name,
+                           uint32_t index, struct posix_socket *socket) {
+    char record[512];
+    size_t used = append(record, 0, word);
+    record[used++] = '@';
+    used = append(record, used, path);
+    record[used++] = 0;
+    used = append(record, used, "ACTION=");
+    used = append(record, used, word);
+    record[used++] = 0;
+    used = append(record, used, "DEVPATH=");
+    used = append(record, used, path);
+    record[used++] = 0;
+    used = append(record, used, "SUBSYSTEM=net");
+    record[used++] = 0;
+    used = append(record, used, "INTERFACE=");
+    used = append(record, used, name);
+    record[used++] = 0;
+    used = append(record, used, "IFINDEX=");
+    used = append_number(record, used, index);
+    record[used++] = 0;
+    used = append(record, used, "SEQNUM=");
+    used = append_number(record, used, ++uevent_sequence);
+    record[used++] = 0;
+    posix_netlink_uevent(record, used, socket, NETLINK_GROUP_KERNEL);
+}
+
 int posix_uevent_network(uint32_t index, const char *action,
                          struct posix_socket *socket) {
     const char *word =
@@ -248,28 +276,18 @@ int posix_uevent_network(uint32_t index, const char *action,
     int result = posix_sysfs_network_path(index, path, sizeof(path));
     if (result != AETHER_OK)
         return result;
-    char record[512];
-    size_t used = append(record, 0, word);
-    record[used++] = '@';
-    used = append(record, used, path);
-    record[used++] = 0;
-    used = append(record, used, "ACTION=");
-    used = append(record, used, word);
-    record[used++] = 0;
-    used = append(record, used, "DEVPATH=");
-    used = append(record, used, path);
-    record[used++] = 0;
-    used = append(record, used, "SUBSYSTEM=net");
-    record[used++] = 0;
-    used = append(record, used, "INTERFACE=");
-    used = append(record, used, iface.name);
-    record[used++] = 0;
-    used = append(record, used, "IFINDEX=");
-    used = append_number(record, used, index);
-    record[used++] = 0;
-    used = append(record, used, "SEQNUM=");
-    used = append_number(record, used, ++uevent_sequence);
-    record[used++] = 0;
-    posix_netlink_uevent(record, used, socket, NETLINK_GROUP_KERNEL);
+    network_record(word, path, iface.name, index, socket);
     return AETHER_OK;
+}
+
+void posix_uevent_link(bool removed, uint32_t index, const char *name) {
+    char path[128];
+    if (removed) {
+        if (posix_sysfs_network_forget(name, path, sizeof(path)) == AETHER_OK)
+            network_record(UEVENT_ACTION_REMOVE, path, name, index, NULL);
+        return;
+    }
+    posix_sysfs_network_changed();
+    if (posix_sysfs_network_path(index, path, sizeof(path)) == AETHER_OK)
+        network_record(UEVENT_ACTION_ADD, path, name, index, NULL);
 }

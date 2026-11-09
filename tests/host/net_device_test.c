@@ -48,6 +48,16 @@ static void destroy(void *context) {
     ++freed;
     free(state);
 }
+static int starting = AETHER_BUSY;
+static int ready(void *context) {
+    (void)context;
+    return starting;
+}
+static const struct net_device_ops background = {.release_rx = release_rx,
+                                                 .get_info = get_info,
+                                                 .ready = ready,
+                                                 .stop = stop,
+                                                 .destroy = destroy};
 static const struct net_device_ops operations = {.release_rx = release_rx,
                                                  .get_info = get_info,
                                                  .stop = stop,
@@ -128,6 +138,19 @@ int main(void) {
     open_error = AETHER_TIMED_OUT;
     assert(net_device_open(&device, 1, &info) == AETHER_TIMED_OUT);
     assert(open_calls == attempts + 2 && yields == previous_yields);
+    /* A device without a ready hook is ready once open; one started in the
+     * background reports its own progress until it is stopped. */
+    open_error = AETHER_OK;
+    assert(net_device_open(&device, 1, &info) == AETHER_OK);
+    assert(net_device_ready(&device) == AETHER_OK);
+    device.ops = &background;
+    assert(net_device_ready(&device) == AETHER_BUSY);
+    starting = AETHER_OK;
+    assert(net_device_ready(&device) == AETHER_OK);
+    net_device_stop(&device);
+    assert(net_device_ready(&device) == AETHER_CLOSED);
+    assert(net_device_ready(NULL) == AETHER_CLOSED);
+    puts("net device: background start readiness passed");
     puts("net device: transient startup contention and bounded failure passed");
     puts("net device: retained RX and reentrant shutdown lifetime passed");
     return 0;

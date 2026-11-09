@@ -1,0 +1,33 @@
+[
+  {
+    "after": "xhci: controller ready",
+    "delay": 0.5,
+    "execute": "device_add",
+    "arguments": {
+      "driver": "usb-net",
+      "id": "rndis",
+      "netdev": "usbnet",
+      "bus": "xhci.0",
+      "port": "1"
+    }
+  },
+  {
+    "after": "net: en2 address 10.0.2.15",
+    "execute": "device_del",
+    "arguments": {
+      "id": "rndis"
+    }
+  },
+  {
+    "after": "net: en2 removed",
+    "delay": 0.5,
+    "execute": "device_add",
+    "arguments": {
+      "driver": "usb-net",
+      "id": "rndis",
+      "netdev": "usbnet",
+      "bus": "xhci.0",
+      "port": "1"
+    }
+  }
+]

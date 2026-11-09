@@ -45,6 +45,7 @@ struct posix_memfd {
     uint64_t capacity;
     uint64_t length;
     uint32_t seals;
+    bool fs_context;
 };
 
 /* What a description stands for: the one kind of thing it is, which is what

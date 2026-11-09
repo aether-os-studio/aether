@@ -240,8 +240,11 @@ init | ambus | dtb | console | blockserver | netserver | display | simple | fbco
 		;;
 	netserver)
 		CPPFLAGS="$CPPFLAGS -I$AETHER_LIBDIR/../include/aether-lwip -I$AETHER_LIBDIR/../include"
-		objects=$(compile_tree "$root/drivers/net/netserver/*.c")
-		libraries="$AETHER_LIBDIR/libvirtio-net.a $AETHER_LIBDIR/liblwip.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libvirtio.a $AETHER_LIBDIR/libdriver.a $libraries"
+		# Like USB mass storage in the block server, USB network cards are a
+		# backend of the network server rather than a library of their own.
+		objects=$(compile_tree "$root/drivers/net/netserver/*.c" \
+			"$root/drivers/net/usb-rndis/*.c")
+		libraries="$AETHER_LIBDIR/libvirtio-net.a $AETHER_LIBDIR/liblwip.a $AETHER_LIBDIR/libusb.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libvirtio.a $AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/netserver.elf"
 		destination=/drivers/netserver.elf
 		;;

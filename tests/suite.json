@@ -2112,6 +2112,53 @@
       },
       "network": "http"
     },
+    "networkmanager-hotplug": {
+      "mode": "poweroff",
+      "distro": true,
+      "architectures": [
+        "x86_64"
+      ],
+      "expect": "networkmanager-hotplug: a USB adapter plugged in after NetworkManager started was managed, carried HTTP and was removed",
+      "timeout": "150",
+      "qemu_extra": "-device qemu-xhci,id=xhci -netdev 'user,id=usbnet,net=10.0.3.0/24,guestfwd=tcp:10.0.3.100:12345-cmd:$(PYTHON) $(abspath tests/run.py) http'",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /drivers/xhci.elf @sysroot/drivers/xhci.elf",
+          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "link /etc/resolv.conf /run/NetworkManager/resolv.conf",
+          "dir /run 0755",
+          "dir /var 0755",
+          "file /networkmanager-hotplug.sh @repo/tests/fixtures/networkmanager-hotplug.sh",
+          "@shell",
+          "file /bin/mount @sysroot/usr/bin/mount",
+          "file /bin/mkdir @sysroot/usr/bin/mkdir",
+          "file /bin/sleep @sysroot/usr/bin/sleep",
+          "file /bin/cat @sysroot/usr/bin/cat",
+          "file /bin/sed @dist/usr/bin/sed",
+          "file /usr/bin/NetworkManager @dist/usr/bin/NetworkManager",
+          "file /usr/bin/nmcli @dist/usr/bin/nmcli",
+          "file /usr/bin/dbus-daemon @dist/usr/bin/dbus-daemon",
+          "file /usr/bin/curl @dist/usr/bin/curl",
+          "tree /etc/NetworkManager @dist/etc/NetworkManager",
+          "tree /etc/NetworkManager @repo/user/images/rootfs-root/etc/NetworkManager",
+          "file /usr/lib/systemd/systemd-udevd @sysroot/usr/lib/systemd/systemd-udevd",
+          "file /usr/bin/udevadm @sysroot/usr/bin/udevadm",
+          "tree /usr/lib/udev @sysroot/usr/lib/udev",
+          "libs /usr/lib/systemd @sysroot/usr/lib/systemd",
+          "tree /usr/lib/NetworkManager @dist/usr/lib/NetworkManager",
+          "tree /usr/share/NetworkManager @dist/usr/share/NetworkManager",
+          "tree /usr/share/dbus-1 @dist/usr/share/dbus-1",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "networkmanager-hotplug"
+      },
+      "qmp_actions": "tests/fixtures/networkmanager-hotplug.json"
+    },
     "iperf": {
       "mode": "poweroff",
       "distro": true,
@@ -2287,6 +2334,27 @@
         ],
         "boot": "usb-msc"
       }
+    },
+    "usb-rndis": {
+      "mode": "smoke",
+      "expect": "net: en3 address 10.0.2.",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'net: en2 attached' --marker 'net: en2 address 10.0.2.15' --marker 'net: en2 removed' --marker 'net: en3 attached' --marker 'net: en3 address 10.0.2.'",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "timeout": "60",
+      "architectures": [
+        "x86_64"
+      ],
+      "qemu_extra": "-device qemu-xhci,id=xhci -netdev user,id=usbnet",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/xhci.elf @sysroot/drivers/xhci.elf",
+          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf"
+        ],
+        "boot": "usb-rndis"
+      },
+      "qmp_actions": "tests/fixtures/usb-rndis.json"
     },
     "usb-freeze": {
       "mode": "poweroff",
@@ -2786,6 +2854,21 @@
       "env TMPDIR=/tmp",
       "session /bin/bash /networkmanager.sh"
     ],
+    "networkmanager-hotplug": [
+      "@native",
+      "admin driver /drivers/console.elf",
+      "await console/0",
+      "driver /drivers/xhci.elf",
+      "driver /drivers/netserver.elf",
+      "await net/0",
+      "admin service /sbin/posix.elf",
+      "await system/posix",
+      "stdio /dev/console",
+      "env PATH=/bin:/usr/bin",
+      "env HOME=/root",
+      "env TMPDIR=/tmp",
+      "session /bin/bash /networkmanager-hotplug.sh"
+    ],
     "umbriel-clients": [
       "@native",
       "driver /drivers/ps2.elf",
@@ -2880,6 +2963,11 @@
       "driver /drivers/xhci.elf",
       "driver /drivers/blockserver.elf",
       "service /tests/block.elf"
+    ],
+    "usb-rndis": [
+      "@native",
+      "driver /drivers/xhci.elf",
+      "driver /drivers/netserver.elf --dhcp"
     ],
     "usb-freeze": [
       "@native",

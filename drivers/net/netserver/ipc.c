@@ -6,6 +6,33 @@
  * costs less than the page-table change and invalidation a mapping does. */
 #define NET_COPY_LIMIT (16U * 1024U)
 
+static void deliver(struct net_service *service, struct net_client *client,
+                    const struct aether_message *message, bool owned) {
+    if (client->response_head == NULL) {
+        int result = aether_channel_send(client->reply, message);
+        if (result != AETHER_BUSY) {
+            if (owned)
+                (void)aether_destroy_handle(message->capability);
+            if (result != AETHER_OK)
+                net_client_destroy(service, client);
+            return;
+        }
+    }
+    struct net_response *response = umalloc(sizeof(*response));
+    if (response == NULL) {
+        if (owned)
+            (void)aether_destroy_handle(message->capability);
+        net_client_destroy(service, client);
+        return;
+    }
+    *response = (struct net_response){.message = *message, .owned = owned};
+    if (client->response_tail != NULL)
+        client->response_tail->next = response;
+    else
+        client->response_head = response;
+    client->response_tail = response;
+}
+
 static void answer(struct net_service *service, struct net_client *client,
                    const struct aether_net_control *control, uint64_t cookie,
                    aether_handle_t capability) {
@@ -18,26 +45,41 @@ static void answer(struct net_service *service, struct net_client *client,
                             AETHER_RIGHT_WRITE | AETHER_RIGHT_INSPECT
                       : 0};
     memcpy(message.control, control, sizeof(*control));
-    if (client->response_head == NULL) {
-        int result = aether_channel_send(client->reply, &message);
-        if (result == AETHER_OK)
-            return;
-        if (result != AETHER_BUSY) {
-            net_client_destroy(service, client);
-            return;
-        }
-    }
-    struct net_response *response = umalloc(sizeof(*response));
-    if (response == NULL) {
-        net_client_destroy(service, client);
+    deliver(service, client, &message, false);
+}
+
+/* Every client hears of interfaces coming and going: an event for socket 0
+ * carries the rtnetlink message in a memory capability. */
+void net_link_notify(struct net_service *service, struct netif *netif,
+                     enum net_link_event kind) {
+    uint8_t bytes[512];
+    size_t length = service->clients != NULL
+                        ? net_link_message(netif, kind, bytes, sizeof(bytes))
+                        : 0;
+    if (length == 0)
         return;
+    for (struct net_client *client = service->clients, *next; client != NULL;
+         client = next) {
+        next = client->next;
+        int64_t memory = aether_memory_create(
+            service->page_size, AETHER_PROT_READ | AETHER_PROT_WRITE);
+        if (memory < 0)
+            continue;
+        if (aether_memory_write((aether_handle_t)memory, 0, bytes, length) !=
+            AETHER_OK) {
+            (void)aether_destroy_handle((aether_handle_t)memory);
+            continue;
+        }
+        struct aether_net_control event = {.version = AETHER_NET_VERSION,
+                                           .operation = AETHER_NET_EVENT,
+                                           .length = (uint32_t)length};
+        struct aether_message message = {.capability = (aether_handle_t)memory,
+                                         .length = length,
+                                         .rights = AETHER_RIGHT_READ,
+                                         .control_length = sizeof(event)};
+        memcpy(message.control, &event, sizeof(event));
+        deliver(service, client, &message, true);
     }
-    *response = (struct net_response){.message = message};
-    if (client->response_tail != NULL)
-        client->response_tail->next = response;
-    else
-        client->response_head = response;
-    client->response_tail = response;
 }
 
 void net_client_destroy(struct net_service *service,
@@ -45,6 +87,8 @@ void net_client_destroy(struct net_service *service,
     while (client->response_head != NULL) {
         struct net_response *response = client->response_head;
         client->response_head = response->next;
+        if (response->owned)
+            (void)aether_destroy_handle(response->message.capability);
         ufree(response);
     }
     while (client->sockets != NULL)
@@ -345,6 +389,8 @@ bool net_service_poll(struct net_service *service) {
                 client->response_head = response->next;
                 if (client->response_head == NULL)
                     client->response_tail = NULL;
+                if (response->owned)
+                    (void)aether_destroy_handle(response->message.capability);
                 ufree(response);
                 work = true;
             } else {

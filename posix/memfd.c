@@ -81,6 +81,8 @@ int posix_memfd_create(struct posix_process *process,
         (void)aether_destroy_handle((aether_handle_t)object);
         return result;
     }
+    process->descriptors[result].description->memfd->fs_context =
+        (flags & AETHER_POSIX_MFD_FS_CONTEXT) != 0;
     arguments[0] = (uint64_t)result;
     return AETHER_OK;
 }

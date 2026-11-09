@@ -49,6 +49,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         sizeof(kernel))
         return AETHER_INVALID;
     service.page_size = kernel.page_size;
+    service.bus = bootstrap->endpoint;
     const char *const *arguments = (const void *)(uintptr_t)bootstrap->argv;
     for (uint32_t i = 1; i < bootstrap->argument_count; ++i)
         if (strlen(arguments[i]) == sizeof("--dhcp") - 1 &&
@@ -72,6 +73,8 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         return (int)handle;
     service.endpoint = (aether_handle_t)handle;
     result = discover_devices(bootstrap);
+    if (result == AETHER_OK)
+        result = net_usb_start(&service);
     if (result != AETHER_OK)
         return result;
     uint64_t registration_deadline =
@@ -90,13 +93,21 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         return result;
     const char ready[] = "net: lwIP service ready";
     (void)aether_log_print(AETHER_LOG_INFO, ready, sizeof(ready) - 1);
+    const struct aether_queue_header *discovery =
+        (const void *)service.discovery.mapping;
     for (;;) {
-        struct aether_queue_wait wait = {service.queue,
-                                         aether_queue_sequence(header)};
+        struct aether_queue_wait waits[2] = {
+            {service.queue, aether_queue_sequence(header)},
+            {service.discovery.queue, aether_queue_sequence(discovery)}};
         bool work = false;
-        for (struct net_interface *iface = service.interfaces; iface != NULL;
-             iface = iface->next)
-            net_interface_poll(iface);
+        result = net_usb_poll(&service, aether_clock(AETHER_CLOCK_MONOTONIC));
+        if (result != AETHER_OK)
+            return result;
+        for (struct net_interface *iface = service.interfaces, *next;
+             iface != NULL; iface = next) {
+            next = iface->next;
+            net_interface_poll(&service, iface);
+        }
         unsigned budget = 64;
         while (budget-- != 0) {
             struct aether_completion completion;
@@ -133,7 +144,8 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         uint32_t delay = sys_timeouts_sleeptime();
         /* Device IRQ delivery is not exposed by the current native device API.
          */
-        if (service.interfaces != NULL && delay > 1)
+        if ((service.interfaces != NULL || service.probing != NULL) &&
+            delay > 1)
             delay = 1;
         if (delay > 100)
             delay = 100; /* Peer death and a congested reply queue. */
@@ -142,14 +154,14 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
          * costs a system call to wake and another to be woken. */
         unsigned int spins = aether_online_cpus() > 1 ? AETHER_IPC_SPIN : 0;
         for (unsigned int spin = 0; spin < spins; ++spin) {
-            if (aether_queue_sequence(header) != wait.sequence)
+            if (aether_queue_sequence(header) != waits[0].sequence)
                 break;
             aether_cpu_relax();
         }
-        if (aether_queue_sequence(header) != wait.sequence)
+        if (aether_queue_sequence(header) != waits[0].sequence)
             continue;
         (void)aether_wait_queues(
-            &wait, 1,
+            waits, 2,
             (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
                 (uint64_t)delay * UINT64_C(1000000));
     }

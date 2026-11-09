@@ -93,6 +93,13 @@ void net_device_get_info(const struct net_device *device,
     device->ops->get_info(device->context, info);
 }
 
+int net_device_ready(const struct net_device *device) {
+    if (device == NULL || device->ops == NULL || device->failed)
+        return AETHER_CLOSED;
+    return device->ops->ready == NULL ? AETHER_OK
+                                      : device->ops->ready(device->context);
+}
+
 void net_device_stop(struct net_device *device) {
     if (device == NULL || device->ops == NULL || device->stopped)
         return;

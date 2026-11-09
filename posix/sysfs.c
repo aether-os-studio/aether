@@ -728,14 +728,15 @@ static void sysfs_names_build(void) {
     sysfs_network_build();
 }
 
+static uint64_t sysfs_network_refresh;
+
 /* Network devices have no /dev node. Their Linux identity is IFINDEX,
  * and their class links resolve to the device tree used by libudev. */
 static void sysfs_network_build(void) {
-    static uint64_t next_refresh;
     uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
-    if (now < next_refresh)
+    if (now < sysfs_network_refresh)
         return;
-    next_refresh = now + UINT64_C(250000000);
+    sysfs_network_refresh = now + UINT64_C(250000000);
     struct aether_net_interface *interfaces;
     size_t count = posix_inet_interfaces(&interfaces);
     if (count == 0)
@@ -1005,6 +1006,9 @@ static int sysfs_entry_of(uint64_t identifier,
         return AETHER_NOT_FOUND;
     size_t index = (size_t)(identifier - POSIX_SYSFS_IDENTIFIER_BASE);
     const struct sysfs_name *name = &sysfs_names[index];
+    /* Only the root has an empty path; any other is a removed entry. */
+    if (index != 0 && name->path[0] == 0)
+        return AETHER_NOT_FOUND;
     *entry = (struct aether_archive_entry){.name = NULL,
                                            .data = NULL,
                                            .size = 0,
@@ -1091,6 +1095,45 @@ int posix_sysfs_network_path(uint32_t index, char *path, size_t capacity) {
         }
     }
     ufree(interfaces);
+    return AETHER_NOT_FOUND;
+}
+
+void posix_sysfs_network_changed(void) { sysfs_network_refresh = 0; }
+
+/* Entries keep their index, which is their inode, so a removed one is blanked
+ * in place rather than taken out. */
+static void sysfs_forget_tree(const char *prefix) {
+    size_t length = strlen(prefix);
+    for (size_t index = 1; index < sysfs_name_count; ++index) {
+        char *path = sysfs_names[index].path;
+        if (memcmp(path, prefix, length) == 0 &&
+            (path[length] == 0 || path[length] == '/'))
+            path[0] = 0;
+    }
+}
+
+int posix_sysfs_network_forget(const char *name, char *path, size_t capacity) {
+    char link[SYSFS_NAME_MAX];
+    if (!sysfs_join(link, "class/net/", name))
+        return AETHER_NOT_FOUND;
+    for (size_t index = 0; index < sysfs_name_count; ++index) {
+        if (!sysfs_same_path(sysfs_names[index].path, link))
+            continue;
+        const char *target = sysfs_names[index].target + 4; /* /sys */
+        size_t length = strlen(target);
+        if (length < 2 || length >= capacity)
+            return AETHER_NO_SPACE;
+        memcpy(path, target, length + 1);
+        sysfs_names[index].path[0] = 0;
+        /* A platform parent is the interface's own; a PCI one outlives it. */
+        char parent[SYSFS_NAME_MAX];
+        bool platform = sysfs_join(parent, "devices/platform/", name) &&
+                        sysfs_join(link, "/", parent) &&
+                        memcmp(path, link, strlen(link)) == 0;
+        sysfs_forget_tree(platform ? parent : path + 1);
+        sysfs_network_refresh = 0;
+        return AETHER_OK;
+    }
     return AETHER_NOT_FOUND;
 }
 

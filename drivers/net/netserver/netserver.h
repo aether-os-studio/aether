@@ -1,6 +1,7 @@
 #ifndef AETHER_NETSERVER_H
 #define AETHER_NETSERVER_H
 #include <aether/net.h>
+#include <aether/ambus.h>
 #include <aether/bpf.h>
 #include <aether/hashmap.h>
 #include <aether/umalloc.h>
@@ -21,6 +22,9 @@
 #define NET_RECEIVE_BUDGET (256U * 1024U)
 #define NET_TRANSMIT_BUDGET (4U * 1024U * 1024U)
 #define NET_RX_SLOTS 256U
+/* USB devices found to be no network card, so their sessions are left alone.
+ */
+#define NET_USB_IGNORED 64U
 
 struct net_packet {
     struct net_packet *next;
@@ -83,6 +87,8 @@ struct net_socket {
 struct net_response {
     struct net_response *next;
     struct aether_message message;
+    /* The capability was made for this message and is dropped with it. */
+    bool owned;
 };
 
 struct net_client {
@@ -121,9 +127,28 @@ struct net_interface {
     uint8_t connected_protocol;
     uint64_t rx_packets, rx_bytes, rx_errors;
     uint64_t tx_packets, tx_bytes_sent, tx_errors;
+    /* The bus name of a hotplugged device; empty for one found at boot. */
+    char source[AMBUS_NAME_SIZE];
+    uint32_t announced;
+    bool retired;
+};
+struct net_discovery {
+    aether_handle_t queue, reply;
+    uintptr_t mapping;
+    uint64_t cookie;
+    char cursor[AMBUS_NAME_SIZE];
+    int64_t retry_at, deadline;
+    bool pending;
 };
 struct net_service {
     struct net_interface *interfaces;
+    /* Hotplugged devices still starting, and removed interfaces whose last
+     * received buffers lwIP still holds. */
+    struct net_interface *probing, *retired;
+    aether_handle_t bus;
+    struct net_discovery discovery;
+    char ignored[NET_USB_IGNORED][AMBUS_NAME_SIZE];
+    size_t ignored_next;
     struct net_socket *packet_sockets;
     bool standalone_dhcp;
     struct net_client *clients;
@@ -175,8 +200,22 @@ int net_socket_request(struct net_service *service, struct net_socket *socket,
                        size_t capacity);
 int net_interface_start(struct net_service *service,
                         struct net_interface *iface);
-void net_interface_poll(struct net_interface *iface);
+void net_interface_poll(struct net_service *service,
+                        struct net_interface *iface);
 void net_interface_stop(struct net_interface *iface);
+void net_interface_remove(struct net_service *service,
+                          struct net_interface *iface);
+int net_usb_device_open(struct net_device *device, aether_handle_t endpoint);
+int net_usb_start(struct net_service *service);
+int net_usb_poll(struct net_service *service, int64_t now);
+void net_netif_name(const struct netif *netif, char name[6]);
+/* What an unsolicited link message reports: a new link, a carrier change, or
+ * a link going away. */
+enum net_link_event { NET_LINK_ADDED, NET_LINK_CHANGED, NET_LINK_REMOVED };
+size_t net_link_message(struct netif *netif, enum net_link_event event,
+                        void *bytes, size_t capacity);
+void net_link_notify(struct net_service *service, struct netif *netif,
+                     enum net_link_event event);
 int net_route_request(struct net_service *service, void *bytes, size_t capacity,
                       size_t request_size, uint32_t protocol, uint32_t port,
                       size_t *response_size);
