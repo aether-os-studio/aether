@@ -117,7 +117,7 @@ _test-release: $(if $(filter 1,$(TEST_NO_BUILD)),,all $(ARCH_BOOT_DEPS))
 		--boot-command '$(QEMU_BOOT_COMMAND)' --smoke --cpus $(SMP) \
 		-- $(QEMU) $(QEMU_FLAGS) $(TEST_QEMU_DISPLAY)
 
-DISTRO_PACKAGES := bash coreutils util-linux sed curl iputils iperf3 networkmanager db tcl tk
+DISTRO_PACKAGES := bash busybox coreutils util-linux sed curl iputils iperf3 networkmanager db tcl tk
 FS_BLOCK_SIZE ?= 1024
 BENCH_DISK_SIZE ?= 32M
 CHECKS_DIR := $(abspath $(BUILD))/tests/scenarios
@@ -129,6 +129,7 @@ CHECK_ARTIFACT = $(if $(check_artifact_$(CHECK)),$(check_artifact_$(CHECK)),$(CH
 CHECK_IMAGE_COPY = $(CHECKS_DIR)/$(CHECK)$(suffix $(ARCH_CHECK_BOOT_IMAGE))
 CHECK_NEEDS_DISK = $(filter $(CHECK),$(DISK_CHECKS))
 DISTRO_STAMP = $(USER_DISTROOT)/.distro-packages
+CHECK_DIST_ROOT = $(if $(filter $(CHECK),$(DISTRO_CHECKS)),$(USER_DISTROOT),$(USER_RUNTIME_ROOT))
 CHECK_MODE = $(if $(filter $(CHECK),$(POWEROFF_CHECKS)),--poweroff,--smoke)
 TEST_NETWORK ?= $(QEMU_NETWORK)
 QEMU_GPU = $(if $(check_$(CHECK)_gpu),$(check_$(CHECK)_gpu),$(if $(check_$(CHECK)_large),$(if $(check_$(CHECK)_gl),$(QEMU_GPU_GL_LARGE),$(QEMU_GPU_DEFAULT_LARGE)),$(if $(check_$(CHECK)_gl),$(QEMU_GPU_GL),$(QEMU_GPU_DEFAULT))))
@@ -152,7 +153,7 @@ $(DISTRO_STAMP): user/tools/fetch-distro.py tests/suite.json user-packages
 
 $(CHECK_IMAGE): tests/suite.json tests/suite.py $(wildcard tests/fixtures/*) $(wildcard user/images/*.list) check-programs $(USER_SITE) $(DISTRO_DEPENDENCIES) $(if $(filter $(CHECK),$(DISTRO_CHECKS)),$(DISTRO_STAMP))
 	$(PYTHON) tests/run.py image $(CHECK) --arch $(ARCH) --output $(CHECKS_DIR)/$(CHECK)
-	$(PYTHON) user/tools/mkimage.py initramfs --arch $(ARCH) --output $@ --manifest $(CHECK_MANIFEST) --sysroot $(USER_SYSROOT) --build-root $(abspath $(BUILD)) --dist-root $(USER_DISTROOT)
+	$(PYTHON) user/tools/mkimage.py initramfs --arch $(ARCH) --output $@ --manifest $(CHECK_MANIFEST) --sysroot $(USER_SYSROOT) --build-root $(abspath $(BUILD)) --dist-root $(CHECK_DIST_ROOT)
 
 _check: $(if $(filter 1,$(TEST_NO_BUILD)),,$(KERNEL_IMAGE) $(ARCH_ALL) $(ARCH_BOOT_DEPS) $(CHECK_IMAGE_FILE) $(if $(CHECK_NEEDS_DISK),_check-disk))
 	$(if $(ARCH_CHECK_BOOT_IMAGE),@mkdir -p $(dir $(CHECK_IMAGE_COPY)) && cp $(ARCH_CHECK_BOOT_IMAGE) $(CHECK_IMAGE_COPY),@true)

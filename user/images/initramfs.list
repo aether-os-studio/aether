@@ -23,7 +23,7 @@ config NVIDIA_OPEN file /drivers/nvidia.elf @sysroot/drivers/nvidia.elf
 config NVIDIA_OPEN tree /lib/firmware/nvidia @sysroot/lib/firmware/nvidia
 
 # Boot/recovery tools share one executable.
-file /bin/busybox          @sysroot/usr/bin/busybox
+file /bin/busybox          @dist/usr/bin/busybox
 link /bin/sh               busybox
 link /bin/ash              busybox
 link /bin/cat              busybox

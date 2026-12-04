@@ -1507,6 +1507,16 @@ int posix_inet_setsockopt(struct posix_socket *socket, uint32_t level,
         return AETHER_INVALID;
     int32_t number;
     memcpy(&number, value, sizeof(number));
+    /* AF_INET6 sockets own IPv6 PCBs, so this is their existing behavior. */
+    if (level == 41 && option == 26) {
+        if (socket->domain != 10)
+            return AETHER_POSIX_NO_OPTION;
+        if (number != 0 && number != 1)
+            return AETHER_INVALID;
+        if (number == 1)
+            return AETHER_OK;
+        return AETHER_POSIX_NOT_SUPPORTED;
+    }
     if (((level == 1 && (option == 29 || option == 35)) ||
          (level == 0 && (option == 11 || option == 12)) ||
          (level == 41 && (option == 25 || option == 51))) &&
@@ -1645,7 +1655,13 @@ int posix_inet_getsockopt(struct posix_socket *socket, uint32_t level,
         return AETHER_INVALID;
     ulock_lock(&lock);
     int32_t number;
-    if ((level == 0 && option == 12) || (level == 41 && option == 51))
+    if (level == 41 && option == 26) {
+        if (socket->domain != 10) {
+            ulock_unlock(&lock);
+            return AETHER_POSIX_NO_OPTION;
+        }
+        number = 1;
+    } else if ((level == 0 && option == 12) || (level == 41 && option == 51))
         number = socket->inet->receive_hop_limit;
     else if ((level == 0 && option == 11) || (level == 41 && option == 25))
         number = socket->inet->receive_errors;

@@ -3,6 +3,18 @@ set -eu
 if [ "${AETHER_NETWORK_BENCH:-0}" = 1 ]; then
     /tests/curlwait.elf 30
     /usr/bin/iperf3 --version
+    /usr/bin/iperf3 -6 -s --one-off -B ::1 -p 5202 --forceflush &
+    iperf_server=$!
+    trap 'kill "$iperf_server" 2>/dev/null || true; wait "$iperf_server" 2>/dev/null || true' EXIT
+    echo "iperf: IPv6 listener"
+    for attempt in 1 2 3 4 5; do
+        if /usr/bin/iperf3 -6 -c ::1 -p 5202 -t 3 -O 1 -i 0 -f m; then
+            break
+        fi
+        [ "$attempt" -lt 5 ] || exit 1
+    done
+    wait "$iperf_server"
+    trap - EXIT
     for direction in forward reverse; do
         reverse=
         [ "$direction" != reverse ] || reverse=-R

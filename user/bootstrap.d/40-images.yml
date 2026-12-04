@@ -19,6 +19,8 @@ tasks:
       - "@SOURCE_ROOT@/@OPTION:initramfs_manifest@"
       - --sysroot
       - "@SYSROOT_DIR@"
+      - --dist-root
+      - "@BUILD_ROOT@/distro-runtime"
       - --config
       - "@BUILD_ROOT@/aether.config"
   - name: rootfs

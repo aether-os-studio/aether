@@ -2060,7 +2060,7 @@
           "file /tests/curlwait.elf @build/tests/curlwait.elf",
           "file /tests/dns.elf @build/tests/dns.elf",
           "file /usr/bin/ping @dist/usr/bin/ping",
-          "@shell",
+          "@dist-shell",
           "file /usr/bin/curl @dist/usr/bin/curl",
           "@loader",
           "libs /usr/lib @sysroot/lib",
@@ -2085,7 +2085,7 @@
           "dir /run 0755",
           "dir /var 0755",
           "file /networkmanager.sh @repo/tests/fixtures/networkmanager.sh",
-          "@shell",
+          "@dist-shell",
           "file /bin/mount @sysroot/usr/bin/mount",
           "file /bin/mkdir @sysroot/usr/bin/mkdir",
           "file /bin/sleep @sysroot/usr/bin/sleep",
@@ -2132,7 +2132,7 @@
           "dir /run 0755",
           "dir /var 0755",
           "file /networkmanager-hotplug.sh @repo/tests/fixtures/networkmanager-hotplug.sh",
-          "@shell",
+          "@dist-shell",
           "file /bin/mount @sysroot/usr/bin/mount",
           "file /bin/mkdir @sysroot/usr/bin/mkdir",
           "file /bin/sleep @sysroot/usr/bin/sleep",
@@ -2184,7 +2184,7 @@
           "file /tests/curlwait.elf @build/tests/curlwait.elf",
           "file /network.sh @repo/tests/fixtures/network.sh",
           "dir /tmp 1777",
-          "@shell",
+          "@dist-shell",
           "@loader",
           "file /usr/bin/iperf3 @dist/usr/bin/iperf3",
           "file /usr/lib/libgcc_s.so.1 @dist/usr/lib/libgcc_s.so.1",
@@ -2500,6 +2500,10 @@
       ],
       "shell": [
         "file /bin/bash @sysroot/usr/bin/bash",
+        "link /bin/sh bash"
+      ],
+      "dist-shell": [
+        "file /bin/bash @dist/usr/bin/bash",
         "link /bin/sh bash"
       ],
       "wayland": [
