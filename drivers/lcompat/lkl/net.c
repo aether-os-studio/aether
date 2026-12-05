@@ -25,7 +25,7 @@ struct interface {
     const struct aether_queue_header *mapping;
     int packet;
     bool seen, carrier, mapped;
-    bool publish;
+    bool publish, ready;
     char host_name[sizeof(((struct aether_link_message *)0)->name)];
     uint32_t host_index;
     size_t capacity;
@@ -45,7 +45,8 @@ struct lcompat_net {
     struct interface *interfaces;
 };
 
-static int inspect(int fd, const char *name, struct aether_link_message *id) {
+static int inspect(int fd, const char *name, struct aether_link_message *id,
+                   short *flags) {
     struct ifreq req = {0};
     size_t n = strlen(name);
     if (n >= IFNAMSIZ)
@@ -73,9 +74,20 @@ static int inspect(int fd, const char *name, struct aether_link_message *id) {
         lkl_sys_close((unsigned int)phy);
     }
     r = lkl_sys_ioctl(fd, SIOCGIFFLAGS, (unsigned long)&req);
-    if (!r && (req.ifr_flags & IFF_RUNNING))
-        id->flags |= AETHER_LINK_CARRIER;
+    if (!r) {
+        *flags = req.ifr_flags;
+        if (req.ifr_flags & IFF_RUNNING)
+            id->flags |= AETHER_LINK_CARRIER;
+    }
     return (int)r;
+}
+
+static int bring_up(int fd, const char *name, short flags) {
+    if (flags & IFF_UP)
+        return 0;
+    struct ifreq req = {.ifr_flags = flags | IFF_UP};
+    strcpy(req.ifr_name, name); /* inspect checked IFNAMSIZ */
+    return (int)lkl_sys_ioctl(fd, SIOCSIFFLAGS, (unsigned long)&req);
 }
 
 static void close_link(struct interface *i) {
@@ -133,7 +145,7 @@ static int connect_link(struct interface *i, aether_handle_t factory) {
     return 0;
 }
 
-static int open_link(struct lcompat_net *net, const char *name,
+static int open_link(struct lcompat_net *net,
                      const struct aether_link_message *id) {
     int64_t factory = aether_net_link_endpoint();
     if (factory <= 0)
@@ -154,15 +166,6 @@ static int open_link(struct lcompat_net *net, const char *name,
     int yes = 1;
     r = (int)lkl_sys_setsockopt(i->packet, SOL_PACKET, PACKET_IGNORE_OUTGOING,
                                 (char *)&yes, sizeof(yes));
-    if (r < 0)
-        goto out;
-    struct ifreq req = {0};
-    strcpy(req.ifr_name, name); /* inspect checked IFNAMSIZ */
-    r = (int)lkl_sys_ioctl(i->packet, SIOCGIFFLAGS, (unsigned long)&req);
-    if (!r && !(req.ifr_flags & IFF_UP)) {
-        req.ifr_flags |= IFF_UP;
-        r = (int)lkl_sys_ioctl(i->packet, SIOCSIFFLAGS, (unsigned long)&req);
-    }
     if (r < 0)
         goto out;
     struct sockaddr_ll addr = {.sll_family = AF_PACKET,
@@ -231,8 +234,11 @@ static int discover(struct lcompat_net *net, int fd) {
         if (entry->d_name[0] == '.')
             continue;
         struct aether_link_message id = {.operation = AETHER_LINK_ATTACH};
-        if (inspect(fd, entry->d_name, &id) ||
-            (net->wireless_only && !(id.flags & AETHER_LINK_WIRELESS)))
+        short flags;
+        if (inspect(fd, entry->d_name, &id, &flags))
+            continue;
+        bool wireless = (id.flags & AETHER_LINK_WIRELESS) != 0;
+        if (net->wireless_only && !wireless)
             continue;
         struct interface *i = net->interfaces;
         while (i && i->identity.index != id.index)
@@ -243,18 +249,26 @@ static int discover(struct lcompat_net *net, int fd) {
                       !memcmp(i->identity.mac, id.mac, ETH_ALEN);
             i->identity.flags = id.flags;
         } else {
-            r = open_link(net, entry->d_name, &id);
+            r = wireless ? 0 : bring_up(fd, entry->d_name, flags);
+            if (!r)
+                r = open_link(net, &id);
             if (r) {
                 error = r;
                 continue;
             }
             i = net->interfaces;
         }
-        if (i->seen && !i->mapped && (id.flags & AETHER_LINK_WIRELESS)) {
+        if (!i->seen || !wireless)
+            continue;
+        /* IFF_UP can load runtime firmware or fail while rfkill is active.
+         * Publish the interface with its nl80211 mapping first. */
+        r = 0;
+        if (!i->mapped)
             r = publish_radio(net, i, entry->d_name);
-            if (r)
-                error = r;
-        }
+        else if (i->ready)
+            r = bring_up(fd, entry->d_name, flags);
+        if (r)
+            error = r;
     }
     r = lkl_errdir(dir);
     lkl_closedir(dir);
@@ -293,6 +307,7 @@ static int forward(struct interface *i) {
         if (r)
             return r == AETHER_BUSY ? 0 : -ENOTCONN;
         i->publish = false;
+        i->ready = true;
     }
     if (aether_channel_status(i->session))
         return -ENOTCONN;

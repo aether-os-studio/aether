@@ -40,6 +40,12 @@ sources:
     format: raw
     filename: firmware-realtek.deb
     checksum: sha256:6361ee6b7038630323514e7eb342bd61342709af9a0b55fbda59415ceccaded4
+  - name: firmware-iwlwifi
+    subdir: sources
+    url: https://deb.debian.org/debian/pool/non-free-firmware/f/firmware-nonfree/firmware-iwlwifi_20261019-1_all.deb
+    format: raw
+    filename: firmware-iwlwifi.deb
+    checksum: sha256:9d46393322be278016c32fa5c69af654f92c8ede82027701add96af22de0b4a3
   - name: wireless-regdb
     subdir: sources
     url: https://cdn.kernel.org/pub/software/network/wireless-regdb/wireless-regdb-2026.09.03.tar.xz

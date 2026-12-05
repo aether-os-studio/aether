@@ -88,7 +88,7 @@
  			   unsigned long attrs)
  {
 -	void *vaddr = page_to_virt(alloc_pages(gfp, get_order(size)));
-+	struct page *page = alloc_pages(gfp, get_order(size));
++	struct page *page = alloc_pages(gfp | __GFP_ZERO, get_order(size));
 +	if (!page)
 +		return NULL;
 +	void *vaddr = page_to_virt(page);

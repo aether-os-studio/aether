@@ -1,0 +1,62 @@
+--- a/drivers/net/wireless/intel/iwlwifi/pcie/gen1_2/rx.c
++++ b/drivers/net/wireless/intel/iwlwifi/pcie/gen1_2/rx.c
+@@ -2248,6 +2248,25 @@ irqreturn_t iwl_pcie_isr(int irq, void *data)
+ 	if (!trans)
+ 		return IRQ_NONE;
+ 
++	if (IS_ENABLED(CONFIG_LKL)) {
++		struct iwl_trans_pcie *trans_pcie = IWL_TRANS_GET_PCIE_TRANS(trans);
++		u32 mask = iwl_read32(trans, CSR_INT_MASK);
++
++		/* The PCI host polls even when the device has not interrupted.
++		 * An empty interrupt would leave the boot-time mask cleared.
++		 */
++		if (!mask)
++			return IRQ_NONE;
++		if (READ_ONCE(trans_pcie->use_ict)) {
++			int index = READ_ONCE(trans_pcie->ict_index);
++
++			if (!READ_ONCE(trans_pcie->ict_tbl[index]))
++				return IRQ_NONE;
++		} else if (!(iwl_read32(trans, CSR_INT) & mask)) {
++			return IRQ_NONE;
++		}
++	}
++
+ 	/* Disable (but don't clear!) interrupts here to avoid
+ 	 * back-to-back ISRs and sporadic interrupts from our NIC.
+ 	 * If we have something to service, the tasklet will re-enable ints.
+--- a/drivers/net/wireless/intel/iwlwifi/pcie/gen1_2/trans-gen2.c
++++ b/drivers/net/wireless/intel/iwlwifi/pcie/gen1_2/trans-gen2.c
+@@ -3,6 +3,8 @@
+  * Copyright (C) 2017 Intel Deutschland GmbH
+  * Copyright (C) 2018-2025 Intel Corporation
+  */
++#include <linux/timekeeping.h>
++
+ #include "iwl-trans.h"
+ #include "iwl-prph.h"
+ #include "pcie/iwl-context-info.h"
+@@ -447,10 +449,9 @@
+ 
+ static void iwl_pcie_spin_for_iml(struct iwl_trans *trans)
+ {
+-/* in practice, this seems to complete in around 20-30ms at most, wait 100 */
+-#define IML_WAIT_TIMEOUT	(HZ / 10)
+-	struct iwl_trans_pcie *trans_pcie = IWL_TRANS_GET_PCIE_TRANS(trans);
+-	unsigned long end_time = jiffies + IML_WAIT_TIMEOUT;
++	struct iwl_trans_pcie *trans_pcie = IWL_TRANS_GET_PCIE_TRANS(trans);
++	/* IML usually completes in 20-30 ms. LKL can defer ticks in this loop. */
++	ktime_t deadline = ktime_add_ms(ktime_get(), 100);
+ 	u32 value, loops = 0;
+ 	bool irq = false;
+ 
+@@ -461,7 +462,7 @@
+ 	IWL_DEBUG_INFO(trans, "Polling for IML load - CSR_LTR_LAST_MSG=0x%x\n",
+ 		       value);
+ 
+-	while (time_before(jiffies, end_time)) {
++	while (ktime_before(ktime_get(), deadline)) {
+ 		if (iwl_read32(trans, CSR_MSIX_HW_INT_CAUSES_AD) &
+ 				MSIX_HW_INT_CAUSES_REG_IML) {
+ 			irq = true;

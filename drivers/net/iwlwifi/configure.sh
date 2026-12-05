@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+
+sh "$(dirname "$0")/../../lcompat/lkl/minconfig.sh" "$1" "$2" \
+    NET INET UNIX PACKET NETDEVICES WLAN WLAN_VENDOR_INTEL WIRELESS \
+    CFG80211 MAC80211 MAC80211_RC_MINSTREL RFKILL PCI MMU FW_LOADER IWLWIFI IWLMVM

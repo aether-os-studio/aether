@@ -210,31 +210,52 @@ static int access_io(const volatile void *addr, void *val, int size,
     return active->original.iomem_access(addr, val, size, write);
 }
 
-static void ram_init(unsigned long size) {
+int lcompat_pci_host_reserve_ram(struct lcompat_pci *pci, size_t size) {
+    if (!size || size % pci->page_size)
+        return -EINVAL;
+    if (pci->ram)
+        return pci->size == size ? 0 : -EBUSY;
     /* The backing handle is shared by the direct map, vmalloc aliases and
      * exported pages. Keep the device's DMA addresses separate from CPU VAs. */
-    int64_t h = aether_dma_create_runs(active->control->memory, size);
+    int64_t h = aether_dma_create_runs(pci->control->memory, size);
     if (h < 0)
-        return;
-    active->ram = (aether_handle_t)h;
+        return -ENOMEM;
+    struct dma_extent *extents = NULL;
+    int result = -ENOMEM;
     size_t offset = 0;
-    for (uint32_t index = 0; offset < size; ++index) {
+    uint32_t index = 0;
+    while (offset < size) {
         struct aether_dma_run run;
-        if (aether_dma_run(active->ram, index, &run) != AETHER_OK ||
-            !run.length || run.length > size - offset)
-            return;
+        if (aether_dma_run((aether_handle_t)h, index, &run) != AETHER_OK ||
+            !run.length || run.length > size - offset) {
+            result = -EIO;
+            goto fail;
+        }
         struct dma_extent *next =
-            reallocarray(active->extents, (size_t)index + 1, sizeof(*next));
+            reallocarray(extents, (size_t)index + 1, sizeof(*next));
         if (!next)
-            return;
-        active->extents = next;
-        next[index] = (struct dma_extent){offset, run};
-        ++active->extent_count;
+            goto fail;
+        extents = next;
+        extents[index++] = (struct dma_extent){offset, run};
         offset += run.length;
     }
-    active->page_cache = calloc(size / active->page_size, 1);
-    if (active->page_cache)
-        active->size = size;
+    uint8_t *cache = calloc(size / pci->page_size, 1);
+    if (!cache)
+        goto fail;
+    pci->ram = (aether_handle_t)h;
+    pci->extents = extents;
+    pci->extent_count = index;
+    pci->page_cache = cache;
+    pci->size = size;
+    return 0;
+fail:
+    free(extents);
+    aether_destroy_handle((aether_handle_t)h);
+    return result;
+}
+
+static void ram_init(unsigned long size) {
+    (void)lcompat_pci_host_reserve_ram(active, size);
 }
 
 static uint32_t cache_mode(enum lkl_prot prot) {
@@ -449,9 +470,13 @@ static void *poll_interrupt(void *arg) {
 
 static int init_irq(struct lkl_pci_dev *handle, int irq) {
     struct lcompat_pci *pci = (void *)handle;
+    if (irq <= 0)
+        return -EINVAL;
     atomic_store(&pci->irq, irq);
     int err = pthread_create(&pci->poller, NULL, poll_interrupt, pci);
     pci->polling = !err;
+    if (err)
+        atomic_store(&pci->irq, 0);
     return -err;
 }
 
@@ -663,8 +688,6 @@ void lcompat_pci_host_close(struct lcompat_pci *pci) {
         *pci->operations = pci->original;
     if (pci == active)
         active = NULL;
-    if (pci->ram)
-        aether_destroy_handle(pci->ram);
     if (pci->vmap_base)
         (void)aether_unmap(0, pci->vmap_base, pci->vmap_size);
     free(pci->page_cache);
@@ -677,5 +700,8 @@ void lcompat_pci_host_close(struct lcompat_pci *pci) {
         aether_destroy_handle(b->memory);
         free(b);
     }
+    /* Closing the last BAR quiesces DMA before the backing pages are freed. */
+    if (pci->ram)
+        aether_destroy_handle(pci->ram);
     free(pci);
 }

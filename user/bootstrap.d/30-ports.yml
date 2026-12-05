@@ -34,16 +34,62 @@ packages:
     labels: [config-RTW88]
     architecture: "@OPTION:arch@"
     from_source: firmware-realtek
-    sources_required: ["wireless-regdb"]
-    pkgs_required: ["aether-rtw88-runtime"]
+    pkgs_required: ["aether-rtw88-runtime", "wireless-regdb"]
     build:
       - containerless: true
         environ:
           AETHER_SYSROOT: "@SYSROOT_DIR@"
           AETHER_FIRMWARE: "@THIS_SOURCE_DIR@/firmware-realtek.deb"
-          AETHER_REGDB: "@SOURCE_ROOT@/sources/wireless-regdb"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-rtw88-firmware.sh"]
+  - name: wireless-regdb
+    architecture: "@OPTION:arch@"
+    from_source: wireless-regdb
+    build:
+      - containerless: true
+        environ:
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-wireless-regdb.sh"]
+  - name: aether-iwlwifi-runtime
+    labels: [x86_64-only, config-IWLWIFI]
+    architecture: "@OPTION:arch@"
+    from_source: linux
+    sources_required: ["lkl-arch"]
+    pkgs_required: ["glibc"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_OVERLAY: "@SOURCE_ROOT@/sources/lkl-arch/lkl.diff"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-lcompat-runtime.sh", "net/iwlwifi", "pci"]
+  - name: aether-iwlwifi
+    labels: [x86_64-only, config-IWLWIFI]
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-iwlwifi-runtime", "iwlwifi-firmware", "wireless-regdb"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-lcompat-driver.sh", "net/iwlwifi"]
+  - name: iwlwifi-firmware
+    labels: [x86_64-only, config-IWLWIFI]
+    architecture: "@OPTION:arch@"
+    from_source: firmware-iwlwifi
+    build:
+      - containerless: true
+        environ:
+          AETHER_FIRMWARE: "@THIS_SOURCE_DIR@/firmware-iwlwifi.deb"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-iwlwifi-firmware.sh"]
   - name: nvidia-firmware
     labels: [x86_64-only, config-NVIDIA_OPEN]
     architecture: "@OPTION:arch@"

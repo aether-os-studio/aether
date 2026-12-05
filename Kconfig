@@ -88,6 +88,11 @@ config RTW88
 	depends on LINUX_DRIVERS && NETSERVER && XHCI
 	default y
 
+config IWLWIFI
+	bool "Intel iwlwifi (MVM)"
+	depends on LINUX_DRIVERS && NETSERVER && ARCH_X86_64
+	default y
+
 config NVIDIA_OPEN
 	bool "NVIDIA open GPU driver (RM, NVKMS, DRM)"
 	depends on LINUX_DRIVERS && ARCH_X86_64
