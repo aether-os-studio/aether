@@ -39,8 +39,16 @@ int aether_cdev_send(aether_handle_t channel, uint32_t operation,
                                      .length = capability != 0 ? length : 0,
                                      .cookie = cookie,
                                      .control_length = sizeof(control)};
-    if (capability != 0)
+    if (capability != 0) {
         message.rights = capability_rights(operation);
+        if ((operation == AETHER_CDEV_MMAP &&
+             control.arguments[AETHER_CDEV_MMAP_READONLY]) ||
+            ((operation == AETHER_CDEV_FD_EXPORT ||
+              operation == AETHER_CDEV_ANSWER) &&
+             (control.arguments[2] == AETHER_CDEV_EXPORT_SYNC ||
+              !(control.arguments[1] & AETHER_CDEV_RDWR))))
+            message.rights &= ~(uint32_t)AETHER_RIGHT_WRITE;
+    }
     memcpy(message.control, &control, sizeof(control));
     return aether_channel_send(channel, &message);
 }

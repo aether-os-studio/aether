@@ -3,6 +3,7 @@
 #include <aether/ambus.h>
 #include <aether/hashmap.h>
 #include <aether/lock.h>
+#include <aether/posix.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
 #include <aether/thread.h>
@@ -20,6 +21,7 @@
 #define CDEV_EFAULT 14
 #define CDEV_ENOTTY 25
 #define CDEV_EINVAL 22
+#define CDEV_EBADF 9
 #define CDEV_ENOMEM 12
 #define CDEV_EIO 5
 
@@ -49,7 +51,7 @@ struct cdev_file {
     struct aether_cdev_status *status;
     void *private, *stack;
     bool opened, in_request;
-    uint64_t cookie;
+    uint64_t cookie, ioctl_pointer;
 };
 
 /* Which file each service thread belongs to, by kernel thread identifier. */
@@ -110,8 +112,10 @@ static uint64_t next_token(void) {
 }
 
 /* The handle is stored before the thread runs, which may exit at once. */
-static int spawn(void (*entry)(void *), void *argument, void **stack,
-                 aether_handle_t *handle) {
+static int spawn(struct cdev_server *server, void (*entry)(void *),
+                 void *argument, void **stack, aether_handle_t *handle) {
+    if (server->ops->start_thread)
+        return server->ops->start_thread(entry, argument);
     reap();
     *stack = umalloc(THREAD_STACK);
     if (*stack == NULL)
@@ -351,24 +355,65 @@ struct cdev_file *cdev_file_from_fd(int fd) {
     return file != NULL ? cdev_file_from_fd_of(fd, file->server->major) : NULL;
 }
 
-int cdev_fd_memory(int fd, aether_handle_t *memory, uint64_t *size) {
-    uint64_t arguments[AETHER_CDEV_SLOTS] = {(uint64_t)(uint32_t)fd};
+int cdev_next_fd(unsigned int first) {
+    if (first >= AETHER_POSIX_FD_LIMIT)
+        return -1;
+    uint64_t arguments[AETHER_CDEV_SLOTS] = {
+        [AETHER_CDEV_FILE_FD] = first, [AETHER_CDEV_FILE_NEXT] = 1};
+    struct aether_cdev_control answer = {0};
+    int ret = callback(AETHER_CDEV_FILE, arguments, &answer, 0, 0, NULL);
+    /* Older clients only implement exact lookup. Let the caller probe each
+     * candidate with its usual file/token/owner checks. */
+    if (!answer.arguments[AETHER_CDEV_FILE_NEXT])
+        return ret == AETHER_OK || ret == AETHER_NOT_FOUND ? (int)first : -1;
+    uint64_t fd = answer.arguments[AETHER_CDEV_FILE_FD];
+    return ret == AETHER_OK && fd >= first && fd < AETHER_POSIX_FD_LIMIT
+               ? (int)fd
+               : -1;
+}
+
+static int fd_memory(int fd, uint32_t kind, aether_handle_t *memory,
+                     uint64_t *size) {
+    uint64_t arguments[AETHER_CDEV_SLOTS] = {(uint64_t)(uint32_t)fd, kind};
     struct aether_cdev_control answer;
     aether_handle_t received = 0;
     int result =
         callback(AETHER_CDEV_FD_MEMORY, arguments, &answer, 0, 0, &received);
-    if (result != AETHER_OK)
+    if (result != AETHER_OK) {
+        if (received != 0)
+            (void)aether_destroy_handle(received);
         return result;
+    }
     if (received == 0)
         return AETHER_INVALID;
+    if (kind == AETHER_CDEV_MEMORY_EVENTFD &&
+        (answer.arguments[0] != AETHER_PAGE_SIZE ||
+         answer.arguments[2] != kind)) {
+        (void)aether_destroy_handle(received);
+        return AETHER_INVALID;
+    }
     *memory = received;
     *size = answer.arguments[0];
     return AETHER_OK;
 }
 
-int cdev_fd_export(aether_handle_t memory, uint64_t size, uint32_t flags,
-                   int *fd) {
-    uint64_t arguments[AETHER_CDEV_SLOTS] = {size, flags};
+int cdev_fd_memory(int fd, aether_handle_t *memory, uint64_t *size) {
+    return fd_memory(fd, AETHER_CDEV_EXPORT_DMABUF, memory, size);
+}
+
+int cdev_fd_sync_memory(int fd, aether_handle_t *memory) {
+    uint64_t size;
+    return fd_memory(fd, AETHER_CDEV_EXPORT_SYNC, memory, &size);
+}
+
+int cdev_fd_eventfd_memory(int fd, aether_handle_t *memory) {
+    uint64_t size;
+    return fd_memory(fd, AETHER_CDEV_MEMORY_EVENTFD, memory, &size);
+}
+
+static int export_fd(aether_handle_t memory, uint64_t size, uint32_t flags,
+                     uint32_t kind, int *fd) {
+    uint64_t arguments[AETHER_CDEV_SLOTS] = {size, flags, kind};
     struct aether_cdev_control answer;
     int result =
         callback(AETHER_CDEV_FD_EXPORT, arguments, &answer, memory, size, NULL);
@@ -377,16 +422,41 @@ int cdev_fd_export(aether_handle_t memory, uint64_t size, uint32_t flags,
     return result;
 }
 
+int cdev_fd_export(aether_handle_t memory, uint64_t size, uint32_t flags,
+                   int *fd) {
+    return export_fd(memory, size, flags, AETHER_CDEV_EXPORT_DMABUF, fd);
+}
+
+int cdev_fd_export_sync(aether_handle_t state, uint64_t size, int *fd) {
+    return export_fd(state, size, 0, AETHER_CDEV_EXPORT_SYNC, fd);
+}
+
+uint64_t cdev_ioctl_pointer(const struct cdev_file *file) {
+    return file->ioctl_pointer;
+}
+
 static int serve_ioctl(struct cdev_file *file,
                        const struct aether_cdev_control *control) {
     uint64_t request = control->arguments[AETHER_CDEV_IOCTL_REQUEST];
     uint64_t size = control->arguments[AETHER_CDEV_IOCTL_SIZE];
+    uint64_t fd = control->arguments[AETHER_CDEV_IOCTL_EXPORTED_FD];
+    const struct cdev_ops *ops = file->server->ops;
     int64_t result = -CDEV_EFAULT;
-    if (file->window_map != NULL && size <= AETHER_CDEV_ARGUMENT_MAX)
-        result = file->server->ops->ioctl != NULL
-                     ? file->server->ops->ioctl(file->private, file, request,
-                                                file->window_map, (size_t)size)
-                     : -CDEV_ENOTTY;
+    file->ioctl_pointer = control->arguments[AETHER_CDEV_IOCTL_POINTER];
+    if (file->window_map != NULL && size <= AETHER_CDEV_ARGUMENT_MAX) {
+        if (fd != 0) {
+            result = fd > AETHER_POSIX_FD_LIMIT ? -CDEV_EBADF
+                     : ops->fd_ioctl
+                         ? ops->fd_ioctl(file->private, (int)(fd - 1), request,
+                                         file->window_map, (size_t)size)
+                         : -CDEV_ENOTTY;
+        } else {
+            result = ops->ioctl ? ops->ioctl(file->private, file, request,
+                                             file->window_map, (size_t)size)
+                                : -CDEV_ENOTTY;
+        }
+    }
+    file->ioctl_pointer = 0;
     uint64_t arguments[AETHER_CDEV_SLOTS] = {(uint64_t)result};
     return reply(file, AETHER_CDEV_IOCTL, AETHER_OK, 0, 0, arguments);
 }
@@ -412,10 +482,14 @@ static int serve_mmap(struct cdev_file *file,
         const struct cdev_range *range = &mapping.ranges[index];
         uint64_t arguments[AETHER_CDEV_SLOTS] = {range->offset, range->length,
                                                  mapping.count, index};
+        arguments[AETHER_CDEV_MMAP_READONLY] =
+            !(control->arguments[AETHER_CDEV_MMAP_PROT] & AETHER_PROT_WRITE);
         int sent = reply(file, AETHER_CDEV_MMAP, AETHER_OK, range->memory,
                          range->offset + range->length, arguments);
-        if (sent != AETHER_OK && result == AETHER_OK)
-            result = sent;
+        if (sent != AETHER_OK) {
+            result = reply(file, AETHER_CDEV_MMAP, sent, 0, 0, NULL);
+            break;
+        }
     }
     for (size_t index = 0; index < mapping.count; ++index)
         if (!mapping.ranges[index].borrowed)
@@ -439,17 +513,25 @@ static int serve_attach(struct cdev_file *file, aether_handle_t window) {
                  page_size, NULL);
 }
 
-static int serve_read(struct cdev_file *file,
-                      const struct aether_cdev_control *control) {
+static int serve_transfer(struct cdev_file *file,
+                          const struct aether_cdev_control *control) {
     uint64_t size = control->arguments[0];
     int64_t result = -CDEV_EINVAL;
-    if (file->window_map != NULL && size <= AETHER_CDEV_WINDOW_SIZE)
-        result = file->server->ops->read != NULL
-                     ? file->server->ops->read(file->private, file,
-                                               file->window_map, (size_t)size)
-                     : -CDEV_EINVAL;
+    const struct cdev_ops *ops = file->server->ops;
+    if (file->window_map != NULL && size <= AETHER_CDEV_WINDOW_SIZE) {
+        if (control->operation == AETHER_CDEV_READ && ops->read)
+            result =
+                ops->read(file->private, file, file->window_map, (size_t)size);
+        if (control->operation == AETHER_CDEV_WRITE && ops->write)
+            result = (file->flags & AETHER_CDEV_ACCMODE) == AETHER_CDEV_RDONLY
+                         ? -CDEV_EBADF
+                         : ops->write(file->private, file, file->window_map,
+                                      (size_t)size);
+        if (result > (int64_t)size)
+            result = -CDEV_EIO;
+    }
     uint64_t arguments[AETHER_CDEV_SLOTS] = {(uint64_t)result};
-    return reply(file, AETHER_CDEV_READ, AETHER_OK, 0, 0, arguments);
+    return reply(file, control->operation, AETHER_OK, 0, 0, arguments);
 }
 
 static void file_main(void *argument) {
@@ -467,12 +549,18 @@ static void file_main(void *argument) {
                                    file->flags, &file->private);
     file->in_request = false;
     file->opened = result == AETHER_OK;
-    uint64_t arguments[AETHER_CDEV_SLOTS] = {file->id, file->token};
-    if (reply(file, AETHER_CDEV_OPEN, result, file->opened ? file->session : 0,
-              0, arguments) != AETHER_OK)
-        file->opened = false;
-    bool running = file->opened;
+    uint64_t arguments[AETHER_CDEV_SLOTS] = {
+        file->id, file->token,
+        server->ops->write ? AETHER_CDEV_FEATURE_WRITE : 0};
+    bool running =
+        reply(file, AETHER_CDEV_OPEN, result, file->opened ? file->session : 0,
+              0, arguments) == AETHER_OK &&
+        file->opened;
     while (running) {
+        struct aether_queue_wait waits[2] = {
+            {file->queue, aether_queue_sequence(file->mapping)}};
+        if (server->ops->observe)
+            server->ops->observe(file->private, file, &waits[1]);
         struct aether_completion completion;
         aether_handle_t capability = 0;
         result = aether_queue_receive(file->queue, file->mapping, &completion,
@@ -480,8 +568,8 @@ static void file_main(void *argument) {
         if (result == AETHER_BUSY) {
             if (aether_channel_status(file->reply) != AETHER_OK)
                 break;
-            (void)aether_queue_wait(file->queue, file->mapping,
-                                    deadline_after(LIVENESS_NS));
+            (void)aether_wait_queues(waits, waits[1].queue ? 2 : 1,
+                                     deadline_after(LIVENESS_NS));
             continue;
         }
         if (result != AETHER_OK)
@@ -506,7 +594,8 @@ static void file_main(void *argument) {
             result = serve_mmap(file, &control);
             break;
         case AETHER_CDEV_READ:
-            result = serve_read(file, &control);
+        case AETHER_CDEV_WRITE:
+            result = serve_transfer(file, &control);
             break;
         case AETHER_CDEV_CLOSE:
             running = false;
@@ -523,6 +612,13 @@ static void file_main(void *argument) {
         if (result == AETHER_CLOSED)
             break;
     }
+    ulock_lock(&server->lock);
+    (void)uhashmap_remove(&server->files, file->id);
+    ulock_unlock(&server->lock);
+    /* The driver-private state belongs to this worker. Borrowers looking
+     * up a client descriptor must finish using it before close runs. */
+    while (atomic_load(&file->references) > 1)
+        (void)aether_yield();
     if (file->opened && server->ops->close != NULL) {
         file->in_request = true;
         server->ops->close(file->private, file);
@@ -530,11 +626,8 @@ static void file_main(void *argument) {
     }
     if (file->opened)
         (void)reply(file, AETHER_CDEV_CLOSE, AETHER_OK, 0, 0, NULL);
-    ulock_lock(&server->lock);
-    (void)uhashmap_remove(&server->files, file->id);
-    ulock_unlock(&server->lock);
     /* The stack is in use until exit; the next spawn frees it. */
-    struct grave *grave = ucalloc(1, sizeof(*grave));
+    struct grave *grave = file->thread ? ucalloc(1, sizeof(*grave)) : NULL;
     ulock_lock(&threads_lock);
     (void)uhashmap_remove(&threads, file->thread_id);
     if (grave != NULL) {
@@ -543,7 +636,8 @@ static void file_main(void *argument) {
     }
     ulock_unlock(&threads_lock);
     cdev_file_put(file);
-    aether_thread_exit(0);
+    if (!server->ops->start_thread)
+        aether_thread_exit(0);
 }
 
 static int file_channels(struct cdev_file *file) {
@@ -602,7 +696,8 @@ static void open_file(struct cdev_server *server,
         ulock_unlock(&server->lock);
     }
     if (result == AETHER_OK) {
-        if (spawn(file_main, file, &file->stack, &file->thread) != AETHER_OK) {
+        if (spawn(server, file_main, file, &file->stack, &file->thread) !=
+            AETHER_OK) {
             ulock_lock(&server->lock);
             (void)uhashmap_remove(&server->files, file->id);
             ulock_unlock(&server->lock);
@@ -721,6 +816,14 @@ static void major_name(uint32_t major, char name[AMBUS_NAME_SIZE]) {
 int cdev_server_start(struct cdev_server **out, aether_handle_t bus,
                       uint32_t major, const struct cdev_ops *ops,
                       void *context) {
+    char name[AMBUS_NAME_SIZE];
+    major_name(major, name);
+    return cdev_server_start_named(out, bus, name, major, ops, context);
+}
+
+int cdev_server_start_named(struct cdev_server **out, aether_handle_t bus,
+                            const char *name, uint32_t major,
+                            const struct cdev_ops *ops, void *context) {
     struct aether_kernel_info kernel;
     if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &kernel, sizeof(kernel)) !=
         sizeof(kernel))
@@ -747,19 +850,20 @@ int cdev_server_start(struct cdev_server **out, aether_handle_t bus,
     }
     if (handle >= 0) {
         server->channel = (aether_handle_t)handle;
-        char name[AMBUS_NAME_SIZE];
-        major_name(major, name);
         result = ambus_register(bus, server->channel, name, REGISTER_COOKIE);
     }
     if (result >= 0)
         result = await_registration(server);
     void *stack = NULL;
     if (result >= 0) {
-        result = spawn(endpoint_main, server, &stack, &server->thread);
+        result = spawn(server, endpoint_main, server, &stack, &server->thread);
     }
     if (result != AETHER_OK) {
         if (server->channel != 0)
             (void)aether_destroy_handle(server->channel);
+        if (server->mapping != NULL)
+            (void)aether_unmap(0, (uintptr_t)server->mapping,
+                               server->mapping->mapping_size);
         if (server->queue != 0)
             (void)aether_destroy_handle(server->queue);
         ufree(server);

@@ -57,7 +57,8 @@ enum aether_net_operation {
     AETHER_NET_ROUTING,
     AETHER_NET_EVENT,
     AETHER_NET_TCP_INFO,
-    AETHER_NET_PENDING
+    AETHER_NET_PENDING,
+    AETHER_NET_SET_LINK_UP
 };
 
 struct aether_net_tcp_info {
@@ -90,6 +91,8 @@ struct aether_net_control {
 };
 _Static_assert(sizeof(struct aether_net_control) == AETHER_IPC_CONTROL_SIZE,
                "network control must fit in an IPC completion");
+
+#define AETHER_NET_INTERFACE_WIRELESS 4U
 
 struct aether_net_interface {
     uint32_t index;

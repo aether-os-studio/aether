@@ -1,0 +1,436 @@
+#define _GNU_SOURCE
+#include "net.h"
+#include "genl.h"
+#include <aether/net-link.h>
+#include <aether/syscall.h>
+#include <arpa/inet.h>
+#include <errno.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
+#include <net/if.h>
+#include <net/if_arp.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include <lkl.h>
+
+struct interface {
+    struct interface *next;
+    struct aether_link_message identity;
+    aether_handle_t queue, endpoint, session;
+    const struct aether_queue_header *mapping;
+    int packet;
+    bool seen, carrier, mapped;
+    bool publish;
+    char host_name[sizeof(((struct aether_link_message *)0)->name)];
+    uint32_t host_index;
+    size_t capacity;
+    uint32_t rx_size, tx_size;
+    uint64_t tx_cookie;
+    int tx_status;
+    bool tx_ack;
+    uint8_t frames[]; /* one frame per direction during backpressure */
+};
+
+struct lcompat_net {
+    pthread_t thread;
+    int control;
+    atomic_bool stopping;
+    bool wireless_only;
+    struct wifi_relay *relay;
+    struct interface *interfaces;
+};
+
+static int inspect(int fd, const char *name, struct aether_link_message *id) {
+    struct ifreq req = {0};
+    size_t n = strlen(name);
+    if (n >= IFNAMSIZ)
+        return -ENAMETOOLONG;
+    memcpy(req.ifr_name, name, n + 1);
+    long r = lkl_sys_ioctl(fd, SIOCGIFHWADDR, (unsigned long)&req);
+    if (r < 0 || req.ifr_hwaddr.sa_family != ARPHRD_ETHER)
+        return r < 0 ? (int)r : -EAFNOSUPPORT;
+    memcpy(id->mac, req.ifr_hwaddr.sa_data, ETH_ALEN);
+    r = lkl_sys_ioctl(fd, SIOCGIFINDEX, (unsigned long)&req);
+    if (r < 0)
+        return (int)r;
+    id->index = (uint32_t)req.ifr_ifindex;
+    r = lkl_sys_ioctl(fd, SIOCGIFMTU, (unsigned long)&req);
+    if (r < 0)
+        return (int)r;
+    if (req.ifr_mtu <= 0 || req.ifr_mtu > UINT16_MAX - ETH_HLEN - 4)
+        return -EMSGSIZE;
+    id->mtu = (uint32_t)req.ifr_mtu;
+    char path[sizeof("/sys/class/net//phy80211") + IFNAMSIZ];
+    snprintf(path, sizeof(path), "/sys/class/net/%s/phy80211", name);
+    long phy = lkl_sys_open(path, LKL_O_DIRECTORY | LKL_O_RDONLY, 0);
+    if (phy >= 0) {
+        id->flags |= AETHER_LINK_WIRELESS | AETHER_LINK_DEFER_PUBLISH;
+        lkl_sys_close((unsigned int)phy);
+    }
+    r = lkl_sys_ioctl(fd, SIOCGIFFLAGS, (unsigned long)&req);
+    if (!r && (req.ifr_flags & IFF_RUNNING))
+        id->flags |= AETHER_LINK_CARRIER;
+    return (int)r;
+}
+
+static void close_link(struct interface *i) {
+    if (i->endpoint) {
+        (void)aether_channel_close(i->endpoint);
+        (void)aether_destroy_handle(i->endpoint);
+    }
+    if (i->mapping)
+        (void)aether_unmap(0, (uintptr_t)i->mapping, i->mapping->mapping_size);
+    if (i->queue)
+        (void)aether_destroy_handle(i->queue);
+    if (i->session)
+        (void)aether_destroy_handle(i->session);
+    if (i->packet >= 0)
+        lkl_sys_close((unsigned int)i->packet);
+    free(i);
+}
+
+/* Only the factory knows the reply endpoint during this handshake. */
+static int connect_link(struct interface *i, aether_handle_t factory) {
+    int64_t h = aether_queue_create(AETHER_QUEUE_FAST_CAPACITY);
+    if (h < 0)
+        return -ENOMEM;
+    i->queue = (aether_handle_t)h;
+    h = aether_queue_map(i->queue, 0, 0);
+    if (h < 0)
+        return -ENOMEM;
+    i->mapping = (const void *)(uintptr_t)h;
+    h = aether_channel_create(i->queue);
+    if (h < 0)
+        return -ENOMEM;
+    i->endpoint = (aether_handle_t)h;
+    int r = aether_link_send(factory, i->identity, 1, i->endpoint,
+                             AETHER_RIGHT_WRITE, 0);
+    if (r)
+        return -EAGAIN;
+    uint64_t deadline =
+        (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + UINT64_C(500000000);
+    struct aether_completion c;
+    do {
+        r = aether_queue_receive(i->queue, i->mapping, &c, &i->session);
+        if (r == AETHER_BUSY)
+            (void)aether_queue_wait(i->queue, i->mapping, deadline);
+    } while (r == AETHER_BUSY &&
+             (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) < deadline);
+    struct aether_link_message ack;
+    if (r || aether_link_decode(&c, &ack) || c.cookie != 1 ||
+        ack.operation != AETHER_LINK_ATTACH || ack.status ||
+        c.flags != AETHER_COMPLETION_CHANNEL || !i->session)
+        return -ENOTCONN;
+    i->host_index = ack.index;
+    memcpy(i->host_name, ack.name, sizeof(i->host_name));
+    if (i->host_name[sizeof(i->host_name) - 1])
+        return -EPROTO;
+    return 0;
+}
+
+static int open_link(struct lcompat_net *net, const char *name,
+                     const struct aether_link_message *id) {
+    int64_t factory = aether_net_link_endpoint();
+    if (factory <= 0)
+        return factory < 0 ? (int)factory : -ENOTCONN;
+    size_t capacity = id->mtu + ETH_HLEN + 4;
+    struct interface *i = calloc(1, sizeof(*i) + 2 * capacity);
+    int r = -ENOMEM;
+    if (!i)
+        goto out;
+    i->identity = *id;
+    i->seen = true;
+    i->carrier = (id->flags & AETHER_LINK_CARRIER) != 0;
+    i->capacity = capacity;
+    i->packet = (int)lkl_sys_socket(AF_PACKET, SOCK_RAW | SOCK_NONBLOCK, 0);
+    r = i->packet;
+    if (r < 0)
+        goto out;
+    int yes = 1;
+    r = (int)lkl_sys_setsockopt(i->packet, SOL_PACKET, PACKET_IGNORE_OUTGOING,
+                                (char *)&yes, sizeof(yes));
+    if (r < 0)
+        goto out;
+    struct ifreq req = {0};
+    strcpy(req.ifr_name, name); /* inspect checked IFNAMSIZ */
+    r = (int)lkl_sys_ioctl(i->packet, SIOCGIFFLAGS, (unsigned long)&req);
+    if (!r && !(req.ifr_flags & IFF_UP)) {
+        req.ifr_flags |= IFF_UP;
+        r = (int)lkl_sys_ioctl(i->packet, SIOCSIFFLAGS, (unsigned long)&req);
+    }
+    if (r < 0)
+        goto out;
+    struct sockaddr_ll addr = {.sll_family = AF_PACKET,
+                               .sll_protocol = htons(ETH_P_ALL),
+                               .sll_ifindex = (int)id->index};
+    r = (int)lkl_sys_bind(i->packet, (struct lkl_sockaddr *)&addr,
+                          sizeof(addr));
+    if (r < 0)
+        goto out;
+    r = connect_link(i, (aether_handle_t)factory);
+    if (!r) {
+        i->next = net->interfaces;
+        net->interfaces = i;
+        i = NULL;
+    }
+out:
+    if (i)
+        close_link(i);
+    (void)aether_destroy_handle((aether_handle_t)factory);
+    return r;
+}
+
+static int publish_radio(struct lcompat_net *net, struct interface *i,
+                         const char *name) {
+    char path[sizeof("/sys/class/net//phy80211/index") + IFNAMSIZ];
+    snprintf(path, sizeof(path), "/sys/class/net/%s/phy80211/index", name);
+    int fd = (int)lkl_sys_open(path, LKL_O_RDONLY, 0);
+    if (fd < 0)
+        return fd;
+    char text[sizeof("4294967295\n")];
+    long n = lkl_sys_read(fd, text, sizeof(text) - 1);
+    lkl_sys_close((unsigned)fd);
+    if (n <= 0)
+        return -ENODEV;
+    text[n] = 0;
+    char *end;
+    unsigned long phy = strtoul(text, &end, 10);
+    if (end == text || (*end && *end != '\n') || phy > UINT32_MAX)
+        return -EPROTO;
+    int ret = net->relay ? 0 : wifi_relay_create(&net->relay);
+    if (!ret)
+        ret = wifi_relay_map(net->relay, i->identity.index, i->host_index,
+                             (uint32_t)phy, i->host_name);
+    if (!ret)
+        i->mapped = true;
+    return ret;
+}
+
+static void reset_radio(struct lcompat_net *net) {
+    wifi_relay_free(net->relay);
+    net->relay = NULL;
+    for (struct interface *i = net->interfaces; i; i = i->next)
+        i->mapped = false;
+}
+
+static int discover(struct lcompat_net *net, int fd) {
+    int r = 0;
+    struct lkl_dir *dir = lkl_opendir("/sys/class/net", &r);
+    if (!dir)
+        return r;
+    for (struct interface *i = net->interfaces; i; i = i->next)
+        i->seen = false;
+    int error = 0;
+    struct lkl_linux_dirent64 *entry;
+    while ((entry = lkl_readdir(dir))) {
+        if (entry->d_name[0] == '.')
+            continue;
+        struct aether_link_message id = {.operation = AETHER_LINK_ATTACH};
+        if (inspect(fd, entry->d_name, &id) ||
+            (net->wireless_only && !(id.flags & AETHER_LINK_WIRELESS)))
+            continue;
+        struct interface *i = net->interfaces;
+        while (i && i->identity.index != id.index)
+            i = i->next;
+        if (i) {
+            /* A changed MAC/MTU requires a new stack interface and buffers. */
+            i->seen = i->identity.mtu == id.mtu &&
+                      !memcmp(i->identity.mac, id.mac, ETH_ALEN);
+            i->identity.flags = id.flags;
+        } else {
+            r = open_link(net, entry->d_name, &id);
+            if (r) {
+                error = r;
+                continue;
+            }
+            i = net->interfaces;
+        }
+        if (i->seen && !i->mapped && (id.flags & AETHER_LINK_WIRELESS)) {
+            r = publish_radio(net, i, entry->d_name);
+            if (r)
+                error = r;
+        }
+    }
+    r = lkl_errdir(dir);
+    lkl_closedir(dir);
+    return r ? r : error;
+}
+
+static int pull_tx(struct interface *i) {
+    struct aether_completion c;
+    aether_handle_t memory = 0;
+    int r = aether_queue_receive(i->queue, i->mapping, &c, &memory);
+    if (r == AETHER_BUSY)
+        return 0;
+    struct aether_link_message msg;
+    if (r || aether_link_decode(&c, &msg) || msg.operation != AETHER_LINK_TX ||
+        msg.status || c.flags != AETHER_COMPLETION_MEMORY || !memory ||
+        c.offset || c.length < ETH_HLEN || c.length > i->capacity ||
+        aether_memory_read(memory, 0, i->frames + i->capacity,
+                           (size_t)c.length)) {
+        r = -EPROTO;
+    } else {
+        i->tx_size = (uint32_t)c.length;
+        i->tx_cookie = c.cookie;
+        r = 1;
+    }
+    if (memory)
+        (void)aether_destroy_handle(memory);
+    return r;
+}
+
+static int forward(struct interface *i) {
+    if (i->publish) {
+        int r = aether_link_send(
+            i->session,
+            (struct aether_link_message){.operation = AETHER_LINK_READY}, 0, 0,
+            0, 0);
+        if (r)
+            return r == AETHER_BUSY ? 0 : -ENOTCONN;
+        i->publish = false;
+    }
+    if (aether_channel_status(i->session))
+        return -ENOTCONN;
+    bool carrier = (i->identity.flags & AETHER_LINK_CARRIER) != 0;
+    if (i->carrier != carrier) {
+        struct aether_link_message state = {.operation = AETHER_LINK_STATE,
+                                            .flags = i->identity.flags};
+        int r = aether_link_send(i->session, state, 0, 0, 0, 0);
+        if (!r)
+            i->carrier = carrier;
+        else if (r != AETHER_BUSY)
+            return -ENOTCONN;
+    }
+    int work = 0;
+    if (!i->tx_size && !i->tx_ack) {
+        work = pull_tx(i);
+        if (work < 0)
+            return work;
+    }
+    if (i->tx_size) {
+        long n = lkl_sys_send(i->packet, i->frames + i->capacity, i->tx_size,
+                              MSG_DONTWAIT);
+        if (n != -LKL_EAGAIN && n != -LKL_EINTR && n != -LKL_ENOBUFS) {
+            i->tx_status = n == i->tx_size ? AETHER_OK : AETHER_FAULT;
+            i->tx_size = 0;
+            i->tx_ack = true;
+        }
+    }
+    if (i->tx_ack) {
+        struct aether_link_message ack = {.operation = AETHER_LINK_TX_DONE,
+                                          .status = i->tx_status};
+        int r = aether_link_send(i->session, ack, i->tx_cookie, 0, 0, 0);
+        if (!r) {
+            i->tx_ack = false;
+            work = 1;
+        } else if (r != AETHER_BUSY)
+            return -ENOTCONN;
+    }
+    if (!i->rx_size) {
+        long n = lkl_sys_recv(i->packet, i->frames, i->capacity,
+                              MSG_DONTWAIT | MSG_TRUNC);
+        if (n == -LKL_EAGAIN || n == -LKL_EINTR || n == -LKL_ENETDOWN)
+            return work;
+        if (n < 0)
+            return (int)n;
+        if (n < ETH_HLEN || (size_t)n > i->capacity)
+            return 1;
+        i->rx_size = (uint32_t)n;
+    }
+    int r = aether_link_send_frame(i->session, AETHER_LINK_RX, 0, i->frames,
+                                   i->rx_size);
+    if (r)
+        return r == AETHER_BUSY ? work : -EIO;
+    i->rx_size = 0;
+    return 1;
+}
+
+static void *run(void *arg) {
+    struct lcompat_net *net = arg;
+    int last_error = 0;
+    uint64_t next_scan = 0;
+    while (!atomic_load(&net->stopping)) {
+        uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
+        if (now >= next_scan) {
+            int r = discover(net, net->control);
+            if (r && last_error != r)
+                fprintf(stderr, "lcompat: network interface discovery: %s\n",
+                        strerror(-r));
+            last_error = r;
+            next_scan = now + UINT64_C(250000000);
+        }
+        bool work = false;
+        if (net->relay) {
+            uint32_t mapped_host = 0;
+            int r = wifi_relay_poll(net->relay, &mapped_host);
+            if (mapped_host)
+                for (struct interface *i = net->interfaces; i; i = i->next)
+                    if (i->host_index == mapped_host)
+                        i->publish = true;
+            if (r < 0)
+                reset_radio(net);
+            else
+                work = r > 0;
+        }
+        for (struct interface **slot = &net->interfaces; *slot;) {
+            struct interface *i = *slot;
+            int r = i->seen ? forward(i) : -ENODEV;
+            if (r < 0) {
+                *slot = i->next;
+                if (i->mapped &&
+                    wifi_relay_unmap(net->relay, i->identity.index))
+                    reset_radio(net);
+                close_link(i);
+            } else {
+                work |= r > 0;
+                slot = &i->next;
+            }
+        }
+        if (!work)
+            (void)aether_wait_queues(
+                NULL, 0, net->interfaces ? now + UINT64_C(1000000) : next_scan);
+    }
+    wifi_relay_free(net->relay);
+    while (net->interfaces) {
+        struct interface *i = net->interfaces;
+        net->interfaces = i->next;
+        close_link(i);
+    }
+    lkl_sys_close((unsigned int)net->control);
+    return NULL;
+}
+
+int lcompat_net_start(bool wireless_only, struct lcompat_net **out) {
+    struct lcompat_net *net = calloc(1, sizeof(*net));
+    if (!net)
+        return -ENOMEM;
+    atomic_init(&net->stopping, false);
+    net->wireless_only = wireless_only;
+    net->control = (int)lkl_sys_socket(AF_INET, SOCK_DGRAM, 0);
+    if (net->control < 0) {
+        int error = net->control;
+        free(net);
+        return error;
+    }
+    int r = pthread_create(&net->thread, NULL, run, net);
+    if (r) {
+        lkl_sys_close((unsigned int)net->control);
+        free(net);
+        return -r;
+    }
+    *out = net;
+    return 0;
+}
+
+void lcompat_net_stop(struct lcompat_net *net) {
+    if (net) {
+        atomic_store(&net->stopping, true);
+        pthread_join(net->thread, NULL);
+        free(net);
+    }
+}

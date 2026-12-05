@@ -29,6 +29,7 @@
 
 #include "aether-libc.h"
 #include "aether-console.h"
+#include "aether-posix.h"
 #include "signal-session.h"
 
 /* What a newly made thread is told about itself; see `aether-libc.h` for what
@@ -190,11 +191,13 @@ int __aether_set_robust_list(void *head, unsigned long length) {
    every call site of this call passes as well: a thread's real result travels
    in its descriptor and is read from there by `pthread_join`.
 
-   The main thread has neither, and does nothing on the way out but end. */
+   Release the thread's mappings and handles before making its TLS reusable. */
 void __aether_exit(int status) {
     extern void __aether_thread_exit(int, int *, aether_handle_t)
         attribute_hidden __attribute__((noreturn));
+    __aether_signal_thread_exit();
     __aether_console_thread_exit();
+    __aether_scratch_thread_exit();
     __aether_thread_exit(status, __aether_clear_child_tid,
                          __aether_thread_handle);
 }

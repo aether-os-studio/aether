@@ -57,9 +57,9 @@ struct msc {
     uint16_t language;
     uint8_t vendor[24], usb_vendor[4];
     uint32_t transferred;
-    bool incoming, done, ready, command, sense, csw_retry;
+    bool incoming, done, ready, command, sense, csw_retry, io_retried;
     int result, failure, recovery_error;
-    int64_t retry_at;
+    int64_t retry_at, busy_deadline, next_reset_log;
 };
 
 static uint32_t be32(const uint8_t *bytes) {
@@ -93,9 +93,7 @@ static void transfer_done(struct usb_transfer *request, int result) {
     transferred(request->context, result, request->actual);
 }
 
-static int transfer(struct msc *msc, uint8_t phase) {
-    msc->phase = phase;
-    msc->done = false;
+static int submit_phase(struct msc *msc, uint8_t phase) {
     struct usb_transfer request = {.buffer = &msc->client.buffer,
                                    .complete = transfer_done,
                                    .context = msc,
@@ -162,6 +160,17 @@ static int transfer(struct msc *msc, uint8_t phase) {
     return usb_client_submit(&msc->client, &request, transferred, msc);
 }
 
+static int transfer(struct msc *msc, uint8_t phase) {
+    msc->phase = phase;
+    msc->done = false;
+    int result = submit_phase(msc, phase);
+    if (result == AETHER_BUSY) {
+        transferred(msc, result, 0);
+        return AETHER_OK;
+    }
+    return result;
+}
+
 static int command(struct msc *msc, const uint8_t *cdb, uint8_t size,
                    uint32_t length, bool input) {
     uint8_t *cbw = (void *)msc->client.buffer.mapping;
@@ -183,14 +192,17 @@ static int command(struct msc *msc, const uint8_t *cdb, uint8_t size,
     return result;
 }
 
-static void report(const struct msc *msc, int result) {
-    char line[96];
-    int length =
-        usnprintf(line, sizeof(line), "usb-msc: probe step %u failed (%d)",
-                  (unsigned int)msc->probe, result);
+static void report(const struct msc *msc, enum aether_log_level level,
+                   const char *message, int result) {
+    char line[128];
+    int length = usnprintf(
+        line, sizeof(line),
+        "usb-msc: device %llu %s (probe %u, phase %u, tag %u, status %d)",
+        (unsigned long long)msc->client.id, message, (unsigned int)msc->probe,
+        (unsigned int)msc->phase, msc->tag, result);
     if (length > 0)
         (void)aether_log_print(
-            AETHER_LOG_ERROR, line,
+            level, line,
             (size_t)length < sizeof(line) ? (size_t)length : sizeof(line) - 1);
 }
 
@@ -205,7 +217,7 @@ static void finish(struct msc *msc, int result) {
                  (void *)(msc->client.buffer.mapping + DATA_OFFSET),
                  result == AETHER_OK ? msc->request_length : 0);
     } else if (result != AETHER_OK) {
-        report(msc, result);
+        report(msc, AETHER_LOG_ERROR, "probe failed", result);
         msc->failure = result;
     }
 }
@@ -401,6 +413,11 @@ static int command_done(struct msc *msc, int result) {
 static int recover(struct msc *msc, int result) {
     if (result == AETHER_CLOSED)
         return result;
+    int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
+    if (now >= msc->next_reset_log) {
+        report(msc, AETHER_LOG_WARN, "resetting bulk transport", result);
+        msc->next_reset_log = now + INT64_C(5000000000);
+    }
     msc->recovery_error = result;
     return transfer(msc, RESET);
 }
@@ -489,6 +506,15 @@ static int advance(struct msc *msc) {
     case RESET_OUT_HOST: {
         int failure = msc->recovery_error;
         msc->recovery_error = AETHER_OK;
+        /* The reset and both halt clears leave the CBW and data intact.
+         * Retry the same sector request once before completing its caller. */
+        if (msc->complete != NULL && !msc->sense && !msc->io_retried) {
+            msc->io_retried = true;
+            msc->actual = 0;
+            msc->csw_retry = false;
+            usb_put_le32((void *)(msc->client.buffer.mapping + 4), ++msc->tag);
+            return transfer(msc, CBW);
+        }
         return command_done(msc, failure);
     }
     default:
@@ -503,6 +529,24 @@ static int poll(void *state) {
         return result;
     if (msc->done) {
         msc->done = false;
+        /* BUSY means this phase never reached the endpoint. Resubmit only
+         * that phase, whether the queue or the host rejected it. */
+        if (msc->result == AETHER_BUSY) {
+            int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
+            if (msc->busy_deadline == 0)
+                msc->busy_deadline =
+                    now + (msc->ready ? IO_TIMEOUT_MS : PROBE_TIMEOUT_MS) *
+                              INT64_C(1000000);
+            if (now < msc->busy_deadline) {
+                result = transfer(msc, msc->phase);
+                if (result == AETHER_OK)
+                    return AETHER_OK;
+                msc->result = result;
+            } else {
+                msc->result = AETHER_TIMED_OUT;
+            }
+        }
+        msc->busy_deadline = 0;
         result = advance(msc);
         if (result != AETHER_OK) {
             finish(msc, result);
@@ -558,6 +602,7 @@ static int submit(void *state, enum block_device_operation operation,
                    length);
     }
     msc->request_length = length;
+    msc->io_retried = false;
     msc->complete = complete;
     msc->context = context;
     int result =
@@ -569,12 +614,14 @@ static int submit(void *state, enum block_device_operation operation,
 
 static bool busy(const void *state) {
     const struct msc *msc = state;
-    return msc->client.pending || msc->command || msc->retry_at != 0;
+    return msc->client.pending || msc->command || msc->done ||
+           msc->retry_at != 0;
 }
 
 static void stop(void *state) {
     struct msc *msc = state;
-    finish(msc, AETHER_CLOSED);
+    if (msc->complete != NULL)
+        finish(msc, AETHER_CLOSED);
     usb_client_close(&msc->client);
     ufree(msc);
 }

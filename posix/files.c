@@ -414,7 +414,7 @@ static int bind_path(struct posix_process *process, const char *path,
     if (separator != 0)
         canonical[used++] = '/';
     memcpy(canonical + used, name, count + 1);
-    return posix_socket_bind(process, descriptor, canonical);
+    return posix_socket_bind(process, descriptor, canonical, path);
 }
 
 static int named_path(const struct posix_description *description, char *path,
@@ -1123,7 +1123,10 @@ static int ioctl_request(struct posix_process *process,
         result = posix_async_owner(process, description, request == 0x8901U,
                                    (int32_t *)(uintptr_t)window);
         actual = sizeof(int32_t);
-    } else if (description->socket != NULL && description->socket->inet != NULL)
+    } else if (request == 0x8914U && description->socket &&
+               !posix_capable(process, AETHER_POSIX_CAP_NET_ADMIN))
+        result = AETHER_POSIX_PERMISSION;
+    else if (description->socket != NULL && description->socket->inet != NULL)
         result =
             posix_inet_ioctl(description->socket, request,
                              (void *)(uintptr_t)window, (size_t)count, &actual);

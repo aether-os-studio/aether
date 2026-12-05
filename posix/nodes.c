@@ -1175,27 +1175,22 @@ int posix_nodes_devtmpfs(const char *path,
 }
 
 int posix_nodes_devtmpfs_publish(const struct posix_device *device) {
-    bool known_already = false;
     ulock_lock(&published_pool.lock);
     for (struct session_link *link = published_pool.live; link != NULL;
          link = link->next) {
         const char *known = ((const struct posix_device *)link)->name;
-        const char *wanted = device->name;
-        size_t position = 0;
-        while (known[position] != 0 && known[position] == wanted[position])
-            ++position;
-        if (known[position] == wanted[position]) {
-            known_already = true;
-            break;
+        if (same_device_name(known, device->name)) {
+            ulock_unlock(&published_pool.lock);
+            return AETHER_EXISTS;
         }
     }
-    ulock_unlock(&published_pool.lock);
-    if (known_already)
-        return AETHER_EXISTS;
     size_t id = 0;
-    struct posix_device *entry = session_pool_acquire(&published_pool, &id);
-    if (entry == NULL)
+    struct posix_device *entry =
+        session_pool_acquire_locked(&published_pool, &id);
+    if (entry == NULL) {
+        ulock_unlock(&published_pool.lock);
         return AETHER_LIMIT;
+    }
     /* The link the pool put in is the pool's, so it is put back over the copy
      * rather than being written over by it. */
     struct session_link link = entry->link;
@@ -1206,7 +1201,8 @@ int posix_nodes_devtmpfs_publish(const struct posix_device *device) {
      * was found takes it as well. */
     int result = AETHER_OK;
     ulock_lock(&mount_pool.lock);
-    for (struct session_link *mount_link = mount_pool.live; mount_link != NULL;
+    struct session_link *mount_link;
+    for (mount_link = mount_pool.live; mount_link != NULL;
          mount_link = mount_link->next) {
         struct posix_node_mount *mount = (struct posix_node_mount *)mount_link;
         if (!mount->devices)
@@ -1215,13 +1211,23 @@ int posix_nodes_devtmpfs_publish(const struct posix_device *device) {
         if (result != AETHER_OK)
             break;
     }
+    if (result != AETHER_OK) {
+        /* Roll back only mounts where this call created the node. */
+        for (struct session_link *built = mount_pool.live; built != mount_link;
+             built = built->next) {
+            struct posix_node_mount *mount = (struct posix_node_mount *)built;
+            if (mount->devices)
+                device_unnode(mount, entry->name);
+        }
+        session_pool_release_locked(&published_pool, entry);
+    }
     ulock_unlock(&mount_pool.lock);
-    if (result != AETHER_OK)
-        return result;
     /* The device exists and every devtmpfs can see it, which is the moment it
      * is announced. */
-    posix_uevent_publish(entry);
-    return AETHER_OK;
+    if (result == AETHER_OK)
+        posix_uevent_publish(entry);
+    ulock_unlock(&published_pool.lock);
+    return result;
 }
 
 void posix_nodes_devices_each(void (*report)(const struct posix_device *device,

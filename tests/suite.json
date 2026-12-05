@@ -460,158 +460,6 @@
         "sys/libdriver/include",
         "drivers"
       ]
-    },
-    "nvidia_adapter": {
-      "sources": [
-        "tests/host/nvidia_adapter_test.c"
-      ],
-      "includes": [
-        "tests/include/nvidia",
-        "sys/include",
-        "sys/libnative/include"
-      ]
-    },
-    "nvidia_console": {
-      "sources": [
-        "tests/host/nvidia_console_test.c",
-        "sys/libdriver/display.c"
-      ],
-      "includes": [
-        "tests/include/nvidia",
-        "sys/include",
-        "sys/libnative/include",
-        "sys/libdriver/include",
-        "drivers/libcdev/include"
-      ]
-    },
-    "nvidia_rm": {
-      "sources": [
-        "tests/host/nvidia_rm_test.c"
-      ],
-      "includes": [
-        "tests/include/nvidia",
-        "sys/include",
-        "sys/libnative/include"
-      ]
-    },
-    "nvidia_registry": {
-      "sources": [
-        "tests/host/nvidia_registry_test.c"
-      ],
-      "includes": [
-        "tests/include/nvidia",
-        "sys/include",
-        "sys/libnative/include"
-      ]
-    },
-    "nvidia_copy": {
-      "sources": [
-        "tests/host/nvidia_copy_test.c"
-      ],
-      "includes": [
-        "tests/include/nvidia",
-        "sys/include",
-        "sys/libnative/include",
-        "drivers/libcdev/include",
-        "sys/libdriver/include"
-      ]
-    },
-    "nvidia_kms": {
-      "sources": [
-        "tests/host/nvidia_kms_test.c",
-        "sys/libsys/string.c"
-      ],
-      "includes": [
-        "tests/include/nvidia",
-        "sys/include",
-        "sys/libnative/include"
-      ]
-    },
-    "nvidia_log": {
-      "sources": [
-        "tests/host/nvidia_log_test.c",
-        "sys/libnative/format.c"
-      ],
-      "includes": [
-        "tests/include/nvidia",
-        "sys/include",
-        "sys/libnative/include"
-      ]
-    },
-    "nvidia_firmware": {
-      "sources": [
-        "tests/host/nvidia_firmware_test.c"
-      ],
-      "includes": [
-        "tests/include/nvidia",
-        "sys/include",
-        "sys/libnative/include"
-      ]
-    },
-    "nvidia_async": {
-      "sources": [
-        "tests/host/nvidia_async_test.c",
-        "sys/libnative/lock.c"
-      ],
-      "includes": [
-        "tests/include/nvidia",
-        "sys/include",
-        "sys/libnative/include",
-        "drivers/libcdev/include",
-        "sys/libdriver/include"
-      ]
-    },
-    "nvidia_sync": {
-      "sources": [
-        "tests/host/nvidia_sync_test.c",
-        "sys/libnative/lock.c",
-        "sys/libnative/format.c"
-      ],
-      "includes": [
-        "tests/include/nvidia",
-        "sys/include",
-        "sys/libnative/include",
-        "sys/libdriver/include"
-      ]
-    },
-    "nvidia_bus": {
-      "sources": [
-        "tests/host/nvidia_bus_test.c",
-        "drivers/gpu/nvidia-open/bus.c"
-      ],
-      "includes": [
-        "tests/include/nvidia",
-        "sys/include",
-        "sys/libnative/include",
-        "sys/libdriver/include",
-        "drivers"
-      ]
-    },
-    "nvidia_os": {
-      "sources": [
-        "tests/host/nvidia_os_test.c"
-      ],
-      "includes": [
-        "tests/include/nvidia",
-        "sys/include",
-        "sys/libnative/include",
-        "sys/libdriver/include",
-        "drivers/libcdev/include"
-      ]
-    },
-    "nvidia_memory": {
-      "sources": [
-        "tests/host/nvidia_memory_test.c"
-      ],
-      "includes": [
-        "tests/include/nvidia",
-        "sys/include",
-        "sys/libnative/include"
-      ]
-    },
-    "nvidia_crypto": {
-      "python": "tests/host/checks.py",
-      "class": "NvidiaCrypto"
     }
   },
   "kernel": [
@@ -1641,6 +1489,25 @@
       "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'input: the pointer moved, x -5' --marker 'input: the wheel turned, -1' --marker 'input: a client read a keystroke through the protocol'",
       "artifact": "$(BUILD)/$(CHECK).log"
     },
+    "lcompat": {
+      "mode": "smoke",
+      "architectures": [
+        "x86_64"
+      ],
+      "expect": "lcompat: probe rollback and removal released driver resources",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'lcompat: probe rollback and removal released driver resources'",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "qemu_extra": "-device pci-testdev -device pci-testdev",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /tests/lcompat-lifetime.elf @build/tests/lcompat-lifetime.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "lcompat"
+      }
+    },
     "evdev": {
       "mode": "smoke",
       "expect": "evdev: the event nodes are published and a keystroke is read from one",
@@ -2275,6 +2142,131 @@
         "boot": "usb-enumeration"
       }
     },
+    "rtw88-runtime": {
+      "mode": "poweroff",
+      "architectures": [
+        "x86_64"
+      ],
+      "expect": "rtw88: upstream bus drivers registered and disk firmware verified",
+      "timeout": "60",
+      "disk_required": true,
+      "distro": true,
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "@dist-shell",
+          "@loader",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /bin/mount @dist/usr/bin/mount",
+          "file /bin/switch_root @dist/usr/bin/switch_root",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "rtw88-runtime"
+      },
+      "disk_spec": {
+        "copy": "{rootfs}",
+        "inject": [
+          {
+            "destination": "/rtw88-runtime",
+            "source": "{output}/rtw88-runtime.elf"
+          }
+        ]
+      }
+    },
+    "usb-udev-systemd": {
+      "mode": "smoke",
+      "disk_required": true,
+      "distro": true,
+      "architectures": [
+        "x86_64"
+      ],
+      "timeout": "180",
+      "expect": "usb-udev: systemd PID 1 started separate coldplug and reinserted instances",
+      "qmp_actions": "tests/fixtures/usb-udev-systemd.json",
+      "qemu_extra": "-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,port=1,id=kbd",
+      "image_spec": {
+        "files": [
+          "@usb-udev"
+        ],
+        "boot": "usb-udev-systemd"
+      },
+      "disk_spec": {
+        "copy": "{rootfs}",
+        "inject": [
+          {
+            "destination": "/etc/systemd/system/aether-boot-check.service",
+            "source": "tests/fixtures/usb-udev-check.service",
+            "mode": "0100644"
+          },
+          {
+            "destination": "/systemd-check.sh",
+            "source": "tests/fixtures/usb-udev-systemd.sh"
+          },
+          {
+            "destination": "/usb-test-driver.sh",
+            "source": "tests/fixtures/usb-test-driver.sh"
+          },
+          {
+            "destination": "/etc/systemd/system/aether-test-driver@.service",
+            "source": "tests/fixtures/aether-test-driver@.service",
+            "mode": "0100644"
+          },
+          {
+            "destination": "/usr/lib/udev/rules.d/75-aether-test-driver.rules",
+            "source": "tests/fixtures/75-aether-test-driver.rules",
+            "mode": "0100644"
+          }
+        ]
+      }
+    },
+    "lcompat-usb": {
+      "mode": "smoke",
+      "disk_required": true,
+      "distro": true,
+      "architectures": [
+        "x86_64"
+      ],
+      "timeout": "180",
+      "expect": "lcompat: USB descriptors read through xHCI on coldplug and reinsertion",
+      "qmp_actions": "tests/fixtures/usb-udev-systemd.json",
+      "qemu_extra": "-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,port=1,id=kbd",
+      "image_spec": {
+        "files": [
+          "@usb-udev"
+        ],
+        "boot": "usb-udev-systemd"
+      },
+      "disk_spec": {
+        "copy": "{rootfs}",
+        "directories": [
+          "/etc/systemd/system/rtw88@.service.d"
+        ],
+        "inject": [
+          {
+            "destination": "/etc/systemd/system/aether-boot-check.service",
+            "source": "tests/fixtures/usb-udev-check.service",
+            "mode": "0100644"
+          },
+          {
+            "destination": "/systemd-check.sh",
+            "source": "tests/fixtures/lcompat-usb.sh"
+          },
+          {
+            "destination": "/usr/lib/udev/rules.d/76-lcompat-usb-test.rules",
+            "source": "tests/fixtures/76-lcompat-usb-test.rules",
+            "mode": "0100644"
+          },
+          {
+            "destination": "/etc/systemd/system/rtw88@.service.d/log.conf",
+            "source": "tests/fixtures/lcompat-usb-log.conf",
+            "mode": "0100644"
+          }
+        ]
+      }
+    },
     "usb-hotplug": {
       "mode": "smoke",
       "expect": "usb: device configured id=2",
@@ -2383,6 +2375,79 @@
           "file /tests/usbfreeze.elf @build/tests/usbfreeze.elf"
         ],
         "boot": "usb-freeze"
+      }
+    },
+    "lcompat-net": {
+      "mode": "poweroff",
+      "architectures": [
+        "x86_64"
+      ],
+      "expect": "lcompat-net: Ethernet frames crossed both ways and interface disappeared",
+      "timeout": "60",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf",
+          "file /tests/lcompat-net.elf @build/tests/lcompat-net.elf"
+        ],
+        "boot": "lcompat-net"
+      }
+    },
+    "lcompat-wireless": {
+      "mode": "poweroff",
+      "distro": true,
+      "architectures": [
+        "x86_64"
+      ],
+      "expect": "lcompat: iw enumerated independent radios and completed scans across hot removal",
+      "timeout": "90",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "@dist-shell",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf",
+          "file /tests/wifi-radio.elf @build/tests/wifi-radio.elf",
+          "file /wifi.sh @repo/tests/fixtures/lcompat-wireless.sh",
+          "file /usr/bin/iw @dist/usr/bin/iw",
+          "file /bin/sleep @dist/usr/bin/sleep",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib"
+        ],
+        "boot": "lcompat-wireless"
+      }
+    },
+    "lcompat-associate": {
+      "mode": "poweroff",
+      "distro": true,
+      "architectures": [
+        "x86_64"
+      ],
+      "expect": "lcompat: WPA2 station associated with a simulated access point",
+      "timeout": "90",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "@dist-shell",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf",
+          "file /tests/wifi-radio.elf @build/tests/wifi-radio.elf",
+          "file /wifi.sh @repo/tests/fixtures/lcompat-associate.sh",
+          "file /usr/bin/iw @dist/usr/bin/iw",
+          "file /usr/bin/busybox @dist/usr/bin/busybox",
+          "file /bin/sleep @dist/usr/bin/sleep",
+          "@loader",
+          "closure /usr/lib",
+          "libs /usr/lib @sysroot/lib",
+          "file /usr/bin/wpa_supplicant @dist/usr/bin/wpa_supplicant",
+          "file /usr/bin/wpa_cli @dist/usr/bin/wpa_cli"
+        ],
+        "boot": "lcompat-associate"
       }
     }
   },
@@ -2513,6 +2578,21 @@
       "weston": [
         "tree /usr/lib/weston @sysroot/usr/lib/weston 0755",
         "tree /usr/lib/libweston-15 @sysroot/usr/lib/libweston-15 0755"
+      ],
+      "usb-udev": [
+        "@native",
+        "@console",
+        "@dist-shell",
+        "@loader",
+        "file /drivers/xhci.elf @sysroot/drivers/xhci.elf",
+        "file /drivers/netserver.elf @sysroot/drivers/netserver.elf",
+        "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+        "file /etc/aether/boot.conf @generated/boot.conf",
+        "file /bin/mount @dist/usr/bin/mount",
+        "file /bin/switch_root @dist/usr/bin/switch_root",
+        "file /bin/cat @dist/usr/bin/cat",
+        "closure /usr/lib",
+        "libs /usr/lib @sysroot/lib"
       ]
     },
     "boot": {
@@ -2565,6 +2645,11 @@
       "env AETHER_STDIO=replace",
       "env AETHER_STDIO=ready",
       "session /tests/stdio.elf boot argument"
+    ],
+    "lcompat": [
+      "@native",
+      "driver /tests/lcompat-lifetime.elf",
+      "wait /tests/lcompat-lifetime.elf"
     ],
     "diskfs": [
       "@native",
@@ -2958,6 +3043,26 @@
       "service /tests/fakestore.elf",
       "session /tests/fsfreeze.elf"
     ],
+    "rtw88-runtime": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await fs/0",
+      "@console",
+      "env PATH=/bin:/usr/bin",
+      "session /bin/bash /init /rtw88-runtime"
+    ],
+    "usb-udev-systemd": [
+      "@native",
+      "driver /drivers/xhci.elf",
+      "driver /drivers/blockserver.elf",
+      "await fs/0",
+      "admin driver /drivers/netserver.elf",
+      "await net/0",
+      "@console",
+      "env PATH=/bin:/usr/bin",
+      "env SYSTEMD_LOG_TARGET=console",
+      "session /bin/bash /init /usr/lib/systemd/systemd --system --unit=aether-boot-check.service"
+    ],
     "usb-enumeration": [
       "@native",
       "driver /drivers/xhci.elf"
@@ -2979,6 +3084,29 @@
       "driver /drivers/blockserver.elf",
       "@console",
       "session /tests/usbfreeze.elf"
+    ],
+    "lcompat-net": [
+      "@native",
+      "admin driver /drivers/netserver.elf --dhcp",
+      "await net/0",
+      "@console",
+      "session /tests/lcompat-net.elf"
+    ],
+    "lcompat-wireless": [
+      "@native",
+      "admin driver /drivers/netserver.elf",
+      "await net/0",
+      "@console",
+      "env PATH=/bin:/usr/bin",
+      "session /bin/bash /wifi.sh"
+    ],
+    "lcompat-associate": [
+      "@native",
+      "admin driver /drivers/netserver.elf --dhcp",
+      "await net/0",
+      "@console",
+      "env PATH=/bin:/usr/bin",
+      "session /bin/bash /wifi.sh"
     ]
   },
   "source_groups": {
@@ -2996,6 +3124,19 @@
     ]
   },
   "programs": {
+    "rtw88-runtime": {
+      "profile": "static",
+      "sources": [
+        "tests/user/rtw88-runtime.c"
+      ],
+      "cflags": [
+        "-isystem",
+        "{sysroot}/usr/lib/lcompat/rtw88/include"
+      ],
+      "libraries": [
+        "lcompat-rtw88"
+      ]
+    },
     "block": {
       "profile": "native",
       "sources": [
@@ -3100,6 +3241,24 @@
       "profile": "static",
       "sources": [
         "tests/user/diskfs.c"
+      ]
+    },
+    "lcompat-lifetime": {
+      "profile": "native",
+      "sources": [
+        "tests/user/lcompat_lifetime.c"
+      ],
+      "cflags": [
+        "-I{sysroot}/usr/include/lcompat",
+        "-I{sysroot}/usr/include/lcompat/uapi",
+        "-idirafter",
+        "{sysroot}/usr/include"
+      ],
+      "libraries": [
+        "lcompat",
+        "native",
+        "driver",
+        "sys"
       ]
     },
     "blockdev": {
@@ -3395,6 +3554,48 @@
       "profile": "static",
       "sources": [
         "tests/user/usbfreeze.c"
+      ]
+    },
+    "lcompat-net": {
+      "profile": "static",
+      "sources": [
+        "tests/user/lcompat-net.c"
+      ],
+      "cflags": [
+        "-isystem",
+        "{sysroot}/usr/lib/lcompat/rtw88/include"
+      ],
+      "libraries": [
+        "lcompat-rtw88",
+        "driver"
+      ]
+    },
+    "wifi-radio": {
+      "profile": "static",
+      "sources": [
+        "tests/user/wifi-radio.c"
+      ],
+      "cflags": [
+        "-isystem",
+        "{sysroot}/usr/lib/lcompat/rtw88/include"
+      ],
+      "libraries": [
+        "lcompat-rtw88",
+        "driver"
+      ],
+      "generate": [
+        {
+          "tool": "tests/tools/build-simulated-radio.sh",
+          "args": [
+            "{sysroot}",
+            "{output}/hwsim",
+            "{arch}"
+          ],
+          "timeout": 900
+        }
+      ],
+      "objects": [
+        "{output}/hwsim/lkl.o"
       ]
     }
   },

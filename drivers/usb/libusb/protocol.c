@@ -9,7 +9,7 @@ int usb_decode(const struct aether_completion *completion,
     memcpy(control, completion->control, sizeof(*control));
     if (control->version != USB_PROTOCOL_VERSION || control->reserved != 0)
         return AETHER_NOT_SUPPORTED;
-    if (control->operation < USB_CONNECT || control->operation > USB_CLOSE ||
+    if (control->operation < USB_CONNECT || control->operation > USB_DESCRIBE ||
         (control->flags & ~USB_SHORT_OK) != 0)
         return AETHER_INVALID;
     return AETHER_OK;

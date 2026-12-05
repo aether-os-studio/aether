@@ -173,6 +173,9 @@ struct aether_display_control {
 
 /* Opens a connection: `reply` is the channel the answer is sent to, and `role`
  * is AETHER_DISPLAY_CONSOLE or AETHER_DISPLAY_MASTER. */
+int aether_display_connect_for(aether_handle_t endpoint, aether_handle_t reply,
+                               uint32_t role, uint64_t cookie,
+                               uint64_t identity);
 int aether_display_connect(aether_handle_t endpoint, aether_handle_t reply,
                            uint32_t role, uint64_t cookie);
 

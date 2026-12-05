@@ -123,6 +123,14 @@ static void respond(struct signal_session *session,
                           memory_order_release);
 }
 
+/* A thread's reply queue is short-lived. Send without caching a producer
+ * mapping in the POSIX server's address space. */
+static int send_response(aether_handle_t reply,
+                         const struct aether_message *response) {
+    return (int)aether_call6(AETHER_SYS_CHANNEL_SEND, reply,
+                             (uintptr_t)response, 0, 0, 0, 0);
+}
+
 static void signal_connect(struct posix_process *process,
                            const struct aether_posix_control *request,
                            const struct aether_completion *completion,
@@ -184,7 +192,7 @@ static void signal_connect(struct posix_process *process,
         struct aether_message response = {.cookie = cookie,
                                           .control_length = sizeof(control)};
         memcpy(response.control, &control, sizeof(control));
-        (void)aether_channel_send(reply, &response);
+        (void)send_response(reply, &response);
         (void)aether_destroy_handle(reply);
         return;
     }
@@ -1087,8 +1095,7 @@ static bool signal_sessions(struct posix_process *process, uint64_t now) {
         available |= session->pending & ~session->mask;
         work = dispatch_pending(process, session, available, false) || work;
         if (session->responding) {
-            int result =
-                aether_channel_send(session->reply, &session->response);
+            int result = send_response(session->reply, &session->response);
             if (result == AETHER_OK) {
                 session->responding = false;
                 work = true;

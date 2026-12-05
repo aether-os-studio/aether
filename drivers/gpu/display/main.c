@@ -1,5 +1,8 @@
 /* The graphics service. */
 
+#ifndef AETHER_SIMPLE_DISPLAY
+#include "../virtio-gpu/cdev.h"
+#endif
 #include "device.h"
 #include <aether/hashmap.h>
 #include <aether/umalloc.h>
@@ -1225,24 +1228,13 @@ static void serve(struct connection *connection,
     }
     case AETHER_DISPLAY_HOLD:
     case AETHER_DISPLAY_IMPORT: {
-        /* The renderer half a third time: what is imported here is a 3D
-         * resource, and a machine with none has nothing to import. */
         bool importing = control.operation == AETHER_DISPLAY_IMPORT;
-        if (importing && !display.renderer.present) {
-            answer(connection, AETHER_NOT_SUPPORTED, NULL);
-            return;
-        }
         aether_handle_t memory = message->capability;
         if (memory == 0) {
             answer(connection, AETHER_INVALID, NULL);
             return;
         }
-        /* Which buffer this memory is, asked of the kernel rather than of
-         * either program: a handle is a number each program has its own of, and
-         * the two programs here hold *different* handles to the same object --
-         * so the addresses the device gives for them are the same number, and
-         * that is the one thing about a memory object that both sides can
-         * compare. */
+        /* The first DMA address indexes candidates. Verify the capability. */
         struct aether_dma_info info;
         int found = aether_dma_info(memory, &info);
         if (found != AETHER_OK) {
@@ -1250,12 +1242,13 @@ static void serve(struct connection *connection,
             return;
         }
         struct buffer *buffer = find_buffer_at(info.address);
-        if (buffer == NULL || (importing && buffer->resource3d == 0)) {
+        if (buffer == NULL || aether_memory_same(memory, buffer->memory) != 1) {
             answer(connection, AETHER_NOT_FOUND, NULL);
             return;
         }
-        uint32_t context = importing ? ensure_context(connection) : 0;
-        if (importing && context == 0) {
+        bool needs_context = importing && buffer->resource3d != 0;
+        uint32_t context = needs_context ? ensure_context(connection) : 0;
+        if (needs_context && context == 0) {
             answer(connection, AETHER_NOT_SUPPORTED, NULL);
             return;
         }
@@ -1264,8 +1257,9 @@ static void serve(struct connection *connection,
         /* Attachment belongs to this live connection/context, not to a
          * resource's last context number: context numbers can be reused while
          * an exported file keeps the resource alive. */
-        bool attaching = importing && uhashmap_get(&connection->buffers,
-                                                   buffer->resource) == NULL;
+        bool attaching =
+            needs_context &&
+            uhashmap_get(&connection->buffers, buffer->resource) == NULL;
         int retained = retain_buffer(connection, buffer);
         if (retained != AETHER_OK) {
             answer(connection, retained, NULL);
@@ -1504,6 +1498,14 @@ static void poll_endpoint(void) {
                     "display: registration with the bus failed\n";
                 log_text(AETHER_LOG_ERROR, message, sizeof(message) - 1);
             }
+#ifndef AETHER_SIMPLE_DISPLAY
+            if (bus.status == AETHER_OK) {
+                int result =
+                    virtio_gpu_cdev_start(display.endpoint, display.channel, 0);
+                if (result != AETHER_OK)
+                    log_failure("registering DRM character devices", result);
+            }
+#endif
             display.registered = true;
         }
         return;
@@ -1585,6 +1587,7 @@ static int build_wait_set(struct aether_queue_wait *waits) {
 }
 
 static int publish(const struct aether_bootstrap *bootstrap) {
+    display.endpoint = bootstrap->endpoint;
     int64_t handle = aether_queue_create(32);
     if (handle < 0)
         return (int)handle;

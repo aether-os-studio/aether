@@ -214,6 +214,11 @@ static void read_screen(struct drmdrv *drm,
 }
 
 int drmdrv_open(struct drmdrv *drm, aether_handle_t endpoint, uint64_t cookie) {
+    return drmdrv_open_for(drm, endpoint, cookie, 0);
+}
+
+int drmdrv_open_for(struct drmdrv *drm, aether_handle_t endpoint,
+                    uint64_t cookie, uint64_t program) {
     if (drm == NULL || endpoint == 0)
         return AETHER_INVALID;
     *drm = (struct drmdrv){0};
@@ -234,8 +239,12 @@ int drmdrv_open(struct drmdrv *drm, aether_handle_t endpoint, uint64_t cookie) {
         drmdrv_close(drm);
         return (int)channel;
     }
-    int result = aether_display_connect(endpoint, (aether_handle_t)channel,
-                                        AETHER_DISPLAY_MASTER, cookie);
+    int result =
+        program
+            ? aether_display_connect_for(endpoint, (aether_handle_t)channel,
+                                         AETHER_DISPLAY_MASTER, cookie, program)
+            : aether_display_connect(endpoint, (aether_handle_t)channel,
+                                     AETHER_DISPLAY_MASTER, cookie);
     if (result != AETHER_OK) {
         (void)aether_destroy_handle((aether_handle_t)channel);
         drmdrv_close(drm);
@@ -272,6 +281,7 @@ int drmdrv_open(struct drmdrv *drm, aether_handle_t endpoint, uint64_t cookie) {
     drm->crtcs[0].used = true;
     drm->crtcs[0].id = DRMDRV_CRTC_ID;
     drm->next_handle = 1;
+    drm->next_mmap_offset = AETHER_PAGE_SIZE;
     drm->next_framebuffer = DRMDRV_FIRST_FRAMEBUFFER_ID;
     drm->flip_sequence = 1;
     return AETHER_OK;
@@ -395,11 +405,15 @@ int drmdrv_capset(struct drmdrv *drm, struct drmdrv_renderer *info, void *blob,
             return (int)address;
         }
         size_t copying = length < found.bytes ? length : found.bytes;
-        memcpy(blob, (const void *)(uintptr_t)address, copying);
+        if (drm->copy_out)
+            result = drm->copy_out((uintptr_t)blob,
+                                   (const void *)(uintptr_t)address, copying);
+        else
+            memcpy(blob, (const void *)(uintptr_t)address, copying);
         (void)aether_unmap(0, (uint64_t)address, mapped);
     }
     (void)aether_destroy_handle(capability);
-    return AETHER_OK;
+    return result;
 }
 
 /* What the device is, asked once and kept. */
@@ -556,8 +570,17 @@ int drmdrv_map(struct drmdrv *drm, uint32_t handle, uint64_t *offset) {
     struct drmdrv_buffer *buffer = buffer_of(drm, handle);
     if (buffer == NULL)
         return AETHER_NOT_FOUND;
-    /* The address the buffer's memory is already at. */
-    *offset = buffer->address;
+    if (drm->copy_out) {
+        if (!buffer->mmap_offset) {
+            if (buffer->size > UINT64_MAX - drm->next_mmap_offset)
+                return AETHER_LIMIT;
+            buffer->mmap_offset = drm->next_mmap_offset;
+            drm->next_mmap_offset += buffer->size;
+        }
+        *offset = buffer->mmap_offset;
+    } else {
+        *offset = buffer->address;
+    }
     return AETHER_OK;
 }
 
@@ -691,6 +714,8 @@ int drmdrv_buffer_import(struct drmdrv *drm, aether_handle_t memory,
     }
     int64_t mapped = aether_map_any(0, memory, 0, (size_t)size,
                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (mapped == AETHER_DENIED)
+        mapped = aether_map_any(0, memory, 0, (size_t)size, AETHER_PROT_READ);
     if (mapped < 0) {
         uint64_t arguments[AETHER_DISPLAY_SLOTS] = {
             control.arguments[AETHER_DISPLAY_IMPORT_SLOT_IDENTIFIER],
@@ -930,7 +955,14 @@ static int scratch_fill(struct drmdrv *drm, const void *command, size_t length,
          * the field. */
         scratch->resource = resource;
     }
-    memcpy((void *)scratch->address, command, length);
+    if (drm->copy_in) {
+        int result =
+            drm->copy_in((void *)scratch->address, (uintptr_t)command, length);
+        if (result != AETHER_OK)
+            return result;
+    } else {
+        memcpy((void *)scratch->address, command, length);
+    }
     *out = scratch;
     return AETHER_OK;
 }
@@ -943,8 +975,8 @@ int drmdrv_execbuffer(struct drmdrv *drm, const void *command, size_t length) {
     /* A stream that already lives in one of this device's buffers is submitted
      * where it is: the service can read that memory itself, so there is nothing
      * to copy and nothing to make. */
-    if (!drmdrv_buffer_containing(drm, (uintptr_t)command, length, &buffer,
-                                  &offset)) {
+    if (drm->copy_in || !drmdrv_buffer_containing(drm, (uintptr_t)command,
+                                                  length, &buffer, &offset)) {
         int result = scratch_fill(drm, command, length, &buffer);
         if (result != AETHER_OK)
             return result;

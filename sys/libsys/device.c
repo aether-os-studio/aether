@@ -61,3 +61,11 @@ int64_t aether_device_slice(aether_handle_t memory, uint64_t offset,
     return aether_call6(AETHER_SYS_DEVICE_SLICE, memory, offset, length,
                         protections, cache, 0);
 }
+
+int64_t aether_device_gather(aether_handle_t source,
+                             const struct aether_device_range *ranges,
+                             size_t count, uint32_t protections,
+                             uint32_t cache) {
+    return aether_call6(AETHER_SYS_DEVICE_GATHER, source, (uintptr_t)ranges,
+                        count, protections, cache, 0);
+}

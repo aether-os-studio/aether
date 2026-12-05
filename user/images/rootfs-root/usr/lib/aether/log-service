@@ -1,0 +1,11 @@
+#!/bin/bash
+set -o pipefail
+log=$1
+shift
+# Keep the service's exit status when copying its console output to disk.
+{
+    boot_id=unknown
+    read -r boot_id < /proc/sys/kernel/random/boot_id || boot_id=unknown
+    printf '\n--- boot %s at %s ---\n' "$boot_id" "$EPOCHREALTIME"
+    exec "$@"
+} 2>&1 | /usr/bin/tee -a "$log"

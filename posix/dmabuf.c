@@ -1,4 +1,5 @@
 #include "dmabuf.h"
+#include <aether/format.h>
 #include "drmclient.h"
 #include <aether/ambus.h>
 #include <aether/device.h>
@@ -17,13 +18,14 @@ struct shared_display {
     aether_handle_t queue, reply, session;
     uintptr_t mapping;
     uint64_t cookie;
-    struct uhashmap buffers;
+    struct posix_dmabuf *buffers;
 };
 
 struct posix_dmabuf {
     struct shared_display *display;
     size_t references;
-    uint64_t address;
+    struct posix_dmabuf *next;
+    aether_handle_t memory;
     uint32_t identifier;
 };
 
@@ -45,7 +47,6 @@ static void close_display(struct shared_display *display) {
         (void)aether_destroy_handle(display->reply);
     if (display->session != 0)
         (void)aether_destroy_handle(display->session);
-    uhashmap_destroy(&display->buffers);
     ufree(display);
 }
 
@@ -115,8 +116,8 @@ static int open_display(uint32_t card, struct shared_display **out) {
     if (display == NULL)
         return AETHER_NO_MEMORY;
     display->card = card;
-    char name[] = "display/0";
-    name[8] = (char)('0' + card);
+    char name[AMBUS_NAME_SIZE];
+    usnprintf(name, sizeof(name), "display/%u", card);
     int64_t endpoint = ambus_resolve(bus, name, UINT64_C(2000000000));
     int result = endpoint < 0 ? (int)endpoint : AETHER_OK;
     if (result == AETHER_OK) {
@@ -189,17 +190,15 @@ int posix_dmabuf_acquire(uint32_t minor, aether_handle_t memory,
     int card = posix_drmclient_card(minor);
     if (card < 0 || memory == 0 || length == 0 || out == NULL)
         return AETHER_INVALID;
-    struct aether_dma_info info;
-    int result = aether_dma_info(memory, &info);
-    if (result != AETHER_OK)
-        return result;
     ulock_lock(&lock);
     struct shared_display *display = NULL;
-    result = open_display((uint32_t)card, &display);
+    int result = open_display((uint32_t)card, &display);
     if (result != AETHER_OK)
         goto done;
-    struct posix_dmabuf *lease = uhashmap_get(&display->buffers, info.address);
-    if (lease != NULL) {
+    struct posix_dmabuf *lease;
+    for (lease = display->buffers; lease; lease = lease->next) {
+        if (aether_memory_same(memory, lease->memory) != 1)
+            continue;
         if (lease->references == SIZE_MAX) {
             result = AETHER_LIMIT;
             goto done;
@@ -208,31 +207,37 @@ int posix_dmabuf_acquire(uint32_t minor, aether_handle_t memory,
         *out = lease;
         goto done;
     }
-    if (!uhashmap_reserve(&display->buffers, display->buffers.count + 1)) {
-        result = AETHER_NO_MEMORY;
-        goto done;
-    }
     lease = ucalloc(1, sizeof(*lease));
     if (lease == NULL) {
         result = AETHER_NO_MEMORY;
         goto done;
     }
+    /* The memfd keeps its own handle. The lease retains an inspectable one
+     * so independently exported descriptions can identify the same object. */
+    int64_t copy = aether_duplicate_handle(memory, 0, AETHER_RIGHT_INSPECT);
+    if (copy < 0) {
+        result = (int)copy;
+        ufree(lease);
+        goto done;
+    }
     struct aether_display_control answer;
     result = request(display, AETHER_DISPLAY_HOLD, memory, length, 0, &answer);
     if (result != AETHER_OK) {
+        (void)aether_destroy_handle((aether_handle_t)copy);
         ufree(lease);
         goto done;
     }
     *lease = (struct posix_dmabuf){
         .display = display,
         .references = 1,
-        .address = info.address,
+        .next = display->buffers,
+        .memory = (aether_handle_t)copy,
         .identifier =
             (uint32_t)answer.arguments[AETHER_DISPLAY_IMPORT_SLOT_IDENTIFIER]};
-    (void)uhashmap_put(&display->buffers, info.address, lease);
+    display->buffers = lease;
     *out = lease;
 done:
-    if (display != NULL && display->buffers.count == 0) {
+    if (display != NULL && display->buffers == NULL) {
         (void)uhashmap_remove(&displays, display->card);
         close_display(display);
     }
@@ -246,8 +251,12 @@ void posix_dmabuf_release(struct posix_dmabuf *lease) {
     ulock_lock(&lock);
     if (--lease->references == 0) {
         struct shared_display *display = lease->display;
-        (void)uhashmap_remove(&display->buffers, lease->address);
-        if (display->buffers.count == 0) {
+        struct posix_dmabuf **link = &display->buffers;
+        while (*link != lease)
+            link = &(*link)->next;
+        *link = lease->next;
+        (void)aether_destroy_handle(lease->memory);
+        if (display->buffers == NULL) {
             (void)uhashmap_remove(&displays, display->card);
             close_display(display);
         } else {

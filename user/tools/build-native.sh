@@ -5,6 +5,7 @@
 set -eu
 
 component="$1"
+port="${2:-}"
 
 tools_dir="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$tools_dir/../.." && pwd)"
@@ -133,6 +134,28 @@ libdriver)
 	"$AETHER_AR" rcs "$DESTDIR/usr/lib/libdriver.a" $objects
 	cp -R "$root/sys/libdriver/include/aether" "$DESTDIR/usr/include/"
 	;;
+libcdev)
+	CPPFLAGS="-I$root/drivers/libcdev/include $CPPFLAGS"
+	objects=$(compile_tree "$root/drivers/libcdev/*.c")
+	mkdir -p "$DESTDIR/usr/lib" "$DESTDIR/usr/include"
+	"$AETHER_AR" rcs "$DESTDIR/usr/lib/libcdev.a" $objects
+	cp "$root/drivers/libcdev/include/"*.h "$DESTDIR/usr/include/"
+	;;
+liblcompat)
+	: "${AETHER_SOURCE:?Linux source directory required}"
+	compat="$root/drivers/lcompat"
+	sdk="$DESTDIR/usr/include/lcompat"
+	mkdir -p "$sdk" "$DESTDIR/usr/lib"
+	cp -R "$compat/include/linux" "$sdk/"
+	cp "$compat/include/lcompat/"*.h "$sdk/"
+	while IFS= read -r header || [ -n "$header" ]; do
+		case "$header" in ''|'#'*) continue ;; esac
+		install -D -m644 "$AETHER_SOURCE/$header" "$sdk/${header#include/}"
+	done < "$compat/headers.list"
+	CPPFLAGS="-I$compat/include -I$sdk -I$sdk/uapi -I$root/drivers/libcdev/include $CPPFLAGS"
+	objects=$(compile_tree "$compat/*.c")
+	"$AETHER_AR" rcs "$DESTDIR/usr/lib/liblcompat.a" $objects
+	;;
 libposix)
 	objects=$(compile_tree "$root/sys/libposix/*.c")
 	mkdir -p "$DESTDIR/usr/lib"
@@ -166,7 +189,10 @@ libusb)
 	;;
 virtio-net | virtio-gpu | virtio-blk)
     case "$component" in
-    virtio-gpu) group=gpu; interface=display ;;
+    virtio-gpu)
+        group=gpu; interface=display
+        CPPFLAGS="$CPPFLAGS -I$root/drivers/libcdev/include -idirafter $AETHER_LIBDIR/../include"
+        ;;
     virtio-blk) group=block; interface=blockserver ;;
     virtio-net) group=net; interface=netserver ;;
     esac
@@ -197,12 +223,36 @@ liblwip)
 	mkdir -p "$DESTDIR/usr/share/licenses/aether-lwip"
 	cp "$AETHER_SOURCE/COPYING" "$DESTDIR/usr/share/licenses/aether-lwip/"
 	;;
-init | ambus | dtb | console | blockserver | netserver | display | simple | fbcon | ps2 | posixd | xhci | usbhid | nvidia)
+init | ambus | dtb | console | blockserver | netserver | display | simple | fbcon | ps2 | posixd | xhci | usbhid | lcompat-driver)
 	pool_add assemble "$root/sys/libsys/arch/$AETHER_ARCH/start.S" "$crt"
 	pool_drain
 
 	libraries="$AETHER_LIBDIR/libsys.a"
 	case "$component" in
+	lcompat-driver)
+		: "${AETHER_SOURCE:?Linux source directory required}"
+		: "${port:?lcompat-driver needs a driver directory}"
+		driver="$root/drivers/$port"
+		name="${port##*/}"
+		sdk="$AETHER_LIBDIR/../include/lcompat"
+		CPPFLAGS="-I$sdk -I$sdk/uapi $CPPFLAGS -idirafter $AETHER_LIBDIR/../include"
+		objects=$(compile_tree "$driver/*.c")
+		# Kernel modules are GNU C. Keep Aether's strict warnings on the
+		# adapter and use kernel warning conventions for upstream sources.
+		CFLAGS="$CFLAGS -std=gnu11 -Wno-conversion -Wno-unused-parameter -DKBUILD_MODNAME=\"$name\""
+		while IFS= read -r source || [ -n "$source" ]; do
+			case "$source" in ''|'#'*) continue ;; esac
+			object="$objects_dir/modules/$source.o"
+			pool_add compile "$AETHER_SOURCE/$source" "$object"
+			objects="$objects $object"
+		done < "$driver/sources.list"
+		pool_drain
+		libraries="$AETHER_LIBDIR/liblcompat.a $AETHER_LIBDIR/libcdev.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
+		program="$objects_dir/$name.elf"
+		destination=/drivers/$name.elf
+		mkdir -p "$DESTDIR/usr/share/licenses/aether-$name"
+		cp "$AETHER_SOURCE/LICENSES/preferred/GPL-2.0" "$DESTDIR/usr/share/licenses/aether-$name/"
+		;;
 	init)
 		objects=$(compile_tree "$root/user/init/*.c")
 		libraries="$AETHER_LIBDIR/libposix.a $AETHER_LIBDIR/libdriver.a $libraries"
@@ -258,7 +308,7 @@ init | ambus | dtb | console | blockserver | netserver | display | simple | fbco
 	display)
 		# The graphics service links a replaceable device backend.
 		objects=$(compile_tree "$root/drivers/gpu/display/*.c")
-		libraries="$AETHER_LIBDIR/libvirtio-gpu.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libvirtio.a $AETHER_LIBDIR/libdriver.a $libraries"
+		libraries="$AETHER_LIBDIR/libvirtio-gpu.a $AETHER_LIBDIR/libdrmdrv.a $AETHER_LIBDIR/libcdev.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libvirtio.a $AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/display.elf"
 		destination=/drivers/display.elf
 		;;
@@ -287,33 +337,11 @@ init | ambus | dtb | console | blockserver | netserver | display | simple | fbco
 		program="$objects_dir/xhci.elf"
 		destination=/drivers/xhci.elf
 		;;
-	nvidia)
-		# RM and NVKMS come prebuilt from the ports, with their SDK headers.
-		sdk="$AETHER_LIBDIR/../include/nvidia-open/src"
-		CPPFLAGS="$CPPFLAGS -I$AETHER_LIBDIR/../include -I$root/drivers/libcdev/include \
--DNV_UNIX -D__aether__ -DNVRM -DNV_KERNEL_INTERFACE_LAYER \
--isystem $sdk/common/sdk/nvidia/inc -isystem $sdk/common/inc \
--isystem $sdk/nvidia/arch/nvalloc/unix/include \
--isystem $sdk/nvidia/arch/nvalloc/common/inc \
--isystem $sdk/nvidia-modeset/os-interface/include \
--isystem $sdk/nvidia-modeset/kapi/interface \
--isystem $sdk/nvidia-modeset/interface \
--isystem $sdk/common/unix/common/inc \
--isystem $sdk/common/nvlink/interface -isystem $sdk/common/nvswitch/interface \
--isystem $sdk/nvidia/interface -isystem $sdk/nvidia/inc/kernel"
-		objects=$(compile_tree "$root/drivers/gpu/nvidia-open/*.c" \
-			"$root/drivers/libcdev/*.c")
-		libraries="--whole-archive $AETHER_LIBDIR/libnvidia-open-rm.a \
-$AETHER_LIBDIR/libnvidia-open-modeset.a --no-whole-archive \
-$AETHER_LIBDIR/libnvidia-crypto.a $AETHER_LIBDIR/libnative.a \
-$AETHER_LIBDIR/libdriver.a $libraries"
-		program="$objects_dir/nvidia.elf"
-		destination=/drivers/nvidia.elf
-		;;
 	posixd)
+		CPPFLAGS="$CPPFLAGS -idirafter $AETHER_LIBDIR/../include"
 		# The POSIX server grows tables and shares them between threads.
 		objects=$(compile_tree "$root/posix/*.c")
-		libraries="$AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
+		libraries="$AETHER_LIBDIR/libusb.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/posix.elf"
 		destination=/sbin/posix.elf
 		;;

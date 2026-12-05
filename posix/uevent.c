@@ -1,4 +1,5 @@
 #include "uevent.h"
+#include "hotplug.h"
 
 #include "nodes.h"
 #include "inet.h"
@@ -30,7 +31,7 @@
      (sizeof("SEQNUM=") + UEVENT_NUMBER_MAX))
 
 /* Where the last record's number is. */
-static uint64_t uevent_sequence;
+static _Atomic uint64_t uevent_sequence;
 
 /* The last part of a path, which is what a device's place in the device tree
  * is named by: `/dev/dri/card0` is `card0`, under `drm`. */
@@ -157,6 +158,7 @@ static void replay_one(const struct posix_device *device, void *context) {
 void posix_uevent_replay(struct posix_socket *socket) {
     struct uevent_replay replay = {.socket = socket};
     posix_nodes_devices_each(replay_one, &replay);
+    posix_hotplug_replay(socket);
     struct aether_net_interface *interfaces;
     size_t count = posix_inet_interfaces(&interfaces);
     for (size_t i = 0; i < count; ++i)
@@ -200,6 +202,43 @@ struct uevent_search {
     int result;
 };
 
+int posix_uevent_bus(const char *bus, const char *relative,
+                     const char *properties, const char *action,
+                     struct posix_socket *socket) {
+    const char *word = action_of(action, strlen(action));
+    if (!word)
+        return AETHER_INVALID;
+    size_t size = sizeof("@/\0ACTION=\0DEVPATH=/\0SUBSYSTEM=\0SEQNUM=") +
+                  2 * (strlen(word) + strlen(relative)) + strlen(bus) +
+                  strlen(properties) + UEVENT_NUMBER_MAX + 1;
+    char *record = umalloc(size);
+    if (!record)
+        return AETHER_NO_MEMORY;
+    size_t n = append(record, 0, word);
+    n = append(record, n, "@/");
+    n = append(record, n, relative);
+    record[n++] = 0;
+    n = append(record, n, "ACTION=");
+    n = append(record, n, word);
+    record[n++] = 0;
+    n = append(record, n, "DEVPATH=/");
+    n = append(record, n, relative);
+    record[n++] = 0;
+    n = append(record, n, "SUBSYSTEM=");
+    n = append(record, n, bus);
+    record[n++] = 0;
+    for (const char *p = properties; *p; ++p)
+        record[n++] = *p == '\n' ? 0 : *p;
+    if (record[n - 1] != 0)
+        record[n++] = 0;
+    n = append(record, n, "SEQNUM=");
+    n = append_number(record, n, ++uevent_sequence);
+    record[n++] = 0;
+    posix_netlink_uevent(record, n, socket, NETLINK_GROUP_KERNEL);
+    ufree(record);
+    return AETHER_OK;
+}
+
 static void announce_one(const struct posix_device *device, void *context) {
     struct uevent_search *search = context;
     if (device->device != search->device)
@@ -231,7 +270,8 @@ int posix_uevent_action(uint64_t device, const char *action) {
 
 /* A net device's event, by the name and place it has or had. */
 static void network_record(const char *word, const char *path, const char *name,
-                           uint32_t index, struct posix_socket *socket) {
+                           uint32_t index, bool wireless,
+                           struct posix_socket *socket) {
     char record[512];
     size_t used = append(record, 0, word);
     record[used++] = '@';
@@ -245,6 +285,10 @@ static void network_record(const char *word, const char *path, const char *name,
     record[used++] = 0;
     used = append(record, used, "SUBSYSTEM=net");
     record[used++] = 0;
+    if (wireless) {
+        used = append(record, used, "DEVTYPE=wlan");
+        record[used++] = 0;
+    }
     used = append(record, used, "INTERFACE=");
     used = append(record, used, name);
     record[used++] = 0;
@@ -276,7 +320,8 @@ int posix_uevent_network(uint32_t index, const char *action,
     int result = posix_sysfs_network_path(index, path, sizeof(path));
     if (result != AETHER_OK)
         return result;
-    network_record(word, path, iface.name, index, socket);
+    network_record(word, path, iface.name, index,
+                   (iface.flags & AETHER_NET_INTERFACE_WIRELESS) != 0, socket);
     return AETHER_OK;
 }
 
@@ -284,10 +329,10 @@ void posix_uevent_link(bool removed, uint32_t index, const char *name) {
     char path[128];
     if (removed) {
         if (posix_sysfs_network_forget(name, path, sizeof(path)) == AETHER_OK)
-            network_record(UEVENT_ACTION_REMOVE, path, name, index, NULL);
+            network_record(UEVENT_ACTION_REMOVE, path, name, index, false,
+                           NULL);
         return;
     }
     posix_sysfs_network_changed();
-    if (posix_sysfs_network_path(index, path, sizeof(path)) == AETHER_OK)
-        network_record(UEVENT_ACTION_ADD, path, name, index, NULL);
+    (void)posix_uevent_network(index, UEVENT_ACTION_ADD, NULL);
 }

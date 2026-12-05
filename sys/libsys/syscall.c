@@ -48,6 +48,14 @@ int64_t aether_memory_create(size_t size, uint32_t protections) {
     return aether_call6(AETHER_SYS_MEMORY_CREATE, size, protections, 0, 0, 0,
                         0);
 }
+int aether_memory_busy(aether_handle_t memory) {
+    return (int)aether_call6(AETHER_SYS_MEMORY_BUSY, memory, 0, 0, 0, 0, 0);
+}
+
+int aether_memory_same(aether_handle_t first, aether_handle_t second) {
+    return (int)aether_call6(AETHER_SYS_MEMORY_SAME, first, second, 0, 0, 0, 0);
+}
+
 int aether_memory_resize(aether_handle_t memory, size_t size) {
     return (int)aether_call6(AETHER_SYS_MEMORY_RESIZE, memory, size, 0, 0, 0,
                              0);

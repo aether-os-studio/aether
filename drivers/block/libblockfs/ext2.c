@@ -677,6 +677,7 @@ static void parse_inode(struct blockfs_request *request, const uint8_t *bytes) {
     } else if (request->operation != AETHER_FS_WRITE &&
                request->operation != AETHER_FS_TRUNCATE &&
                request->operation != AETHER_FS_CHMOD &&
+               request->operation != AETHER_FS_CHOWN &&
                request->operation != AETHER_FS_UTIMENS && type != 0040000U) {
         finish(request, AETHER_WRONG_TYPE);
         return;
@@ -2176,7 +2177,7 @@ static void mkdir_begin(struct blockfs_request *request) {
 static void unlink_check_run(struct blockfs_request *request, int result);
 static void unlink_check_scan(struct blockfs_request *request, int result);
 static void unlink_check_mapped(struct blockfs_request *request, int result);
-static void unlink_empty(struct blockfs_request *request, int result);
+static void unlink_loaded(struct blockfs_request *request, int result);
 
 static void unlink_parent_written(struct blockfs_request *request, int result) {
     mutated(request, result);
@@ -2238,7 +2239,7 @@ static void unlink_released(struct blockfs_request *request, int result) {
                 unlink_inode_written);
 }
 
-static void unlink_empty(struct blockfs_request *request, int result) {
+static void unlink_entry_written(struct blockfs_request *request, int result) {
     if (result != AETHER_OK) {
         finish(request, result);
         return;
@@ -2246,6 +2247,11 @@ static void unlink_empty(struct blockfs_request *request, int result) {
     request->stat.size = 0;
     request->stat.blocks = 0;
     release_start(request, 0, unlink_released);
+}
+
+static void unlink_clear_entry(struct blockfs_request *request) {
+    read_into(request, request->entry_block, request->buffer_data,
+              unlink_loaded);
 }
 
 static void unlink_check_mapped(struct blockfs_request *request, int result) {
@@ -2268,7 +2274,7 @@ static void unlink_check_run(struct blockfs_request *request, int result) {
         return;
     }
     if ((uint64_t)request->index * fs->block_size >= request->stat.size) {
-        unlink_empty(request, AETHER_OK);
+        unlink_clear_entry(request);
         return;
     }
     request->map_resume = unlink_check_mapped;
@@ -2299,7 +2305,7 @@ static void unlink_check_scan(struct blockfs_request *request, int result) {
                       request->buffer_data[offset + 8] == '.' &&
                       request->buffer_data[offset + 9] == '.';
         if (inode != 0 && !dot && !dotdot) {
-            finish(request, AETHER_INVALID);
+            finish(request, AETHER_FS_NOT_EMPTY);
             return;
         }
         offset += rec_len;
@@ -2322,24 +2328,7 @@ static void unlink_child_loaded(struct blockfs_request *request, int result) {
         unlink_check_run(request, AETHER_OK);
         return;
     }
-    unlink_empty(request, AETHER_OK);
-}
-
-static void unlink_removed(struct blockfs_request *request, int result) {
-    if (result != AETHER_OK) {
-        finish(request, result);
-        return;
-    }
-    load_inode(request, request->entry_inode, unlink_child_loaded);
-}
-
-static void unlink_entry_written(struct blockfs_request *request, int result) {
-    if (result != AETHER_OK) {
-        finish(request, result);
-        return;
-    }
-    read_into(request, request->entry_block, request->buffer_data,
-              unlink_removed);
+    unlink_clear_entry(request);
 }
 
 /* Zero the entry at `offset` inside a loaded directory block. */
@@ -2388,8 +2377,7 @@ static void unlink_looked(struct blockfs_request *request, int result) {
         finish(request, AETHER_INVALID);
         return;
     }
-    read_into(request, request->entry_block, request->buffer_data,
-              unlink_loaded);
+    load_inode(request, request->entry_inode, unlink_child_loaded);
 }
 
 static void unlink_begin(struct blockfs_request *request) {

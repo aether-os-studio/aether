@@ -1,0 +1,10 @@
+[Unit]
+Description=Realtek wireless driver for %f
+
+[Service]
+ExecStart=/usr/lib/aether/drivers/rtw88 %f
+Restart=on-failure
+RestartSec=1s
+StandardOutput=tty
+StandardError=inherit
+TTYPath=/dev/console

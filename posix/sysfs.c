@@ -1,4 +1,5 @@
 #include "sysfs.h"
+#include "hotplug.h"
 
 #include "drmclient.h"
 #include "inputclient.h"
@@ -7,6 +8,7 @@
 #include "uevent.h"
 
 #include <aether/display.h>
+#include <aether/format.h>
 #include <aether/input.h>
 #include <aether/posix.h>
 #include <aether/string.h>
@@ -61,6 +63,10 @@ enum sysfs_static {
     SYSFS_DEV,
     SYSFS_DEV_TTY,
     SYSFS_DEV_CHAR,
+    SYSFS_BUS_USB,
+    SYSFS_BUS_USB_DEVICES,
+    SYSFS_DEVICES_AETHER,
+    SYSFS_CLASS_IEEE80211,
     SYSFS_STATIC_COUNT
 };
 
@@ -84,7 +90,11 @@ static const char *const sysfs_static[SYSFS_STATIC_COUNT] = {
     "class/tty",
     "class/input",
     "dev",
-    "dev/char"};
+    "dev/char",
+    "bus/usb",
+    "bus/usb/devices",
+    "devices/platform/aether",
+    "class/ieee80211"};
 
 /* The three names one device answers to, under its class: the device itself,
  * the text that says what device it is, and the link back to the class it is
@@ -401,7 +411,17 @@ static bool sysfs_bus_directory(const struct aether_display_identity *identity,
         char address[SYSFS_PCI_ADDRESS_MAX];
         sysfs_pci_address(identity, address);
         name[0] = 0;
-        return sysfs_join(directory, "bus/pci/devices/", address);
+        char link[SYSFS_NAME_MAX];
+        if (!sysfs_join(link, "bus/pci/devices/", address))
+            return false;
+        struct aether_archive_entry entry;
+        static const char root[] = "/sys/";
+        if (posix_hotplug_lookup(link, &entry) == AETHER_OK && entry.data &&
+            entry.size >= sizeof(root) - 1 &&
+            memcmp(entry.data, root, sizeof(root) - 1) == 0)
+            return sysfs_join(directory, "",
+                              (const char *)entry.data + sizeof(root) - 1);
+        return sysfs_join(directory, "", link);
     }
     size_t used = 0;
     while (used < AETHER_DISPLAY_NAME_MAX - 1U && identity->name[used] != 0)
@@ -451,13 +471,20 @@ static bool sysfs_bus_device_add(const struct aether_display_identity *identity,
     char name[AETHER_DISPLAY_NAME_MAX + 8];
     if (!sysfs_bus_directory(identity, card, directory, name))
         return false;
+    char path[SYSFS_NAME_MAX];
+    /* PCI hotplug already supplies the parent and its bus attributes. Add
+     * DRM's children under that same parent. */
+    struct aether_archive_entry entry;
+    if (identity->pci && posix_hotplug_lookup(directory, &entry) == AETHER_OK)
+        return sysfs_join(path, directory, "/drm") &&
+               sysfs_name_add_(SYSFS_DIRECTORY, path, 0040755U,
+                               SYSFS_CLASS_NONE, 0, NULL, NULL);
     for (size_t index = 0; index < sysfs_name_count; ++index)
         if (sysfs_same_path(sysfs_names[index].path, directory))
             return true;
     if (!sysfs_name_add_(SYSFS_DIRECTORY, directory, 0040755U, SYSFS_CLASS_NONE,
                          0, NULL, NULL))
         return false;
-    char path[SYSFS_NAME_MAX];
     /* What the function belongs to. */
     if (sysfs_join(path, directory, "/subsystem"))
         (void)sysfs_name_add_(
@@ -795,6 +822,15 @@ static void sysfs_network_build(void) {
             (void)sysfs_name_add_(SYSFS_LINK, path, 0120777U, 0, 0, NULL,
                                   target);
         }
+        uint32_t phy;
+        bool wireless = (iface->flags & AETHER_NET_INTERFACE_WIRELESS) != 0;
+        if (wireless && posix_inet_wifi_phy(iface->index, &phy)) {
+            (void)sysfs_join(path, directory, "/phy80211");
+            usnprintf(target, sizeof(target), "/sys/class/ieee80211/phy%u",
+                      phy);
+            (void)sysfs_name_add_(SYSFS_LINK, path, 0120777U, 0, 0, NULL,
+                                  target);
+        }
         static const char *const attributes[] = {"ifindex",
                                                  "iflink",
                                                  "type",
@@ -840,6 +876,8 @@ static void sysfs_network_build(void) {
                 used = sysfs_append(target, used, iface->name);
                 used = sysfs_append(target, used, "\nIFINDEX=");
                 used = sysfs_append_number(target, used, iface->index);
+                if (wireless)
+                    used = sysfs_append(target, used, "\nDEVTYPE=wlan");
             } else
                 used = sysfs_append_number(target, 0, 0);
             target[used++] = '\n';
@@ -1065,7 +1103,7 @@ static int sysfs_lookup(void *context, const char *path,
         if (strlen(name) == length && memcmp(relative, name, length) == 0)
             return sysfs_entry_of(POSIX_SYSFS_IDENTIFIER_BASE + index, entry);
     }
-    return AETHER_NOT_FOUND;
+    return posix_hotplug_lookup(relative, entry);
 }
 
 /* One level at a time, like every other directory here: an entry is listed in
@@ -1171,19 +1209,24 @@ static int sysfs_next(void *context, const char *path, uint64_t *position,
         *position = listed;
         return sysfs_entry_of(POSIX_SYSFS_IDENTIFIER_BASE + index, entry);
     }
-    *position = listed;
-    return AETHER_NOT_FOUND;
+    result = posix_hotplug_next(relative, *position - listed, entry, name);
+    if (result == AETHER_OK)
+        ++*position;
+    return result;
 }
 
 static bool sysfs_owns(void *context, uint64_t identifier) {
     (void)context;
-    return identifier >= POSIX_SYSFS_IDENTIFIER_BASE &&
-           identifier - POSIX_SYSFS_IDENTIFIER_BASE < sysfs_name_count;
+    return posix_hotplug_owns(identifier) ||
+           (identifier >= POSIX_SYSFS_IDENTIFIER_BASE &&
+            identifier - POSIX_SYSFS_IDENTIFIER_BASE < sysfs_name_count);
 }
 
 static int sysfs_stat(void *context, uint64_t identifier,
                       struct aether_archive_entry *entry) {
     (void)context;
+    if (posix_hotplug_owns(identifier))
+        return posix_hotplug_stat(identifier, entry);
     sysfs_names_build();
     return sysfs_entry_of(identifier, entry);
 }
@@ -1193,6 +1236,9 @@ static int sysfs_read(void *context, uint64_t identifier, uint64_t offset,
                       aether_handle_t memory, uint64_t memory_offset,
                       size_t length, size_t *actual) {
     (void)context;
+    if (posix_hotplug_owns(identifier))
+        return posix_hotplug_read(identifier, offset, memory, memory_offset,
+                                  length, actual);
     sysfs_names_build();
     if (identifier < POSIX_SYSFS_IDENTIFIER_BASE ||
         identifier - POSIX_SYSFS_IDENTIFIER_BASE >= sysfs_name_count)
@@ -1232,13 +1278,15 @@ static int sysfs_write(void *context, uint64_t identifier, uint64_t offset,
     (void)context;
     *actual = 0;
     sysfs_names_build();
-    if (identifier < POSIX_SYSFS_IDENTIFIER_BASE ||
-        identifier - POSIX_SYSFS_IDENTIFIER_BASE >= sysfs_name_count)
-        return AETHER_NOT_FOUND;
-    const struct sysfs_name *name =
-        &sysfs_names[(size_t)(identifier - POSIX_SYSFS_IDENTIFIER_BASE)];
-    if (name->kind != SYSFS_UEVENT && name->kind != SYSFS_NET_UEVENT)
-        return AETHER_POSIX_READ_ONLY;
+    const struct sysfs_name *name = NULL;
+    if (!posix_hotplug_owns(identifier)) {
+        if (identifier < POSIX_SYSFS_IDENTIFIER_BASE ||
+            identifier - POSIX_SYSFS_IDENTIFIER_BASE >= sysfs_name_count)
+            return AETHER_NOT_FOUND;
+        name = &sysfs_names[(size_t)(identifier - POSIX_SYSFS_IDENTIFIER_BASE)];
+        if (name->kind != SYSFS_UEVENT && name->kind != SYSFS_NET_UEVENT)
+            return AETHER_POSIX_READ_ONLY;
+    }
     /* A uevent is written whole and at the beginning: what goes in it is one
      * word, and a word written at an offset is not a word. */
     if (offset != 0)
@@ -1258,7 +1306,8 @@ static int sysfs_write(void *context, uint64_t identifier, uint64_t offset,
      * usually a reply to reported: a program keeps MAJOR and MINOR and hands
      * them back rather than remembering a path. */
     int result =
-        name->kind == SYSFS_NET_UEVENT
+        name == NULL ? posix_hotplug_trigger(identifier, text)
+        : name->kind == SYSFS_NET_UEVENT
             ? posix_uevent_network(name->minor, text, NULL)
             : posix_uevent_action(
                   AETHER_DEVICE(sysfs_classes[name->owner].major, name->minor),
@@ -1292,11 +1341,20 @@ static int sysfs_path(void *context, uint64_t identifier, char *path,
     const struct posix_sysfs_mount *mount = context;
     if (mount->names.count == 0)
         return AETHER_NOT_FOUND;
-    if (identifier < POSIX_SYSFS_IDENTIFIER_BASE ||
-        identifier - POSIX_SYSFS_IDENTIFIER_BASE >= sysfs_name_count)
-        return AETHER_NOT_FOUND;
-    const char *relative =
-        sysfs_names[identifier - POSIX_SYSFS_IDENTIFIER_BASE].path;
+    char hotplug_path[POSIX_MOUNT_PATH_MAX];
+    const char *relative;
+    if (posix_hotplug_owns(identifier)) {
+        int result =
+            posix_hotplug_path(identifier, hotplug_path, sizeof(hotplug_path));
+        if (result != AETHER_OK)
+            return result;
+        relative = hotplug_path;
+    } else {
+        if (identifier < POSIX_SYSFS_IDENTIFIER_BASE ||
+            identifier - POSIX_SYSFS_IDENTIFIER_BASE >= sysfs_name_count)
+            return AETHER_NOT_FOUND;
+        relative = sysfs_names[identifier - POSIX_SYSFS_IDENTIFIER_BASE].path;
+    }
     size_t counted = strlen(relative);
     size_t base = mount->names.lengths[0];
     if (base + counted + 2 > capacity)

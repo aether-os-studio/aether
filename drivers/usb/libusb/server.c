@@ -128,6 +128,36 @@ static void connect_device(struct usb_server *server,
                            const struct aether_completion *completion,
                            aether_handle_t reply, struct usb_control control) {
     int result = service->device == NULL ? AETHER_CLOSED : AETHER_OK;
+    if (control.operation == USB_DESCRIBE) {
+        struct usb_control answer = {.version = USB_PROTOCOL_VERSION,
+                                     .operation = USB_DESCRIBE,
+                                     .status = result};
+        if (service->device) {
+            const struct usb_bus_device *dev = service->device;
+            answer.device = dev->id;
+            answer.actual = dev->configuration.interface_count;
+            if (control.offset >= answer.actual) {
+                answer.status = AETHER_NOT_FOUND;
+            } else {
+                const struct usb_interface *intf =
+                    &dev->configuration.interfaces[control.offset];
+                answer.identity = (struct usb_match_info){
+                    .vendor = dev->identity.vendor,
+                    .product = dev->identity.product,
+                    .revision = dev->identity.revision,
+                    .device_class = dev->identity.class,
+                    .device_subclass = dev->identity.subclass,
+                    .device_protocol = dev->identity.protocol,
+                    .interface_class = intf->class,
+                    .interface_subclass = intf->subclass,
+                    .interface_protocol = intf->protocol,
+                    .number = intf->number};
+            }
+        }
+        (void)usb_send(reply, &answer, 0, 0, completion->cookie);
+        (void)aether_destroy_handle(reply);
+        return;
+    }
     for (struct usb_session *session = server->sessions; session != NULL;
          session = session->next)
         if (session->service == service)

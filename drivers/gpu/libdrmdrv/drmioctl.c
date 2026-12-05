@@ -3,6 +3,7 @@
 #include <drmioctl.h>
 
 /* A DRM ioctl, answered. */
+static uint32_t next_magic;
 
 /* What a card node says it is, to `DRM_IOCTL_VERSION`. */
 
@@ -36,15 +37,24 @@ static uint32_t framebuffer_count(struct drmdrv *drm) {
     return (uint32_t)drm->framebuffers.count;
 }
 
-/* Writes `text` into the caller's buffer of `length` bytes if it gave one, and
- * answers how long the text is either way. */
-static void answer_string(uint64_t address, uint64_t length, const char *text) {
-    if (address == 0 || length == 0)
-        return;
-    char *destination = (char *)(uintptr_t)address;
-    uint64_t index = 0;
-    for (; index < length && text[index] != '\0'; ++index)
-        destination[index] = text[index];
+/* A native client and a cdev worker use the same ioctl implementation. */
+static int copy_element(struct drmdrv *drm, uint64_t address, size_t index,
+                        const void *value, size_t size) {
+    if (!address || !size)
+        return AETHER_OK;
+    if (index > (UINT64_MAX - address) / size)
+        return AETHER_FAULT;
+    address += index * size;
+    if (drm->copy_out)
+        return drm->copy_out(address, value, size);
+    memcpy((void *)(uintptr_t)address, value, size);
+    return AETHER_OK;
+}
+
+static int answer_string(struct drmdrv *drm, uint64_t address, uint64_t room,
+                         const char *text, size_t length) {
+    return copy_element(drm, address, 0, text,
+                        room < length ? (size_t)room : length);
 }
 
 static int answer_version(struct drmdrv *drm, struct drm_version *version) {
@@ -62,9 +72,13 @@ static int answer_version(struct drmdrv *drm, struct drm_version *version) {
     version->version_major = DRMDRV_VERSION_MAJOR;
     version->version_minor = DRMDRV_VERSION_MINOR;
     version->version_patchlevel = DRMDRV_VERSION_PATCHLEVEL;
-    answer_string(version->name, version->name_len, identity.name);
-    answer_string(version->date, version->date_len, identity.date);
-    answer_string(version->desc, version->desc_len, identity.description);
+    if (answer_string(drm, version->name, version->name_len, identity.name,
+                      name_length) != AETHER_OK ||
+        answer_string(drm, version->date, version->date_len, identity.date,
+                      date_length) != AETHER_OK ||
+        answer_string(drm, version->desc, version->desc_len,
+                      identity.description, description_length) != AETHER_OK)
+        return AETHER_FAULT;
     version->name_len = name_length;
     version->date_len = date_length;
     version->desc_len = description_length;
@@ -177,26 +191,30 @@ static int answer_resources(struct drmdrv *drm,
     resources->max_height = drm->height;
 
     if (resources->fb_id_ptr != 0) {
-        uint32_t *ids = (uint32_t *)(uintptr_t)resources->fb_id_ptr;
         uint32_t written = 0;
         for (struct drmdrv_framebuffer *record = drm->registered_framebuffers;
              record != NULL && written < room_fbs; record = record->next)
-            ids[written++] = record->id;
+            if (copy_element(drm, resources->fb_id_ptr, written++, &record->id,
+                             sizeof(record->id)) != AETHER_OK)
+                return AETHER_FAULT;
     }
     if (resources->crtc_id_ptr != 0) {
-        uint32_t *ids = (uint32_t *)(uintptr_t)resources->crtc_id_ptr;
         uint32_t written = 0;
         for (unsigned int index = 0;
              index < DRMDRV_CRTC_LIMIT && written < room_crtcs; ++index)
-            if (drm->crtcs[index].used)
-                ids[written++] = drm->crtcs[index].id;
+            if (drm->crtcs[index].used &&
+                copy_element(drm, resources->crtc_id_ptr, written++,
+                             &drm->crtcs[index].id,
+                             sizeof(uint32_t)) != AETHER_OK)
+                return AETHER_FAULT;
     }
-    if (resources->connector_id_ptr != 0 && room_connectors > 0)
-        ((uint32_t *)(uintptr_t)resources->connector_id_ptr)[0] =
-            DRMDRV_CONNECTOR_ID;
-    if (resources->encoder_id_ptr != 0 && room_encoders > 0)
-        ((uint32_t *)(uintptr_t)resources->encoder_id_ptr)[0] =
-            DRMDRV_ENCODER_ID;
+    const uint32_t connector = DRMDRV_CONNECTOR_ID, encoder = DRMDRV_ENCODER_ID;
+    if ((room_connectors &&
+         copy_element(drm, resources->connector_id_ptr, 0, &connector,
+                      sizeof(connector)) != AETHER_OK) ||
+        (room_encoders && copy_element(drm, resources->encoder_id_ptr, 0,
+                                       &encoder, sizeof(encoder)) != AETHER_OK))
+        return AETHER_FAULT;
     return AETHER_OK;
 }
 
@@ -237,22 +255,26 @@ static int answer_connector(struct drmdrv *drm,
     connector->mm_height =
         (uint32_t)(((uint64_t)drm->height * DPI_NUMERATOR) / DPI_DENOMINATOR);
     connector->subpixel = 0; /* DRM_MODE_SUBPIXEL_UNKNOWN */
+    uint32_t room_encoders = connector->count_encoders;
     connector->count_encoders = 1;
     connector->count_props = 1;
-    if (room_props > 0) {
-        if (connector->props_ptr != 0)
-            ((uint32_t *)(uintptr_t)connector->props_ptr)[0] =
-                DRMDRV_PROPERTY_DPMS_ID;
-        if (connector->prop_values_ptr != 0)
-            ((uint64_t *)(uintptr_t)connector->prop_values_ptr)[0] = drm->dpms;
-    }
+    const uint32_t property = DRMDRV_PROPERTY_DPMS_ID,
+                   encoder = DRMDRV_ENCODER_ID;
+    uint64_t value = drm->dpms;
+    if (room_props && (copy_element(drm, connector->props_ptr, 0, &property,
+                                    sizeof(property)) != AETHER_OK ||
+                       copy_element(drm, connector->prop_values_ptr, 0, &value,
+                                    sizeof(value)) != AETHER_OK))
+        return AETHER_FAULT;
+    if (room_encoders && copy_element(drm, connector->encoders_ptr, 0, &encoder,
+                                      sizeof(encoder)) != AETHER_OK)
+        return AETHER_FAULT;
     connector->count_modes = 1;
-    if (connector->encoders_ptr != 0)
-        ((uint32_t *)(uintptr_t)connector->encoders_ptr)[0] = DRMDRV_ENCODER_ID;
-    if (connector->modes_ptr != 0 && room_modes > 0)
-        describe_mode(
-            drm,
-            &((struct drm_mode_modeinfo *)(uintptr_t)connector->modes_ptr)[0]);
+    if (connector->modes_ptr && room_modes) {
+        struct drm_mode_modeinfo mode;
+        describe_mode(drm, &mode);
+        return copy_element(drm, connector->modes_ptr, 0, &mode, sizeof(mode));
+    }
     return AETHER_OK;
 }
 
@@ -296,8 +318,9 @@ static int answer_plane_resources(struct drmdrv *drm,
     }
     uint32_t room = planes->count_planes;
     planes->count_planes = 1;
-    if (planes->plane_id_ptr != 0 && room > 0)
-        ((uint32_t *)(uintptr_t)planes->plane_id_ptr)[0] = DRMDRV_PLANE_ID;
+    const uint32_t id = DRMDRV_PLANE_ID;
+    if (room)
+        return copy_element(drm, planes->plane_id_ptr, 0, &id, sizeof(id));
     return AETHER_OK;
 }
 
@@ -313,13 +336,9 @@ static int answer_plane(struct drmdrv *drm, struct drm_mode_get_plane *plane) {
     plane->possible_crtcs = 1;
     plane->gamma_size = 0;
     plane->count_format_types = PLANE_FORMAT_COUNT;
-    if (plane->format_type_ptr != 0) {
-        uint32_t *formats = (uint32_t *)(uintptr_t)plane->format_type_ptr;
-        for (uint32_t index = 0; index < PLANE_FORMAT_COUNT && index < room;
-             ++index)
-            formats[index] = plane_formats[index];
-    }
-    return AETHER_OK;
+    size_t count = room < PLANE_FORMAT_COUNT ? room : PLANE_FORMAT_COUNT;
+    return copy_element(drm, plane->format_type_ptr, 0, plane_formats,
+                        count * sizeof(*plane_formats));
 }
 
 /* `DRM_IOCTL_MODE_SETPLANE`: puts a framebuffer on a plane, at a place. */
@@ -478,15 +497,15 @@ answer_object_properties(struct drmdrv *drm,
         return result;
     uint32_t room = request->count_props;
     request->count_props = count;
-    uint32_t *ids = (uint32_t *)(uintptr_t)request->props_ptr;
-    uint64_t *values = (uint64_t *)(uintptr_t)request->prop_values_ptr;
     for (uint32_t index = 0; index < count && index < room; ++index) {
-        if (ids != NULL)
-            ids[index] = properties[index]->id;
-        if (values != NULL)
-            values[index] = properties[index]->id == DRMDRV_PROPERTY_DPMS_ID
-                                ? drm->dpms
-                                : properties[index]->value;
+        const struct drmdrv_property *p = properties[index];
+        uint64_t value =
+            p->id == DRMDRV_PROPERTY_DPMS_ID ? drm->dpms : p->value;
+        if (copy_element(drm, request->props_ptr, index, &p->id,
+                         sizeof(p->id)) != AETHER_OK ||
+            copy_element(drm, request->prop_values_ptr, index, &value,
+                         sizeof(value)) != AETHER_OK)
+            return AETHER_FAULT;
     }
     return AETHER_OK;
 }
@@ -501,7 +520,8 @@ static void copy_property_name(char *destination, const char *source) {
 }
 
 /* `DRM_IOCTL_MODE_GETPROPERTY`: what one property is. */
-static int answer_property(struct drm_mode_get_property *request) {
+static int answer_property(struct drmdrv *drm,
+                           struct drm_mode_get_property *request) {
     const struct drmdrv_property *property = property_with_id(request->prop_id);
     if (property == NULL)
         return AETHER_NOT_FOUND;
@@ -511,20 +531,18 @@ static int answer_property(struct drm_mode_get_property *request) {
     request->flags = property->flags;
     request->count_values = property->entry_count;
     request->count_enum_blobs = property->entry_count;
-    if (request->values_ptr != 0) {
-        uint64_t *values = (uint64_t *)(uintptr_t)request->values_ptr;
-        for (uint32_t index = 0;
-             index < property->entry_count && index < room_values; ++index)
-            values[index] = property->entries[index].value;
-    }
-    if (request->enum_blob_ptr != 0) {
-        struct drm_mode_property_enum *entries =
-            (struct drm_mode_property_enum *)(uintptr_t)request->enum_blob_ptr;
-        for (uint32_t index = 0;
-             index < property->entry_count && index < room_entries; ++index) {
-            entries[index].value = property->entries[index].value;
-            copy_property_name(entries[index].name,
-                               property->entries[index].name);
+    for (uint32_t index = 0; index < property->entry_count; ++index) {
+        struct drm_mode_property_enum entry = {
+            .value = property->entries[index].value};
+        if (index < room_values &&
+            copy_element(drm, request->values_ptr, index, &entry.value,
+                         sizeof(entry.value)) != AETHER_OK)
+            return AETHER_FAULT;
+        if (index < room_entries && request->enum_blob_ptr) {
+            copy_property_name(entry.name, property->entries[index].name);
+            if (copy_element(drm, request->enum_blob_ptr, index, &entry,
+                             sizeof(entry)) != AETHER_OK)
+                return AETHER_FAULT;
         }
     }
     return AETHER_OK;
@@ -557,11 +575,7 @@ static int make_dumb(struct drmdrv *drm, struct drm_mode_create_dumb *dumb) {
 
 /* `MAP_DUMB` answers with the offset `mmap` is then called with. */
 static int map_dumb(struct drmdrv *drm, struct drm_mode_map_dumb *map) {
-    struct drmdrv_buffer *buffer = buffer_with_handle(drm, map->handle);
-    if (buffer == NULL)
-        return AETHER_NOT_FOUND;
-    map->offset = buffer->address;
-    return AETHER_OK;
+    return drmdrv_map(drm, map->handle, &map->offset);
 }
 
 static int destroy_dumb(struct drmdrv *drm,
@@ -871,6 +885,23 @@ int drmdrv_ioctl(struct drmdrv *drm, unsigned long request, void *argument) {
         return answer_version(drm, (struct drm_version *)argument);
     case DRM_IOCTL_GET_CAP:
         return answer_capability((struct drm_get_cap *)argument);
+    case DRM_IOCTL_GET_MAGIC: {
+        uint32_t magic = __atomic_load_n(&drm->magic, __ATOMIC_ACQUIRE);
+        if (magic == 0) {
+            uint32_t candidate;
+            do {
+                candidate =
+                    __atomic_add_fetch(&next_magic, 1U, __ATOMIC_RELAXED);
+            } while (candidate == 0);
+            uint32_t empty = 0;
+            (void)__atomic_compare_exchange_n(&drm->magic, &empty, candidate,
+                                              false, __ATOMIC_RELEASE,
+                                              __ATOMIC_RELAXED);
+            magic = __atomic_load_n(&drm->magic, __ATOMIC_ACQUIRE);
+        }
+        ((struct drm_auth *)argument)->magic = magic;
+        return AETHER_OK;
+    }
     case DRM_IOCTL_SET_CLIENT_CAP:
         return set_client_capability(drm,
                                      (struct drm_set_client_cap *)argument);
@@ -922,7 +953,7 @@ int drmdrv_ioctl(struct drmdrv *drm, unsigned long request, void *argument) {
         return answer_object_properties(
             drm, (struct drm_mode_obj_get_properties *)argument);
     case DRM_IOCTL_MODE_GETPROPERTY:
-        return answer_property((struct drm_mode_get_property *)argument);
+        return answer_property(drm, (struct drm_mode_get_property *)argument);
     case DRM_IOCTL_MODE_OBJ_SETPROPERTY: {
         struct drm_mode_obj_set_property *set =
             (struct drm_mode_obj_set_property *)argument;
@@ -979,8 +1010,7 @@ int drmdrv_ioctl(struct drmdrv *drm, unsigned long request, void *argument) {
         if (result != AETHER_OK)
             return result;
         /* Four bytes and not eight. */
-        memcpy((void *)(uintptr_t)param->value, &answer, sizeof(int));
-        return AETHER_OK;
+        return copy_element(drm, param->value, 0, &answer, sizeof(int));
     }
     case DRM_IOCTL_VIRTGPU_CONTEXT_INIT: {
         /* The caller's structure is not read. */

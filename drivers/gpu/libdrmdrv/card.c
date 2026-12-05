@@ -283,7 +283,7 @@ int drmdrv_card_dup(int descriptor, int copy) {
 
 /* The events a card has finished, written out the way DRM writes them: what a
  * program reads off the descriptor it opened the card with. */
-static size_t pack_events(struct drmdrv *drm, void *buffer, size_t size) {
+size_t drmdrv_pack_events(struct drmdrv *drm, void *buffer, size_t size) {
     const size_t stride = sizeof(struct drm_event_vblank);
     size_t written = 0;
     while (size - written >= stride) {
@@ -381,7 +381,7 @@ int drmdrv_card_read(int descriptor, void *buffer, size_t size, bool wait,
             return AETHER_BUSY;
         }
     }
-    *actual = pack_events(drm, buffer, size);
+    *actual = drmdrv_pack_events(drm, buffer, size);
     connection_put(connection);
     return AETHER_OK;
 }

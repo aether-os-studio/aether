@@ -46,16 +46,29 @@ enum aether_cdev_operation {
     AETHER_CDEV_COPY_OUT,
     /* Driver to client: which open file of this driver is fd N. */
     AETHER_CDEV_FILE,
-    /* Driver to client: the memory a dma-buf fd stands for. */
+    /* Driver to client: the memory behind a client descriptor. */
     AETHER_CDEV_FD_MEMORY,
     /* Driver to client: install memory as a new dma-buf fd. */
     AETHER_CDEV_FD_EXPORT,
     /* Client to driver: the answer to one of the five above. */
     AETHER_CDEV_ANSWER,
     /* Session: dup a file in place, for fork and SCM_RIGHTS peers. */
-    AETHER_CDEV_REOPEN
+    AETHER_CDEV_REOPEN,
+    AETHER_CDEV_WRITE
 };
-#define AETHER_CDEV_OPERATION_MAX AETHER_CDEV_REOPEN
+#define AETHER_CDEV_OPERATION_MAX AETHER_CDEV_WRITE
+
+/* FD_MEMORY arguments[1] and FD_EXPORT arguments[2]. */
+#define AETHER_CDEV_EXPORT_DMABUF 0U
+#define AETHER_CDEV_EXPORT_SYNC 1U
+#define AETHER_CDEV_MEMORY_EVENTFD 2U
+
+/* One shared page per eventfd. Producers update the count before waking
+ * waiters on the sequence word. */
+struct aether_cdev_eventfd {
+    _Alignas(8) _Atomic uint64_t count;
+    _Atomic uint32_t sequence;
+};
 
 struct aether_cdev_control {
     uint32_t version;
@@ -86,10 +99,18 @@ struct aether_cdev_node {
 #define AETHER_CDEV_OPEN_FLAGS 1U
 #define AETHER_CDEV_OPEN_FILE 0U
 #define AETHER_CDEV_OPEN_TOKEN 1U
+#define AETHER_CDEV_OPEN_FEATURES 2U
+#define AETHER_CDEV_FEATURE_WRITE 1U
+/* OPEN_FLAGS carries Linux open(2) flags. */
+#define AETHER_CDEV_ACCMODE 3U
+#define AETHER_CDEV_RDONLY 0U
+#define AETHER_CDEV_RDWR 2U
 /* IOCTL: request, size, user pointer; reply: return value. */
 #define AETHER_CDEV_IOCTL_REQUEST 0U
 #define AETHER_CDEV_IOCTL_SIZE 1U
 #define AETHER_CDEV_IOCTL_POINTER 2U
+/* Nonzero for an ioctl on an exported descriptor, encoded as fd + 1. */
+#define AETHER_CDEV_IOCTL_EXPORTED_FD 3U
 #define AETHER_CDEV_IOCTL_RESULT 0U
 /* MMAP: offset, length, protections, range index; reply: offset in the
  * object, length of the range, range count. */
@@ -99,6 +120,7 @@ struct aether_cdev_node {
 #define AETHER_CDEV_MMAP_RANGE 3U
 #define AETHER_CDEV_MMAP_COOKIE 4U
 #define AETHER_CDEV_MMAP_RANGE_COUNT 2U
+#define AETHER_CDEV_MMAP_READONLY 4U
 /* COPY_IN/COPY_OUT: user address, length, window offset. */
 #define AETHER_CDEV_COPY_ADDRESS 0U
 #define AETHER_CDEV_COPY_LENGTH 1U
@@ -107,6 +129,9 @@ struct aether_cdev_node {
 #define AETHER_CDEV_FILE_FD 0U
 #define AETHER_CDEV_FILE_MAJOR 1U
 #define AETHER_CDEV_FILE_MINOR 2U
+/* FILE query for the first cdev fd >= FILE_FD. Reply echoes NEXT and
+ * returns the descriptor in FILE_FD. Resolve it normally before use. */
+#define AETHER_CDEV_FILE_NEXT 3U
 
 int aether_cdev_send(aether_handle_t channel, uint32_t operation,
                      int32_t status, aether_handle_t capability,

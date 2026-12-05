@@ -22,6 +22,8 @@ int posix_memfd_adopt(struct posix_process *process,
  * object it stands for, and for the seals on it. */
 int posix_memfd_request(struct posix_process *process,
                         struct aether_posix_control *control);
+int posix_sync_memory(struct posix_process *process,
+                      struct aether_posix_control *control, bool poll);
 /* The three ways a memfd behaves like a file. */
 int posix_memfd_truncate(struct posix_description *description,
                          uint64_t length);

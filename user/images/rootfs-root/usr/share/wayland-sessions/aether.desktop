@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=Aether (Umbriel + Noctalia)
 Comment=Aether graphical desktop
-Exec=/usr/bin/env AETHER_COMPOSITOR=umbriel /usr/sbin/aether-session --desktop
+Exec=/bin/sh /usr/lib/aether/start-desktop
 Type=Application
 DesktopNames=umbriel

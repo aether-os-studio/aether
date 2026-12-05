@@ -26,6 +26,10 @@ fact-specific. Do not rely on line counts as a substitute for source review.
 
 ## Other dependencies
 
+Linux drivers and SDK headers come from the release pinned in
+`user/bootstrap.d/10-sources.yml` and retain their upstream licenses.
+Driver packages install license notices under `/usr/share/licenses/`.
+
 Other vendored or fetched dependencies retain their own licenses. Before
 redistributing a release, keep each dependency's license and copyright files,
 record the source version and URL, and check the dependency's redistribution

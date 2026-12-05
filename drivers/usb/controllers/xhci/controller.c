@@ -502,8 +502,10 @@ static int submit(struct usb_host *host, uint8_t slot,
     endpoint->short_packet = false;
     endpoint->actual = 0;
     endpoint->transfer = transfer;
-    endpoint->deadline = aether_clock(AETHER_CLOCK_MONOTONIC) +
-                         (int64_t)transfer->timeout_ms * 1000000;
+    endpoint->deadline = transfer->timeout_ms
+                             ? aether_clock(AETHER_CLOCK_MONOTONIC) +
+                                   (int64_t)transfer->timeout_ms * 1000000
+                             : INT64_MAX;
     (void)xhci_ring_publish(&endpoint->ring, &batch);
     result = usb_dma_sync(host, &endpoint->dma, 0, 4096, AETHER_DMA_TO_DEVICE);
     if (result != AETHER_OK) {
@@ -610,9 +612,13 @@ static int transfer_event(struct xhci *xhci, const struct xhci_trb *event) {
         endpoint != NULL ? endpoint->transfer : NULL;
     if (transfer == NULL)
         return AETHER_OK;
+    uint8_t code = (uint8_t)(event->status >> 24);
+    /* Stop Endpoint owns this completion. Its event may point at a Link
+     * TRB and the transfer length may be invalid. */
+    if (code == 26 || code == 27 || code == 28)
+        return AETHER_OK;
     int index = xhci_ring_index(&endpoint->ring, event->parameter);
     uint32_t residue = event->status & 0xffffffU;
-    uint8_t code = (uint8_t)(event->status >> 24);
     if (index < 0)
         return AETHER_FAULT;
     unsigned int position =
@@ -623,8 +629,6 @@ static int transfer_event(struct xhci *xhci, const struct xhci_trb *event) {
         return AETHER_OK;
     if (residue > transfer->length)
         return AETHER_FAULT;
-    if (code == 26 || code == 27 || code == 28)
-        return AETHER_OK;
     uint32_t actual = transfer->length - residue;
     if (code == 13 && transfer->type == USB_CONTROL &&
         index != endpoint->last) {
@@ -646,6 +650,15 @@ static int transfer_event(struct xhci *xhci, const struct xhci_trb *event) {
                                          : USB_TRANSACTION_ERROR;
     if (code == 6)
         endpoint->halted = true;
+    if (code == 3 || code == 4 || code == 36) {
+        struct xhci_device *device = xhci->devices[slot];
+        size_t offset = (size_t)id * xhci->context_size;
+        int synced = usb_dma_sync(&xhci->host, &device->contexts, offset,
+                                  xhci->context_size, AETHER_DMA_FROM_DEVICE);
+        if (synced != AETHER_OK)
+            return synced;
+        endpoint->halted = (output_context(xhci, device, id)[0] & 7U) == 2U;
+    }
     if (result == AETHER_OK && actual != transfer->length &&
         (transfer->flags & USB_SHORT_OK) == 0)
         result = AETHER_FAULT;

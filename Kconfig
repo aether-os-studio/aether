@@ -58,22 +58,6 @@ config FBCON
 	help
 	  A text console drawn on the firmware framebuffer.
 
-config NVIDIA_OPEN
-	bool "NVIDIA open GPU driver (RM, NVKMS, DRM)"
-	depends on ARCH_X86_64
-	default n
-	help
-	  NVIDIA's open kernel modules as a native server, with their GSP
-	  firmware in the initramfs. Turing and newer GPUs only.
-
-config NVIDIA_USERSPACE
-	bool "NVIDIA OpenGL, EGL, GBM and Vulkan libraries"
-	depends on NVIDIA_OPEN
-	default y
-	help
-	  The proprietary userspace from the matching driver release, in
-	  the root filesystem; needed for 3D acceleration on NVIDIA GPUs.
-
 endmenu
 
 menu "Input"
@@ -90,5 +74,34 @@ config USBHID
 	bool "USB keyboards and mice"
 	depends on XHCI
 	default y
+
+endmenu
+
+menu "Linux drivers"
+
+config LINUX_DRIVERS
+	bool "Enable Linux drivers"
+	default y
+
+config RTW88
+	bool "Realtek rtw88 wireless family"
+	depends on LINUX_DRIVERS && NETSERVER && XHCI
+	default y
+
+config NVIDIA_OPEN
+	bool "NVIDIA open GPU driver (RM, NVKMS, DRM)"
+	depends on LINUX_DRIVERS && ARCH_X86_64
+	default n
+	help
+	  Build the Linux open kernel modules and their GSP firmware. udev
+	  starts the driver for supported NVIDIA devices (Turing and newer).
+
+config NVIDIA_USERSPACE
+	bool "NVIDIA OpenGL, EGL, GBM and Vulkan libraries"
+	depends on NVIDIA_OPEN
+	default y
+	help
+	  The proprietary userspace from the matching driver release, in
+	  the root filesystem; needed for 3D acceleration on NVIDIA GPUs.
 
 endmenu

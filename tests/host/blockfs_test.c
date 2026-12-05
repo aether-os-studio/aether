@@ -250,6 +250,38 @@ static void test_full_groups(bool inode) {
     }
 }
 
+static void test_unlink_nonempty_directory(void) {
+    struct blockfs fs = metadata_fs(1024);
+    fs.inodes = fs.inodes_per_group = 16;
+    fs.inode_size = 128;
+    fs.group[0].inode_table = 5;
+    uint32_t child = 3, parent_block = 10, child_block = 11;
+    uint8_t *inode = metadata + 5 * fs.block_size + (child - 1) * fs.inode_size;
+    memset(inode, 0, fs.inode_size);
+    put16(inode, 0040755);
+    put32(inode + 4, fs.block_size);
+    put32(inode + 40, child_block);
+    dirent_write(&fs, metadata + parent_block * fs.block_size, 0, child,
+                 DIR_TYPE_DIRECTORY, "tmp", 3, fs.block_size);
+    dirent_write(&fs, metadata + child_block * fs.block_size, 0, 4,
+                 DIR_TYPE_FILE, "file", 4, fs.block_size);
+    struct blockfs_request request = {.fs = &fs,
+                                      .done = metadata_complete,
+                                      .busy = true,
+                                      .mutating = true,
+                                      .entry_inode = child,
+                                      .entry_block = parent_block,
+                                      .entry_rec_len = fs.block_size,
+                                      .name_length = 3};
+    memcpy(request.name, "tmp", 3);
+    unlink_looked(&request, AETHER_OK);
+    while (pending_io.active)
+        metadata_poll(AETHER_OK);
+    assert(meta_done == 1 && meta_result == AETHER_FS_NOT_EMPTY);
+    assert(meta_writes == 0 &&
+           le32(metadata + parent_block * fs.block_size) == child);
+}
+
 int main(void) {
     memset(payload, 0x5a, sizeof(payload));
     for (unsigned int depth = 1; depth <= 3; ++depth) {
@@ -268,6 +300,7 @@ int main(void) {
     }
     test_full_groups(false);
     test_full_groups(true);
+    test_unlink_nonempty_directory();
     puts("blockfs: contiguous reads preserve indirect range boundaries");
     puts("blockfs: batched counters preserve backups, flushes and failures");
     return 0;

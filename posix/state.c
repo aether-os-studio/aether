@@ -360,7 +360,8 @@ static void publish_descriptor(struct posix_descriptor *descriptor) {
             ? description->status |
                   (descriptor->poll != NULL ? AETHER_POSIX_DIRECT_POLL : 0) |
                   (description->pipe != NULL ? AETHER_POSIX_SHARED_RING : 0) |
-                  (description->kind == POSIX_DESCRIPTION_PIDFD
+                  (description->kind == POSIX_DESCRIPTION_PIDFD ||
+                           description->kind == POSIX_DESCRIPTION_SYNC
                        ? AETHER_POSIX_SHARED_POLL
                        : 0) |
                   (description->socket != NULL &&
@@ -588,6 +589,8 @@ static void description_release(struct posix_description *description) {
     posix_pty_close(description);
     if (description->channel != 0)
         (void)aether_destroy_handle(description->channel);
+    if (description->kind == POSIX_DESCRIPTION_SYNC)
+        (void)aether_destroy_handle(description->sync_memory);
     /* The memory object a memfd stands for goes with the last descriptor of it,
      * unless a program was handed the object itself -- in which case that
      * program's own handle is what keeps it alive, and this one is only ever a
@@ -1215,6 +1218,20 @@ int posix_install_pidfd(struct posix_process *process, uint32_t pid,
         .status = status,
         .kind = POSIX_DESCRIPTION_PIDFD,
         .pidfd = pid};
+    return install_description(process, 0, &initial, flags);
+}
+
+int posix_install_sync(struct posix_process *process, aether_handle_t memory,
+                       uint32_t minor, uint32_t flags) {
+    uint64_t inode = synthetic_identifier();
+    const struct posix_description initial = {
+        .file = true,
+        .entry = {.mode = 0400U, .links = 1, .identifier = inode},
+        .inode = inode,
+        .status = AETHER_POSIX_READ,
+        .kind = POSIX_DESCRIPTION_SYNC,
+        .sync_memory = memory,
+        .sync_minor = minor};
     return install_description(process, 0, &initial, flags);
 }
 

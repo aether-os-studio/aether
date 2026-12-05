@@ -117,7 +117,7 @@ _test-release: $(if $(filter 1,$(TEST_NO_BUILD)),,all $(ARCH_BOOT_DEPS))
 		--boot-command '$(QEMU_BOOT_COMMAND)' --smoke --cpus $(SMP) \
 		-- $(QEMU) $(QEMU_FLAGS) $(TEST_QEMU_DISPLAY)
 
-DISTRO_PACKAGES := bash busybox coreutils util-linux sed curl iputils iperf3 networkmanager db tcl tk
+DISTRO_PACKAGES := bash busybox coreutils util-linux sed curl iputils iperf3 networkmanager iw wpa_supplicant db tcl tk
 FS_BLOCK_SIZE ?= 1024
 BENCH_DISK_SIZE ?= 32M
 CHECKS_DIR := $(abspath $(BUILD))/tests/scenarios
@@ -134,7 +134,8 @@ CHECK_MODE = $(if $(filter $(CHECK),$(POWEROFF_CHECKS)),--poweroff,--smoke)
 TEST_NETWORK ?= $(QEMU_NETWORK)
 QEMU_GPU = $(if $(check_$(CHECK)_gpu),$(check_$(CHECK)_gpu),$(if $(check_$(CHECK)_large),$(if $(check_$(CHECK)_gl),$(QEMU_GPU_GL_LARGE),$(QEMU_GPU_DEFAULT_LARGE)),$(if $(check_$(CHECK)_gl),$(QEMU_GPU_GL),$(QEMU_GPU_DEFAULT))))
 ifneq ($(check_$(CHECK)_disk_device),)
-QEMU_DISK_FLAGS = -blockdev driver=raw,node-name=aether-disk,file.driver=file,file.filename="$(DISK)" $(if $(filter none,$(check_$(CHECK)_disk_device)),,-device $(check_$(CHECK)_disk_device),drive=aether-disk)
+# A test may supply the controller that owns the disk's bus.
+QEMU_DISK_FLAGS = $(check_$(CHECK)_qemu_extra) -blockdev driver=raw,node-name=aether-disk,file.driver=file,file.filename="$(DISK)" $(if $(filter none,$(check_$(CHECK)_disk_device)),,-device $(check_$(CHECK)_disk_device),drive=aether-disk)
 endif
 CHECK_QEMU_FLAGS = $(if $(ARCH_CHECK_BOOT_IMAGE),$(subst $(ARCH_CHECK_BOOT_IMAGE),$(CHECK_IMAGE_COPY),$(QEMU_FLAGS)),$(QEMU_FLAGS)) $(if $(check_$(CHECK)_gl),,-display none)
 ifneq ($(check_$(CHECK)_network),)
@@ -167,7 +168,7 @@ _check: $(if $(filter 1,$(TEST_NO_BUILD)),,$(KERNEL_IMAGE) $(ARCH_ALL) $(ARCH_BO
 		$(if $(check_$(CHECK)_qmp_actions),--qmp-actions $(check_$(CHECK)_qmp_actions),) \
 		--expect '$(check_$(CHECK)_expect)' \
 		$(if $(check_$(CHECK)_verify),--verify "$(PYTHON) $(check_$(CHECK)_verify) $(CHECK_ARTIFACT)",) \
-		-- $(QEMU) $(CHECK_QEMU_FLAGS) $(check_$(CHECK)_qemu_extra)
+		-- $(QEMU) $(CHECK_QEMU_FLAGS) $(if $(check_$(CHECK)_disk_device),,$(check_$(CHECK)_qemu_extra))
 
 _check-disk: $(if $(filter $(CHECK),$(ROOTFS_DISK_CHECKS)),$(USER_ROOTFS) check-programs)
 	$(PYTHON) tests/run.py disk $(CHECK) --arch $(ARCH) --image $(CHECK_DISK) --rootfs '$(USER_ROOTFS)' --sysroot '$(USER_SYSROOT)' --output '$(TEST_OUTPUT)' --block-size $(FS_BLOCK_SIZE) --bench-size $(BENCH_DISK_SIZE)

@@ -84,16 +84,20 @@ static int identity(int descriptor) {
     drmDevicePtr other = NULL;
     result = fd >= 0 ? drmGetDevice2(fd, 0, &other) : -errno;
     int matches = result == 0 && drmDevicesEqual(device, other);
+    drm_magic_t magic;
+    bool render_rejects_magic = fd >= 0 && drmGetMagic(fd, &magic) == -EACCES;
     if (other != NULL)
         drmFreeDevice(&other);
     if (fd >= 0)
         close(fd);
     printf("card: libdrm associates %s and %s: %s\n", primary, render,
            matches ? "passed" : "failed");
+    if (!render_rejects_magic)
+        puts("card: render node did not reject drmGetMagic with EACCES");
     free(primary);
     free(render);
     drmFreeDevice(&device);
-    return !matches;
+    return !matches || !render_rejects_magic;
 }
 
 /* Use upstream UAPI headers: a locally copied layout can otherwise agree
@@ -238,7 +242,7 @@ static int prime_import(int descriptor) {
                                                    .height = 64,
                                                    .depth = 1,
                                                    .array_size = 1};
-    int dma_fd = -1, render_fd = -1, second_fd = -1;
+    int dma_fd = -1, kms_fd = -1, second_fd = -1;
     uint32_t frames[2] = {0}, second_handle = 0;
     uint32_t imported = 0;
     int failed = 1;
@@ -252,14 +256,13 @@ static int prime_import(int descriptor) {
         printf("card: PRIME export failed: %s\n", strerror(errno));
         goto done;
     }
-    render_fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
-    if (render_fd < 0 ||
-        drmPrimeFDToHandle(render_fd, dma_fd, &imported) != 0) {
+    kms_fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (kms_fd < 0 || drmPrimeFDToHandle(kms_fd, dma_fd, &imported) != 0) {
         printf("card: PRIME import failed: %s\n", strerror(errno));
         goto done;
     }
     struct drm_virtgpu_resource_info info = {.bo_handle = imported};
-    if (drmIoctl(render_fd, DRM_IOCTL_VIRTGPU_RESOURCE_INFO, &info) != 0) {
+    if (drmIoctl(kms_fd, DRM_IOCTL_VIRTGPU_RESOURCE_INFO, &info) != 0) {
         printf("card: imported resource query failed: %s\n", strerror(errno));
         goto done;
     }
@@ -271,15 +274,15 @@ static int prime_import(int descriptor) {
         goto done;
     }
     uint32_t handles[4] = {imported}, pitches[4] = {64 * 4}, offsets[4] = {0};
-    if (drmModeAddFB2(render_fd, 64, 64, DRM_FORMAT_XRGB8888, handles, pitches,
+    if (drmModeAddFB2(kms_fd, 64, 64, DRM_FORMAT_XRGB8888, handles, pitches,
                       offsets, &frames[0], 0) != 0 ||
-        drmModeAddFB2(render_fd, 64, 64, DRM_FORMAT_XRGB8888, handles, pitches,
+        drmModeAddFB2(kms_fd, 64, 64, DRM_FORMAT_XRGB8888, handles, pitches,
                       offsets, &frames[1], 0) != 0 ||
         frames[0] == frames[1]) {
         printf("card: independent framebuffer registration failed\n");
         goto done;
     }
-    if (drmCloseBufferHandle(render_fd, imported) != 0)
+    if (drmCloseBufferHandle(kms_fd, imported) != 0)
         goto done;
     imported = 0;
     second_fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
@@ -289,6 +292,12 @@ static int prime_import(int descriptor) {
                strerror(errno));
         goto done;
     }
+    struct drm_mode_card_res denied = {0};
+    if (drmIoctl(second_fd, DRM_IOCTL_MODE_GETRESOURCES, &denied) == 0 ||
+        errno != EACCES) {
+        puts("card: render node did not reject KMS with EACCES");
+        goto done;
+    }
     if (drmCloseBufferHandle(descriptor, resource.bo_handle) != 0)
         goto done;
     resource.bo_handle = 0;
@@ -296,7 +305,7 @@ static int prime_import(int descriptor) {
     if (drmIoctl(second_fd, DRM_IOCTL_VIRTGPU_RESOURCE_INFO, &info) != 0 ||
         info.res_handle != resource.res_handle)
         goto done;
-    drmModeResPtr modes = drmModeGetResources(render_fd);
+    drmModeResPtr modes = drmModeGetResources(kms_fd);
     if (modes == NULL || modes->count_fbs != 2 || modes->count_crtcs == 0 ||
         modes->count_connectors == 0) {
         if (modes != NULL)
@@ -305,29 +314,29 @@ static int prime_import(int descriptor) {
     }
     uint32_t crtc = modes->crtcs[0], connector = modes->connectors[0];
     drmModeFreeResources(modes);
-    if (drmModeSetCursor(render_fd, crtc, 0, 0, 0) != 0 ||
-        drmModeSetCursor2(render_fd, crtc, 0, 0, 0, 0, 0) != 0 ||
-        drmModeMoveCursor(render_fd, crtc, 25, 30) != 0) {
+    if (drmModeSetCursor(kms_fd, crtc, 0, 0, 0) != 0 ||
+        drmModeSetCursor2(kms_fd, crtc, 0, 0, 0, 0, 0) != 0 ||
+        drmModeMoveCursor(kms_fd, crtc, 25, 30) != 0) {
         printf("card: disabling an absent hardware cursor failed\n");
         goto done;
     }
-    if (drmModeSetCrtc(render_fd, crtc, frames[0], 0, 0, &connector, 1, NULL) !=
+    if (drmModeSetCrtc(kms_fd, crtc, frames[0], 0, 0, &connector, 1, NULL) !=
             0 ||
-        drmModeSetCrtc(render_fd, crtc, frames[1], 0, 0, &connector, 1, NULL) !=
+        drmModeSetCrtc(kms_fd, crtc, frames[1], 0, 0, &connector, 1, NULL) !=
             0 ||
-        drmModeRmFB(render_fd, frames[0]) != 0) {
+        drmModeRmFB(kms_fd, frames[0]) != 0) {
         printf("card: framebuffer lost its buffer after GEM close\n");
         goto done;
     }
     frames[0] = 0;
-    modes = drmModeGetResources(render_fd);
+    modes = drmModeGetResources(kms_fd);
     bool remaining =
         modes != NULL && modes->count_fbs == 1 && modes->fbs[0] == frames[1];
     if (modes != NULL)
         drmModeFreeResources(modes);
     if (!remaining ||
-        drmModeSetCrtc(render_fd, crtc, 0, 0, 0, NULL, 0, NULL) != 0 ||
-        drmModeRmFB(render_fd, frames[1]) != 0)
+        drmModeSetCrtc(kms_fd, crtc, 0, 0, 0, NULL, 0, NULL) != 0 ||
+        drmModeRmFB(kms_fd, frames[1]) != 0)
         goto done;
     frames[1] = 0;
     info = (struct drm_virtgpu_resource_info){.bo_handle = second_handle};
@@ -340,15 +349,15 @@ static int prime_import(int descriptor) {
 done:
     for (unsigned i = 0; i < 2; ++i)
         if (frames[i] != 0)
-            (void)drmModeRmFB(render_fd, frames[i]);
+            (void)drmModeRmFB(kms_fd, frames[i]);
     if (second_handle != 0)
         (void)drmCloseBufferHandle(second_fd, second_handle);
     if (second_fd >= 0)
         close(second_fd);
     if (imported != 0)
-        drmCloseBufferHandle(render_fd, imported);
-    if (render_fd >= 0)
-        close(render_fd);
+        drmCloseBufferHandle(kms_fd, imported);
+    if (kms_fd >= 0)
+        close(kms_fd);
     if (dma_fd >= 0)
         close(dma_fd);
     if (resource.bo_handle != 0)
@@ -377,6 +386,13 @@ int main(void) {
     }
     if (identity(descriptor) != 0)
         return 1;
+    drm_magic_t magic, again;
+    if (drmGetMagic(descriptor, &magic) != 0 || !magic ||
+        drmGetMagic(descriptor, &again) != 0 || again != magic) {
+        puts("card: libdrm did not receive a stable DRM magic");
+        return 1;
+    }
+    puts("card: primary node returns a stable DRM magic");
     uint32_t lessee;
     int lease = drmModeCreateLease(descriptor, NULL, 0, O_CLOEXEC, &lessee);
     if (lease != -EOPNOTSUPP) {
@@ -456,6 +472,27 @@ int main(void) {
                strerror(errno));
         return 1;
     }
+
+    int readonly = -1;
+    if (drmPrimeHandleToFD(descriptor, dumb.handle, DRM_CLOEXEC, &readonly) ||
+        (fcntl(readonly, F_GETFL) & O_ACCMODE) != O_RDONLY)
+        return 1;
+    unsigned char *shared =
+        mmap(NULL, dumb.size, PROT_READ, MAP_SHARED, readonly, 0);
+    if (shared == MAP_FAILED || shared[0] != 0x5a ||
+        munmap(shared, dumb.size) ||
+        mmap(NULL, dumb.size, PROT_READ | PROT_WRITE, MAP_SHARED, readonly,
+             0) != MAP_FAILED ||
+        errno != EACCES)
+        return 1;
+    int peer = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    uint32_t imported;
+    if (peer < 0 || drmPrimeFDToHandle(peer, readonly, &imported) ||
+        drmCloseBufferHandle(peer, imported))
+        return 1;
+    close(peer);
+    close(readonly);
+    puts("card: read-only DMA-BUF shares pixels and rejects writable mmap");
 
     /* And the last of it: the buffer handed to the device, the screen pointed
      * at it, and the event that says the swap happened -- which is read off

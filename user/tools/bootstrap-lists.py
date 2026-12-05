@@ -48,6 +48,9 @@ NATIVE_COMPONENT_INPUTS = {
     "ambus": ["ambus"],
     "init": ["user/init"],
     "dtb": ["drivers/dtb"],
+    "libcdev": ["drivers/libcdev"],
+    "liblcompat": ["drivers/lcompat"],
+    "lcompat-driver": [],
     "console": ["drivers/console"],
     "libvirtio": ["drivers/virtio"],
     "libdrmdrv": ["drivers/gpu/libdrmdrv"],
@@ -61,7 +64,6 @@ NATIVE_COMPONENT_INPUTS = {
     "netserver": ["drivers/net/netserver", "drivers/net/usb-rndis"],
     "virtio-gpu": ["drivers/gpu/virtio-gpu",
                    "drivers/gpu/display/device.h"],
-    "nvidia": ["drivers/gpu/nvidia-open", "drivers/libcdev"],
     "simple": ["drivers/gpu/display", "drivers/gpu/simple",
                "drivers/gpu/virtio-gpu/device.h"],
     "display": ["drivers/gpu/display", "drivers/gpu/simple/device.h"],
@@ -160,7 +162,11 @@ def fetched(entry, sources):
     return sources[name].get("fetched", False)
 
 
-def input_paths(package, arch):
+def source_path(source):
+    return ROOT / source.get("subdir", "") / source["name"]
+
+
+def input_paths(package, arch, sources):
     """The in-tree files a package's build recipe reads directly."""
     args = package.get("args", [])
     if not args:
@@ -169,8 +175,8 @@ def input_paths(package, arch):
     paths = [ROOT / "tools" / script]
 
     if script in ("build-native.sh", "build-session.sh", "build-glibc.sh",
-                  "build-desktop.sh", "build-busybox.sh", "build-nvidia-open.sh",
-                  "build-nvidia-crypto.sh", "build-nvidia-firmware.sh",
+                  "build-desktop.sh", "build-busybox.sh",
+                  "build-nvidia-firmware.sh",
                   "build-nvidia-userspace.sh", "build-linux-headers.sh"):
         paths.append(ROOT / "tools" / "toolchain.sh")
 
@@ -179,14 +185,39 @@ def input_paths(package, arch):
             raise ShapeError(f"{package['name']} has an unknown native build target")
         paths.extend(REPO_ROOT / path
                      for path in NATIVE_COMPONENT_INPUTS[args[1]])
+        if args[1] in ("liblcompat", "lcompat-driver"):
+            if args[1] == "liblcompat":
+                manifest = REPO_ROOT / "drivers/lcompat/headers.list"
+            else:
+                directory = REPO_ROOT / "drivers" / args[2]
+                paths.append(directory)
+                manifest = directory / "sources.list"
+            paths.extend(source_path(sources[package["from_source"]]) / line
+                         for line in manifest.read_text().splitlines()
+                         if line and not line.startswith("#"))
         if args[1] == "libdriver":
             paths.append(REPO_ROOT / "sys/libdriver/include/aether")
         if args[1] not in ("libsys", "libnative", "libdriver", "libposix",
-                           "libvirtio", "libdrmdrv", "libusb", "liblwip"):
+                           "libvirtio", "libdrmdrv", "libusb", "liblwip", "liblcompat"):
             paths.extend((REPO_ROOT / "sys/libsys/arch" / arch,
                           REPO_ROOT / "user/arch" / arch / "program.ld"))
-        if args[1] == "nvidia":
-            paths.append(REPO_ROOT / "drivers/libcdev/include")
+    elif script == "build-lcompat-runtime.sh":
+        port = REPO_ROOT / "drivers" / args[1]
+        paths.extend((REPO_ROOT / "drivers/lcompat/lkl", REPO_ROOT / "drivers/libcdev/include", port / "configure.sh",
+                      port / "adapters.list", ROOT / "tools/toolchain.sh"))
+        for adapter in (port / "adapters.list").read_text().splitlines():
+            if (port / (adapter + ".c")).exists():
+                paths.extend((port / (adapter + ".c"), port / (adapter + ".h")))
+        if (port / "kernel.sh").exists():
+            paths.append(port / "kernel.sh")
+        if (port / "linux").is_dir():
+            paths.append(port / "linux")
+        if (port / "lkl.patch").exists():
+            paths.append(port / "lkl.patch")
+    elif script == "build-lcompat-driver.sh":
+        paths.extend((REPO_ROOT / "drivers" / args[1] / "main.c",
+                      REPO_ROOT / "drivers" / args[1] / (Path(args[1]).name + "@.service"),
+                      ROOT / "tools/toolchain.sh"))
     elif script == "build-session.sh":
         paths.extend((REPO_ROOT / "user/session",
                       REPO_ROOT / "sys/include/aether"))
@@ -195,12 +226,6 @@ def input_paths(package, arch):
         paths.append(REPO_ROOT / "sys/libsys/arch" / arch)
     elif script == "build-busybox.sh":
         paths.append(ROOT / "ports/busybox")
-    elif script == "build-nvidia-open.sh":
-        paths.append(REPO_ROOT / "drivers/gpu/nvidia-open/upstream.mk")
-    elif script == "build-nvidia-crypto.sh":
-        paths.extend((REPO_ROOT / "drivers/gpu/nvidia-open/crypto",
-                      REPO_ROOT / "sys/include/aether",
-                      REPO_ROOT / "sys/libnative/include/aether"))
     elif script == "build-desktop.sh":
         paths.extend(ROOT / "tools" / path for path in
                      ("fetch-distro.py", "package_tree.py", "elf.py",
@@ -285,7 +310,7 @@ def package_state(arch):
         }, sort_keys=True).encode()
         signatures[package["name"]] = hashlib.sha256(
             details +
-            bytes.fromhex(path_digest(input_paths(package, arch), arch))
+            bytes.fromhex(path_digest(input_paths(package, arch, sources), arch))
         ).hexdigest()
     return packages, sources, signatures, source_patches
 
@@ -347,7 +372,7 @@ def invalidate(build_root, arch):
         if (source_name in previous.get("source_patches", {}) and
                 previous["source_patches"][source_name] != signature and
                 sources[source_name].get("fetched")):
-            source_dir = ROOT / "sources" / source_name
+            source_dir = source_path(sources[source_name])
             if source_dir.is_dir():
                 shutil.rmtree(source_dir)
     affected = affected_packages(packages, changed)

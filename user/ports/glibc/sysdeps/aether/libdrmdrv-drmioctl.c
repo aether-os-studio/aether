@@ -56,6 +56,7 @@
  * structure asks for. */
 #define DPI_NUMERATOR 254U
 #define DPI_DENOMINATOR 9600U
+static uint32_t next_magic;
 
 static struct drmdrv_buffer *buffer_with_handle(struct drmdrv *drm,
                                                 uint32_t handle) {
@@ -1295,6 +1296,23 @@ int drmdrv_ioctl(struct drmdrv *drm, unsigned long request, void *argument) {
         return answer_version(drm, (struct drm_version *)argument);
     case DRM_IOCTL_GET_CAP:
         return answer_capability((struct drm_get_cap *)argument);
+    case DRM_IOCTL_GET_MAGIC: {
+        uint32_t magic = __atomic_load_n(&drm->magic, __ATOMIC_ACQUIRE);
+        if (magic == 0) {
+            uint32_t candidate;
+            do {
+                candidate =
+                    __atomic_add_fetch(&next_magic, 1U, __ATOMIC_RELAXED);
+            } while (candidate == 0);
+            uint32_t empty = 0;
+            (void)__atomic_compare_exchange_n(&drm->magic, &empty, candidate,
+                                               false, __ATOMIC_RELEASE,
+                                               __ATOMIC_RELAXED);
+            magic = __atomic_load_n(&drm->magic, __ATOMIC_ACQUIRE);
+        }
+        ((struct drm_auth *)argument)->magic = magic;
+        return AETHER_OK;
+    }
     case DRM_IOCTL_SET_CLIENT_CAP:
         return set_client_capability(drm,
                                      (struct drm_set_client_cap *)argument);

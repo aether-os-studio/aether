@@ -1,0 +1,83 @@
+#include "pci.h"
+#include "hotplug.h"
+#include <aether/device.h>
+#include <aether/format.h>
+#include <aether/syscall.h>
+
+int64_t posix_pci_open(aether_handle_t authority, uint64_t index,
+                       uint64_t *length) {
+    if (!authority || index > UINT32_MAX)
+        return AETHER_NOT_FOUND;
+    struct aether_device_info info;
+    int64_t n = aether_get_kernel_info(
+        AETHER_INFO_DEVICES, index * sizeof(info), &info, sizeof(info));
+    if (n != sizeof(info) || info.index != index ||
+        info.kind != AETHER_DEVICE_PCI_BAR)
+        return AETHER_NOT_FOUND;
+    int64_t bar = aether_device_open(authority, info.index);
+    if (bar >= 0)
+        *length = info.size;
+    return bar;
+}
+
+void posix_pci_publish(aether_handle_t authority) {
+    struct aether_device_info info;
+    for (uint64_t offset = 0;
+         aether_get_kernel_info(AETHER_INFO_DEVICES, offset, &info,
+                                sizeof(info)) == sizeof(info);
+         offset += sizeof(info)) {
+        if (info.kind != AETHER_DEVICE_PCI_BAR)
+            continue;
+        char slot[sizeof("ffff:ff:ff.f")];
+        usnprintf(slot, sizeof(slot), "%04x:%02x:%02x.%x", info.pci_segment,
+                  info.pci_bus, info.pci_slot, info.pci_function);
+        char path[sizeof("bus/pci/devices/") + sizeof(slot)];
+        usnprintf(path, sizeof(path), "bus/pci/devices/%s", slot);
+        struct aether_archive_entry existing;
+        if (posix_hotplug_lookup(path, &existing) == AETHER_OK)
+            continue;
+        int64_t revision = aether_device_config(authority, info.index, 8, 4);
+        if (revision < 0)
+            continue;
+        char alias[sizeof(
+            "pci:v00000000d00000000sv00000000sd00000000bc00sc00i00")];
+        usnprintf(alias, sizeof(alias),
+                  "pci:v%08Xd%08Xsv%08Xsd%08Xbc%02Xsc%02Xi%02X",
+                  info.pci_vendor, info.pci_device, info.pci_subsystem_vendor,
+                  info.pci_subsystem_device, (unsigned)(revision >> 24),
+                  (unsigned)(revision >> 16) & 255U,
+                  (unsigned)(revision >> 8) & 255U);
+        char vendor[sizeof("0xffff")], device[sizeof(vendor)],
+            subsystem_vendor[sizeof(vendor)], subsystem_device[sizeof(vendor)],
+            rev[sizeof("0xff")], class[sizeof("0xffffff")];
+        usnprintf(vendor, sizeof(vendor), "0x%04x", info.pci_vendor);
+        usnprintf(device, sizeof(device), "0x%04x", info.pci_device);
+        usnprintf(subsystem_vendor, sizeof(subsystem_vendor), "0x%04x",
+                  info.pci_subsystem_vendor);
+        usnprintf(subsystem_device, sizeof(subsystem_device), "0x%04x",
+                  info.pci_subsystem_device);
+        usnprintf(rev, sizeof(rev), "0x%02x", (unsigned)revision & 255U);
+        usnprintf(class, sizeof(class), "0x%06x", (unsigned)(revision >> 8));
+        char properties[sizeof("PCI_CLASS=FFFFFF\nPCI_ID=FFFF:FFFF\n"
+                               "PCI_SUBSYS_ID=FFFF:FFFF\nPCI_SLOT_NAME=\n"
+                               "MODALIAS=\n") +
+                        sizeof(slot) + sizeof(alias)];
+        usnprintf(properties, sizeof(properties),
+                  "PCI_CLASS=%X\nPCI_ID=%04X:%04X\nPCI_SUBSYS_ID=%04X:%04X\n"
+                  "PCI_SLOT_NAME=%s\nMODALIAS=%s\n",
+                  (unsigned)(revision >> 8), info.pci_vendor, info.pci_device,
+                  info.pci_subsystem_vendor, info.pci_subsystem_device, slot,
+                  alias);
+        const struct hotplug_attribute attrs[] = {
+            {"vendor", vendor},
+            {"device", device},
+            {"subsystem_vendor", subsystem_vendor},
+            {"subsystem_device", subsystem_device},
+            {"revision", rev},
+            {"class", class},
+            {"modalias", alias},
+        };
+        (void)posix_hotplug_add("pci", slot, properties, attrs,
+                                sizeof(attrs) / sizeof(attrs[0]));
+    }
+}

@@ -3,6 +3,7 @@
 #include <aether/boot.h>
 #include <aether/cpu.h>
 #include <aether/ipc.h>
+#include <aether/net-link.h>
 #include <aether/syscall.h>
 #include <aether/string.h>
 
@@ -37,6 +38,23 @@ static int discover_devices(const struct aether_bootstrap *bootstrap) {
             return result;
         }
     }
+}
+
+static int publish(aether_handle_t bus, aether_handle_t channel,
+                   const char *name, uint64_t cookie) {
+    uint64_t registration_deadline =
+        (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + UINT64_C(1000000000);
+    int result;
+    do {
+        result = ambus_register(bus, channel, name, cookie);
+        if (result == AETHER_BUSY)
+            (void)aether_yield();
+    } while (result == AETHER_BUSY &&
+             (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) <
+                 registration_deadline);
+    if (result == AETHER_BUSY)
+        return AETHER_TIMED_OUT;
+    return result;
 }
 
 int aether_main(const struct aether_bootstrap *bootstrap) {
@@ -77,21 +95,21 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         result = net_usb_start(&service);
     if (result != AETHER_OK)
         return result;
-    uint64_t registration_deadline =
-        (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + UINT64_C(1000000000);
-    do {
-        result =
-            ambus_register(bootstrap->endpoint, service.endpoint, "net/0", 1);
-        if (result == AETHER_BUSY)
-            (void)aether_yield();
-    } while (result == AETHER_BUSY &&
-             (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) <
-                 registration_deadline);
-    if (result == AETHER_BUSY)
-        return AETHER_TIMED_OUT;
+    result = publish(bootstrap->endpoint, service.endpoint, "net/0", 1);
     if (result != AETHER_OK)
         return result;
     const char ready[] = "net: lwIP service ready";
+    if (bootstrap->management) {
+        int64_t factory =
+            aether_channel_create_tagged(service.queue, NET_LINK_FACTORY_TAG);
+        if (factory < 0)
+            return (int)factory;
+        result = publish(bootstrap->management, (aether_handle_t)factory,
+                         AETHER_LINK_SERVICE, 2);
+        (void)aether_destroy_handle((aether_handle_t)factory);
+        if (result != AETHER_OK)
+            return result;
+    }
     (void)aether_log_print(AETHER_LOG_INFO, ready, sizeof(ready) - 1);
     const struct aether_queue_header *discovery =
         (const void *)service.discovery.mapping;
@@ -123,7 +141,9 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                 ambus_decode(&completion, &bus) == AETHER_OK) {
                 if (bus.operation == AMBUS_REGISTER && bus.status != AETHER_OK)
                     return bus.status;
-            } else
+            } else if (completion.tag == NET_LINK_FACTORY_TAG)
+                net_link_attach(&service, &completion, capability);
+            else
                 net_process_request(&service, &completion, capability);
             work = true;
         }

@@ -82,6 +82,7 @@ static void free_rx(struct pbuf *buffer) {
             link = &(*link)->next;
         if (*link != NULL)
             *link = iface->next;
+        ufree(iface->receive);
         ufree(iface);
     }
 }
@@ -96,7 +97,8 @@ static void input_frame(void *context, const void *bytes, uint32_t length,
         goto rejected;
     /* Keep a quarter of RX descriptors available for ARP and other connections.
      */
-    if (info.rx_retained >= info.rx_capacity * 3U / 4U) {
+    if (slot >= iface->receive_slots ||
+        info.rx_retained >= info.rx_capacity * 3U / 4U) {
         packet = pbuf_alloc(PBUF_RAW, (uint16_t)length, PBUF_RAM);
         if (packet == NULL)
             goto rejected;
@@ -143,8 +145,8 @@ static err_t init_interface(struct netif *netif) {
     struct net_interface *iface = netif->state;
     struct net_device_info info;
     net_device_get_info(&iface->device, &info);
-    netif->name[0] = 'e';
-    netif->name[1] = 'n';
+    netif->name[0] = info.wireless ? 'w' : 'e';
+    netif->name[1] = info.wireless ? 'l' : 'n';
     netif->hwaddr_len = 6;
     memcpy(netif->hwaddr, info.mac, sizeof(info.mac));
     netif->mtu = info.mtu;
@@ -157,13 +159,22 @@ static err_t init_interface(struct netif *netif) {
     return ERR_OK;
 }
 
+void net_interface_set_up(struct netif *netif, bool up) {
+    if (up) {
+        if (netif_ip6_addr_state(netif, 0) == IP6_ADDR_INVALID)
+            netif_create_ip6_linklocal_address(netif, 1);
+        netif_set_up(netif);
+    } else {
+        netif_set_down(netif);
+    }
+}
+
 int net_interface_start(struct net_service *service,
                         struct net_interface *iface) {
     ip4_addr_t zero = {0};
     if (netif_add(&iface->netif, &zero, &zero, &zero, iface, init_interface,
                   ethernet_input) == NULL)
         return AETHER_NO_MEMORY;
-    net_device_set_rx_callback(&iface->device, input_frame, iface);
     netif_set_ip6_autoconfig_enabled(&iface->netif, 1);
     if (service->standalone_dhcp) {
         netif_create_ip6_linklocal_address(&iface->netif, 1);
@@ -178,9 +189,18 @@ int net_interface_start(struct net_service *service,
     err_t result =
         service->standalone_dhcp ? dhcp_start(&iface->netif) : ERR_OK;
     if (result != ERR_OK) {
-        netif_remove(&iface->netif);
+        net_interface_stop(iface);
         return net_error(result);
     }
+    if (info.rx_capacity) {
+        iface->receive = ucalloc(info.rx_capacity, sizeof(*iface->receive));
+        if (!iface->receive) {
+            net_interface_stop(iface);
+            return AETHER_NO_MEMORY;
+        }
+        iface->receive_slots = info.rx_capacity;
+    }
+    net_device_set_rx_callback(&iface->device, input_frame, iface);
     if (service->standalone_dhcp)
         dhcp6_enable_stateless(&iface->netif);
     iface->next = service->interfaces;
@@ -267,6 +287,7 @@ void net_interface_remove(struct net_service *service,
     if (netif_default == NULL && service->interfaces != NULL)
         netif_set_default(&service->interfaces->netif);
     if (iface->device.ops == NULL) {
+        ufree(iface->receive);
         ufree(iface);
         return;
     }

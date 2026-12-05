@@ -52,6 +52,8 @@ static void answer(struct net_service *service, struct net_client *client,
  * carries the rtnetlink message in a memory capability. */
 void net_link_notify(struct net_service *service, struct netif *netif,
                      enum net_link_event kind) {
+    if (!net_interface_visible(netif))
+        return;
     uint8_t bytes[512];
     size_t length = service->clients != NULL
                         ? net_link_message(netif, kind, bytes, sizeof(bytes))
@@ -111,6 +113,7 @@ static struct net_client *new_client(struct net_service *service,
                                      const struct aether_completion *completion,
                                      aether_handle_t reply) {
     if (service->next_client == 0 ||
+        service->next_client == NET_LINK_FACTORY_TAG ||
         !uhashmap_reserve(&service->clients_by_id,
                           service->clients_by_id.count + 1))
         return NULL;
@@ -137,7 +140,8 @@ static int interface_info(struct net_service *service, void *bytes,
     size_t count = 0;
     struct netif *netif;
     NETIF_FOREACH(netif)
-    ++count;
+    if (net_interface_visible(netif))
+        ++count;
     control->length = (uint32_t)(count * sizeof(struct aether_net_interface));
     control->value = (uint32_t)count;
     if (bytes == NULL)
@@ -146,6 +150,8 @@ static int interface_info(struct net_service *service, void *bytes,
         return AETHER_NO_SPACE;
     count = 0;
     NETIF_FOREACH(netif) {
+        if (!net_interface_visible(netif))
+            continue;
         struct aether_net_interface *out =
             (struct aether_net_interface *)bytes + count++;
         memset(out, 0, sizeof(*out));
@@ -170,8 +176,14 @@ static int interface_info(struct net_service *service, void *bytes,
             out->name[2] = (char)('0' + number);
         for (struct net_interface *iface = service->interfaces; iface != NULL;
              iface = iface->next)
-            if (&iface->netif == netif)
+            if (&iface->netif == netif) {
                 out->device = iface->identity;
+                struct net_device_info info;
+                net_device_get_info(&iface->device, &info);
+                if (info.wireless)
+                    out->flags |= AETHER_NET_INTERFACE_WIRELESS;
+                break;
+            }
         out->address = netif_ip4_addr(netif)->addr;
         out->netmask = netif_ip4_netmask(netif)->addr;
         out->gateway = netif_ip4_gw(netif)->addr;
@@ -335,6 +347,18 @@ perform:
         }
     } else if (control.operation == AETHER_NET_INTERFACES) {
         control.status = interface_info(service, bytes, capacity, &control);
+    } else if (control.operation == AETHER_NET_SET_LINK_UP) {
+        struct netif *netif;
+        control.status = AETHER_NOT_FOUND;
+        NETIF_FOREACH(netif) {
+            if (netif_get_index(netif) != control.value ||
+                !net_interface_visible(netif))
+                continue;
+            net_interface_set_up(netif, (control.flags & 1U) != 0);
+            net_link_notify(service, netif, NET_LINK_CHANGED);
+            control.status = AETHER_OK;
+            break;
+        }
     } else if (control.operation == AETHER_NET_ROUTING) {
         size_t length = 0;
         control.status = net_route_request(service, bytes, capacity,

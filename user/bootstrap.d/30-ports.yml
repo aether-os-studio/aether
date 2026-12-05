@@ -1,32 +1,60 @@
 # Third-party packages.
 #
 packages:
-  - name: nvidia-crypto
-    labels: [x86_64-only, config-NVIDIA_OPEN]
+  - name: aether-rtw88-runtime
+    labels: [config-RTW88]
     architecture: "@OPTION:arch@"
-    from_source: libspdm
-    sources_required: ["mbedtls", "open-gpu-kernel-modules"]
+    from_source: linux
+    sources_required: ["lkl-arch"]
+    pkgs_required: ["glibc", "aether-libusb"]
     build:
       - containerless: true
         environ:
           AETHER_ARCH: "@OPTION:arch@"
           AETHER_SOURCE: "@THIS_SOURCE_DIR@"
-          AETHER_MBEDTLS_SOURCE: "@SOURCE_ROOT@/sources/mbedtls"
-          AETHER_NVIDIA_SOURCE: "@SOURCE_ROOT@/sources/open-gpu-kernel-modules"
+          AETHER_OVERLAY: "@SOURCE_ROOT@/sources/lkl-arch/lkl.diff"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
           AETHER_BUILD: "@THIS_BUILD_DIR@"
           DESTDIR: "@THIS_COLLECT_DIR@"
-        args: ["@SOURCE_ROOT@/tools/build-nvidia-crypto.sh"]
+        args: ["@SOURCE_ROOT@/tools/build-lcompat-runtime.sh", "net/rtw88", "usb"]
+  - name: aether-rtw88
+    labels: [config-RTW88]
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-rtw88-runtime", "rtw88-firmware"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-lcompat-driver.sh", "net/rtw88", "-lusb"]
+  - name: rtw88-firmware
+    labels: [config-RTW88]
+    architecture: "@OPTION:arch@"
+    from_source: firmware-realtek
+    sources_required: ["wireless-regdb"]
+    pkgs_required: ["aether-rtw88-runtime"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_FIRMWARE: "@THIS_SOURCE_DIR@/firmware-realtek.deb"
+          AETHER_REGDB: "@SOURCE_ROOT@/sources/wireless-regdb"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-rtw88-firmware.sh"]
   - name: nvidia-firmware
     labels: [x86_64-only, config-NVIDIA_OPEN]
     architecture: "@OPTION:arch@"
     from_source: nvidia-firmware
-    pkgs_required: ["open-gpu-kernel-modules"]
+    sources_required: ["open-gpu-kernel-modules"]
     build:
       - containerless: true
         environ:
           AETHER_SOURCE: "@THIS_SOURCE_DIR@"
           AETHER_BUILD: "@THIS_BUILD_DIR@"
-          AETHER_NVIDIA_SDK: "@SYSROOT_DIR@/usr/include/nvidia-open"
+          AETHER_NVIDIA_SOURCE: "@SOURCE_ROOT@/sources/open-gpu-kernel-modules"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-nvidia-firmware.sh"]
   # The same driver release's prebuilt userspace, for 3D on the DRM card.
@@ -34,27 +62,45 @@ packages:
     labels: [x86_64-only, config-NVIDIA_USERSPACE]
     architecture: "@OPTION:arch@"
     from_source: nvidia-firmware
-    pkgs_required: ["open-gpu-kernel-modules"]
+    sources_required: ["open-gpu-kernel-modules"]
     build:
       - containerless: true
         environ:
           AETHER_SOURCE: "@THIS_SOURCE_DIR@"
           AETHER_BUILD: "@THIS_BUILD_DIR@"
-          AETHER_NVIDIA_SDK: "@SYSROOT_DIR@/usr/include/nvidia-open"
+          AETHER_NVIDIA_SOURCE: "@SOURCE_ROOT@/sources/open-gpu-kernel-modules"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-nvidia-userspace.sh"]
-  - name: open-gpu-kernel-modules
+  - name: aether-nvidia-open-runtime
     labels: [x86_64-only, config-NVIDIA_OPEN]
     architecture: "@OPTION:arch@"
-    from_source: open-gpu-kernel-modules
+    from_source: linux
+    sources_required: ["lkl-arch", "open-gpu-kernel-modules"]
+    pkgs_required: ["glibc", "aether-libdriver"]
     build:
       - containerless: true
         environ:
           AETHER_ARCH: "@OPTION:arch@"
           AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_NVIDIA_SOURCE: "@SOURCE_ROOT@/sources/open-gpu-kernel-modules"
+          AETHER_OVERLAY: "@SOURCE_ROOT@/sources/lkl-arch/lkl.diff"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
           AETHER_BUILD: "@THIS_BUILD_DIR@"
           DESTDIR: "@THIS_COLLECT_DIR@"
-        args: ["@SOURCE_ROOT@/tools/build-nvidia-open.sh"]
+        args: ["@SOURCE_ROOT@/tools/build-lcompat-runtime.sh", "gpu/nvidia-open", "pci"]
+  - name: aether-nvidia-open
+    labels: [x86_64-only, config-NVIDIA_OPEN]
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-nvidia-open-runtime", "aether-libcdev", "nvidia-firmware"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-lcompat-driver.sh", "gpu/nvidia-open", "-lcdev"]
   - name: umbriel
     labels: [desktop-only]
     architecture: "@OPTION:arch@"

@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -28,6 +29,7 @@
 #include "aether-poll.h"
 #include "aether-posix.h"
 #include "aether-window.h"
+#include "event-local.h"
 
 #define REPLY_QUEUE 8U
 #define LOOKUP_NS UINT64_C(200000000)
@@ -45,7 +47,8 @@ struct session {
     aether_handle_t window_memory, status_memory;
     uint8_t *window;
     struct aether_cdev_status *status;
-    uint64_t file, token, cookie;
+    uint64_t file, token, cookie, features;
+    bool logged_transport_error;
 };
 
 struct endpoint {
@@ -99,19 +102,41 @@ static bool served_by_posix(uint32_t major) {
     }
 }
 
-static void major_name(uint32_t major, char name[AMBUS_NAME_SIZE]) {
-    static const char prefix[] = AETHER_CDEV_PREFIX;
-    size_t at = sizeof(prefix) - 1U;
-    memcpy(name, prefix, at);
-    char digits[10];
+static char *append_number(char *name, uint64_t number) {
+    char digits[20];
     size_t count = 0;
     do {
-        digits[count++] = (char)('0' + major % 10U);
-        major /= 10U;
-    } while (major != 0);
+        digits[count++] = (char)('0' + number % 10U);
+        number /= 10U;
+    } while (number != 0);
     while (count != 0)
-        name[at++] = digits[--count];
-    name[at] = 0;
+        *name++ = digits[--count];
+    *name = 0;
+    return name;
+}
+
+/* The loader uses this file as well. Keep diagnostics independent of stdio. */
+static char *log_field(char *out, const char *label, uint64_t number) {
+    size_t length = strlen(label);
+    memcpy(out, label, length);
+    return append_number(out + length, number);
+}
+
+static void log_transport_error(struct session *session, const char *stage,
+                                uint32_t operation, uint64_t request,
+                                int status) {
+    if (session->major != AETHER_MAJOR_DRM || session->logged_transport_error ||
+        status == AETHER_BUSY || operation == AETHER_CDEV_CLOSE)
+        return;
+    session->logged_transport_error = true;
+    char message[192];
+    char *end = log_field(message, "DRM cdev minor=", session->minor);
+    end = log_field(end, " file=", session->file);
+    end = log_field(end, " cookie=", session->cookie);
+    end = log_field(end, stage, operation);
+    end = log_field(end, " request=", request);
+    end = log_field(end, " status=-", (uint64_t)-(int64_t)status);
+    (void)aether_log_print(AETHER_LOG_WARN, message, (size_t)(end - message));
 }
 
 struct reply_ends {
@@ -147,14 +172,12 @@ static void ends_close(struct reply_ends *ends) {
 }
 
 /* One question to the bus, without waiting for the name to appear. */
-static int64_t lookup_once(uint32_t major) {
+static int64_t lookup_once(uint32_t major, const char *name) {
     aether_handle_t endpoint = bus();
     if (endpoint == 0)
         return AETHER_NOT_FOUND;
     struct reply_ends ends = {0};
     int64_t result = ends_open(&ends);
-    char name[AMBUS_NAME_SIZE];
-    major_name(major, name);
     if (result == AETHER_OK)
         result = ambus_lookup(endpoint, ends.channel, name, major);
     uint64_t deadline = now() + LOOKUP_NS;
@@ -195,8 +218,9 @@ static int64_t lookup_once(uint32_t major) {
 }
 
 /* The provider of a major, cached; called with the table lock held. */
-static int endpoint_for(uint32_t major, aether_handle_t *channel) {
-    struct endpoint *known = uhashmap_get(&endpoints, major);
+static int cached_endpoint(uint32_t major, uint64_t key, const char *name,
+                           aether_handle_t *channel) {
+    struct endpoint *known = uhashmap_get(&endpoints, key);
     if (known != NULL && known->channel != 0 &&
         aether_channel_status(known->channel) != AETHER_OK) {
         (void)aether_destroy_handle(known->channel);
@@ -210,12 +234,12 @@ static int endpoint_for(uint32_t major, aether_handle_t *channel) {
         return AETHER_NOT_FOUND;
     if (known == NULL) {
         known = ucalloc(1, sizeof(*known));
-        if (known == NULL || !uhashmap_put(&endpoints, major, known)) {
+        if (known == NULL || !uhashmap_put(&endpoints, key, known)) {
             ufree(known);
             return AETHER_NO_MEMORY;
         }
     }
-    int64_t found = lookup_once(major);
+    int64_t found = lookup_once(major, name);
     if (found < 0) {
         known->absent_until = now() + ABSENT_NS;
         return AETHER_NOT_FOUND;
@@ -223,6 +247,27 @@ static int endpoint_for(uint32_t major, aether_handle_t *channel) {
     known->channel = (aether_handle_t)found;
     *channel = known->channel;
     return AETHER_OK;
+}
+
+static uint32_t drm_card_number(uint32_t minor) {
+    return minor >= AETHER_DRM_RENDER_BASE ? minor - AETHER_DRM_RENDER_BASE
+                                          : minor;
+}
+
+static int endpoint_for(uint32_t major, uint32_t minor, aether_handle_t *channel) {
+    char name[AMBUS_NAME_SIZE] = AETHER_CDEV_PREFIX;
+    char *end = append_number(name + sizeof(AETHER_CDEV_PREFIX) - 1, major);
+    if (major == AETHER_MAJOR_DRM) {
+        uint32_t card = drm_card_number(minor);
+        *end = '/';
+        append_number(end + 1, card);
+        uint64_t key = (uint64_t)major << 32 | card;
+        int result = cached_endpoint(major, key, name, channel);
+        if (result != AETHER_NOT_FOUND)
+            return result;
+    }
+    *end = 0;
+    return cached_endpoint(major, major, name, channel);
 }
 
 static void session_free(struct session *session) {
@@ -291,13 +336,19 @@ static struct session *session_of(int descriptor) {
 
 /* Install memory as a dma-buf descriptor, the way a card exports a buffer. */
 static int export_memory(aether_handle_t memory, uint64_t size, uint32_t flags,
-                         int *descriptor) {
+                         uint64_t kind, uint32_t minor, int *descriptor) {
+    if (kind != AETHER_CDEV_EXPORT_DMABUF && kind != AETHER_CDEV_EXPORT_SYNC)
+        return EINVAL;
     struct aether_posix_control control = {
         .version = AETHER_POSIX_VERSION,
         .operation = AETHER_POSIX_MEMFD_ADOPT,
         .arguments = {
-            AETHER_POSIX_MFD_DMABUF |
-            ((flags & O_CLOEXEC) != 0 ? AETHER_POSIX_MFD_CLOEXEC : 0)}};
+            kind == AETHER_CDEV_EXPORT_SYNC
+                ? AETHER_POSIX_MFD_SYNC | AETHER_POSIX_MFD_CLOEXEC
+                : AETHER_POSIX_MFD_DMABUF |
+                      ((flags & O_RDWR) ? 0U : AETHER_POSIX_MFD_DMABUF_RDONLY) |
+                      ((flags & O_CLOEXEC) != 0 ? AETHER_POSIX_MFD_CLOEXEC : 0),
+            minor}};
     int error = __aether_posix_request(&control, memory, size, NULL, NULL);
     if (error != 0)
         return error;
@@ -337,6 +388,19 @@ static void serve_callback(struct session *session,
     }
     case AETHER_CDEV_FILE: {
         ulock_lock(&table_lock);
+        if (in[AETHER_CDEV_FILE_NEXT]) {
+            uint64_t next = AETHER_POSIX_FD_LIMIT;
+            for (size_t i = 0; i < sessions.capacity; i++) {
+                const struct uhashmap_entry *entry = &sessions.entries[i];
+                if (entry->value && entry->key >= in[AETHER_CDEV_FILE_FD] &&
+                    entry->key < next)
+                    next = entry->key;
+            }
+            arguments[AETHER_CDEV_FILE_NEXT] = 1;
+            arguments[AETHER_CDEV_FILE_FD] = next;
+            ulock_unlock(&table_lock);
+            break;
+        }
         struct session *other = session_of((int)in[AETHER_CDEV_FILE_FD]);
         uint64_t major = in[AETHER_CDEV_FILE_MAJOR] != 0
                              ? in[AETHER_CDEV_FILE_MAJOR]
@@ -352,13 +416,46 @@ static void serve_callback(struct session *session,
         break;
     }
     case AETHER_CDEV_FD_MEMORY: {
+        if (in[1] == AETHER_CDEV_MEMORY_EVENTFD) {
+            if (in[0] > INT_MAX) {
+                status = AETHER_BAD_HANDLE;
+                break;
+            }
+            status = __aether_eventfd_memory((int)in[0], &send);
+            if (status == AETHER_BAD_HANDLE) {
+                int saved = errno;
+                if (__fcntl64((int)in[0], F_GETFD) >= 0)
+                    status = AETHER_WRONG_TYPE;
+                __set_errno(saved);
+            }
+            if (status == AETHER_OK) {
+                arguments[0] = length = AETHER_PAGE_SIZE;
+                arguments[1] = AETHER_CDEV_RDWR;
+                arguments[2] = AETHER_CDEV_MEMORY_EVENTFD;
+            }
+            break;
+        }
+        if (in[1] == AETHER_CDEV_EXPORT_SYNC) {
+            struct aether_posix_control query = {.version = AETHER_POSIX_VERSION,
+                .operation = AETHER_POSIX_MEMFD,
+                .arguments = {in[0], AETHER_POSIX_SYNC_MEMORY}};
+            if (__aether_posix_request(&query, 0, 0, NULL, &send) || !send) {
+                status = AETHER_BAD_HANDLE;
+                break;
+            }
+            arguments[0] = length = query.arguments[0];
+            arguments[2] = AETHER_CDEV_EXPORT_SYNC;
+            break;
+        }
         uint64_t used = 0, capacity = 0;
-        int error = __aether_memfd_memory((int)in[0], &send, &used, &capacity);
+        uint32_t access;
+        int error = __aether_file_memory((int)in[0], 0, &send, &used, &capacity, &access);
         if (error != 0 || capacity == 0) {
             status = AETHER_INVALID;
             break;
         }
         arguments[0] = used != 0 ? used : capacity;
+        arguments[1] = (access & AETHER_PROT_WRITE) ? AETHER_CDEV_RDWR : 0;
         length = capacity;
         break;
     }
@@ -366,7 +463,7 @@ static void serve_callback(struct session *session,
         int descriptor = -1;
         if (capability == 0 || completion->length == 0 ||
             export_memory(capability, completion->length, (uint32_t)in[1],
-                          &descriptor) != 0) {
+                          in[2], session->minor, &descriptor) != 0) {
             status = AETHER_INVALID;
             break;
         }
@@ -393,13 +490,20 @@ static int transact(struct session *session, uint32_t operation,
     uint64_t cookie = ++session->cookie;
     int result = aether_cdev_send(session->channel, operation, AETHER_OK,
                                   capability, length, cookie, arguments);
-    if (result != AETHER_OK)
+    uint64_t request = operation == AETHER_CDEV_IOCTL
+                           ? arguments[AETHER_CDEV_IOCTL_REQUEST] : 0;
+    if (result != AETHER_OK) {
+        log_transport_error(session, " send op=", operation, request, result);
         return result;
+    }
     for (;;) {
         aether_handle_t got = 0;
         result = receive(session, deadline, completion, reply, &got);
-        if (result != AETHER_OK)
+        if (result != AETHER_OK) {
+            log_transport_error(session, " receive op=", operation, request,
+                                result);
             return result;
+        }
         if (reply->operation >= AETHER_CDEV_COPY_IN &&
             reply->operation <= AETHER_CDEV_FD_EXPORT) {
             serve_callback(session, completion, reply, got);
@@ -460,7 +564,7 @@ static int session_open(uint32_t major, uint32_t minor, int flags,
         page_size = AETHER_PAGE_SIZE;
     aether_handle_t endpoint = 0;
     ulock_lock(&table_lock);
-    int result = endpoint_for(major, &endpoint);
+    int result = endpoint_for(major, minor, &endpoint);
     if (result == AETHER_OK) {
         int64_t copy =
             aether_duplicate_handle(endpoint, 0, AMBUS_CHANNEL_RIGHTS);
@@ -521,6 +625,7 @@ static int session_open(uint32_t major, uint32_t minor, int flags,
         session->channel = capability;
         session->file = control.arguments[AETHER_CDEV_OPEN_FILE];
         session->token = control.arguments[AETHER_CDEV_OPEN_TOKEN];
+        session->features = control.arguments[AETHER_CDEV_OPEN_FEATURES];
         result = attach(session);
         break;
     }
@@ -609,7 +714,7 @@ bool __aether_cdev_adopt(int descriptor) {
 
 /* The session behind a descriptor, referenced and locked for one request. */
 static struct session *session_take(int descriptor) {
-    if (descriptor < 0 || sessions.count == 0)
+    if (descriptor < 0)
         return NULL;
     ulock_lock(&table_lock);
     struct session *session = session_of(descriptor);
@@ -626,36 +731,99 @@ static void session_give(struct session *session) {
     session_release(session);
 }
 
+static int64_t session_ioctl(struct session *session, uint64_t exported_fd,
+                             unsigned long request, void *argument) {
+    size_t size = _IOC_SIZE(request);
+    unsigned int direction = _IOC_DIR(request);
+    if (size > AETHER_CDEV_ARGUMENT_MAX)
+        return -EINVAL;
+    if (size != 0 && argument == NULL)
+        return -EFAULT;
+    if ((direction & _IOC_WRITE) != 0)
+        memcpy(session->window, argument, size);
+    else
+        memset(session->window, 0, size);
+    uint64_t arguments[AETHER_CDEV_SLOTS] = {request, size, (uintptr_t)argument,
+                                            exported_fd};
+    struct aether_cdev_control reply;
+    struct aether_completion completion;
+    int status = transact(session, AETHER_CDEV_IOCTL, arguments, 0, 0, 0,
+                          &reply, &completion, NULL);
+    if (status != AETHER_OK)
+        return -cdev_errno(status);
+    if ((direction & _IOC_READ) != 0 && size != 0)
+        memcpy(argument, session->window, size);
+    return (int64_t)reply.arguments[AETHER_CDEV_IOCTL_RESULT];
+}
+
 bool __aether_cdev_ioctl(int descriptor, unsigned long request, void *argument,
                          int64_t *result) {
     struct session *session = session_take(descriptor);
     if (session == NULL)
         return false;
-    size_t size = _IOC_SIZE(request);
-    unsigned int direction = _IOC_DIR(request);
-    if (size > AETHER_CDEV_ARGUMENT_MAX) {
-        *result = -EINVAL;
-    } else if (size != 0 && argument == NULL) {
-        *result = -EFAULT;
-    } else {
-        if ((direction & _IOC_WRITE) != 0)
-            memcpy(session->window, argument, size);
-        else
-            memset(session->window, 0, size);
-        uint64_t arguments[AETHER_CDEV_SLOTS] = {request, size,
-                                                 (uintptr_t)argument};
-        struct aether_cdev_control reply;
-        struct aether_completion completion;
-        int status = transact(session, AETHER_CDEV_IOCTL, arguments, 0, 0, 0,
-                              &reply, &completion, NULL);
-        if (status != AETHER_OK) {
-            *result = -cdev_errno(status);
-        } else {
-            *result = (int64_t)reply.arguments[AETHER_CDEV_IOCTL_RESULT];
-            if ((direction & _IOC_READ) != 0 && size != 0)
-                memcpy(argument, session->window, size);
+    *result = session_ioctl(session, 0, request, argument);
+    session_give(session);
+    return true;
+}
+
+int64_t __aether_sync_file_ioctl(int fd, unsigned long request, void *argument) {
+    struct aether_posix_control query = {
+        .version = AETHER_POSIX_VERSION,
+        .operation = AETHER_POSIX_MEMFD,
+        .arguments = {(uint32_t)fd, AETHER_POSIX_SYNC_PROVIDER},
+    };
+    int error = __aether_posix_request(&query, 0, 0, NULL, NULL);
+    if (error != 0)
+        return error == ENOSYS || error == ENOTSUP || error == EINVAL
+                   ? -ENOTTY : -error;
+    uint32_t card = drm_card_number((uint32_t)query.arguments[0]);
+    struct session *session = NULL;
+    ulock_lock(&table_lock);
+    for (size_t i = 0; i < sessions.capacity; ++i) {
+        struct session *candidate = sessions.entries[i].value;
+        if (candidate && candidate->major == AETHER_MAJOR_DRM &&
+            drm_card_number(candidate->minor) == card) {
+            ++candidate->references;
+            session = candidate;
+            break;
         }
     }
+    ulock_unlock(&table_lock);
+    if (session == NULL) {
+        int status = session_open(AETHER_MAJOR_DRM, card + AETHER_DRM_RENDER_BASE,
+                                  O_RDWR, &session);
+        if (status != AETHER_OK)
+            return -cdev_errno(status);
+    }
+    ulock_lock(&session->lock);
+    int64_t result = session_ioctl(session, (uint64_t)fd + 1, request, argument);
+    session_give(session);
+    return result;
+}
+
+bool __aether_cdev_write(int descriptor, const void *buffer, size_t size,
+                         ssize_t *actual, int *error) {
+    struct session *session = session_take(descriptor);
+    if (session == NULL)
+        return false;
+    if (!(session->features & AETHER_CDEV_FEATURE_WRITE)) {
+        session_give(session);
+        return false;
+    }
+    if (size > AETHER_CDEV_WINDOW_SIZE)
+        size = AETHER_CDEV_WINDOW_SIZE;
+    if (size)
+        memcpy(session->window, buffer, size);
+    uint64_t arguments[AETHER_CDEV_SLOTS] = {size};
+    struct aether_cdev_control reply;
+    struct aether_completion completion;
+    int status = transact(session, AETHER_CDEV_WRITE, arguments, 0, 0, 0,
+                          &reply, &completion, NULL);
+    int64_t moved = status == AETHER_OK ? (int64_t)reply.arguments[0]
+                                        : -cdev_errno(status);
+    *error = moved < -INT_MAX || moved > (int64_t)size ? EIO :
+             moved < 0 ? (int)-moved : 0;
+    *actual = *error ? 0 : (ssize_t)moved;
     session_give(session);
     return true;
 }

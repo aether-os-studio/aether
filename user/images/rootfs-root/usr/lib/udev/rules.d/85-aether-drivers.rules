@@ -1,0 +1,3 @@
+# Driver packages match MODALIAS in earlier rules and select their service.
+# systemd instantiates the template with the escaped sysfs path.
+ACTION=="add", ENV{AETHER_DRIVER}=="?*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="$env{AETHER_DRIVER}@.service"

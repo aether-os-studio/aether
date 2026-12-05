@@ -8,6 +8,13 @@
 /* The process a socket's peer is, for the credentials it is described by. */
 struct posix_process;
 struct posix_socket;
+/* Linux sockaddr_un wire representation. Abstract names may contain NULs. */
+struct posix_unix_address {
+    uint16_t family;
+    char path[108];
+};
+size_t posix_socket_unix_source(const struct posix_socket *socket,
+                                struct posix_unix_address *address);
 struct unix_listener;
 struct posix_pipe;
 struct posix_inet_socket;
@@ -127,7 +134,7 @@ int posix_socket_create(struct posix_process *process, uint32_t status,
                         uint32_t flags, uint32_t domain, uint32_t type,
                         uint32_t protocol);
 int posix_socket_bind(struct posix_process *process, uint64_t descriptor,
-                      const char *path);
+                      const char *path, const char *original);
 /* A bind whose address is bytes rather than a name, as it arrives: the bytes
  * are in the memory the request carries, the way a socket option's value is,
  * and for the same reason -- there is nothing here to resolve and nothing for

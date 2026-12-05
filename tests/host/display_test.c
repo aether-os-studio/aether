@@ -61,6 +61,16 @@ int virtio_display_open(struct display_device *device,
     (void)info;
     abort();
 }
+int virtio_gpu_cdev_start(aether_handle_t bus, aether_handle_t endpoint,
+                          uint32_t number) {
+    (void)bus;
+    (void)endpoint;
+    (void)number;
+    abort();
+}
+int aether_memory_same(aether_handle_t first, aether_handle_t second) {
+    return first == second;
+}
 int64_t aether_clock(enum aether_clock clock) {
     (void)clock;
     return 1;

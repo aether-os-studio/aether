@@ -16,7 +16,7 @@ struct net_device_info {
     uint8_t mac[6];
     uint16_t mtu;
     uint32_t max_frame;
-    bool link_up;
+    bool link_up, wireless;
     uint16_t rx_capacity;
     uint16_t rx_retained;
 };

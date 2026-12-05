@@ -137,6 +137,7 @@ int __aether_pidfd_watched(int descriptor, pid_t *pid) attribute_hidden;
 /* The handle of that same region, for a caller that has to name it in a
    request. It is only valid once `__aether_scratch` has been called. */
 aether_handle_t __aether_scratch_memory(void) attribute_hidden;
+void __aether_scratch_thread_exit(void) attribute_hidden;
 
 /* The process's own control channel, and zero until the connection is open.
    This is the channel a request is sent on when it is about the process rather

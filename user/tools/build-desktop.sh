@@ -29,17 +29,6 @@ case "$component" in
     *) echo "build-desktop: unknown component $component" >&2; exit 1 ;;
 esac
 
-if [ "$component" = noctalia-greeter ]; then
-    for source_patch in "$tools_dir"/../ports/noctalia-greeter/*.patch; do
-        if patch -d "$AETHER_SOURCE" -p1 --forward --dry-run --silent < "$source_patch"; then
-            patch -d "$AETHER_SOURCE" -p1 --forward < "$source_patch"
-        else
-            # A repeated build can reuse the already patched checkout.
-            patch -d "$AETHER_SOURCE" -p1 -R --dry-run --silent < "$source_patch"
-        fi
-    done
-fi
-
 # These are development files as well as runtime libraries. fetch-distro
 # excludes Linux's glibc, preserving the port installed by our prerequisite.
 # A fresh tree has none of these until the image step, which runs later.

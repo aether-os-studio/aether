@@ -43,12 +43,18 @@ struct usb_client {
 };
 
 int usb_client_open(struct usb_client *client, aether_handle_t endpoint);
+int usb_client_describe(aether_handle_t endpoint, uint32_t ordinal,
+                        struct usb_match_info *identity, uint32_t *count);
 int usb_client_submit(struct usb_client *client,
                       const struct usb_transfer *transfer,
                       void (*complete)(void *, int, uint32_t), void *context);
 int usb_client_clear_halt(struct usb_client *client, uint8_t endpoint,
                           void (*complete)(void *, int, uint32_t),
                           void *context);
+/* Cancel the transfer identified by its callback context. Its normal
+ * completion releases the DMA buffer, including when completion races cancel.
+ */
+int usb_client_cancel(struct usb_client *client, void *context);
 int usb_client_poll(struct usb_client *client);
 void usb_client_close(struct usb_client *client);
 

@@ -1,0 +1,243 @@
+#include "netserver.h"
+#include <aether/format.h>
+#include <aether/net-link.h>
+#include <aether/string.h>
+#include <aether/syscall.h>
+
+/* Each provider has a private return queue. The sender identity is checked
+ * again on each frame even if the provider delegates a channel. */
+struct tx {
+    struct tx *next;
+    uint64_t cookie;
+    uint32_t length;
+    net_device_complete complete;
+    void *context;
+};
+
+struct external_link {
+    struct net_service *service;
+    struct net_interface *iface;
+    aether_handle_t provider, queue, session;
+    const struct aether_queue_header *mapping;
+    uint64_t owner, cookie;
+    struct net_device_info info;
+    net_device_rx_callback received;
+    void *context;
+    struct tx *pending;
+    uint8_t bytes[];
+};
+
+static int transmit(void *context, uint32_t length, net_device_fill fill,
+                    void *source, void *target, net_device_complete complete) {
+    struct external_link *link = context;
+    if (!link->provider)
+        return AETHER_BUSY;
+    if (length < 14 || length > link->info.max_frame)
+        return AETHER_INVALID;
+    if (!fill(source, link->bytes, length))
+        return AETHER_FAULT;
+    struct tx *tx = umalloc(sizeof(*tx));
+    if (!tx)
+        return AETHER_NO_MEMORY;
+    *tx = (struct tx){.next = link->pending,
+                      .cookie = ++link->cookie,
+                      .length = length,
+                      .complete = complete,
+                      .context = target};
+    int r = aether_link_send_frame(link->provider, AETHER_LINK_TX, tx->cookie,
+                                   link->bytes, length);
+    if (!r)
+        link->pending = tx;
+    else
+        ufree(tx);
+    return r;
+}
+
+static int receive(struct external_link *link,
+                   const struct aether_completion *c, aether_handle_t mem) {
+    struct aether_link_message msg;
+    if (c->sender_program != link->owner || aether_link_decode(c, &msg) ||
+        c->offset)
+        return AETHER_INVALID;
+    if (msg.operation == AETHER_LINK_RX) {
+        if (c->flags != AETHER_COMPLETION_MEMORY || !mem || c->length < 14 ||
+            c->length > link->info.max_frame || msg.status)
+            return AETHER_INVALID;
+        uint32_t n = (uint32_t)c->length;
+        int r = aether_memory_read(mem, 0, link->bytes, n);
+        if (!r && link->received)
+            link->received(link->context, link->bytes, n, 0);
+        return r;
+    }
+    if (mem || c->flags || c->length)
+        return AETHER_INVALID;
+    if (msg.operation == AETHER_LINK_READY && !msg.status) {
+        if (link->iface->awaiting_provider) {
+            link->iface->awaiting_provider = false;
+            net_link_notify(link->service, &link->iface->netif, NET_LINK_ADDED);
+        }
+        return AETHER_OK;
+    }
+    if (msg.operation == AETHER_LINK_STATE && !msg.status) {
+        link->info.link_up = (msg.flags & AETHER_LINK_CARRIER) != 0;
+        return AETHER_OK;
+    }
+    if (msg.operation != AETHER_LINK_TX_DONE || msg.status > 0)
+        return AETHER_INVALID;
+    for (struct tx **slot = &link->pending; *slot; slot = &(*slot)->next) {
+        struct tx *tx = *slot;
+        if (tx->cookie != c->cookie)
+            continue;
+        *slot = tx->next;
+        tx->complete(tx->context, msg.status, msg.status ? 0 : tx->length);
+        ufree(tx);
+        return AETHER_OK;
+    }
+    return AETHER_INVALID;
+}
+
+static int poll(void *context) {
+    struct external_link *link = context;
+    int r = aether_channel_status(link->provider);
+    if (r)
+        return r;
+    /* Bound the time spent on one adapter per stack iteration. */
+    for (unsigned i = 0; i < link->mapping->capacity; ++i) {
+        struct aether_completion c;
+        aether_handle_t mem = 0;
+        r = aether_queue_receive(link->queue, link->mapping, &c, &mem);
+        if (r == AETHER_BUSY)
+            break;
+        if (!r)
+            r = receive(link, &c, mem);
+        if (mem)
+            (void)aether_destroy_handle(mem);
+        if (r)
+            return r;
+    }
+    return AETHER_OK;
+}
+
+static void set_rx(void *context, net_device_rx_callback callback, void *arg) {
+    struct external_link *link = context;
+    link->received = callback;
+    link->context = arg;
+}
+
+static void get_info(void *context, struct net_device_info *info) {
+    *info = ((struct external_link *)context)->info;
+}
+
+static void kick(void *context) { (void)context; }
+static void release_rx(void *context, uint16_t slot) {
+    (void)context;
+    (void)slot;
+}
+
+static void stop(void *context) {
+    struct external_link *link = context;
+    if (link->session) {
+        (void)aether_channel_close(link->session);
+        (void)aether_destroy_handle(link->session);
+    }
+    if (link->mapping)
+        (void)aether_unmap(0, (uintptr_t)link->mapping,
+                           link->mapping->mapping_size);
+    if (link->queue)
+        (void)aether_destroy_handle(link->queue);
+    if (link->provider)
+        (void)aether_destroy_handle(link->provider);
+    while (link->pending) {
+        struct tx *tx = link->pending;
+        link->pending = tx->next;
+        tx->complete(tx->context, AETHER_CLOSED, 0);
+        ufree(tx);
+    }
+}
+
+static const struct net_device_ops external_ops = {.transmit_fill = transmit,
+                                                   .poll = poll,
+                                                   .set_rx_callback = set_rx,
+                                                   .get_info = get_info,
+                                                   .kick = kick,
+                                                   .release_rx = release_rx,
+                                                   .stop = stop,
+                                                   .destroy = ufree};
+
+static int create(struct net_service *s, struct net_interface *iface,
+                  const struct aether_link_message *msg, uint64_t owner) {
+    if (!msg->index || !msg->mtu || msg->mtu > UINT16_MAX - 18U ||
+        (msg->mac[0] & 1) || !memcmp(msg->mac, (uint8_t[6]){0}, 6))
+        return AETHER_INVALID;
+    usnprintf(iface->source, sizeof(iface->source), "link/%llx/%x",
+              (unsigned long long)owner, msg->index);
+    for (struct net_interface *i = s->interfaces; i; i = i->next)
+        if (!memcmp(i->source, iface->source, sizeof(i->source)))
+            return AETHER_EXISTS;
+    struct external_link *link = ucalloc(1, sizeof(*link) + msg->mtu + 18U);
+    if (!link)
+        return AETHER_NO_MEMORY;
+    iface->device = (struct net_device){.context = link, .ops = &external_ops};
+    iface->awaiting_provider = (msg->flags & AETHER_LINK_DEFER_PUBLISH) != 0;
+    link->service = s;
+    link->iface = iface;
+    link->owner = owner;
+    link->info.mtu = (uint16_t)msg->mtu;
+    link->info.max_frame = msg->mtu + 18U;
+    link->info.wireless = (msg->flags & AETHER_LINK_WIRELESS) != 0;
+    link->info.link_up = (msg->flags & AETHER_LINK_CARRIER) != 0;
+    memcpy(link->info.mac, msg->mac, 6);
+    int64_t h = aether_queue_create(AETHER_QUEUE_FAST_CAPACITY);
+    if (h < 0)
+        return (int)h;
+    link->queue = (aether_handle_t)h;
+    h = aether_queue_map(link->queue, 0, 0);
+    if (h < 0)
+        return (int)h;
+    link->mapping = (const void *)(uintptr_t)h;
+    h = aether_channel_create(link->queue);
+    if (h < 0)
+        return (int)h;
+    link->session = (aether_handle_t)h;
+    return AETHER_OK;
+}
+
+void net_link_attach(struct net_service *s, const struct aether_completion *c,
+                     aether_handle_t provider) {
+    struct aether_link_message msg;
+    if (!provider)
+        return;
+    if (c->flags != AETHER_COMPLETION_CHANNEL || c->length || c->offset ||
+        aether_link_decode(c, &msg) || msg.operation != AETHER_LINK_ATTACH ||
+        msg.status || !c->sender_program) {
+        (void)aether_destroy_handle(provider);
+        return;
+    }
+    struct net_interface *iface = ucalloc(1, sizeof(*iface));
+    int r =
+        iface ? create(s, iface, &msg, c->sender_program) : AETHER_NO_MEMORY;
+    struct external_link *link = iface ? iface->device.context : NULL;
+    if (!r) {
+        /* Transmit returns BUSY during startup so lwIP frames queue behind
+         * the attach response on the new provider channel. */
+        r = net_interface_start(s, iface);
+    }
+    msg.status = r;
+    if (!r) {
+        msg.index = netif_get_index(&iface->netif);
+        net_netif_name(&iface->netif, msg.name);
+    }
+    int sent = aether_link_send(provider, msg, c->cookie, r ? 0 : link->session,
+                                r ? 0 : AETHER_RIGHT_WRITE, 0);
+    if (r) {
+        (void)aether_destroy_handle(provider);
+        if (iface) {
+            net_device_stop(&iface->device);
+            ufree(iface);
+        }
+    } else {
+        link->provider = provider;
+        if (sent)
+            net_interface_remove(s, iface);
+    }
+}

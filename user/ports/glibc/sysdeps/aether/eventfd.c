@@ -42,26 +42,7 @@
 int eventfd(unsigned int count, int flags) {
     if ((flags & ~(EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE)) != 0)
         return __aether_finish(EINVAL);
-    size_t index = 0;
-    while (index < (size_t)AETHER_EVENTFD_LIMIT &&
-           aether_local_eventfds[index].used)
-        ++index;
-    if (index == (size_t)AETHER_EVENTFD_LIMIT)
-        return __aether_finish(EMFILE);
-    int number = __aether_local_allocate(AETHER_LOCAL_EVENTFD, index,
-                                         AETHER_LOCAL_FIRST_FD);
-    if (number < 0)
-        return __aether_finish(EMFILE);
-    struct aether_eventfd *counter = &aether_local_eventfds[index];
-    counter->used = true;
-    counter->references = 1;
-    atomic_init(&counter->count, count);
-    counter->flags = flags;
-    if ((flags & EFD_CLOEXEC) != 0) {
-        int value = 1;
-        (void)__aether_local_cloexec(number, 1, &value);
-    }
-    return number;
+    return __aether_eventfd_create(count, flags);
 }
 
 /* The two calls the header declares beside it. Linux's are a read and a write

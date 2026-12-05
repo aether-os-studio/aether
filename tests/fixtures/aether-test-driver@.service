@@ -1,0 +1,8 @@
+[Unit]
+Description=USB test driver for %f
+
+[Service]
+ExecStart=/bin/sh /usb-test-driver.sh %f
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console

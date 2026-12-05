@@ -1,0 +1,533 @@
+--- a/include/asm-generic/atomic64.h
++++ b/include/asm-generic/atomic64.h
+@@ -9,9 +9,11 @@
+ #define _ASM_GENERIC_ATOMIC64_H
+ #include <linux/types.h>
+ 
++#ifndef CONFIG_64BIT
+ typedef struct {
+ 	s64 __aligned(sizeof(s64)) counter;
+ } atomic64_t;
++#endif
+ 
+ #define ATOMIC64_INIT(i)	{ (i) }
+ 
+--- a/scripts/kallsyms.c
++++ b/scripts/kallsyms.c
+@@ -56,6 +56,7 @@
+ static struct sym_entry **table;
+ static unsigned int table_size, table_cnt;
+ static int all_symbols;
++static int use_data_section;
+ static int pc_relative;
+ 
+ static int token_profit[0x10000];
+@@ -67,7 +68,8 @@
+ 
+ static void usage(void)
+ {
+-	fprintf(stderr, "Usage: kallsyms [--all-symbols] in.map > out.S\n");
++	fprintf(stderr, "Usage: kallsyms [--all-symbols] "
++			"[--use-data-section] in.map > out.S\n");
+ 	exit(1);
+ }
+ 
+@@ -343,7 +345,10 @@
+ 	unsigned int *markers, markers_cnt;
+ 	char buf[KSYM_NAME_LEN];
+ 
+-	printf("\t.section .rodata, \"a\"\n");
++	if (use_data_section)
++		printf("\t.section .data\n");
++	else
++		printf("\t.section .rodata, \"a\"\n");
+ 
+ 	output_label("kallsyms_num_syms");
+ 	printf("\t.long\t%u\n", table_cnt);
+@@ -691,6 +696,7 @@
+ 	while (1) {
+ 		static const struct option long_options[] = {
+ 			{"all-symbols",     no_argument, &all_symbols,     1},
++			{"use-data-section", no_argument, &use_data_section, 1},
+ 			{"pc-relative",     no_argument, &pc_relative,     1},
+ 			{},
+ 		};
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -3,6 +3,7 @@
+ 	depends on !SMP && !COREDUMP && !SECCOMP && !UPROBES && !COMPAT && !USER_RETURN_NOTIFIER
+ 	select ARCH_THREAD_STACK_ALLOCATOR
+ 	select GENERIC_ATOMIC64
++	select HAVE_PAGE_SIZE_4KB
+ 	select GENERIC_HWEIGHT
+ 	select FLATMEM
+ 	select GENERIC_CLOCKEVENTS
+@@ -15,7 +16,6 @@
+ 	select GENERIC_STRNCPY_FROM_USER
+ 	select GENERIC_STRNLEN_USER
+ 	select HAVE_ARCH_KASAN
+-	select TRACING
+ 
+ config LKL_FUZZING
+ 	bool "LLVM fuzzing instrumentation"
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -87,6 +87,8 @@
+ archprepare: arch/lkl/include/generated/uapi/asm/config.h
+ 
+ all: lkl.o arch/lkl/include/generated/uapi/asm/syscall_defs.h
++.PHONY: lkl-library
++lkl-library: lkl.o arch/lkl/include/generated/uapi/asm/syscall_defs.h
+ 
+ # The recipe runs on every build because 'vmlinux' is PHONY in the top-level
+ # Makefile, so we cannot use $(if_changed) (newer-prereqs filters out PHONY,
+--- a/arch/lkl/drivers/pci.c
++++ b/arch/lkl/drivers/pci.c
+@@ -111,9 +111,16 @@
+ 			   dma_addr_t *dma_handle, gfp_t gfp,
+ 			   unsigned long attrs)
+ {
+-	void *vaddr = page_to_virt(alloc_pages(gfp, get_order(size)));
++	struct page *page = alloc_pages(gfp, get_order(size));
++	if (!page)
++		return NULL;
++	void *vaddr = page_to_virt(page);
+ 	*dma_handle = (dma_addr_t)lkl_ops->pci_ops->map_page(
+ 		to_pci_dev(dev)->sysdata, vaddr, size);
++	if (!*dma_handle) {
++		__free_pages(page, get_order(size));
++		return NULL;
++	}
+ 	return vaddr;
+ }
+ 
+@@ -124,13 +131,15 @@
+ 	__free_pages(virt_to_page(cpu_addr), get_order(size));
+ }
+ 
+-static dma_addr_t lkl_dma_map_page(struct device *dev, struct page *page,
+-				   unsigned long offset, size_t size,
++static dma_addr_t lkl_dma_map_phys(struct device *dev, phys_addr_t phys,
++				   size_t size,
+ 				   enum dma_data_direction dir,
+ 				   unsigned long attrs)
+ {
++	if (attrs & DMA_ATTR_MMIO)
++		return DMA_MAPPING_ERROR;
+ 	dma_addr_t dma_handle = (dma_addr_t)lkl_ops->pci_ops->map_page(
+-		to_pci_dev(dev)->sysdata, page_to_virt(page) + offset, size);
++		to_pci_dev(dev)->sysdata, phys_to_virt(phys), size);
+ 	if (dma_handle == 0)
+ 		return DMA_MAPPING_ERROR;
+ 
+@@ -152,12 +161,13 @@
+ 	struct scatterlist *sg;
+ 
+ 	for_each_sg(sgl, sg, nents, i) {
+-		void *va;
+-
+-		WARN_ON(!sg_page(sg));
+-		va = sg_virt(sg);
+-		sg_dma_address(sg) = (dma_addr_t)lkl_dma_map_page(
+-			dev, sg_page(sg), sg->offset, sg->length, dir, attrs);
++		sg_dma_address(sg) = lkl_dma_map_phys(dev, sg_phys(sg), sg->length, dir, attrs);
++		if (sg_dma_address(sg) == DMA_MAPPING_ERROR) {
++			int mapped = i;
++			for_each_sg(sgl, sg, mapped, i)
++				lkl_dma_unmap_page(dev, sg_dma_address(sg), sg_dma_len(sg), dir, attrs);
++			return -EIO;
++		}
+ 		sg_dma_len(sg) = sg->length;
+ 	}
+ 	return nents;
+@@ -200,8 +210,8 @@
+ 	.free = lkl_dma_free,
+ 	.map_sg = lkl_dma_map_sg,
+ 	.unmap_sg = lkl_dma_unmap_sg,
+-	.map_page = lkl_dma_map_page,
+-	.unmap_page = lkl_dma_unmap_page,
++	.map_phys = lkl_dma_map_phys,
++	.unmap_phys = lkl_dma_unmap_page,
+ 	.dma_supported = lkl_dma_supported,
+ };
+ 
+--- a/arch/lkl/include/asm/Kbuild
++++ b/arch/lkl/include/asm/Kbuild
+@@ -4,6 +4,7 @@
+ generic-y += extable.h
+ generic-y += ioctl.h
+ generic-y += irqflags.h
++generic-y += ring_buffer.h
+ generic-y += mcs_spinlock.h
+ generic-y += param.h
+ generic-y += parport.h
+--- a/arch/lkl/include/asm/page-nommu.h
++++ b/arch/lkl/include/asm/page-nommu.h
+@@ -13,13 +13,7 @@
+ 
+ /* PAGE_SHIFT determines the page size */
+ 
+-#define PAGE_SHIFT	12
+-#ifdef __ASSEMBLY__
+-#define PAGE_SIZE	(1 << PAGE_SHIFT)
+-#else
+-#define PAGE_SIZE	(1UL << PAGE_SHIFT)
+-#endif
+-#define PAGE_MASK	(~(PAGE_SIZE-1))
++#include <vdso/page.h>
+ 
+ #include <asm/setup.h>
+ 
+--- a/arch/lkl/include/asm/pgtable.h
++++ b/arch/lkl/include/asm/pgtable.h
+@@ -38,8 +38,6 @@
+  * ZERO_PAGE is a global shared page that is always zero: used
+  * for zero-mapped memory areas etc..
+  */
+-extern void *empty_zero_page;
+-#define ZERO_PAGE(vaddr)	(virt_to_page(empty_zero_page))
+ 
+ 
+ /*
+--- a/arch/lkl/include/asm/processor.h
++++ b/arch/lkl/include/asm/processor.h
+@@ -1,5 +1,6 @@
+ #ifndef _ASM_LKL_PROCESSOR_H
+ #define _ASM_LKL_PROCESSOR_H
++#include <asm/irqflags.h>
+ 
+ struct task_struct;
+ 
+@@ -10,8 +11,8 @@
+ 	/* since this is usually called in a tight loop waiting for some
+ 	 * external condition (e.g. jiffies) lets run interrupts now to allow
+ 	 * the external condition to propagate */
+-	local_irq_save(flags);
+-	local_irq_restore(flags);
++	flags = arch_local_irq_save();
++	arch_local_irq_restore(flags);
+ }
+ 
+ #define current_text_addr() ({ __label__ _l; _l: &&_l; })
+--- a/arch/lkl/kernel/vmlinux.lds.S
++++ b/arch/lkl/kernel/vmlinux.lds.S
+@@ -70,9 +70,9 @@
+ 
+ 	STABS_DEBUG
+ 	DWARF_DEBUG
++	MODINFO
+ 
+ 	/DISCARD/ : {
+-		*(.modinfo)
+ #if !defined(CONFIG_LKL_FUZZING)
+ 		EXIT_DISCARDS
+ 		EXIT_CALL
+--- a/arch/lkl/mm/bootmem.c
++++ b/arch/lkl/mm/bootmem.c
+@@ -8,11 +8,15 @@
+ static void *_memory_start;
+ static unsigned long mem_size;
+ 
+-void *empty_zero_page;
++static void *lkl_zero_page;
++
++void __init arch_setup_zero_pages(void)
++{
++	__zero_page = virt_to_page(lkl_zero_page);
++}
+ 
+ void __init bootmem_init(unsigned long mem_sz)
+ {
+-	unsigned long zones_max_pfn[MAX_NR_ZONES] = {0, };
+ 
+ 	mem_size = mem_sz;
+ 
+@@ -51,11 +55,13 @@
+ 	max_pfn = max_low_pfn = virt_to_pfn((void *)memory_end);
+ 	min_low_pfn = virt_to_pfn((void *)memory_start);
+ 
+-	empty_zero_page = memblock_alloc(PAGE_SIZE, PAGE_SIZE);
+-	memset(empty_zero_page, 0, PAGE_SIZE);
++	lkl_zero_page = memblock_alloc(PAGE_SIZE, PAGE_SIZE);
+ 
+-	zones_max_pfn[ZONE_NORMAL] = max_low_pfn;
+-	free_area_init(zones_max_pfn);
++}
++
++void __init arch_zone_limits_init(unsigned long *max_zone_pfns)
++{
++	max_zone_pfns[ZONE_NORMAL] = max_low_pfn;
+ }
+ 
+ void __init mem_init(void)
+--- a/arch/lkl/kernel/setup.c
++++ b/arch/lkl/kernel/setup.c
+@@ -188,9 +188,9 @@
+ 
+ 	set_binfmt(&lkl_run_init_binfmt);
+ 
+-	init_pid_ns.child_reaper = 0;
+-
+-	syscalls_init();
++	/* PID allocation in this namespace needs a live reaper after PID 1. */
++	if (syscalls_init())
++		panic("could not initialize LKL host tasks");
+ 
+ 	lkl_ops->sem_up(init_sem);
+ 	lkl_ops->thread_exit();
+--- a/tools/lkl/lib/posix-host.c
++++ b/tools/lkl/lib/posix-host.c
+@@ -2,6 +2,7 @@
+ #define _GNU_SOURCE
+ #define _DEFAULT_SOURCE /* glibc preadv/pwritev */
+ #include <pthread.h>
++#include <setjmp.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <sys/time.h>
+@@ -14,6 +15,7 @@
+ #include <string.h>
+ #include <time.h>
+ #include <stdint.h>
++#include <stdbool.h>
+ #include <sys/uio.h>
+ #include <sys/types.h>
+ #include <sys/socket.h>
+@@ -198,6 +200,10 @@
+ 	void *arg;
+ };
+ 
++/* The relocatable kernel has no host unwind tables. Return from the pthread
++ * start routine to run libc's normal thread teardown. */
++static _Thread_local jmp_buf thread_return;
++
+ void *lkl_thread_wrapper(void *arg)
+ {
+ 	struct lkl_thread_wrapper_arg *lt = arg;
+@@ -206,7 +212,8 @@
+ 
+ 	free(lt);
+ 
+-	fn(fn_arg);
++	if (!setjmp(thread_return))
++		fn(fn_arg);
+ 	return NULL;
+ }
+ 
+@@ -222,10 +229,11 @@
+ 	wrapper_arg->arg = arg;
+ 
+ 	if (WARN_PTHREAD(pthread_create(&thread, NULL, lkl_thread_wrapper,
+-					wrapper_arg)))
++				wrapper_arg))) {
++		free(wrapper_arg);
+ 		return 0;
+-	else
+-		return (lkl_thread_t) thread;
++	}
++	return (lkl_thread_t) thread;
+ }
+ 
+ static void thread_detach(void)
+@@ -235,7 +243,7 @@
+ 
+ static void thread_exit(void)
+ {
+-	pthread_exit(NULL);
++	longjmp(thread_return, 1);
+ }
+ 
+ static int thread_join(lkl_thread_t tid)
+@@ -397,53 +405,108 @@
+ 
+ 	clock_gettime(CLOCK_MONOTONIC, &ts);
+ 
+-	return 1e9*ts.tv_sec + ts.tv_nsec;
++	return (unsigned long long)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+ }
+ 
+-static void lkl_timer_callback(union sigval sv)
++struct lkl_timer {
++	pthread_mutex_t lock;
++	pthread_cond_t changed;
++	void (*callback)(void);
++	unsigned long long deadline;
++	bool stopping;
++};
++
++static void *timer_worker(void *argument)
+ {
+-	void (*fn)(void) = sv.sival_ptr;
++	struct lkl_timer *timer = argument;
+ 
+-	fn();
++	pthread_mutex_lock(&timer->lock);
++	while (!timer->stopping) {
++		unsigned long long deadline = timer->deadline;
++
++		if (!deadline) {
++			pthread_cond_wait(&timer->changed, &timer->lock);
++		} else if (time_ns() < deadline) {
++			struct timespec at = {
++				.tv_sec = deadline / 1000000000ULL,
++				.tv_nsec = deadline % 1000000000ULL,
++			};
++
++			pthread_cond_timedwait(&timer->changed, &timer->lock, &at);
++		} else {
++			timer->deadline = 0;
++			pthread_mutex_unlock(&timer->lock);
++			timer->callback();
++			pthread_mutex_lock(&timer->lock);
++		}
++	}
++	pthread_mutex_unlock(&timer->lock);
++	pthread_cond_destroy(&timer->changed);
++	pthread_mutex_destroy(&timer->lock);
++	free(timer);
++	return NULL;
+ }
+ 
++/* Reuse one host thread across all ticks. */
+ static void *timer_alloc(void (*fn)(void))
+ {
++	struct lkl_timer *timer = calloc(1, sizeof(*timer));
++	pthread_condattr_t cond_attr;
++	pthread_attr_t thread_attr;
++	pthread_t thread;
+ 	int err;
+-	timer_t timer;
+-	struct sigevent se =  {
+-		.sigev_notify = SIGEV_THREAD,
+-		.sigev_value = {
+-			.sival_ptr = fn,
+-		},
+-		.sigev_notify_function = lkl_timer_callback,
+-	};
+ 
+-	err = timer_create(CLOCK_REALTIME, &se, &timer);
+-	if (err)
++	if (!timer)
+ 		return NULL;
++	timer->callback = fn;
++	if (pthread_mutex_init(&timer->lock, NULL))
++		goto free_timer;
++	if (pthread_condattr_init(&cond_attr))
++		goto destroy_lock;
++	err = pthread_condattr_setclock(&cond_attr, CLOCK_MONOTONIC);
++	if (!err)
++		err = pthread_cond_init(&timer->changed, &cond_attr);
++	pthread_condattr_destroy(&cond_attr);
++	if (err)
++		goto destroy_lock;
++	if (pthread_attr_init(&thread_attr))
++		goto destroy_cond;
++	err = pthread_attr_setdetachstate(&thread_attr, PTHREAD_CREATE_DETACHED);
++	if (!err)
++		err = pthread_create(&thread, &thread_attr, timer_worker, timer);
++	pthread_attr_destroy(&thread_attr);
++	if (!err)
++		return timer;
+ 
+-	return (void *)(long)timer;
++destroy_cond:
++	pthread_cond_destroy(&timer->changed);
++destroy_lock:
++	pthread_mutex_destroy(&timer->lock);
++free_timer:
++	free(timer);
++	return NULL;
+ }
+ 
+-static int timer_set_oneshot(void *_timer, lkl_ulong_t ns)
++static int timer_set_oneshot(void *handle, lkl_ulong_t ns)
+ {
+-	timer_t timer = (timer_t)(long)_timer;
+-	struct itimerspec ts = {
+-		.it_value = {
+-			.tv_sec = ns / 1000000000,
+-			.tv_nsec = ns % 1000000000,
+-		},
+-	};
++	struct lkl_timer *timer = handle;
+ 
+-	return timer_settime(timer, 0, &ts, NULL);
++	pthread_mutex_lock(&timer->lock);
++	timer->deadline = ns ? time_ns() + ns : 0;
++	pthread_cond_signal(&timer->changed);
++	pthread_mutex_unlock(&timer->lock);
++	return 0;
+ }
+ 
+-static void timer_free(void *_timer)
++static void timer_free(void *handle)
+ {
+-	timer_t timer = (timer_t)(long)_timer;
++	struct lkl_timer *timer = handle;
+ 
+-	timer_delete(timer);
++	/* Shutdown can run with the LKL CPU held, or from the callback itself. */
++	pthread_mutex_lock(&timer->lock);
++	timer->stopping = true;
++	pthread_cond_signal(&timer->changed);
++	pthread_mutex_unlock(&timer->lock);
+ }
+ 
+ static void panic(void)
+@@ -600,7 +663,6 @@
+ 	.page_free = page_free,
+ 	.ioremap = lkl_ioremap,
+ 	.iomem_access = lkl_iomem_access,
+-	.virtio_devices = lkl_virtio_devs,
+ 	.jmp_buf_set = jmp_buf_set,
+ 	.jmp_buf_longjmp = jmp_buf_longjmp,
+ 	.memcpy = posix_memcpy,
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -73,6 +73,8 @@
+ 
+ configh-y = printf "/* this header is autogenerated */\n"
+ configh-$(CONFIG_64BIT) += && printf '\#define LKL_CONFIG_64BIT 1\n'
++configh-$(CONFIG_NET) += && printf '\#define LKL_CONFIG_NET 1\n'
++configh-$(CONFIG_EPOLL) += && printf '\#define LKL_CONFIG_EPOLL 1\n'
+ configh-$(CONFIG_CPU_BIG_ENDIAN) += && printf '\#define LKL_CONFIG_CPU_BIG_ENDIAN 1\n'
+ configh-$(CONFIG_KASAN_KUNIT_TEST) += && printf '\#define LKL_CONFIG_KASAN_KUNIT_TEST 1\n'
+ 
+--- a/tools/lkl/include/lkl.h
++++ b/tools/lkl/include/lkl.h
+@@ -249,7 +249,7 @@
+ }
+ #endif
+ 
+-#ifdef __lkl__NR_sendto
++#if defined(__lkl__NR_sendto) && defined(LKL_CONFIG_NET)
+ /**
+  * lkl_sys_send - wrapper for lkl_sys_sendto
+  */
+@@ -259,7 +259,7 @@
+ }
+ #endif
+ 
+-#ifdef __lkl__NR_recvfrom
++#if defined(__lkl__NR_recvfrom) && defined(LKL_CONFIG_NET)
+ /**
+  * lkl_sys_recv - wrapper for lkl_sys_recvfrom
+  */
+@@ -308,7 +308,7 @@
+ }
+ #endif
+ 
+-#ifdef __lkl__NR_epoll_create1
++#if defined(__lkl__NR_epoll_create1) && defined(LKL_CONFIG_EPOLL)
+ /**
+  * lkl_sys_epoll_create - wrapper for lkl_sys_epoll_create1
+  */
+@@ -318,7 +318,7 @@
+ }
+ #endif
+ 
+-#ifdef __lkl__NR_epoll_pwait
++#if defined(__lkl__NR_epoll_pwait) && defined(LKL_CONFIG_EPOLL)
+ /**
+  * lkl_sys_epoll_wait - wrapper for lkl_sys_epoll_pwait
+  */

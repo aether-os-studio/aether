@@ -1,0 +1,10 @@
+[Unit]
+Description=USB driver activation check
+Requires=systemd-udevd.service systemd-udev-trigger.service
+After=systemd-udevd.service systemd-udev-trigger.service
+
+[Service]
+ExecStart=/bin/sh /systemd-check.sh
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console

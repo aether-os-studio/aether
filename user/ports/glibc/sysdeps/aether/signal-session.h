@@ -38,6 +38,7 @@
    system has no signal server, and it is remembered: a program that has been
    told once is not told again on every call. */
 int __aether_signal_init(uint64_t mask, int inherit);
+void __aether_signal_thread_exit(void) attribute_hidden;
 
 /* The set this thread has blocked, as the server last reported it. Reading it
    is not a request, which is what makes it usable in the trampoline. */

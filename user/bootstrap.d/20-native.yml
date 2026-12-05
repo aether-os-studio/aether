@@ -38,6 +38,18 @@ packages:
           AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "libdriver"]
+  - name: aether-libcdev
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libdriver", "aether-libnative"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "libcdev"]
   - name: aether-libposix
     architecture: "@OPTION:arch@"
     from_source: sys
@@ -86,6 +98,20 @@ packages:
           AETHER_SYSROOT: "@SYSROOT_DIR@"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-session.sh"]
+  - name: aether-liblcompat
+    labels: [config-LINUX_DRIVERS]
+    architecture: "@OPTION:arch@"
+    from_source: linux
+    pkgs_required: ["aether-libcdev"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "liblcompat"]
   - name: aether-console
     labels: [config-CONSOLE]
     architecture: "@OPTION:arch@"
@@ -232,7 +258,7 @@ packages:
   - name: aether-virtio-gpu
     architecture: "@OPTION:arch@"
     from_source: drivers
-    pkgs_required: ["aether-libdriver", "aether-libvirtio", "aether-libnative"]
+    pkgs_required: ["aether-libdriver", "aether-libvirtio", "aether-libnative", "aether-libdrmdrv", "aether-libcdev", "linux-headers"]
     build:
       - containerless: true
         environ:
@@ -241,20 +267,6 @@ packages:
           AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "virtio-gpu"]
-  # Its RM and NVKMS libraries are NVIDIA's own, built by the ports.
-  - name: aether-nvidia-open
-    labels: [x86_64-only, config-NVIDIA_OPEN]
-    architecture: "@OPTION:arch@"
-    from_source: drivers
-    pkgs_required: ["aether-libdriver", "aether-libnative", "open-gpu-kernel-modules", "nvidia-crypto", "nvidia-firmware"]
-    build:
-      - containerless: true
-        environ:
-          AETHER_ARCH: "@OPTION:arch@"
-          AETHER_BUILD: "@THIS_BUILD_DIR@"
-          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
-          DESTDIR: "@THIS_COLLECT_DIR@"
-        args: ["@SOURCE_ROOT@/tools/build-native.sh", "nvidia"]
   - name: aether-simple
     labels: [config-SIMPLE]
     architecture: "@OPTION:arch@"
@@ -312,7 +324,7 @@ packages:
   - name: aether-posixd
     architecture: "@OPTION:arch@"
     from_source: posix
-    pkgs_required: ["aether-libdriver", "aether-libnative"]
+    pkgs_required: ["aether-libdriver", "aether-libnative", "aether-libusb", "linux-headers"]
     build:
       - containerless: true
         environ:

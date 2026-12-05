@@ -77,6 +77,8 @@ int main(void) {
                         .event_cycle = 1};
     xhci.host.state = &xhci;
     running = &xhci;
+    xhci.context_size = 32;
+    assert(usb_dma_create(&xhci.host, 8192, &device.contexts) == AETHER_OK);
     assert(usb_dma_create(&xhci.host, 16384, &xhci.core) == AETHER_OK);
     assert(usb_dma_create(&xhci.host, 4096, &endpoint.dma) == AETHER_OK);
     assert(usb_dma_create(&xhci.host, 4096, &ep0.dma) == AETHER_OK);
@@ -169,6 +171,20 @@ int main(void) {
     assert(cancel(&xhci.host, 1, &transfer) == AETHER_OK);
     assert(xhci.pending == 0 && completed_status == AETHER_INTERRUPTED);
     assert(submit(&xhci.host, 1, &transfer) == AETHER_OK);
+    struct xhci_trb stopped = {.parameter = endpoint.ring.address +
+                                            (XHCI_RING_TRBS - 1U) * 16U,
+                               .status = 27U << 24 | 0xffffffU,
+                               .control = 1U << 24 | 3U << 16};
+    assert(transfer_event(&xhci, &stopped) == AETHER_OK && xhci.pending == 1);
+    struct xhci_trb transaction = {.parameter = endpoint.ring.address +
+                                                endpoint.first * 16U,
+                                   .status = 4U << 24,
+                                   .control = 1U << 24 | 3U << 16};
+    output_context(&xhci, &device, 3)[0] = 2;
+    assert(transfer_event(&xhci, &transaction) == AETHER_OK &&
+           completed_status == USB_TRANSACTION_ERROR && endpoint.halted);
+    assert(clear_halt(&xhci.host, 1, 0x81) == AETHER_OK && !endpoint.halted);
+    assert(submit(&xhci.host, 1, &transfer) == AETHER_OK);
     now = xhci.deadline - 1;
     assert(poll(&xhci.host) == AETHER_OK && xhci.pending == 1);
     ++now;
@@ -183,6 +199,7 @@ int main(void) {
     now = xhci.health_at;
     assert(poll(&xhci.host) == AETHER_FAULT && xhci.failed);
     usb_dma_destroy(&endpoint.dma);
+    usb_dma_destroy(&device.contexts);
     usb_dma_destroy(&ep0.dma);
     usb_dma_destroy(&xhci.core);
     puts("xhci controller: DMA boundaries, multi-TRB wrap, completion, cancel, "

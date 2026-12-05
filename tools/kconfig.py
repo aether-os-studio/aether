@@ -421,6 +421,8 @@ def main():
     save.add_argument("-o", "--output", default="defconfig")
     resolve_command = commands.add_parser("resolve", help="write every option's value")
     resolve_command.add_argument("-o", "--output", required=True)
+    packages = commands.add_parser("packages", help="resolve a distribution package list")
+    packages.add_argument("manifest", type=Path)
     commands.add_parser("labels", help="print the package labels to ban")
     commands.add_parser("show", help="print every option's value")
     set_command = commands.add_parser("set", help="set options: NAME=y|n ...")
@@ -467,6 +469,20 @@ def main():
         elif command == "resolve":
             values = resolve(symbols, options.arch, chosen)
             write_if_changed(options.output, format_config(symbols, values, title))
+        elif command == "packages":
+            values = resolve(symbols, options.arch, chosen)
+            packages = set()
+            for number, line in enumerate(options.manifest.read_text().splitlines(), 1):
+                fields = line.partition("#")[0].split()
+                if fields[:1] == ["config"]:
+                    if len(fields) < 3:
+                        raise ConfigError(f"{options.manifest}:{number}: incomplete config gate")
+                    if not selects(fields[1], values):
+                        continue
+                    fields = fields[2:]
+                packages.update(fields)
+            for name in sorted(packages):
+                print(name)
         elif command == "labels":
             values = resolve(symbols, options.arch, chosen)
             print(" ".join(s.label() for s in symbols if not values[s.name]))

@@ -642,19 +642,31 @@ static const struct resource_ops slice_ops = {.destroy = slice_destroy};
 
 struct memory *device_slice(struct memory *source, size_t offset, size_t length,
                             uint32_t protections, uint32_t cache, int *error) {
+    struct aether_device_range range = {.offset = offset, .length = length};
+    return device_gather(source, &range, 1, protections, cache, error);
+}
+
+struct memory *device_gather(struct memory *source,
+                             const struct aether_device_range *ranges,
+                             size_t count, uint32_t protections, uint32_t cache,
+                             int *error) {
     *error = AETHER_WRONG_TYPE;
     if (source->kind != MEMORY_DEVICE && source->kind != MEMORY_DMA)
         return NULL;
     *error = AETHER_INVALID;
-    if (length == 0 || offset % PAGE_SIZE != 0 || length % PAGE_SIZE != 0 ||
-        !range_valid(offset, length, source->size) ||
-        cache > AETHER_SLICE_WRITE_COMBINE ||
+    if (!count || cache > AETHER_SLICE_WRITE_COMBINE ||
         (protections & ~source->protections) != 0 ||
         (protections & AETHER_PROT_EXECUTE) != 0)
         return NULL;
-    /* Slices of slices borrow from the object that owns the pages. */
-    struct memory *owner =
-        source->slice_source != NULL ? source->slice_source : source;
+    size_t length = 0;
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t start = ranges[i].offset, bytes = ranges[i].length;
+        if (!bytes || start % PAGE_SIZE || bytes % PAGE_SIZE ||
+            start > source->size || bytes > source->size - start ||
+            bytes > SIZE_MAX - length)
+            return NULL;
+        length += bytes;
+    }
     *error = AETHER_NO_MEMORY;
     struct memory *memory = heap_alloc(sizeof(*memory));
     if (memory == NULL)
@@ -666,8 +678,14 @@ struct memory *device_slice(struct memory *source, size_t offset, size_t length,
         return NULL;
     }
     uint64_t flags = spin_lock_irqsave(&source->lock);
-    for (size_t page = 0; page < length / PAGE_SIZE; ++page)
-        memory->pages[page] = source->pages[offset / PAGE_SIZE + page];
+    size_t page = 0;
+    for (size_t i = 0; i < count; ++i) {
+        size_t pages = (size_t)ranges[i].length / PAGE_SIZE;
+        memcpy(memory->pages + page,
+               source->pages + ranges[i].offset / PAGE_SIZE,
+               pages * sizeof(*memory->pages));
+        page += pages;
+    }
     spin_unlock_irqrestore(&source->lock, flags);
     memory->size = length;
     memory->kind = source->kind;
@@ -675,13 +693,13 @@ struct memory *device_slice(struct memory *source, size_t offset, size_t length,
     memory->physical = virt_to_phys(memory->pages[0]);
     memory->protections = protections;
     memory->slice_cache = cache;
-    if (!resource_get(&owner->resource)) {
+    if (!resource_get(&source->resource)) {
         (void)heap_free(memory->pages);
         (void)heap_free(memory);
         *error = AETHER_LIMIT;
         return NULL;
     }
-    memory->slice_source = owner;
+    memory->slice_source = source;
     resource_init(&memory->resource, AETHER_MEMORY, &slice_ops);
     *error = AETHER_OK;
     return memory;

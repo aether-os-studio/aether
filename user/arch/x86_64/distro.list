@@ -46,6 +46,8 @@ systemd
 dbus
 dbus-broker
 networkmanager
+iw
+wpa_supplicant
 # These are optional runtime objects shipped by iproute2/libnewt (arpd and
 # whiptcl).  Keep the complete distribution closure self-contained even
 db
@@ -81,7 +83,9 @@ vulkan-tools
 xkeyboard-config
 hwdata
 gsettings-desktop-schemas
+
 # Some useful apps
+pacman
 nginx
 apache
 firefox

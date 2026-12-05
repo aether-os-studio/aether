@@ -1,0 +1,6 @@
+host-firmware
+pci-host
+fbdev
+drm
+gpu-pci
+nvidia-cdev

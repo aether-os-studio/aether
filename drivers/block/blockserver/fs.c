@@ -136,8 +136,10 @@ static void close_session(struct fs_session *session) {
     }
     if (session->queue != 0)
         (void)aether_destroy_handle(session->queue);
-    if (session->channel != 0)
+    if (session->channel != 0) {
+        (void)aether_channel_close(session->channel);
         (void)aether_destroy_handle(session->channel);
+    }
     if (session->reply != 0)
         (void)aether_destroy_handle(session->reply);
     *session = (struct fs_session){.next = session->next};

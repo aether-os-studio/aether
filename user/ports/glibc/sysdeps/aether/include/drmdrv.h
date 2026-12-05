@@ -349,6 +349,7 @@ struct drmdrv {
     uint32_t height;
     uint32_t format;
     uint32_t scanouts;
+    uint32_t magic;
     /* What the device was told when it was opened and what it has been asked
      * for since, which is what a client capability query answers with. */
     bool atomic;

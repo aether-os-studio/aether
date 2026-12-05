@@ -126,6 +126,15 @@ static int check_dpms(void) {
  * same codes, with the structures libdrm would fill in. */
 static int check_ioctls(uint32_t width, uint32_t height,
                         uint32_t expected_framebuffers) {
+    struct drm_auth magic = {0};
+    if (drmdrv_ioctl(&drm, DRM_IOCTL_GET_MAGIC, &magic) != AETHER_OK ||
+        magic.magic == 0)
+        return AETHER_FAULT;
+    uint32_t first_magic = magic.magic;
+    if (drmdrv_ioctl(&drm, DRM_IOCTL_GET_MAGIC, &magic) != AETHER_OK ||
+        magic.magic != first_magic)
+        return AETHER_FAULT;
+
     struct drm_version version = {.name_len = 0};
     char name[32];
     version.name_len = sizeof(name);

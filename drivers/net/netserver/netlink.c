@@ -304,7 +304,7 @@ static bool attribute_string(const uint8_t *bytes, size_t length,
 static struct netif *netif_by_index(int32_t index) {
     struct netif *netif;
     NETIF_FOREACH(netif) {
-        if (netif_get_index(netif) == index)
+        if (net_interface_visible(netif) && netif_get_index(netif) == index)
             return netif;
     }
     return NULL;
@@ -355,14 +355,8 @@ static int apply_link_request(const uint8_t *payload, size_t length) {
             return 22;
     }
     netif->mtu = (uint16_t)wanted_mtu;
-    if ((link.change & 1U) != 0) {
-        if ((link.flags & 1U) != 0) {
-            if (netif_ip6_addr_state(netif, 0) == IP6_ADDR_INVALID)
-                netif_create_ip6_linklocal_address(netif, 1);
-            netif_set_up(netif);
-        } else
-            netif_set_down(netif);
-    }
+    if ((link.change & 1U) != 0)
+        net_interface_set_up(netif, (link.flags & 1U) != 0);
     return 0;
 }
 static void error_reply(struct writer *writer, const struct nl_header *request,
@@ -562,7 +556,7 @@ static void generic_family_info(struct writer *writer,
     struct genl_header generic = {.command = 1U, /* CTRL_CMD_NEWFAMILY */
                                   .version = 2,
                                   .reserved = 0};
-    begin(writer, request, family_id);
+    begin(writer, request, GENL_FAMILY_NLCTRL);
     append(writer, &generic, sizeof(generic));
     attribute(writer, CTRL_ATTR_FAMILY_ID, &family_id, sizeof(family_id));
     attribute(writer, CTRL_ATTR_FAMILY_NAME, name, strlen(name) + 1);
@@ -578,7 +572,8 @@ static void generic_family_info(struct writer *writer,
 static bool generic_family_request(struct writer *writer,
                                    const struct nl_header *request,
                                    const uint8_t *payload, size_t length) {
-    if (length < sizeof(struct genl_header))
+    if (request->type != GENL_FAMILY_NLCTRL ||
+        length < sizeof(struct genl_header))
         return false;
     struct genl_header generic;
     memcpy(&generic, payload, sizeof(generic));
@@ -685,6 +680,10 @@ int net_route_request(struct net_service *service, void *bytes, size_t capacity,
                                         requests + offset + sizeof(request),
                                         request.length - sizeof(request)))
                 error_reply(&writer, &request, 95); /* EOPNOTSUPP */
+            else if (!writer.failed && !dump && (request.flags & NLM_F_ACK) &&
+                     ((const struct nl_header *)(writer.bytes + before))
+                             ->type != NLMSG_ERROR)
+                error_reply(&writer, &request, 0);
             if (writer.failed)
                 break;
             size_t advance = aligned(request.length);
@@ -755,6 +754,8 @@ int net_route_request(struct net_service *service, void *bytes, size_t capacity,
         } else {
             struct netif *netif;
             NETIF_FOREACH(netif) {
+                if (!net_interface_visible(netif))
+                    continue;
                 if (wanted != 0 && wanted != netif_get_index(netif))
                     continue;
                 if (request.type == RTM_GETLINK)

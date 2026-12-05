@@ -1,7 +1,10 @@
 #include "inet.h"
 #include "credential.h"
 #include "poll-state.h"
+#include "sysfs.h"
 #include "uevent.h"
+#include "wifi.h"
+#include <aether/wireless.h>
 #include <aether/ambus.h>
 #include <aether/cpu.h>
 #include <aether/hashmap.h>
@@ -14,6 +17,7 @@
 struct route_message {
     struct route_message *next;
     size_t length;
+    uint32_t group;
     uint8_t bytes[];
 };
 
@@ -66,6 +70,8 @@ struct posix_inet_socket {
     bool route;
     uint32_t port;
     uint32_t groups;
+    uint64_t wifi_token;
+    bool open_admin;
     struct posix_inet_socket *route_next;
     size_t queued;
     struct route_message *head, *tail;
@@ -76,18 +82,19 @@ static struct uhashmap sockets;
 static aether_handle_t bus, queue, reply, session;
 static uintptr_t mapping;
 static uint32_t page_size;
-static uint64_t next_cookie = 1;
+static uint64_t next_cookie = 1, next_wifi_token = 1;
 static uint64_t interfaces_refresh;
 /* Links that came or went, kept for posix_inet_poll to announce: the event
  * arrives under the lock, and announcing one asks the network service. */
-#define LINK_CHANGES 16U
 struct link_change {
-    bool removed;
-    uint32_t index;
+    struct link_change *next;
+    bool removed, hotplug;
+    uint32_t index, size;
     char name[16];
+    uint8_t message[];
 };
-static struct link_change link_changes[LINK_CHANGES];
-static size_t link_changes_used;
+static struct link_change *link_changes, *link_changes_tail;
+static void route_notify(const uint8_t *message, uint32_t size, uint32_t group);
 struct net_call {
     struct net_call *next;
     struct aether_net_control *control;
@@ -515,6 +522,24 @@ int posix_inet_ioctl(struct posix_socket *socket, uint64_t request_code,
     if (iface.index == 0)
         return AETHER_NOT_FOUND;
     uint8_t *value = (uint8_t *)bytes + 16;
+    if (request_code == 0x8914U) { /* SIOCSIFFLAGS */
+        uint16_t flags;
+        memcpy(&flags, value, sizeof(flags));
+        /* Other writable Linux flags require explicit backend support. */
+        if (flags & (0x4U | 0x20U | 0x80U | 0x100U | 0x200U))
+            return AETHER_NOT_SUPPORTED;
+        struct aether_net_control control = {.operation =
+                                                 AETHER_NET_SET_LINK_UP,
+                                             .value = iface.index,
+                                             .flags = flags & 1U};
+        ulock_lock(&lock);
+        int result = request(NULL, &control, 0, 0, 0);
+        if (!result)
+            interfaces_refresh = 0;
+        ulock_unlock(&lock);
+        *actual = size;
+        return result;
+    }
     memset(value, 0, 24);
     uint32_t number;
     switch (request_code) {
@@ -558,7 +583,8 @@ int posix_inet_ioctl(struct posix_socket *socket, uint64_t request_code,
     return AETHER_OK;
 }
 
-int posix_inet_open(struct posix_socket *socket) {
+int posix_inet_open(struct posix_socket *socket,
+                    const struct posix_process *process) {
     ulock_lock(&lock);
     int result = connect_service();
     struct aether_net_control control = {
@@ -579,6 +605,17 @@ int posix_inet_open(struct posix_socket *socket) {
             result = AETHER_NO_MEMORY;
         else {
             socket->inet->protocol = socket->protocol;
+            if (socket->protocol == 16) {
+                if (!next_wifi_token) {
+                    ufree(socket->inet);
+                    socket->inet = NULL;
+                    ulock_unlock(&lock);
+                    return AETHER_LIMIT;
+                }
+                socket->inet->wifi_token = next_wifi_token++;
+                socket->inet->open_admin =
+                    posix_capable(process, AETHER_POSIX_CAP_NET_ADMIN);
+            }
             socket->inet->route = true;
             socket->inet->route_next = route_sockets;
             route_sockets = socket->inet;
@@ -641,6 +678,34 @@ static size_t encode(const struct aether_net_address *address, void *bytes) {
     }
     return length;
 }
+/* Port IDs are unique per protocol, even when an application opens several
+ * netlink sockets before calling bind. IPC routing uses the socket lifetime. */
+static int netlink_port(struct posix_inet_socket *s, uint32_t wanted,
+                        uint32_t pid) {
+    if (s->port)
+        return !wanted || s->port == wanted ? AETHER_OK : AETHER_INVALID;
+    static uint32_t next = UINT32_MAX;
+    uint32_t port = wanted ? wanted : pid;
+    if (!port)
+        port = 1;
+    uint32_t first = next;
+    for (;;) {
+        struct posix_inet_socket *other = route_sockets;
+        while (other && (other->protocol != s->protocol || other->port != port))
+            other = other->route_next;
+        if (!other) {
+            s->port = port;
+            return AETHER_OK;
+        }
+        if (wanted)
+            return AETHER_POSIX_ADDRESS_IN_USE;
+        port = next--;
+        if (!next)
+            next = UINT32_MAX;
+        if (next == first)
+            return AETHER_NO_SPACE;
+    }
+}
 int posix_inet_bind(struct posix_socket *socket, struct posix_process *process,
                     const void *address, size_t length) {
     if (socket->inet->route) {
@@ -654,10 +719,11 @@ int posix_inet_bind(struct posix_socket *socket, struct posix_process *process,
         if (family != 16)
             return AETHER_INVALID;
         ulock_lock(&lock);
-        socket->inet->groups = groups;
-        socket->inet->port = port != 0 ? port : process->pid;
+        int r = netlink_port(socket->inet, port, process->pid);
+        if (!r)
+            socket->inet->groups = groups;
         ulock_unlock(&lock);
-        return AETHER_OK;
+        return r;
     }
     struct aether_net_control control = {.operation = AETHER_NET_BIND};
     int result = decode(socket, address, length, &control.address);
@@ -676,8 +742,21 @@ int posix_inet_bind(struct posix_socket *socket, struct posix_process *process,
 int posix_inet_connect(struct posix_socket *socket, const void *address,
                        size_t length, struct posix_process *process,
                        uint32_t descriptor) {
-    if (socket->inet->route)
-        return AETHER_NOT_SUPPORTED;
+    if (socket->inet->route) {
+        struct {
+            uint16_t family, padding;
+            uint32_t port, groups;
+        } dest;
+        if (length < sizeof(dest))
+            return AETHER_INVALID;
+        memcpy(&dest, address, sizeof(dest));
+        if (dest.family != 16 || dest.port || dest.groups)
+            return AETHER_NOT_SUPPORTED;
+        ulock_lock(&lock);
+        int r = netlink_port(socket->inet, 0, process->pid);
+        ulock_unlock(&lock);
+        return r;
+    }
     struct aether_net_control control = {.operation = AETHER_NET_CONNECT};
     int result = decode(socket, address, length, &control.address);
     if (result != AETHER_OK)
@@ -802,6 +881,7 @@ void posix_inet_close(struct posix_socket *socket) {
     ulock_lock(&lock);
     struct aether_net_control control = {.operation = AETHER_NET_CLOSE};
     if (socket->inet->route) {
+        posix_wifi_close(socket->inet->wifi_token);
         struct posix_inet_socket **link = &route_sockets;
         while (*link != NULL && *link != socket->inet)
             link = &(*link)->route_next;
@@ -881,10 +961,28 @@ void posix_inet_observe(struct aether_queue_wait *wait) {
         queue, header != NULL ? aether_queue_sequence(header) : 0};
     ulock_unlock(&lock);
 }
+int64_t posix_inet_wifi_register(uint64_t owner, aether_handle_t requests) {
+    ulock_lock(&lock);
+    int64_t result = posix_wifi_register(owner, requests);
+    ulock_unlock(&lock);
+    return result;
+}
+bool posix_inet_wifi_phy(uint32_t index, uint32_t *phy) {
+    ulock_lock(&lock);
+    bool found = posix_wifi_phy(index, phy);
+    ulock_unlock(&lock);
+    return found;
+}
+bool posix_inet_wifi_observe(struct aether_queue_wait *w) {
+    ulock_lock(&lock);
+    bool active = posix_wifi_observe(w);
+    ulock_unlock(&lock);
+    return active;
+}
 bool posix_inet_poll(void) {
     if (!ulock_try(&lock))
         return false;
-    bool work = false;
+    bool work = posix_wifi_poll();
     if (mapping != 0) {
         if (aether_channel_status(session) != AETHER_OK) {
             disconnect();
@@ -895,15 +993,23 @@ bool posix_inet_poll(void) {
                 work = true;
         }
     }
-    struct link_change changes[LINK_CHANGES];
-    size_t count = link_changes_used;
-    memcpy(changes, link_changes, count * sizeof(changes[0]));
-    link_changes_used = 0;
+    struct link_change *changes = link_changes;
+    link_changes = link_changes_tail = NULL;
     ulock_unlock(&lock);
-    for (size_t index = 0; index < count; ++index)
-        posix_uevent_link(changes[index].removed, changes[index].index,
-                          changes[index].name);
-    return work || count != 0;
+    while (changes) {
+        struct link_change *next = changes->next;
+        /* NetworkManager reads sysfs while handling RTM_NEWLINK and caches
+         * the device type. Publish the class entry before waking its socket. */
+        if (changes->hotplug)
+            posix_uevent_link(changes->removed, changes->index, changes->name);
+        ulock_lock(&lock);
+        route_notify(changes->message, changes->size, 1);
+        ulock_unlock(&lock);
+        ufree(changes);
+        changes = next;
+        work = true;
+    }
+    return work;
 }
 /* Route queries are control traffic, so they own a reply buffer. Application
    packet data continues to use the caller's capability directly. */
@@ -916,6 +1022,7 @@ static int route_enqueue(struct posix_inet_socket *socket, const void *bytes,
         return AETHER_NO_MEMORY;
     message->next = NULL;
     message->length = length;
+    message->group = 0;
     memcpy(message->bytes, bytes, length);
     if (socket->tail != NULL)
         socket->tail->next = message;
@@ -926,6 +1033,30 @@ static int route_enqueue(struct posix_inet_socket *socket, const void *bytes,
     socket->ready |= AETHER_NET_READABLE;
     posix_poll_publish(&socket->poll, socket->ready);
     return AETHER_OK;
+}
+
+int posix_inet_wifi_deliver(uint64_t token, uint32_t group, const void *bytes,
+                            size_t length) {
+    if (group > 32)
+        return AETHER_INVALID;
+    uint32_t mask = group ? 1U << (group - 1) : 0;
+    int result = AETHER_OK;
+    for (struct posix_inet_socket *s = route_sockets; s; s = s->route_next) {
+        if (s->protocol != 16 ||
+            (group ? !(s->groups & mask) : s->wifi_token != token))
+            continue;
+        int r = route_enqueue(s, bytes, length);
+        if (!r) {
+            s->tail->group = mask;
+            s->read_stamp++;
+        } else {
+            s->error = r;
+            s->ready |= AETHER_NET_ERROR;
+            posix_poll_publish(&s->poll, s->ready);
+            result = r;
+        }
+    }
+    return result;
 }
 
 /* The rtnetlink group a sequence-zero notification goes to, or 0. */
@@ -988,8 +1119,7 @@ static int route_response(struct posix_inet_socket *sender,
     return AETHER_OK;
 }
 
-/* A link that came (every flag changed, as Linux reports a new one) or went is
- * queued for a uevent; a carrier change is not. */
+/* Keep link notifications ordered while sysfs is updated outside the lock. */
 static void queue_link_change(const uint8_t *message, uint32_t size) {
     uint16_t type;
     uint32_t index, change;
@@ -999,9 +1129,12 @@ static void queue_link_change(const uint8_t *message, uint32_t size) {
     memcpy(&index, message + 20, sizeof(index));
     memcpy(&change, message + 28, sizeof(change));
     interfaces_refresh = 0;
-    if (type == 16 && change != 0xffffffffU)
-        return;
-    struct link_change entry = {.removed = type == 17, .index = index};
+    struct link_change entry = {.removed = type == 17,
+                                .index = index,
+                                .hotplug = type == 17 || change == 0xffffffffU,
+                                .size = size};
+    if (entry.hotplug)
+        posix_sysfs_network_changed();
     for (uint32_t offset = 32; offset + 4U <= size;) {
         uint16_t length, kind;
         memcpy(&length, message + offset, sizeof(length));
@@ -1018,13 +1151,16 @@ static void queue_link_change(const uint8_t *message, uint32_t size) {
     }
     if (entry.name[0] == 0)
         return;
-    /* A full queue drops its oldest, which only a burst of hotplug fills. */
-    if (link_changes_used == LINK_CHANGES) {
-        memmove(link_changes, link_changes + 1,
-                (LINK_CHANGES - 1U) * sizeof(link_changes[0]));
-        --link_changes_used;
-    }
-    link_changes[link_changes_used++] = entry;
+    struct link_change *event = umalloc(sizeof(*event) + size);
+    if (!event)
+        return;
+    *event = entry;
+    memcpy(event->message, message, size);
+    if (link_changes_tail)
+        link_changes_tail->next = event;
+    else
+        link_changes = event;
+    link_changes_tail = event;
 }
 
 /* The network service announces interfaces coming and going in an event for
@@ -1047,9 +1183,10 @@ static void link_event(const struct aether_net_control *control,
             if (size < 16 || size > length - offset)
                 break;
             uint32_t group = route_group(bytes + offset, size);
-            if (group != 0)
+            if (group == 1)
+                queue_link_change(bytes + offset, size);
+            else if (group != 0)
                 route_notify(bytes + offset, size, group);
-            queue_link_change(bytes + offset, size);
             offset += (size + 3U) & ~(size_t)3U;
             if (offset > length)
                 break;
@@ -1060,7 +1197,7 @@ static void link_event(const struct aether_net_control *control,
 static int route_message(struct posix_inet_socket *socket,
                          struct aether_posix_control *control, uintptr_t window,
                          size_t capacity, size_t payload, size_t address_length,
-                         bool send, bool peek) {
+                         bool send, bool peek, bool admin) {
     if (send) {
         if (address_length != 0) {
             if (address_length != 12)
@@ -1077,6 +1214,19 @@ static int route_message(struct posix_inet_socket *socket,
             return AETHER_INVALID;
         if (socket->queued > 256U * 1024U - AETHER_NET_TRANSFER_MAX)
             return AETHER_BUSY;
+        if (socket->wifi_token) {
+            bool handled;
+            uint32_t caps = (admin ? AETHER_WIFI_SEND_ADMIN : 0U) |
+                            (socket->open_admin ? AETHER_WIFI_OPEN_ADMIN : 0U);
+            int ret =
+                posix_wifi_request(socket->wifi_token, socket->port, caps,
+                                   (const void *)window, payload, &handled);
+            if (ret || handled) {
+                if (!ret)
+                    control->arguments[0] = payload;
+                return ret;
+            }
+        }
         int result = connect_service();
         if (result != AETHER_OK)
             return result;
@@ -1142,7 +1292,7 @@ static int route_message(struct posix_inet_socket *socket,
     struct {
         uint16_t family, pad;
         uint32_t pid, groups;
-    } source = {16, 0, 0, 0};
+    } source = {16, 0, 0, message->group};
     if (capacity >= payload + AETHER_POSIX_MESSAGE_SOURCE_MAX)
         memcpy((uint8_t *)window + capacity - AETHER_POSIX_MESSAGE_SOURCE_MAX,
                &source, sizeof(source));
@@ -1246,15 +1396,16 @@ int posix_inet_message(struct posix_process *process,
                     offset += (length + 3U) & ~(size_t)3U;
                 }
             }
-            if (send && description->socket->inet->port == 0)
-                description->socket->inet->port =
-                    process->pid != 0 ? process->pid : 1;
-            if (result == AETHER_OK)
+            if (send && result == AETHER_OK)
                 result =
-                    route_message(description->socket->inet, control, window,
-                                  (size_t)completion->length, (size_t)payload,
-                                  (size_t)address_length, send,
-                                  (flags & AETHER_POSIX_MESSAGE_PEEK) != 0);
+                    netlink_port(description->socket->inet, 0, process->pid);
+            if (result == AETHER_OK)
+                result = route_message(
+                    description->socket->inet, control, window,
+                    (size_t)completion->length, (size_t)payload,
+                    (size_t)address_length, send,
+                    (flags & AETHER_POSIX_MESSAGE_PEEK) != 0,
+                    posix_capable(process, AETHER_POSIX_CAP_NET_ADMIN));
             if (result == AETHER_OK && !send &&
                 (flags & AETHER_POSIX_MESSAGE_CREDENTIALS) != 0 &&
                 (description->socket->options & POSIX_SOCKET_PASSCRED) != 0) {

@@ -126,6 +126,8 @@ struct pipe_message {
     /* Netlink messages also carry the multicast group they arrived on. */
     struct posix_message_source source;
     bool source_known;
+    struct posix_unix_address unix_source;
+    size_t unix_source_length;
     uint64_t arrived;
 };
 
@@ -876,6 +878,7 @@ bool posix_pipe_inject_message(struct posix_pipe_end *end, const void *bytes,
     message->gid = source->gid;
     message->source = *source;
     message->source_known = true;
+    message->unix_source_length = 0;
     message->arrived = 0;
     size_t tail = ((size_t)pipe->header->begin + used) % PIPE_CAPACITY;
     size_t first = PIPE_CAPACITY - tail;
@@ -1706,6 +1709,9 @@ int posix_pipe_send_message(struct posix_process *process,
             message->uid = process->uid;
             message->gid = process->gid;
             message->source_known = false;
+            message->unix_source_length = posix_socket_unix_source(
+                process->descriptors[control->arguments[0]].description->socket,
+                &message->unix_source);
         }
         /* When it arrived, in the only clock a message's time is meaningful in:
          * a program reads a timestamp to know when something happened in the
@@ -1951,13 +1957,21 @@ int posix_pipe_receive_message(struct posix_process *process,
     bool source_known = message != NULL && message->source_known;
     struct posix_message_source source =
         source_known ? message->source : (struct posix_message_source){0};
-    if (source_known &&
-        completion->length < total + AETHER_POSIX_MESSAGE_SOURCE_MAX) {
+    size_t unix_length =
+        message && !told_when ? message->unix_source_length : 0;
+    size_t source_room = unix_length > AETHER_POSIX_MESSAGE_SOURCE_MAX
+                             ? unix_length
+                             : AETHER_POSIX_MESSAGE_SOURCE_MAX;
+    /* A caller can receive just the payload without reserving address space. */
+    if (completion->length - total < source_room)
+        unix_length = 0;
+    if (source_known && completion->length - total < source_room) {
         session_pool_put(&message_pool, message);
         return AETHER_INVALID;
     }
     /* The source address occupies the reserved tail of the receive region. */
-    size_t mapped_length = source_known ? (size_t)completion->length : total;
+    size_t mapped_length =
+        source_known || unix_length ? (size_t)completion->length : total;
     size_t size = (mapped_length + page - 1) & ~((size_t)page - 1);
     int64_t window = aether_map_any(0, memory, 0, size,
                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
@@ -1966,6 +1980,10 @@ int posix_pipe_receive_message(struct posix_process *process,
         return (int)window;
     }
     unsigned char *region = (void *)(uintptr_t)window;
+    if (unix_length) {
+        memcpy(region + completion->length - source_room, &message->unix_source,
+               unix_length);
+    }
     int result = AETHER_OK;
     if (message != NULL && peeking) {
         /* The message is looked at and left where it is: its bytes are copied
@@ -2102,7 +2120,12 @@ int posix_pipe_receive_message(struct posix_process *process,
             return receive_without_a_message(process, ring, flags, completion);
         }
     }
-    if (source_known) {
+    if (unix_length) {
+        control->arguments[3] |= unix_length > AETHER_POSIX_MESSAGE_SOURCE_MAX
+                                     ? AETHER_POSIX_MESSAGE_EXTENDED_ADDRESS
+                                     : AETHER_POSIX_MESSAGE_ADDRESS;
+        control->arguments[5] = unix_length;
+    } else if (source_known) {
         const struct {
             uint16_t family;
             uint16_t padding;

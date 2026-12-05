@@ -63,7 +63,7 @@ import elf  # noqa: E402
 from package_tree import (METADATA_FILES, PACKAGE_FILES, image_path,
                           read_ownership, write_ownership)
 
-DEFAULT_MIRROR = "https://geo.mirror.pkgbuild.com"
+DEFAULT_MIRROR = "https://mirrors.ustc.edu.cn/archlinux"
 DEFAULT_REPOS = ("core", "extra")
 DISTRO_TARGETS = {
     "x86_64": (DEFAULT_MIRROR, "{repo}/os/{arch}"),

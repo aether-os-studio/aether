@@ -285,19 +285,19 @@ def build_programs(args):
         compiler_headers,
     ]
 
-    def step(argv):
-        command(argv, timeout=300, cwd=ROOT)
+    def step(argv, timeout=300):
+        command(argv, timeout=timeout, cwd=ROOT)
 
     def build(name):
         recipe = data["programs"][name]
         profile = recipe["profile"]
-        objects = []
+        objects = [Path(path.format(**context)) for path in recipe.get("objects", [])]
         for generator in recipe.get("generate", []):
             step(
                 [
                     generator["tool"].format(**context),
                     *(argument.format(**context) for argument in generator["args"]),
-                ]
+                ], timeout=generator.get("timeout", 300)
             )
         sources = [source.format(**context) for source in recipe["sources"]]
         if profile == "native":

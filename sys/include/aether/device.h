@@ -71,6 +71,8 @@ int aether_dma_run(aether_handle_t memory, uint32_t index,
                    struct aether_dma_run *run);
 
 int64_t aether_dma_create_runs(aether_handle_t device, size_t size);
+/* Disk drivers obtain an individual PCI BAR through the POSIX service. */
+int64_t aether_pci_open_bar(uint32_t index);
 int64_t aether_device_open(aether_handle_t authority, uint32_t index);
 int aether_device_access(aether_handle_t device, bool enable);
 /* Read 1, 2 or 4 bytes of a catalog device's configuration space, such as a
@@ -101,5 +103,14 @@ int aether_dma_physical_run(aether_handle_t memory, uint32_t index,
 int64_t aether_device_slice(aether_handle_t memory, uint64_t offset,
                             uint64_t length, uint32_t protections,
                             uint32_t cache);
+
+/* A logical buffer whose pages occupy multiple ranges of one backing object. */
+struct aether_device_range {
+    uint64_t offset, length;
+};
+int64_t aether_device_gather(aether_handle_t source,
+                             const struct aether_device_range *ranges,
+                             size_t count, uint32_t protections,
+                             uint32_t cache);
 
 #endif

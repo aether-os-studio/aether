@@ -1,0 +1,19 @@
+[
+  {
+    "after": "usb-udev: ready for removal",
+    "execute": "device_del",
+    "arguments": {
+      "id": "kbd"
+    }
+  },
+  {
+    "after": "usb-udev: ready for reinsertion",
+    "execute": "device_add",
+    "arguments": {
+      "driver": "usb-kbd",
+      "bus": "xhci.0",
+      "port": "1",
+      "id": "kbd"
+    }
+  }
+]

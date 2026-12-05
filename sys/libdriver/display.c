@@ -20,13 +20,20 @@ static uint64_t display_identity(void) {
 
 int aether_display_connect(aether_handle_t endpoint, aether_handle_t reply,
                            uint32_t role, uint64_t cookie) {
+    return aether_display_connect_for(endpoint, reply, role, cookie,
+                                      display_identity());
+}
+
+int aether_display_connect_for(aether_handle_t endpoint, aether_handle_t reply,
+                               uint32_t role, uint64_t cookie,
+                               uint64_t identity) {
     if (role != AETHER_DISPLAY_CONSOLE && role != AETHER_DISPLAY_MASTER)
         return AETHER_INVALID;
     struct aether_display_control control = {.version = AETHER_DISPLAY_VERSION,
                                              .operation =
                                                  AETHER_DISPLAY_CONNECT,
                                              .flags = role};
-    control.arguments[0] = display_identity();
+    control.arguments[0] = identity;
     struct aether_message message = {.capability = reply,
                                      .rights = AETHER_RIGHT_WRITE,
                                      .cookie = cookie,

@@ -59,9 +59,7 @@ struct aether_poll_watch;
    number is going away. Called wherever a number is given up. */
 void __aether_epoll_forget(int descriptor);
 
-/* A fork does not copy the watches: they belong to the process that made them,
-   and the server answers them for that one. */
-void __aether_epoll_fork(void) attribute_hidden;
+void __aether_local_fork(void) attribute_hidden;
 
 #define AETHER_EPOLL_SET_LIMIT 16
 /* How many descriptors one set can watch. This is the number that matters to
@@ -159,16 +157,6 @@ struct aether_epoll_set {
     struct aether_epoll_watch watches[AETHER_EPOLL_WATCH_LIMIT];
 };
 
-struct aether_eventfd {
-    bool used;
-    size_t references;
-    _Atomic uint64_t count;
-    /* `EFD_SEMAPHORE` and `EFD_NONBLOCK`: what the caller asked the counter to
-       be, kept because the two decide what a read of it means and whether an
-       empty one waits or fails. */
-    int flags;
-};
-
 /* A timer is a deadline and what to do after it, and nothing ticks. What makes
    it readable is not an event that happened but the clock having passed the
    deadline, which is why there is no counter to increment anywhere. */
@@ -196,13 +184,14 @@ struct aether_signalfd {
 extern struct aether_local_descriptor
     aether_local_descriptors[AETHER_LOCAL_FD_LIMIT];
 extern struct aether_epoll_set aether_local_epoll_sets[AETHER_EPOLL_SET_LIMIT];
-extern struct aether_eventfd aether_local_eventfds[AETHER_EVENTFD_LIMIT];
 extern struct aether_timerfd aether_local_timerfds[AETHER_TIMERFD_LIMIT];
 extern struct aether_signalfd aether_local_signalfds[AETHER_SIGNALFD_LIMIT];
 
 struct aether_local_descriptor *__aether_local_for(int descriptor);
 struct aether_epoll_set *__aether_epoll_for(int descriptor);
-struct aether_eventfd *__aether_eventfd_for(int descriptor);
+int __aether_eventfd_create(unsigned int count, int flags) attribute_hidden;
+int __aether_eventfd_memory(int descriptor, aether_handle_t *memory)
+    attribute_hidden;
 struct aether_timerfd *__aether_timerfd_for(int descriptor);
 struct aether_signalfd *__aether_signalfd_for(int descriptor);
 
@@ -211,10 +200,6 @@ struct aether_signalfd *__aether_signalfd_for(int descriptor);
    reports as `EMFILE`. */
 int __aether_local_allocate(enum aether_local_kind kind, size_t index,
                             int minimum);
-/* A second number on an object, and giving one back. The object goes when the
-   last number naming it does. */
-void __aether_local_hold(enum aether_local_kind kind, size_t index);
-void __aether_local_release(enum aether_local_kind kind, size_t index);
 
 /* The four hooks `read`, `write`, `poll` and `close` ask first. Each answers
    whether the descriptor is one of the library's at all; `close` and the two

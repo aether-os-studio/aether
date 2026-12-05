@@ -1,0 +1,19 @@
+# On a single NVIDIA card, give wlroots the render node paired with its KMS
+# device. Multiple GPUs and explicit overrides retain their device selection.
+select_nvidia_renderer() {
+    [ -z "${WLR_DRM_DEVICES:-}${WLR_RENDER_DRM_DEVICE:-}" ] || return 0
+    set -- /dev/dri/card[0-9]*
+    [ "$#" = 1 ] && [ -c "$1" ] || return 0
+    pci=/sys/class/drm/${1##*/}/device
+    [ -r "$pci/vendor" ] || return 0
+    read -r vendor < "$pci/vendor"
+    [ "$vendor" = 0x10de ] || return 0
+    # GLVND can enumerate a Mesa EGLDevice for an NVIDIA PCI ID even when
+    # Mesa has no driver for it. Select the vendor before EGL initializes.
+    export __EGL_VENDOR_LIBRARY_FILENAMES=${__EGL_VENDOR_LIBRARY_FILENAMES:-/usr/share/glvnd/egl_vendor.d/10_nvidia.json}
+    export GBM_BACKEND=${GBM_BACKEND:-nvidia-drm}
+    set -- "$pci"/drm/renderD[0-9]*
+    [ "$#" = 1 ] && [ -c "/dev/dri/${1##*/}" ] || return 0
+    export WLR_RENDER_DRM_DEVICE=/dev/dri/${1##*/}
+}
+select_nvidia_renderer

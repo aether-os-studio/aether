@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <aether/syscall.h>
 
 int64_t aether_get_kernel_info(uint64_t selector, uint64_t offset, void *data,
@@ -20,6 +21,20 @@ void *ucalloc(size_t n, size_t size) {
     return fail_allocation ? NULL : calloc(n, size);
 }
 void ufree(void *pointer) { free(pointer); }
+
+int64_t aether_memory_create(size_t size, uint32_t protections) {
+    assert(protections == (AETHER_PROT_READ | AETHER_PROT_WRITE));
+    void *memory = calloc(1, size);
+    return memory != NULL ? (intptr_t)memory : AETHER_NO_MEMORY;
+}
+
+int aether_memory_copy(aether_handle_t source, uint64_t source_offset,
+                       aether_handle_t destination, uint64_t destination_offset,
+                       size_t length) {
+    memcpy((uint8_t *)(uintptr_t)destination + destination_offset,
+           (const uint8_t *)(uintptr_t)source + source_offset, length);
+    return AETHER_OK;
+}
 
 int main(void) {
     struct fs_metadata_cache cache = {0};
@@ -73,5 +88,19 @@ int main(void) {
     fs_metadata_clear(&cache);
     puts("metadata cache: alias freshness, negative lookup, namespace and OOM "
          "passed");
+    struct fs_data_cache data = {0};
+    char source[] = "before unplug", target[sizeof(source)];
+    size_t actual;
+    fs_data_fill(&data, 18, 0, sizeof(source), sizeof(source),
+                 (uintptr_t)source, 0);
+    assert(fs_data_read(&data, 18, 0, sizeof(target), (uintptr_t)target, 0,
+                        &actual));
+    assert(actual == sizeof(source) && !memcmp(source, target, actual));
+    fs_data_clear(&data);
+    assert(!fs_data_read(&data, 18, 0, sizeof(target), (uintptr_t)target, 0,
+                         &actual));
+    free((void *)(uintptr_t)data.memory);
+    free(data.pages);
+    free(data.slots);
     return 0;
 }

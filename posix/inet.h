@@ -7,11 +7,15 @@ struct posix_inet_socket;
 struct posix_poll_state;
 struct posix_poll_state *posix_inet_poll_source(struct posix_socket *);
 void posix_inet_init(aether_handle_t bus, uint32_t page);
+int64_t posix_inet_wifi_register(uint64_t owner, aether_handle_t requests);
 /* Returns an owned snapshot; callers release it with ufree. */
 size_t posix_inet_interfaces(struct aether_net_interface **interfaces);
 int posix_inet_ioctl(struct posix_socket *, uint64_t request, void *bytes,
                      size_t size, size_t *actual);
-int posix_inet_open(struct posix_socket *socket);
+int posix_inet_open(struct posix_socket *socket,
+                    const struct posix_process *process);
+bool posix_inet_wifi_phy(uint32_t index, uint32_t *phy);
+bool posix_inet_wifi_observe(struct aether_queue_wait *wait);
 int posix_inet_bind(struct posix_socket *, struct posix_process *, const void *,
                     size_t);
 int posix_inet_connect(struct posix_socket *, const void *, size_t,

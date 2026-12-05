@@ -52,6 +52,12 @@ struct drm_get_cap {
     uint64_t value;
 };
 
+/* A per-open legacy identifier, requested by libdrm when probing a primary
+ * node's KMS interface. */
+struct drm_auth {
+    uint32_t magic;
+};
+
 /* `DRM_IOCTL_GEM_CLOSE`: a buffer handle given back. */
 struct drm_gem_close {
     uint32_t handle;
@@ -620,6 +626,10 @@ _Static_assert(sizeof(struct drm_virtgpu_3d_transfer_from_host) == 44,
     DRM_IOCTL(DRM_IOCTL_DIR_READWRITE, 0x00, sizeof(struct drm_version))
 #define DRM_IOCTL_GET_CAP                                                      \
     DRM_IOCTL(DRM_IOCTL_DIR_READWRITE, 0x0C, sizeof(struct drm_get_cap))
+#define DRM_IOCTL_GET_MAGIC                                                    \
+    DRM_IOCTL(DRM_IOCTL_DIR_READ, 0x02, sizeof(struct drm_auth))
+#define DRM_IOCTL_AUTH_MAGIC                                                   \
+    DRM_IOCTL(DRM_IOCTL_DIR_WRITE, 0x11, sizeof(struct drm_auth))
 /* A GEM handle given back. */
 #define DRM_IOCTL_GEM_CLOSE                                                    \
     DRM_IOCTL(DRM_IOCTL_DIR_WRITE, 0x09, sizeof(struct drm_gem_close))

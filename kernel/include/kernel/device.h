@@ -86,6 +86,10 @@ int device_config_access(struct memory *memory, uint32_t offset, uint32_t width,
 int device_dma_run(struct memory *memory, uint32_t index, bool physical,
                    struct aether_dma_run *run);
 /* A page range of device or DMA memory, shareable without the rest of it. */
+struct memory *device_gather(struct memory *source,
+                             const struct aether_device_range *ranges,
+                             size_t count, uint32_t protections, uint32_t cache,
+                             int *error);
 struct memory *device_slice(struct memory *source, size_t offset, size_t length,
                             uint32_t protections, uint32_t cache, int *error);
 bool device_write_combine(const struct memory *memory);

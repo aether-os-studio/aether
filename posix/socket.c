@@ -5,6 +5,7 @@
  * descriptor that holds one. */
 #include "state.h"
 #include "credential.h"
+#include "files.h"
 #include "pipe.h"
 #include "vfs.h"
 #include "nodes.h"
@@ -72,13 +73,6 @@ struct unix_pending {
     uint32_t peer;
 };
 
-/* The address a Unix socket is named by, as a caller writes it: the family and
- * the room the name goes in. */
-struct posix_unix_address {
-    uint16_t family;
-    char path[108];
-};
-
 /* How much room the name has, and where in the address it starts. */
 #define POSIX_UNIX_PATH_ROOM                                                   \
     ((size_t)sizeof(((struct posix_unix_address *)0)->path))
@@ -103,11 +97,10 @@ struct unix_listener {
      * is already queued on it, and is simply no longer reachable by any name,
      * which is what zero here means. */
     uint64_t node;
-    /* The name this socket answers to when it is not in the filesystem, and how
-     * long it is. */
+    /* Abstract name bytes or the pathname supplied by bind. */
     bool held;
-    size_t held_length;
-    char held_name[UNIX_PATH_MAX];
+    size_t name_length;
+    char bound_name[UNIX_PATH_MAX];
     /* The process that bound the socket, which is who a program that connects
      * is told it is talking to: the accepting process is not known until it
      * accepts, and the credentials of a connection are asked of the side that
@@ -170,9 +163,9 @@ static struct unix_listener *listener_find_held(const char *name,
     for (struct session_link *link = listener_pool.live; link != NULL;
          link = link->next) {
         struct unix_listener *listener = (struct unix_listener *)link;
-        if (!listener->held || listener->held_length != length)
+        if (!listener->held || listener->name_length != length)
             continue;
-        if (memcmp(listener->held_name, name, length) == 0) {
+        if (memcmp(listener->bound_name, name, length) == 0) {
             found = listener;
             break;
         }
@@ -1068,8 +1061,8 @@ static int unix_bind_address(struct posix_socket *socket,
     if (listener == NULL)
         return AETHER_LIMIT;
     listener->held = true;
-    listener->held_length = name_length;
-    memcpy(listener->held_name, name, name_length);
+    listener->name_length = name_length;
+    memcpy(listener->bound_name, name, name_length);
     listener->owner = process->pid;
     socket->listener = listener;
     return AETHER_OK;
@@ -1221,8 +1214,8 @@ static int unix_dgram_bind_address(struct posix_socket *socket,
     if (listener == NULL)
         return AETHER_LIMIT;
     listener->held = true;
-    listener->held_length = name_length;
-    memcpy(listener->held_name, name, name_length);
+    listener->name_length = name_length;
+    memcpy(listener->bound_name, name, name_length);
     return unix_dgram_receive(socket, process, listener);
 }
 
@@ -1411,11 +1404,11 @@ static int unix_address(const struct posix_socket *socket, bool peer,
      * told is what it would have to pass to connect here, and for this kind of
      * name that is the address rather than the string inside it. */
     if (!peer && socket->listener != NULL && socket->listener->held) {
-        size_t held = socket->listener->held_length;
+        size_t held = socket->listener->name_length;
         struct posix_unix_address named;
         memset(&named, 0, sizeof(named));
         named.family = AF_UNIX;
-        memcpy(named.path + 1, socket->listener->held_name, held);
+        memcpy(named.path + 1, socket->listener->bound_name, held);
         size_t whole = POSIX_UNIX_PATH_AT + 1 + held;
         size_t copied = whole < capacity ? whole : capacity;
         memcpy(address, &named, copied);
@@ -1446,6 +1439,23 @@ static int unix_address(const struct posix_socket *socket, bool peer,
     memcpy(path, name, used);
     *length = used;
     return AETHER_OK;
+}
+
+size_t posix_socket_unix_source(const struct posix_socket *socket,
+                                struct posix_unix_address *address) {
+    if (!socket || socket->ops != &unix_dgram_ops || !socket->listener)
+        return 0;
+    const struct unix_listener *listener = socket->listener;
+    size_t prefix = listener->held ? 1U : 0U;
+    if (listener->name_length > sizeof(address->path) - prefix)
+        return 0;
+    address->family = AF_UNIX;
+    address->path[0] = 0;
+    memcpy(address->path + prefix, listener->bound_name, listener->name_length);
+    size_t length = prefix + listener->name_length;
+    if (!listener->held && length < sizeof(address->path))
+        address->path[length++] = 0;
+    return POSIX_UNIX_PATH_AT + length;
 }
 
 static bool unix_pending(const struct posix_socket *socket) {
@@ -1496,7 +1506,7 @@ int posix_socket_create(struct posix_process *process, uint32_t status,
     if (domain == AF_INET || domain == AF_INET6 || domain == AF_PACKET ||
         (domain == AF_NETLINK &&
          (protocol == NETLINK_ROUTE || protocol == NETLINK_GENERIC))) {
-        result = posix_inet_open(&shape);
+        result = posix_inet_open(&shape, process);
         if (result != AETHER_OK)
             return result;
     }
@@ -1509,7 +1519,7 @@ int posix_socket_create(struct posix_process *process, uint32_t status,
 }
 
 int posix_socket_bind(struct posix_process *process, uint64_t descriptor,
-                      const char *path) {
+                      const char *path, const char *original) {
     struct posix_description *description =
         socket_description(process, descriptor);
     if (description == NULL)
@@ -1518,8 +1528,15 @@ int posix_socket_bind(struct posix_process *process, uint64_t descriptor,
         return AETHER_NOT_SUPPORTED;
     int result =
         description->socket->ops->bind(description->socket, process, path);
-    if (result == AETHER_OK)
+    if (result == AETHER_OK) {
+        if (description->socket->ops == &unix_dgram_ops) {
+            struct unix_listener *listener = description->socket->listener;
+            listener->name_length = strlen(original);
+            if (listener->name_length <= sizeof(listener->bound_name))
+                memcpy(listener->bound_name, original, listener->name_length);
+        }
         posix_description_publish(description);
+    }
     return result;
 }
 
@@ -1833,6 +1850,29 @@ int posix_socket_inbox_held(const char *name, size_t length,
     return result;
 }
 
+static int inbox_for_entry(const struct aether_archive_entry *entry,
+                           struct posix_pipe **ring) {
+    /* A name that is not a socket, or is one nobody bound to receive messages,
+     * is a name nothing takes messages. */
+    if ((entry->mode & 0170000U) != 0140000U)
+        return AETHER_POSIX_CONNECTION_REFUSED;
+    struct unix_listener *listener = listener_find(entry->identifier);
+    if (listener == NULL)
+        return AETHER_POSIX_CONNECTION_REFUSED;
+    /* The end a sender puts a message through, and null once the name has been
+     * let go of: the listener keeps being there until the socket that made it
+     * is closed, and what can go first is the end -- `posix_socket_unbind` is
+     * the name being taken away, and a message sent after that is one sent to a
+     * name that is no longer there. */
+    if (listener->inbox == NULL || listener->inbox->writes == NULL) {
+        session_pool_put(&listener_pool, listener);
+        return AETHER_POSIX_CONNECTION_REFUSED;
+    }
+    *ring = listener->inbox->writes;
+    session_pool_put(&listener_pool, listener);
+    return AETHER_OK;
+}
+
 /* Where a message a program addressed is to go, read the way its family says.
  */
 int posix_socket_addressed_destination(struct posix_process *process,
@@ -1864,7 +1904,10 @@ int posix_socket_addressed_destination(struct posix_process *process,
             return AETHER_POSIX_NAME_TOO_LONG;
         memcpy(named, path, room);
         named[room] = 0;
-        return posix_socket_inbox(named, ring);
+        char canonical[AETHER_POSIX_PATH_MAX];
+        struct aether_archive_entry entry;
+        int result = posix_resolve(process, named, true, &entry, canonical);
+        return result == AETHER_OK ? inbox_for_entry(&entry, ring) : result;
     }
     if (family == AF_NETLINK) {
         if (length < sizeof(struct posix_netlink_address))
@@ -1882,28 +1925,7 @@ int posix_socket_addressed_destination(struct posix_process *process,
 int posix_socket_inbox(const char *path, struct posix_pipe **ring) {
     struct aether_archive_entry entry;
     int result = posix_vfs_lookup(path, &entry);
-    /* A name that is not there is answered as one that is not there. */
-    if (result != AETHER_OK)
-        return result;
-    /* A name that is not a socket, or is one nobody bound to receive messages,
-     * is a name nothing takes messages. */
-    if ((entry.mode & 0170000U) != 0140000U)
-        return AETHER_POSIX_CONNECTION_REFUSED;
-    struct unix_listener *listener = listener_find(entry.identifier);
-    if (listener == NULL)
-        return AETHER_POSIX_CONNECTION_REFUSED;
-    /* The end a sender puts a message through, and null once the name has been
-     * let go of: the listener keeps being there until the socket that made it
-     * is closed, and what can go first is the end -- `posix_socket_unbind` is
-     * the name being taken away, and a message sent after that is one sent to a
-     * name that is no longer there. */
-    if (listener->inbox == NULL || listener->inbox->writes == NULL) {
-        session_pool_put(&listener_pool, listener);
-        return AETHER_POSIX_CONNECTION_REFUSED;
-    }
-    *ring = listener->inbox->writes;
-    session_pool_put(&listener_pool, listener);
-    return AETHER_OK;
+    return result == AETHER_OK ? inbox_for_entry(&entry, ring) : result;
 }
 
 int posix_socket_destination(const struct posix_process *process,

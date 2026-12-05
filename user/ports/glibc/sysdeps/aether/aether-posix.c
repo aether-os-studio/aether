@@ -46,6 +46,8 @@
 #include <aether/posix.h>
 #include <aether/ring.h>
 #include <aether/syscall.h>
+#include <aether/net-link.h>
+#include <aether/wireless.h>
 #include <aether/types.h>
 
 #include "aether-console.h"
@@ -53,6 +55,7 @@
 #include "aether-cdev.h"
 #include "aether-libc.h"
 #include "aether-posix.h"
+
 #include "aether-stream.h"
 #include "aether-poll.h"
 #include "event-local.h"
@@ -218,6 +221,30 @@ int __aether_fd_poll(int descriptor, int writing, int *ready, int *hangup,
     return 0;
 }
 
+int64_t aether_wireless_register(aether_handle_t requests) {
+    struct aether_posix_control control = {.version = AETHER_POSIX_VERSION,
+                                            .operation = AETHER_POSIX_WIFI_REGISTER};
+    aether_handle_t response;
+    int error = __aether_posix_request(&control, requests, 0, NULL, &response);
+    return error ? -(int64_t)error : (int64_t)response;
+}
+
+int64_t aether_pci_open_bar(uint32_t index) {
+    struct aether_posix_control request = {.version = AETHER_POSIX_VERSION,
+        .operation = AETHER_POSIX_PCI_OPEN_BAR, .arguments = {index}};
+    aether_handle_t resource;
+    int error = __aether_posix_request(&request, 0, 0, NULL, &resource);
+    return error ? -(int64_t)error : (int64_t)resource;
+}
+
+int64_t aether_net_link_endpoint(void) {
+    struct aether_posix_control request = {.version = AETHER_POSIX_VERSION,
+        .operation = AETHER_POSIX_NET_LINK_ENDPOINT};
+    aether_handle_t endpoint;
+    int error = __aether_posix_request(&request, 0, 0, NULL, &endpoint);
+    return error ? -(int64_t)error : (int64_t)endpoint;
+}
+
 int __aether_fd_stamp(int descriptor, uint64_t *stamp, uint64_t *write_stamp) {
     if (stamp == NULL || write_stamp == NULL)
         return EFAULT;
@@ -333,6 +360,8 @@ static bool answer_is_written_back(uint32_t operation) {
 }
 
 static uint32_t granted_rights(uint32_t operation) {
+    if (operation == AETHER_POSIX_WIFI_REGISTER)
+        return AETHER_RIGHT_WRITE;
     /* A memfd's memory stops being the request's and becomes a file's, which
        is all four things a memory can be used for plus the question of which
        buffer it is -- `AETHER_POSIX_MEMFD_ADOPT` is the one operation whose
@@ -603,6 +632,10 @@ int __aether_posix_request(struct aether_posix_control *control,
        server still releases callers promptly. */
     const uint64_t deadline = AETHER_WAIT_FOREVER;
     uint32_t rights = memory != 0 ? granted_rights(operation) : 0;
+    if (operation == AETHER_POSIX_MEMFD_ADOPT &&
+        (control->arguments[0] &
+         (AETHER_POSIX_MFD_SYNC | AETHER_POSIX_MFD_DMABUF_RDONLY)))
+        rights &= ~(uint32_t)AETHER_RIGHT_WRITE;
     bool wait_interruptible =
         operation == AETHER_POSIX_WAIT &&
         (control->arguments[1] & AETHER_POSIX_WNOHANG) == 0;
@@ -793,6 +826,14 @@ int __aether_scratch(void **address, size_t *capacity) {
 }
 
 aether_handle_t __aether_scratch_memory(void) { return scratch.memory; }
+
+void __aether_scratch_thread_exit(void) {
+    if (scratch.mapping != 0) {
+        (void)aether_unmap(0, scratch.mapping, scratch.capacity);
+        (void)aether_destroy_handle(scratch.memory);
+        scratch = (struct aether_scratch){0};
+    }
+}
 
 aether_handle_t __aether_control_channel(void) {
     return connection->client.control;
@@ -1186,8 +1227,9 @@ int __aether_message_receive(int descriptor, struct msghdr *message, int flags,
     size_t offered = 0;
     for (size_t index = 0; index < message->msg_iovlen; ++index)
         offered += message->msg_iov[index].iov_len;
-    size_t overhead = message_part(0, descriptor_room) + control_room +
-                      AETHER_POSIX_MESSAGE_SOURCE_MAX;
+    size_t source_room = message->msg_name ? sizeof(struct sockaddr_storage)
+                                           : AETHER_POSIX_MESSAGE_SOURCE_MAX;
+    size_t overhead = message_part(0, descriptor_room) + control_room + source_room;
     size_t payload_room = capacity > overhead ? capacity - overhead : 0;
     if (payload_room > offered)
         payload_room = offered;
@@ -1236,20 +1278,19 @@ int __aether_message_receive(int descriptor, struct msghdr *message, int flags,
     if ((flags & MSG_ERRQUEUE) != 0)
         message->msg_flags |= MSG_ERRQUEUE;
     message->msg_namelen = 0;
-    /* Where the message came from, for the one family whose address is not a
-       name: a netlink message carries the kernel's port id and the group it
-       was delivered to, and a program that watches the machine's events
-       decides by that group whether the message is one it asked for. Linux
-       answers the size of what it wrote rather than the part that fitted, and
-       a caller that offered less is told so by the size rather than by a
-       refusal. */
-    if ((control.arguments[3] & AETHER_POSIX_MESSAGE_ADDRESS) != 0 &&
+    /* Return the full sockaddr length even when the caller supplied a
+       smaller buffer. The legacy netlink reply carries its group inline. */
+    if ((control.arguments[3] & (AETHER_POSIX_MESSAGE_ADDRESS |
+                                 AETHER_POSIX_MESSAGE_EXTENDED_ADDRESS)) != 0 &&
         message->msg_name != NULL) {
         size_t size = (size_t)control.arguments[5];
-        if (size > AETHER_POSIX_MESSAGE_SOURCE_MAX)
+        if (size > source_room)
             return EPROTO;
-        memcpy(message->msg_name,
-               region + capacity - AETHER_POSIX_MESSAGE_SOURCE_MAX,
+        size_t tail = (control.arguments[3] & AETHER_POSIX_MESSAGE_EXTENDED_ADDRESS)
+                          ? size : AETHER_POSIX_MESSAGE_SOURCE_MAX;
+        if (size > tail)
+            return EPROTO;
+        memcpy(message->msg_name, region + capacity - tail,
                (size_t)name_room < size ? (size_t)name_room : size);
         message->msg_namelen = (socklen_t)size;
     } else if (source != 0 && message->msg_name != NULL) {
@@ -1720,7 +1761,7 @@ void __aether_posix_fork(aether_handle_t endpoint) {
        process that made them, and a child that waited on one of them would be
        asking about a set the server does not have. */
     __aether_poll_fork();
-    __aether_epoll_fork();
+    __aether_local_fork();
     scratch = (struct aether_scratch){0};
 }
 

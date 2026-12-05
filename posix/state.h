@@ -64,6 +64,7 @@ enum posix_description_kind {
     POSIX_DESCRIPTION_TERMINAL,
     POSIX_DESCRIPTION_MEMFD,
     POSIX_DESCRIPTION_PIDFD,
+    POSIX_DESCRIPTION_SYNC,
 };
 
 struct posix_description {
@@ -109,6 +110,10 @@ struct posix_description {
     /* What one kind alone uses. A description is one of these, never two, so
      * they share their room rather than each taking some of it. */
     union {
+        struct {
+            aether_handle_t sync_memory;
+            uint32_t sync_minor;
+        };
         struct {
             /* The pair an end of a pseudoterminal belongs to, and the terminal
              * the server draws that end as. */
@@ -162,6 +167,8 @@ int posix_install_pidfd(struct posix_process *process, uint32_t pid,
                         uint32_t status, uint32_t flags);
 int posix_pidfd_poll_state(struct posix_process *,
                            struct aether_posix_control *, uint32_t);
+int posix_install_sync(struct posix_process *process, aether_handle_t memory,
+                       uint32_t minor, uint32_t flags);
 
 /* The device number a pidfd reports. */
 #define POSIX_DEVICE_PIDFD AETHER_DEVICE(AETHER_MAJOR_MEMORY, 12)

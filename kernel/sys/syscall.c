@@ -762,6 +762,60 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
         resource_put(resource);
         return result == AETHER_OK && !write ? (int64_t)value : result;
     }
+    case AETHER_SYS_MEMORY_BUSY:
+    case AETHER_SYS_MEMORY_SAME: {
+        bool busy = number == AETHER_SYS_MEMORY_BUSY;
+        if ((busy && arguments[1]) || arguments[2] || arguments[3] ||
+            arguments[4] || arguments[5])
+            return AETHER_INVALID;
+        struct resource *resource;
+        int result = lookup(arguments[0], AETHER_MEMORY,
+                            busy ? AETHER_RIGHT_MANAGE : AETHER_RIGHT_INSPECT,
+                            &resource);
+        if (result != AETHER_OK)
+            return result;
+        if (busy) {
+            /* lookup holds one reference in addition to the queried handle. */
+            result = atomic_load_explicit(&resource->references,
+                                          memory_order_acquire) > 2;
+        } else {
+            struct resource *other;
+            result = lookup(arguments[1], AETHER_MEMORY, AETHER_RIGHT_INSPECT,
+                            &other);
+            if (result == AETHER_OK) {
+                result = resource == other;
+                resource_put(other);
+            }
+        }
+        resource_put(resource);
+        return result;
+    }
+    case AETHER_SYS_DEVICE_GATHER: {
+        size_t count = (size_t)arguments[2];
+        if (!count ||
+            arguments[2] > SIZE_MAX / sizeof(struct aether_device_range) ||
+            arguments[3] > UINT32_MAX || arguments[4] > UINT32_MAX ||
+            arguments[5])
+            return AETHER_INVALID;
+        struct resource *resource;
+        int error =
+            lookup(arguments[0], AETHER_MEMORY, AETHER_RIGHT_MANAGE, &resource);
+        if (error != AETHER_OK)
+            return error;
+        size_t bytes = count * sizeof(struct aether_device_range);
+        struct aether_device_range *ranges = heap_alloc(bytes);
+        struct memory *slice = NULL;
+        error =
+            ranges ? copy_in(ranges, arguments[1], bytes) : AETHER_NO_MEMORY;
+        if (error == AETHER_OK)
+            slice = device_gather((struct memory *)resource, ranges, count,
+                                  (uint32_t)arguments[3],
+                                  (uint32_t)arguments[4], &error);
+        if (ranges)
+            heap_free(ranges);
+        resource_put(resource);
+        return slice ? install(&slice->resource) : error;
+    }
     case AETHER_SYS_DEVICE_SLICE: {
         if (arguments[1] > USER_LIMIT || arguments[2] > USER_LIMIT ||
             arguments[3] > UINT32_MAX || arguments[4] > UINT32_MAX ||

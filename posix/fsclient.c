@@ -44,10 +44,8 @@
  * it, and holding the one mount slot would block every other device. */
 #define FSCLIENT_MOUNT_TIMEOUT UINT64_C(5000000000)
 
-/* The session cookie and the ones the bus lookups carry live below the range
- * the service calls use, so that a reply can be told apart by its cookie alone
- * before its control is read. */
-#define FSCLIENT_CONNECT_COOKIE UINT64_C(1)
+/* Each lookup and its subsequent connect use one cookie below the range
+ * for filesystem calls. Cookie zero is reserved for bus notices. */
 #define FSCLIENT_COOKIE_BASE (UINT64_C(1) << 32)
 
 enum fsclient_state {
@@ -335,9 +333,8 @@ static int start_client(struct fsclient *client, aether_handle_t bus) {
     }
     client->retry_at = now + FSCLIENT_RETRY_INTERVAL;
     ++client->lookup_cookie;
-    if (client->lookup_cookie == FSCLIENT_CONNECT_COOKIE ||
-        client->lookup_cookie >= FSCLIENT_COOKIE_BASE)
-        client->lookup_cookie = FSCLIENT_CONNECT_COOKIE + 1;
+    if (client->lookup_cookie >= FSCLIENT_COOKIE_BASE)
+        client->lookup_cookie = 1;
     uint64_t cookie = client->lookup_cookie;
     client->state = FSCLIENT_RESOLVING;
     ulock_unlock(&lock);
@@ -450,7 +447,7 @@ size_t posix_fsclient_observe(struct aether_queue_wait *wait) {
 static void resolved(struct fsclient *client, aether_handle_t capability) {
     client->service = capability;
     int result = aether_fs_connect(client->service, client->reply,
-                                   FSCLIENT_CONNECT_COOKIE);
+                                   client->lookup_cookie);
     if (result != AETHER_OK) {
         (void)aether_destroy_handle(client->service);
         client->service = 0;
@@ -462,7 +459,7 @@ static void resolved(struct fsclient *client, aether_handle_t capability) {
 
 static bool connects(const struct aether_completion *completion,
                      aether_handle_t capability) {
-    if (capability == 0 || completion->cookie != FSCLIENT_CONNECT_COOKIE)
+    if (capability == 0)
         return false;
     struct aether_fs_control control;
     if (aether_fs_decode(completion, &control) != AETHER_OK)
@@ -470,8 +467,6 @@ static bool connects(const struct aether_completion *completion,
     return control.operation == AETHER_FS_CONNECT && control.status == 0;
 }
 
-/* Let go of a session the service has ended, so that the next call opens
- * another one. */
 /* Answer a serial caller that is asleep on a call which will never be answered
  * after all. */
 static bool fail_waiting(struct fsclient *client, int32_t status) {
@@ -530,15 +525,21 @@ static void completed_call(struct fsclient *client) {
 static bool drop_session(struct fsclient *client) {
     fs_metadata_clear(&metadata_cache);
     fs_data_clear(&data_cache);
-    bool waking = false;
-    /* A call on the wire when the session went was never answered: it comes
-     * out of the transcript to be run again, not read back as its answer. */
     bool pending = client->inflight;
     completed_call(client);
-    if (pending && !client->serial && client->transcript_count != 0 &&
-        client->transcript[client->transcript_count - 1].status == AETHER_BUSY)
-        --client->transcript_count;
-    waking = fail_waiting(client, AETHER_CLOSED);
+    if (pending && !client->serial && client->transcript_count != 0) {
+        struct fsclient_answer *last =
+            &client->transcript[client->transcript_count - 1];
+        /* An unacknowledged rename or unlink may already have changed the
+         * directory. Reads, fixed-offset writes and flushes can be reissued. */
+        if (mutating(last->operation) && last->operation != AETHER_FS_WRITE &&
+            last->operation != AETHER_FS_FLUSH)
+            last->status = AETHER_CLOSED;
+        else
+            --client->transcript_count;
+    }
+    bool waking =
+        pending && fail_waiting(client, mounted ? AETHER_BUSY : AETHER_CLOSED);
     if (client->session != 0)
         (void)aether_destroy_handle(client->session);
     client->session = 0;
@@ -560,7 +561,7 @@ static bool drop_session(struct fsclient *client) {
     return waking;
 }
 
-static bool poll_client(struct fsclient *client) {
+static bool poll_client(struct fsclient *client, bool probe_peer) {
     /* The answers collected here are appended to the transcript a turn is
      * replaying, so this is the same state `submit` writes and takes the same
      * lock. */
@@ -579,11 +580,20 @@ static bool poll_client(struct fsclient *client) {
             (const struct aether_queue_header *)client->queue_mapping,
             &completion, &capability);
         if (result != AETHER_OK) {
-            /* A queue that will not be read from again is a session that is
-             * over, and saying so here is what turns the next call into a new
-             * one rather than a refusal with no session behind it. */
-            if (result == AETHER_CLOSED && client->state == FSCLIENT_READY)
+            /* The provider owns the request channel. Its disappearance
+             * leaves our own reply queue open and empty. Drain replies
+             * before checking it so an already completed call is kept. */
+            aether_handle_t peer = 0;
+            if (client->state == FSCLIENT_CONNECTING)
+                peer = client->service;
+            else if (!client->holding || client->inflight)
+                peer = client->session;
+            if ((result == AETHER_CLOSED && client->state == FSCLIENT_READY) ||
+                (result == AETHER_BUSY && probe_peer && peer != 0 &&
+                 aether_channel_status(peer) == AETHER_CLOSED)) {
                 waking |= drop_session(client);
+                work = true;
+            }
             break;
         }
         work = true;
@@ -598,9 +608,16 @@ static bool poll_client(struct fsclient *client) {
                 (void)aether_destroy_handle(capability);
             continue;
         }
+        if ((client->state == FSCLIENT_RESOLVING ||
+             client->state == FSCLIENT_CONNECTING) &&
+            completion.cookie != client->lookup_cookie) {
+            if (capability != 0)
+                (void)aether_destroy_handle(capability);
+            continue;
+        }
         if (client->state == FSCLIENT_RESOLVING) {
             struct ambus_control control = {0};
-            if (capability != 0 && completion.cookie == client->lookup_cookie &&
+            if (capability != 0 &&
                 completion.flags == AETHER_COMPLETION_CHANNEL &&
                 ambus_decode(&completion, &control) == AETHER_OK &&
                 control.operation == AMBUS_LOOKUP &&
@@ -638,6 +655,12 @@ static bool poll_client(struct fsclient *client) {
         struct aether_fs_control control;
         if (aether_fs_decode(&completion, &control) != AETHER_OK) {
             control = (struct aether_fs_control){.status = AETHER_INVALID};
+        }
+        if (control.status == AETHER_CLOSED) {
+            waking |= drop_session(client);
+            if (capability != 0)
+                (void)aether_destroy_handle(capability);
+            continue;
         }
         /* File data may have been written directly into the VFS handle rather
          * than the session scratch handle. */
@@ -747,12 +770,6 @@ static bool poll_client(struct fsclient *client) {
                                   memory_order_release);
             waking = true;
         }
-        /* A session the service has ended is one this client can no longer ask
-         * anything on, and it is what the kernel's CLOSED means whichever end
-         * closed it: the answer that arrives is the last one this session will
-         * give. */
-        if (control.status == AETHER_CLOSED && client->state == FSCLIENT_READY)
-            waking |= drop_session(client);
     }
     ulock_unlock(&lock);
     /* Woken after the lock is given up, so that the caller whose answer this
@@ -763,9 +780,14 @@ static bool poll_client(struct fsclient *client) {
 }
 
 bool posix_fsclient_poll(void) {
+    static uint64_t probe_at;
+    uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
+    bool probe_peer = now >= probe_at;
+    if (probe_peer)
+        probe_at = now + FSCLIENT_RETRY_INTERVAL;
     bool work = false;
     for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index)
-        work = poll_client(&clients[index]) || work;
+        work = poll_client(&clients[index], probe_peer) || work;
     return work;
 }
 
@@ -1110,7 +1132,7 @@ static int submit(struct fsclient *client, uint32_t operation, uint64_t inode,
             if (sent == AETHER_CLOSED && client->state == FSCLIENT_READY)
                 (void)drop_session(client);
             ulock_unlock(&lock);
-            return sent;
+            return sent == AETHER_CLOSED && mounted ? AETHER_BUSY : sent;
         }
         sent_call(client, operation);
         ulock_unlock(&lock);

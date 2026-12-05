@@ -227,8 +227,7 @@ int usb_transfer_validate(const struct usb_transfer *transfer) {
     if (transfer == NULL || transfer->complete == NULL ||
         transfer->type > USB_INTERRUPT || (transfer->endpoint & 0x70U) != 0 ||
         (transfer->flags & ~USB_SHORT_OK) != 0 ||
-        transfer->length > USB_MAX_TRANSFER || transfer->timeout_ms == 0 ||
-        transfer->timeout_ms > 60000)
+        transfer->length > USB_MAX_TRANSFER)
         return AETHER_INVALID;
     if (transfer->type == USB_CONTROL) {
         if (transfer->endpoint != 0 ||

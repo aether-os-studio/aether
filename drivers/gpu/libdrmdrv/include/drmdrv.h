@@ -155,6 +155,7 @@
 
 /* A buffer the device can scan out, as the compositor names it. */
 struct drmdrv_buffer {
+    uint64_t mmap_offset;
     struct drmdrv_buffer *next;
     struct drmdrv_buffer *previous;
     bool used;
@@ -220,6 +221,8 @@ struct drmdrv_framebuffer {
 };
 
 struct drmdrv {
+    int (*copy_in)(void *destination, uint64_t address, size_t length);
+    int (*copy_out)(uint64_t address, const void *source, size_t length);
     /* The display server this device is reached through. */
     aether_handle_t session;
     aether_handle_t queue;
@@ -234,6 +237,7 @@ struct drmdrv {
     uint32_t height;
     uint32_t format;
     uint32_t scanouts;
+    uint32_t magic;
     /* What the device was told when it was opened and what it has been asked
      * for since, which is what a client capability query answers with. */
     bool atomic;
@@ -256,6 +260,7 @@ struct drmdrv {
     unsigned int event_count;
     /* The next identifier of each kind. */
     uint32_t next_handle;
+    uint64_t next_mmap_offset;
     uint32_t next_framebuffer;
     uint32_t flip_sequence;
     /* The flip that is out and the buffer it is showing, kept because the
@@ -273,6 +278,9 @@ int drmdrv_framebuffer_add(struct drmdrv *drm, uint32_t handle,
                            uint32_t *framebuffer);
 int drmdrv_framebuffer_remove(struct drmdrv *drm, uint32_t framebuffer);
 
+int drmdrv_open_for(struct drmdrv *drm, aether_handle_t endpoint,
+                    uint64_t cookie, uint64_t program);
+size_t drmdrv_pack_events(struct drmdrv *drm, void *buffer, size_t size);
 int drmdrv_open(struct drmdrv *drm, aether_handle_t endpoint, uint64_t cookie);
 
 /* Gives the connection back. */

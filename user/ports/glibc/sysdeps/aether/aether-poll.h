@@ -10,6 +10,7 @@ struct aether_poll_pin {
     void *mapping;
     size_t size;
     aether_handle_t memory;
+    void (*release)(void *);
 };
 
 /* A watch: the server's keeping of a set of descriptors, and the answer it
@@ -54,6 +55,8 @@ void __aether_poll_end(struct aether_poll_wait *) attribute_hidden;
 int __aether_poll_sleep(struct aether_poll_wait *, uint64_t,
                         uint64_t) attribute_hidden;
 void __aether_poll_word(const uint32_t *) attribute_hidden;
+bool __aether_poll_pin_word(const uint32_t *, void *, void (*)(void *))
+    attribute_hidden;
 void __aether_poll_fallback(void) attribute_hidden;
 
 /* Make a watch, and give it back. The server is asked for one, and the area it

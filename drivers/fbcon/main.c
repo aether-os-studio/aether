@@ -71,7 +71,9 @@ static struct console console;
 static struct {
     aether_handle_t endpoint, queue, channel;
     uintptr_t mapping;
-    bool lookup_main, lookup_simple;
+    char cursor[AMBUS_NAME_SIZE];
+    bool pending;
+    int64_t next_scan;
     bool registered, registering;
 } bus;
 
@@ -262,17 +264,15 @@ static int watch_displays(aether_handle_t endpoint) {
     if (handle < 0)
         return (int)handle;
     bus.channel = (aether_handle_t)handle;
-    bus.lookup_main = bus.lookup_simple = true;
     return ambus_watch(bus.endpoint, bus.channel, "display/", 0);
 }
 
 static aether_handle_t next_display(bool *simple) {
-    if (bus.lookup_main &&
-        ambus_lookup(bus.endpoint, bus.channel, "display/0", 1) == AETHER_OK)
-        bus.lookup_main = false;
-    if (bus.lookup_simple && ambus_lookup(bus.endpoint, bus.channel,
-                                          "display/simple", 2) == AETHER_OK)
-        bus.lookup_simple = false;
+    if ((!console.session || console.simple) && !bus.pending &&
+        aether_clock(AETHER_CLOCK_MONOTONIC) >= bus.next_scan &&
+        ambus_enumerate(bus.endpoint, bus.channel, "display/", bus.cursor, 1) ==
+            AETHER_OK)
+        bus.pending = true;
     struct aether_completion completion;
     aether_handle_t capability = 0;
     if (aether_queue_receive(bus.queue, (void *)bus.mapping, &completion,
@@ -284,12 +284,21 @@ static aether_handle_t next_display(bool *simple) {
             bus.registering = false;
             bus.registered = control.status == AETHER_OK;
         } else if (control.operation == AMBUS_NOTICE) {
-            bus.lookup_main = bus.lookup_simple = true;
-        } else if (control.operation == AMBUS_LOOKUP &&
-                   control.status == AETHER_OK && capability != 0 &&
-                   (completion.cookie == 1 || completion.cookie == 2)) {
-            *simple = completion.cookie == 2;
-            return capability;
+            bus.next_scan = 0;
+        } else if (control.operation == AMBUS_ENUMERATE &&
+                   completion.cookie == 1) {
+            bus.pending = false;
+            if (control.status == AETHER_OK && capability) {
+                memcpy(bus.cursor, control.name, sizeof(bus.cursor));
+                *simple = memcmp(control.name, "display/simple",
+                                 sizeof("display/simple")) == 0;
+                return capability;
+            }
+            /* A registered GPU can gain a usable connector without its bus
+             * name changing. Recheck while still using the firmware console. */
+            bus.cursor[0] = 0;
+            bus.next_scan =
+                aether_clock(AETHER_CLOCK_MONOTONIC) + INT64_C(1000000000);
         }
     }
     if (capability != 0)
@@ -514,13 +523,13 @@ static void paint_row(uint32_t row) {
 
 /* Draws the screen the text ring describes, and hands what changed to the
  * device. */
-static void paint(void) {
+static int paint(void) {
     /* Drawing into a buffer nobody is showing is work thrown away, and a screen
      * that is not ours is a screen that has to be drawn from the top when it
      * is. */
     if (!console.owned) {
         console.painted = 0;
-        return;
+        return AETHER_DENIED;
     }
     uint64_t started = console.lines - console.painted;
     uint32_t first = 0;
@@ -550,8 +559,7 @@ static void paint(void) {
     console.painted = console.lines;
     uint32_t top = moved ? 0 : first;
     uint32_t height = (console.rows - top) * FONT_HEIGHT;
-    if (height != 0)
-        (void)show(top * FONT_HEIGHT, height);
+    return height ? show(top * FONT_HEIGHT, height) : AETHER_OK;
 }
 
 /* --- The text ------------------------------------------------------------- */
@@ -727,14 +735,14 @@ static int switch_display(aether_handle_t endpoint, bool simple) {
         result = screen_size(&width, &height);
     if (result == AETHER_OK)
         result = resize(width, height);
+    if (result == AETHER_OK)
+        result = paint();
     if (result != AETHER_OK) {
         disconnect_display(&console, false);
         console = *previous;
     } else {
         console.simple = simple;
         disconnect_display(previous, previous->simple && !simple);
-        console.repaint = true;
-        paint();
         if (previous->simple && !simple) {
             static const char switched[] =
                 "fbcon: switched from simple to GPU\n";
@@ -768,13 +776,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         aether_handle_t endpoint = next_display(&simple);
         if (endpoint != 0) {
             if (console.session == 0 || (console.simple && !simple)) {
-                int switched = switch_display(endpoint, simple);
-                /* A display with no console surface (nvidia-drm) is not
-                 * asked again until the bus says something changed. */
-                if (switched != AETHER_OK) {
-                    bus.lookup_simple = true;
-                    bus.lookup_main = switched != AETHER_NOT_SUPPORTED;
-                }
+                (void)switch_display(endpoint, simple);
             } else {
                 (void)aether_destroy_handle(endpoint);
             }
@@ -792,7 +794,8 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             console.identifier = 0;
             console.size = 0;
             console.owned = false;
-            bus.lookup_main = bus.lookup_simple = true;
+            bus.cursor[0] = 0;
+            bus.next_scan = 0;
             continue;
         }
         if (!drain_log())

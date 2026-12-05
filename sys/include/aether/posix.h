@@ -362,7 +362,10 @@ enum aether_posix_operation {
     AETHER_POSIX_MAP_FILE_SYNC,
     AETHER_POSIX_SENDFILE,
     AETHER_POSIX_POLL_WATCH,
-    AETHER_POSIX_POLL_SET
+    AETHER_POSIX_POLL_SET,
+    AETHER_POSIX_NET_LINK_ENDPOINT,
+    AETHER_POSIX_WIFI_REGISTER,
+    AETHER_POSIX_PCI_OPEN_BAR
 };
 
 /* SENDFILE: input fd/object, output fd/object, count, offset or AT_DESCRIPTOR.
@@ -393,6 +396,7 @@ enum aether_posix_capability {
     AETHER_POSIX_CAP_NET_BIND_SERVICE = 10,
     AETHER_POSIX_CAP_NET_ADMIN = 12,
     AETHER_POSIX_CAP_NET_RAW = 13,
+    AETHER_POSIX_CAP_SYS_RAWIO = 17,
     AETHER_POSIX_CAP_SYS_CHROOT = 18,
     AETHER_POSIX_CAP_SYS_ADMIN = 21,
     AETHER_POSIX_CAP_SYS_RESOURCE = 24,
@@ -467,6 +471,9 @@ struct aether_posix_itimerspec {
  * requests write access; the response reports maximum mapping access there,
  * and arguments[3] is 1 when the memory may also be mapped executable. */
 #define AETHER_POSIX_FILE_MEMORY 1U
+#define AETHER_POSIX_SYNC_MEMORY 2U
+/* Returns the exporting DRM minor in arguments[0]. */
+#define AETHER_POSIX_SYNC_PROVIDER 3U
 #define AETHER_POSIX_MEMFD_ADD_SEALS 1033U
 #define AETHER_POSIX_MEMFD_GET_SEALS 1034U
 
@@ -486,6 +493,8 @@ struct aether_posix_itimerspec {
 /* MEMFD_CREATE only: the file backs an emulated mount context, and a read at
  * the descriptor's position answers ENODATA, as Linux's empty one does. */
 #define AETHER_POSIX_MFD_FS_CONTEXT 8U
+#define AETHER_POSIX_MFD_SYNC 16U
+#define AETHER_POSIX_MFD_DMABUF_RDONLY 32U
 
 /* Which of the three questions a flock is. */
 #define AETHER_POSIX_LOCK_SH 1U
@@ -591,6 +600,9 @@ struct aether_posix_inotify_event {
 #define AETHER_POSIX_MESSAGE_ADDRESS 4U
 #define AETHER_POSIX_MESSAGE_PAYLOAD_TRUNCATED 16U
 #define AETHER_POSIX_MESSAGE_SOURCE_MAX 32U
+/* Longer source addresses occupy their exact length (reply slot 5) at the
+ * end of the mapping. A caller that only knows the short form ignores them. */
+#define AETHER_POSIX_MESSAGE_EXTENDED_ADDRESS 32U
 
 /* What a readlink carries. */
 

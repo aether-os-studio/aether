@@ -21,7 +21,7 @@
 
 #define NET_RECEIVE_BUDGET (256U * 1024U)
 #define NET_TRANSMIT_BUDGET (4U * 1024U * 1024U)
-#define NET_RX_SLOTS 256U
+#define NET_LINK_FACTORY_TAG UINT64_MAX
 /* USB devices found to be no network card, so their sessions are left alone.
  */
 #define NET_USB_IGNORED 64U
@@ -117,7 +117,8 @@ struct net_interface {
     struct net_device device;
     struct aether_device_info identity;
     struct netif netif;
-    struct net_rx_packet receive[NET_RX_SLOTS];
+    struct net_rx_packet *receive;
+    uint16_t receive_slots;
     struct net_tx_packet *tx_head;
     struct net_tx_packet *tx_tail;
     size_t tx_bytes;
@@ -131,7 +132,15 @@ struct net_interface {
     char source[AMBUS_NAME_SIZE];
     uint32_t announced;
     bool retired;
+    bool awaiting_provider;
 };
+
+static inline bool net_interface_visible(const struct netif *netif) {
+    const struct net_interface *iface = netif->state;
+    return !iface || !iface->awaiting_provider;
+}
+void net_interface_set_up(struct netif *netif, bool up);
+
 struct net_discovery {
     aether_handle_t queue, reply;
     uintptr_t mapping;
@@ -207,6 +216,9 @@ void net_interface_remove(struct net_service *service,
                           struct net_interface *iface);
 int net_usb_device_open(struct net_device *device, aether_handle_t endpoint);
 int net_usb_start(struct net_service *service);
+void net_link_attach(struct net_service *service,
+                     const struct aether_completion *c,
+                     aether_handle_t provider);
 int net_usb_poll(struct net_service *service, int64_t now);
 void net_netif_name(const struct netif *netif, char name[6]);
 /* What an unsolicited link message reports: a new link, a carrier change, or

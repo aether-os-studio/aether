@@ -142,9 +142,7 @@ uint32_t __aether_signal_depth(void) {
     return __atomic_load_n(&state.gate.disabled, __ATOMIC_RELAXED);
 }
 
-/* Drop everything the session holds. Used by a failing connect and by the
-   child of a fork; both want the same thing, which is for the next call to
-   build it again from nothing. */
+/* Drop the session's handles and mapping before discarding its state. */
 static void dispose(void) {
     state.initialized = false;
     (void)aether_interrupt_configure(0, NULL);
@@ -158,6 +156,11 @@ static void dispose(void) {
         (void)aether_destroy_handle(state.queue);
     state.channel = state.reply = state.queue = 0;
     state.mapping = state.mapping_size = 0;
+}
+
+void __aether_signal_thread_exit(void) {
+    if (state.queue != 0)
+        dispose();
 }
 
 /* One request and its answer. This is the same conversation the posix client

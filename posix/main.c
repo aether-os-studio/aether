@@ -2,6 +2,8 @@
 #include "state.h"
 #include "blockclient.h"
 #include "cdevclient.h"
+#include "usbclient.h"
+#include "pci.h"
 #include "drmclient.h"
 #include "dmabuf.h"
 #include "cgroupfs.h"
@@ -31,6 +33,7 @@
 #include "vt.h"
 #include "work.h"
 #include <aether/ambus.h>
+#include <aether/net-link.h>
 #include <aether/boot.h>
 #include <aether/cpu.h>
 #include <aether/string.h>
@@ -113,7 +116,7 @@ static void worker_done(size_t slot) {
 }
 
 /* Driver completions are handled independently of request dispatch. */
-#define POSIX_SERVICE_QUEUES (11U + POSIX_FSCLIENT_SESSIONS - 1U)
+#define POSIX_SERVICE_QUEUES (13U + POSIX_FSCLIENT_SESSIONS - 1U)
 #define POSIX_SERVICE_INTERVAL UINT64_C(1000000)
 
 static struct aether_archive archive;
@@ -1186,6 +1189,7 @@ static void dispatch(struct posix_request *request,
     case AETHER_POSIX_TIMER_GETTIME:
     case AETHER_POSIX_TIMER_DELETE:
     case AETHER_POSIX_TIMER_GETOVERRUN:
+    case AETHER_POSIX_PCI_OPEN_BAR:
         used = 1;
         break;
     case AETHER_POSIX_FD_INSTALL:
@@ -1280,7 +1284,8 @@ static void dispatch(struct posix_request *request,
                    control.operation == AETHER_POSIX_MEMFD_CREATE ||
                    control.operation == AETHER_POSIX_MEMFD_ADOPT ||
                    control.operation == AETHER_POSIX_GROUPS ||
-                   control.operation == AETHER_POSIX_FD_INSTALL;
+                   control.operation == AETHER_POSIX_FD_INSTALL ||
+                   control.operation == AETHER_POSIX_WIFI_REGISTER;
     if (completion->control_length != sizeof(control) ||
         !arguments_valid(&control, used) || (!carries && capability != 0))
         goto finish;
@@ -1620,6 +1625,65 @@ static void dispatch(struct posix_request *request,
             result = AETHER_OK;
         }
         break;
+    case AETHER_POSIX_WIFI_REGISTER: {
+        if (!posix_capable(process, AETHER_POSIX_CAP_NET_ADMIN)) {
+            result = AETHER_POSIX_PERMISSION;
+            break;
+        }
+        if (!capability || completion->flags != AETHER_COMPLETION_CHANNEL)
+            break;
+        int64_t channel =
+            posix_inet_wifi_register(completion->sender_program, capability);
+        if (channel < 0) {
+            result = (int)channel;
+            break;
+        }
+        request->capability = capability = 0;
+        request->response_owned = request->response.capability =
+            (aether_handle_t)channel;
+        request->response.rights = AETHER_RIGHT_WRITE;
+        result = AETHER_OK;
+        break;
+    }
+    case AETHER_POSIX_PCI_OPEN_BAR: {
+        if (!posix_capable(process, AETHER_POSIX_CAP_SYS_RAWIO)) {
+            result = AETHER_POSIX_PERMISSION;
+            break;
+        }
+        int64_t bar = posix_pci_open(boot->devices, arguments[0],
+                                     &request->response.length);
+        if (bar < 0) {
+            result = (int)bar;
+            break;
+        }
+        request->response_owned = request->response.capability =
+            (aether_handle_t)bar;
+        request->response.rights =
+            AETHER_RIGHT_READ | AETHER_RIGHT_WRITE | AETHER_RIGHT_MAP |
+            AETHER_RIGHT_MANAGE | AETHER_RIGHT_INSPECT |
+            AETHER_RIGHT_DUPLICATE | AETHER_RIGHT_TRANSFER;
+        result = AETHER_OK;
+        break;
+    }
+    case AETHER_POSIX_NET_LINK_ENDPOINT: {
+        if (!posix_capable(process, AETHER_POSIX_CAP_NET_ADMIN)) {
+            result = AETHER_POSIX_PERMISSION;
+            break;
+        }
+        int64_t channel = boot->management ? ambus_resolve(boot->management,
+                                                           AETHER_LINK_SERVICE,
+                                                           UINT64_C(20000000))
+                                           : AETHER_NOT_FOUND;
+        if (channel < 0) {
+            result = (int)channel;
+            break;
+        }
+        request->response_owned = request->response.capability =
+            (aether_handle_t)channel;
+        request->response.rights = AETHER_RIGHT_WRITE;
+        result = AETHER_OK;
+        break;
+    }
     case AETHER_POSIX_FD_GET: {
         uint32_t descriptor = (uint32_t)arguments[0];
         if (descriptor >= AETHER_POSIX_FD_LIMIT ||
@@ -1872,9 +1936,11 @@ static void dispatch(struct posix_request *request,
         /* The capability is the memory to stand for rather than a name, and the
          * one argument is the same set of creation flags `MEMFD_CREATE` takes.
          */
-        if (arguments[0] >
-                (AETHER_POSIX_MFD_CLOEXEC | AETHER_POSIX_MFD_ALLOW_SEALING |
-                 AETHER_POSIX_MFD_DMABUF) ||
+        if (arguments[0] &
+                ~(uint64_t)(AETHER_POSIX_MFD_CLOEXEC |
+                            AETHER_POSIX_MFD_ALLOW_SEALING |
+                            AETHER_POSIX_MFD_DMABUF | AETHER_POSIX_MFD_SYNC |
+                            AETHER_POSIX_MFD_DMABUF_RDONLY) ||
             arguments[1] > UINT32_MAX)
             break;
         result = posix_memfd_adopt(process, &control, capability, completion);
@@ -1894,7 +1960,9 @@ static void dispatch(struct posix_request *request,
         result = posix_pipe_stream_ring(process, &control);
         break;
     case AETHER_POSIX_POLL_STATE:
-        result = posix_pidfd_poll_state(process, &control, page_size);
+        result = posix_sync_memory(process, &control, true);
+        if (result == AETHER_NOT_SUPPORTED)
+            result = posix_pidfd_poll_state(process, &control, page_size);
         if (result == AETHER_NOT_SUPPORTED)
             result = posix_socket_poll_state(process, &control, page_size);
         break;
@@ -2391,6 +2459,8 @@ static void service_main(void) {
             if (observed[count].queue != 0)
                 ++count;
         }
+        if (posix_inet_wifi_observe(&observed[count]))
+            ++count;
         count += posix_fsclient_observe(&observed[count]);
         if (posix_blockclient_watching())
             posix_blockclient_observe(&observed[count++]);
@@ -2398,6 +2468,8 @@ static void service_main(void) {
             posix_drmclient_observe(&observed[count++]);
         if (posix_cdevclient_watching())
             posix_cdevclient_observe(&observed[count++]);
+        if (posix_usbclient_observe(&observed[count]))
+            ++count;
         if (posix_inputclient_watching())
             posix_inputclient_observe(&observed[count++]);
         bool work = posix_pager_serve();
@@ -2408,6 +2480,7 @@ static void service_main(void) {
         work = posix_blockclient_poll() || work;
         work = posix_drmclient_poll() || work;
         work = posix_cdevclient_poll() || work;
+        work = posix_usbclient_poll(boot->endpoint, now) || work;
         work = posix_inputclient_poll() || work;
         work = posix_async_poll() || work;
         posix_terminal_flush();
@@ -2472,6 +2545,8 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     if (result != AETHER_OK)
         return result;
     posix_nodes_init();
+    if (bootstrap->devices)
+        posix_pci_publish(bootstrap->devices);
     for (size_t index = 0;
          index < sizeof(boot_devices) / sizeof(boot_devices[0]); ++index) {
         result = posix_nodes_devtmpfs_publish(&boot_devices[index]);

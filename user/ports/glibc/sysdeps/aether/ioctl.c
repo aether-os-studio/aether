@@ -36,6 +36,7 @@
 #include <errno.h>
 #include <asm/sockios.h>
 #include <fcntl.h>
+#include <linux/sync_file.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <string.h>
@@ -327,6 +328,11 @@ int __ioctl(int fd, unsigned long int request, ...) {
     if (__aether_cdev_ioctl(fd, request, argument, &value))
         return value >= 0 ? (int)value : __aether_finish((int)-value);
 
+    if (request == SYNC_IOC_MERGE) {
+        value = __aether_sync_file_ioctl(fd, request, argument);
+        return value >= 0 ? (int)value : __aether_finish((int)-value);
+    }
+
     /* A card this program has already asked something of is answered here,
        without a request at all: the library holds the connection and the
        descriptor is all it needs to find it. */
@@ -373,6 +379,7 @@ int __ioctl(int fd, unsigned long int request, ...) {
     case SIOCGIFNAME:
     case SIOCGIFINDEX:
     case SIOCGIFFLAGS:
+    case SIOCSIFFLAGS:
     case SIOCGIFMTU:
     case SIOCGIFHWADDR:
     case SIOCGIFADDR:
@@ -389,9 +396,13 @@ int __ioctl(int fd, unsigned long int request, ...) {
        In particular SET_MASTER and DROP_MASTER have _IOC_SIZE == 0. */
     if (_IOC_TYPE(request) == 0x64) {
         uint32_t number = 0;
-        if (__aether_card_number(fd, &number))
+        if (__aether_card_number(fd, &number)) {
+            if (__aether_cdev_adopt(fd) &&
+                __aether_cdev_ioctl(fd, request, argument, &value))
+                return value >= 0 ? (int)value : __aether_finish((int)-value);
             return __aether_finish(
                 __aether_card_ioctl(fd, number, request, argument));
+        }
     }
 
     /* FICLONE encodes a size but carries a descriptor by value. */

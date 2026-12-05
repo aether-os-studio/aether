@@ -241,9 +241,13 @@ int main(void) {
     assert(errors == logged + 1);
     ticks(&bus, 60);
     assert(attached == 5);
+    /* A port can lose enable without reporting a connection change. */
+    ports[2].enabled = false;
+    ticks(&bus, 16);
+    assert(attached == 6 && detached == 4);
     poll_result = AETHER_FAULT;
     assert(usb_bus_poll(&bus, now) == AETHER_FAULT);
-    assert(allocated == 0 && detached == 5 && bus.host == NULL &&
+    assert(allocated == 0 && detached == 6 && bus.host == NULL &&
            released >= 8);
     usb_bus_stop(&bus);
     assert(usb_test_allocations == 0);

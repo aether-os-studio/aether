@@ -510,6 +510,9 @@ libc {
   # likes, and until then the version script keeps them out of the ABI without
   # the port having to say anything.
   AETHER_1.0 {
+    aether_net_link_endpoint;
+    aether_pci_open_bar;
+    aether_wireless_register;
     aether_address_space_create;
     aether_archive_find;
     aether_archive_next;

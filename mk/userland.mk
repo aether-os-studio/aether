@@ -90,7 +90,7 @@ endif
 
 $(DISTRO_SYSROOT_STAMP): FORCE user-packages
 	@mkdir -p $(USER_BUILD)
-	@sed -e 's/#.*//' $(DISTRO_SYSROOT_LIST) | awk '{ for (i = 1; i <= NF; i++) print $$i }' | LC_ALL=C sort -u > $@.list.tmp
+	@$(KCONFIG) packages $(DISTRO_SYSROOT_LIST) > $@.list.tmp
 	@sha256sum $@.list.tmp user/tools/fetch-distro.py \
 		user/tools/package_tree.py $(USER_NATIVE_LIST) | sha256sum | cut -c1-32 > $@.tmp
 	@if ! cmp -s $@.tmp $@ || test ! -d $(USER_RUNTIME_ROOT); then \

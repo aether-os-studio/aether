@@ -18,9 +18,6 @@ config DISPLAY     file /drivers/display.elf @sysroot/drivers/display.elf
 config SIMPLE      file /drivers/simple.elf @sysroot/drivers/simple.elf
 config FBCON       file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf
 config PS2         file /drivers/ps2.elf @sysroot/drivers/ps2.elf
-# NVIDIA's server reads its GSP firmware out of this archive.
-config NVIDIA_OPEN file /drivers/nvidia.elf @sysroot/drivers/nvidia.elf
-config NVIDIA_OPEN tree /lib/firmware/nvidia @sysroot/lib/firmware/nvidia
 
 # Boot/recovery tools share one executable.
 file /bin/busybox          @dist/usr/bin/busybox

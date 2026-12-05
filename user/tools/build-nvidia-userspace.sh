@@ -5,11 +5,11 @@ set -eu
 
 : "${AETHER_SOURCE:?AETHER_SOURCE must name the NVIDIA installer source}"
 : "${AETHER_BUILD:?AETHER_BUILD must be set}"
-: "${AETHER_NVIDIA_SDK:?AETHER_NVIDIA_SDK must name the RM headers}"
+: "${AETHER_NVIDIA_SOURCE:?AETHER_NVIDIA_SOURCE must name the NVIDIA kernel module source}"
 : "${DESTDIR:?DESTDIR must be set}"
 READELF="${AETHER_READELF:-llvm-readelf}"
 
-version=$(sed -n 's/^#define AETHER_NVIDIA_VERSION "\([0-9.]*\)"$/\1/p' "$AETHER_NVIDIA_SDK/version.h")
+version=$(sed -n 's/^NVIDIA_VERSION[[:space:]]*=[[:space:]]*//p' "$AETHER_NVIDIA_SOURCE/version.mk")
 test -n "$version"
 mkdir -p "$AETHER_BUILD"
 AETHER_BUILD=$(cd "$AETHER_BUILD" && pwd)
@@ -31,7 +31,7 @@ soname() {
 # Settings panels, CUDA (and the layer needing it), video and Xorg need UVM or X.
 skipped() {
     case "$1" in
-    libnvidia-gtk*|libnvidia-wayland-client*|libcuda*|libnvcuvid*|\
+    libnvidia-gtk*|libcuda*|libnvcuvid*|\
     libnvidia-encode*|libnvidia-opticalflow*|libnvidia-ptxjitcompiler*|\
     libnvidia-nvvm*|libnvidia-cfg*|libnvidia-fbc*|libnvoptix*|\
     libnvidia-pkcs11*|libnvidia-ngx*|libcudadebugger*|libglxserver_nvidia*|\
@@ -92,7 +92,22 @@ elif [ -f "$extracted/nvidia_icd.json.template" ]; then
     sed 's/__NV_VK_ICD__/libGLX_nvidia.so.0/' "$extracted/nvidia_icd.json.template" \
         >"$share/vulkan/icd.d/nvidia_icd.json"
 fi
-install_json nvidia_layers.json "$share/vulkan/implicit_layer.d"
+# Only advertise layers whose implementation ships in this package. NvPresent
+# depends on CUDA, which is a separate userspace component.
+if [ -f "$extracted/nvidia_layers.json" ]; then
+    python3 - "$extracted/nvidia_layers.json" "$lib" "$share/vulkan/implicit_layer.d" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+
+source, libraries, destination = map(Path, sys.argv[1:])
+manifest = json.loads(source.read_text())
+manifest["layers"] = [layer for layer in manifest["layers"]
+                      if (libraries / layer["library_path"]).is_file()]
+if manifest["layers"]:
+    (destination / source.name).write_text(json.dumps(manifest, indent=4) + "\n")
+PYTHON
+fi
 for file in nvidia-application-profiles-"$version"-rc \
     nvidia-application-profiles-"$version"-key-documentation; do
     if [ -f "$extracted/$file" ]; then

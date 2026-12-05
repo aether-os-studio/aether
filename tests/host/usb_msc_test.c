@@ -11,20 +11,26 @@ static unsigned int calls, host_clears;
 static int status;
 static uint32_t returned;
 static int submission;
-static unsigned int logged;
+static int64_t now;
+static unsigned int logged, reset_logs;
 
 void *ucalloc(size_t count, size_t size) { return calloc(count, size); }
 void ufree(void *data) { free(data); }
 int aether_log_print(enum aether_log_level level, const char *message,
                      size_t length) {
-    assert(level == AETHER_LOG_ERROR && message != NULL && length != 0 &&
-           message[length - 1] != '\n');
-    ++logged;
+    assert(message != NULL && length != 0 && message[length - 1] != '\n');
+    if (level == AETHER_LOG_WARN) {
+        assert(strstr(message, "resetting bulk transport") != NULL);
+        ++reset_logs;
+    } else {
+        assert(level == AETHER_LOG_ERROR);
+        ++logged;
+    }
     return AETHER_OK;
 }
 int64_t aether_clock(enum aether_clock kind) {
     (void)kind;
-    return 0;
+    return now;
 }
 void block_device_identifier(struct block_device *device, const char *scope,
                              const void *data, size_t length) {
@@ -133,14 +139,65 @@ int main(void) {
     csw(&msc, msc.tag + 1, 0, 0);
     event(&msc, AETHER_OK, 13);
     assert(msc.phase == RESET && issued.setup.request == 0xff);
+    uint32_t first_tag = msc.tag;
     for (unsigned int i = 0; i < 5; ++i)
         event(&msc, AETHER_OK, 0);
-    assert(calls == 3 && status == AETHER_FAULT && host_clears == 4);
+    assert(calls == 2 && msc.phase == CBW && msc.tag != first_tag &&
+           usb_get_le32(buffer + 4) == msc.tag && host_clears == 4);
+    event(&msc, AETHER_OK, 31);
+    event(&msc, AETHER_OK, 512);
+    csw(&msc, msc.tag, 0, 0);
+    event(&msc, AETHER_OK, 13);
+    assert(calls == 3 && status == AETHER_OK && returned == 512);
+    uint8_t payload[512];
+    memset(payload, 0xa5, sizeof(payload));
+    assert(submit(&msc, BLOCK_DEVICE_WRITE, 16, payload, sizeof(payload), NULL,
+                  done) == AETHER_OK);
+    for (unsigned int attempt = 0; attempt < 2; ++attempt) {
+        assert(msc.phase == CBW && buffer[15] == 0x2a &&
+               be32(buffer + 17) == 16);
+        event(&msc, AETHER_OK, 31);
+        assert(issued.endpoint == msc.output &&
+               memcmp(buffer + issued.offset, payload, sizeof(payload)) == 0);
+        event(&msc, AETHER_TIMED_OUT, 0);
+        assert(msc.phase == RESET);
+        for (unsigned int i = 0; i < 5; ++i)
+            event(&msc, AETHER_OK, 0);
+    }
+    assert(calls == 4 && status == AETHER_TIMED_OUT && !msc.client.pending &&
+           reset_logs == 1);
     submission = AETHER_BUSY;
     assert(submit(&msc, BLOCK_DEVICE_FLUSH, 0, NULL, 0, NULL, done) ==
-           AETHER_BUSY);
-    assert(msc.complete == NULL && !msc.command);
+           AETHER_OK);
+    assert(busy(&msc) && !msc.client.pending && poll(&msc) == AETHER_OK);
+    uint32_t flush_tag = msc.tag;
     submission = AETHER_OK;
+    assert(poll(&msc) == AETHER_OK && msc.client.pending && msc.phase == CBW);
+    /* The CBW reached the disk. Neither a full CSW queue nor a BUSY reply
+     * from the host may cause a second CBW. */
+    submission = AETHER_BUSY;
+    event(&msc, AETHER_OK, 31);
+    assert(msc.phase == CSW && busy(&msc) && !msc.client.pending);
+    submission = AETHER_OK;
+    assert(poll(&msc) == AETHER_OK && msc.client.pending);
+    event(&msc, AETHER_BUSY, 0);
+    assert(msc.phase == CSW && msc.client.pending && msc.tag == flush_tag);
+    csw(&msc, flush_tag, 0, 0);
+    event(&msc, AETHER_OK, 13);
+    assert(calls == 5 && status == AETHER_OK && !busy(&msc));
+    start_read(&msc);
+    event(&msc, AETHER_BUSY, 0);
+    now += (int64_t)IO_TIMEOUT_MS * 1000000;
+    event(&msc, AETHER_BUSY, 0);
+    assert(msc.phase == RESET);
+    for (unsigned int i = 0; i < 5; ++i)
+        event(&msc, AETHER_OK, 0);
+    assert(msc.phase == CBW);
+    event(&msc, AETHER_OK, 31);
+    event(&msc, AETHER_OK, 512);
+    csw(&msc, msc.tag, 0, 0);
+    event(&msc, AETHER_OK, 13);
+    assert(calls == 6 && status == AETHER_OK);
     assert(capacity(&msc, UINT64_MAX, 512) == AETHER_NOT_SUPPORTED);
     assert(capacity(&msc, 1, 513) == AETHER_NOT_SUPPORTED);
     assert(capacity(&msc, 1023, 4096) == AETHER_OK &&

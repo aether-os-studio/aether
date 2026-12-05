@@ -234,12 +234,29 @@ static bool poll_pin_available(void) {
     return true;
 }
 
+bool __aether_poll_pin_word(const uint32_t *word, void *slot,
+                            void (*release_pin)(void *)) {
+    __aether_signal_hold();
+    bool pinned = poll_pin_available();
+    if (pinned) {
+        __aether_poll_word(word);
+        poll_wait->held[poll_wait->pins++] =
+            (struct aether_poll_pin){.slot = slot, .release = release_pin};
+    } else {
+        __aether_poll_fallback();
+    }
+    __aether_signal_release();
+    return pinned;
+}
+
 void __aether_poll_end(struct aether_poll_wait *wait) {
     __aether_signal_hold();
     poll_wait = wait->previous;
     for (size_t i = 0; i < wait->pins; ++i) {
         struct aether_poll_pin *pin = &wait->held[i];
-        if (pin->slot != NULL)
+        if (pin->release != NULL)
+            pin->release(pin->slot);
+        else if (pin->slot != NULL)
             release(pin->slot, false);
         else {
             (void)aether_unmap(0, (uintptr_t)pin->mapping, pin->size);

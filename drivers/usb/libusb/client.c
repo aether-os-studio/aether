@@ -35,7 +35,9 @@ static int exchange(struct usb_client *client, aether_handle_t endpoint,
     control->device = client->id;
     uint32_t operation = control->operation;
     client->operation = operation;
-    aether_handle_t reply = operation == USB_CONNECT ? client->reply : 0;
+    aether_handle_t reply =
+        (operation == USB_CONNECT || operation == USB_DESCRIBE) ? client->reply
+                                                                : 0;
     int result =
         usb_send(endpoint, control, reply, reply != 0 ? AETHER_RIGHT_WRITE : 0,
                  ++client->cookie);
@@ -48,7 +50,7 @@ static int exchange(struct usb_client *client, aether_handle_t endpoint,
     return result == AETHER_OK ? control->status : result;
 }
 
-int usb_client_open(struct usb_client *client, aether_handle_t endpoint) {
+static int client_init(struct usb_client *client) {
     *client = (struct usb_client){0};
     int64_t handle = aether_queue_create(USB_PROTOCOL_DEPTH);
     if (handle < 0)
@@ -63,6 +65,35 @@ int usb_client_open(struct usb_client *client, aether_handle_t endpoint) {
         if (result == AETHER_OK)
             client->reply = (aether_handle_t)handle;
     }
+    return result;
+}
+
+int usb_client_describe(aether_handle_t endpoint, uint32_t ordinal,
+                        struct usb_match_info *identity, uint32_t *count) {
+    struct usb_client client;
+    int result = client_init(&client);
+    aether_handle_t capability = 0;
+    struct usb_control control = {.operation = USB_DESCRIBE, .offset = ordinal};
+    if (result == AETHER_OK)
+        result = exchange(&client, endpoint, &control, &capability);
+    if (capability) {
+        (void)aether_destroy_handle(capability);
+        result = AETHER_INVALID;
+    }
+    if (result == AETHER_OK) {
+        if (ordinal >= control.actual || control.actual > UINT8_MAX)
+            result = AETHER_INVALID;
+        else {
+            *identity = control.identity;
+            *count = control.actual;
+        }
+    }
+    usb_client_close(&client);
+    return result;
+}
+
+int usb_client_open(struct usb_client *client, aether_handle_t endpoint) {
+    int result = client_init(client);
     struct usb_control control = {.operation = USB_CONNECT};
     aether_handle_t capability = 0;
     if (result == AETHER_OK)
@@ -84,8 +115,9 @@ int usb_client_open(struct usb_client *client, aether_handle_t endpoint) {
         client->buffer.memory = capability;
         capability = 0;
         client->buffer.size = control.length;
-        handle = aether_map_any(0, client->buffer.memory, 0, control.length,
-                                AETHER_PROT_READ | AETHER_PROT_WRITE);
+        int64_t handle =
+            aether_map_any(0, client->buffer.memory, 0, control.length,
+                           AETHER_PROT_READ | AETHER_PROT_WRITE);
         result = handle < 0 ? (int)handle : AETHER_OK;
         if (result == AETHER_OK)
             client->buffer.mapping = (uintptr_t)handle;
@@ -190,6 +222,20 @@ static void fail_all(struct usb_client *client, int status) {
             finish(client, &client->requests[i], status, 0);
 }
 
+int usb_client_cancel(struct usb_client *client, void *context) {
+    for (size_t i = 0; i < USB_SESSION_TRANSFERS; ++i) {
+        const struct usb_client_request *r = &client->requests[i];
+        if (r->complete && r->operation == USB_TRANSFER &&
+            r->context == context) {
+            struct usb_control cancel = {.version = USB_PROTOCOL_VERSION,
+                                         .operation = USB_CANCEL,
+                                         .device = client->id};
+            return usb_send(client->session, &cancel, 0, 0, r->cookie);
+        }
+    }
+    return AETHER_NOT_FOUND;
+}
+
 int usb_client_poll(struct usb_client *client) {
     if (client->session == 0)
         return AETHER_CLOSED;
@@ -206,6 +252,10 @@ int usb_client_poll(struct usb_client *client) {
         }
         if (result == AETHER_BUSY)
             break;
+        /* A rejected cancel (e.g. the transfer already completed) does
+         * not finish the original transfer or release its shared buffer. */
+        if (result == AETHER_OK && control.operation == USB_CANCEL)
+            continue;
         struct usb_client_request *request = NULL;
         for (size_t i = 0; i < USB_SESSION_TRANSFERS; ++i)
             if (client->requests[i].complete != NULL &&

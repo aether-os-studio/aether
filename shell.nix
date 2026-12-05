@@ -47,6 +47,9 @@ pkgs.mkShell {
     pkgs.ninja
     pkgs.flex
     pkgs.bison
+    pkgs.bc
+    pkgs.pkg-config
+    pkgs.openssl.dev
   ];
   PYTHON = "${buildPython}/bin/python3";
 }

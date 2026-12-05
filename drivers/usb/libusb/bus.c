@@ -290,7 +290,11 @@ int usb_bus_poll(struct usb_bus *bus, int64_t now) {
             result = bus->host->ops->port_status(bus->host, port, &status);
             if (result != AETHER_OK)
                 return result;
-            if (!status.connected || (status.changed && state->connected)) {
+            if (!status.connected || (status.changed && state->connected) ||
+                (state->state == PORT_ACTIVE && !status.enabled)) {
+                if (state->state == PORT_ACTIVE && status.connected &&
+                    !status.changed && !status.enabled)
+                    report(bus, port, "port disabled, enumerating again", 0);
                 result = remove_port(bus, port);
                 if (result != AETHER_OK)
                     return result;

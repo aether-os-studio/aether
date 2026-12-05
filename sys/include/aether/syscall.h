@@ -100,6 +100,9 @@
 #define AETHER_SYS_DEVICE_CONFIG 0x76
 #define AETHER_SYS_DEVICE_PCI_CONFIG 0x77
 #define AETHER_SYS_DEVICE_SLICE 0x78
+#define AETHER_SYS_DEVICE_GATHER 0x79
+#define AETHER_SYS_MEMORY_BUSY 0x7a
+#define AETHER_SYS_MEMORY_SAME 0x7b
 
 /* Inline messages carry no capability. Send: channel, cookie, length, words[3].
  * Call: channel, queue, deadline, cookie, length, word. */
@@ -175,6 +178,9 @@ int64_t aether_clock(enum aether_clock clock);
 int64_t aether_handle_space_create(void);
 int64_t aether_address_space_create(void);
 int64_t aether_memory_create(size_t size, uint32_t protections);
+/* Whether another handle, mapping or in-flight operation retains the memory. */
+int aether_memory_busy(aether_handle_t memory);
+int aether_memory_same(aether_handle_t first, aether_handle_t second);
 /* Make a memory object larger, in place. A size no larger than the one it has
  * is not an error and does nothing: this only ever adds. */
 int aether_memory_resize(aether_handle_t memory, size_t size);

@@ -1,0 +1,12 @@
+[Unit]
+Description=NVIDIA graphics on %f
+
+[Service]
+ExecStart=/bin/bash /usr/lib/aether/log-service /var/log/aether/nvidia-open-%i.log /usr/lib/aether/drivers/nvidia-open %f
+CapabilityBoundingSet=CAP_SYS_RAWIO
+LogsDirectory=aether
+LogsDirectoryMode=0750
+UMask=0027
+StandardOutput=tty
+StandardError=inherit
+TTYPath=/dev/console

@@ -89,6 +89,7 @@ struct usb_dma {
 struct usb_transfer {
     struct usb_dma *buffer;
     size_t offset;
+    /* A zero timeout leaves cancellation to the caller or disconnect. */
     uint32_t length, actual, timeout_ms, flags;
     uint8_t endpoint, type;
     struct usb_setup setup;

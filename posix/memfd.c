@@ -112,7 +112,22 @@ int posix_memfd_adopt(struct posix_process *process,
     if (unmapped != AETHER_OK)
         return unmapped;
     uint64_t flags = arguments[0];
+    bool readonly = (flags & AETHER_POSIX_MFD_DMABUF_RDONLY) != 0;
+    if (readonly && !(flags & AETHER_POSIX_MFD_DMABUF))
+        return AETHER_INVALID;
     struct posix_dmabuf *lease = NULL;
+    if (flags & AETHER_POSIX_MFD_SYNC) {
+        if ((flags & AETHER_POSIX_MFD_DMABUF) ||
+            completion->length != page_size)
+            return AETHER_INVALID;
+        int fd = posix_install_sync(
+            process, memory, (uint32_t)arguments[1],
+            flags & AETHER_POSIX_MFD_CLOEXEC ? AETHER_POSIX_FD_CLOEXEC : 0);
+        if (fd < 0)
+            return fd;
+        arguments[0] = (uint64_t)fd;
+        return AETHER_OK;
+    }
     if ((flags & AETHER_POSIX_MFD_DMABUF) != 0) {
         int result = posix_dmabuf_acquire((uint32_t)arguments[1], memory,
                                           completion->length, &lease);
@@ -123,7 +138,7 @@ int posix_memfd_adopt(struct posix_process *process,
     }
     int result = posix_install_memfd(
         process, memory, capacity, completion->length,
-        AETHER_POSIX_READ | AETHER_POSIX_WRITE,
+        AETHER_POSIX_READ | (readonly ? 0U : AETHER_POSIX_WRITE),
         (flags & AETHER_POSIX_MFD_CLOEXEC) != 0 ? AETHER_POSIX_FD_CLOEXEC : 0,
         lease);
     if (result < 0) {
@@ -131,6 +146,32 @@ int posix_memfd_adopt(struct posix_process *process,
         return result;
     }
     arguments[0] = (uint64_t)result;
+    return AETHER_OK;
+}
+
+int posix_sync_memory(struct posix_process *process,
+                      struct aether_posix_control *control, bool poll) {
+    uint64_t fd = control->arguments[0];
+    if (fd >= AETHER_POSIX_FD_LIMIT)
+        return AETHER_BAD_HANDLE;
+    struct posix_description *description =
+        process->descriptors[fd].description;
+    if (!description)
+        return AETHER_BAD_HANDLE;
+    if (description->kind != POSIX_DESCRIPTION_SYNC)
+        return AETHER_NOT_SUPPORTED;
+    /* Pollers map the status page. Importers pass its capability back to the
+     * GPU, which checks its identity before installing the Linux file. */
+    process->request->response.memory = description->sync_memory;
+    process->request->response.offset = 0;
+    process->request->response.length = page_size;
+    process->request->response.rights = AETHER_RIGHT_READ | AETHER_RIGHT_MAP;
+    if (!poll)
+        process->request->response.rights |= AETHER_RIGHT_INSPECT |
+                                             AETHER_RIGHT_DUPLICATE |
+                                             AETHER_RIGHT_TRANSFER;
+    control->arguments[0] = page_size;
+    control->arguments[1] = page_size;
     return AETHER_OK;
 }
 
@@ -144,6 +185,15 @@ int posix_memfd_request(struct posix_process *process,
     if (description == NULL)
         return AETHER_BAD_HANDLE;
     uint64_t command = arguments[1];
+    if (description->kind == POSIX_DESCRIPTION_SYNC) {
+        if (command == AETHER_POSIX_SYNC_PROVIDER && !arguments[2]) {
+            arguments[0] = description->sync_minor;
+            return AETHER_OK;
+        }
+        return command == AETHER_POSIX_SYNC_MEMORY && !arguments[2]
+                   ? posix_sync_memory(process, control, false)
+                   : AETHER_NOT_SUPPORTED;
+    }
     if (command == AETHER_POSIX_FILE_MEMORY) {
         if (arguments[2] > 1)
             return AETHER_INVALID;

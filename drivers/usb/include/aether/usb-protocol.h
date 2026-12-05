@@ -17,7 +17,14 @@ enum usb_operation {
     USB_CANCEL,
     USB_CLEAR_HALT,
     USB_CONFIGURATION,
-    USB_CLOSE
+    USB_CLOSE,
+    USB_DESCRIBE
+};
+
+struct usb_match_info {
+    uint16_t vendor, product, revision;
+    uint8_t device_class, device_subclass, device_protocol;
+    uint8_t interface_class, interface_subclass, interface_protocol, number;
 };
 
 /* Setup fields are little endian bytes; all other fields use the native ABI. */
@@ -29,8 +36,13 @@ struct usb_control {
     uint32_t length, actual, timeout_ms;
     uint8_t endpoint, type;
     uint16_t reserved;
-    uint8_t setup[8];
-    uint64_t value;
+    union {
+        struct {
+            uint8_t setup[8];
+            uint64_t value;
+        };
+        struct usb_match_info identity;
+    };
 };
 
 _Static_assert(sizeof(struct usb_control) == AETHER_IPC_CONTROL_SIZE,

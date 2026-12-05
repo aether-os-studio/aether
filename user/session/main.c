@@ -1,5 +1,6 @@
 /* The graphical session: what a machine somebody looks at is handed to. */
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
@@ -29,7 +30,7 @@
 #define BUS_SOCKET RUNTIME_DIR "/bus"
 #define BUS_ADDRESS "unix:path=" BUS_SOCKET
 #define SYSTEM_BUS_SOCKET "/run/dbus/system_bus_socket"
-#define DRM_CARD "/dev/dri/card0"
+#define DRM_DIR "/dev/dri"
 #define WAYLAND_SOCKET RUNTIME_DIR "/wayland-0"
 #define WAYLAND_DISPLAY_NAME "wayland-0"
 #define XWAYLAND_DISPLAY_NAME ":0"
@@ -74,10 +75,13 @@ static void complain(const char *text) {
 static void stop_child(pid_t child) {
     if (child <= 0)
         return;
+    pid_t ended = waitpid(child, NULL, WNOHANG);
+    if (ended == child || (ended < 0 && errno == ECHILD))
+        return;
     if (kill(child, SIGTERM) < 0 && errno != ESRCH)
         complain("cannot stop a desktop child");
     for (unsigned int attempt = 0; attempt < 100; ++attempt) {
-        pid_t ended = waitpid(child, NULL, WNOHANG);
+        ended = waitpid(child, NULL, WNOHANG);
         if (ended == child || (ended < 0 && errno == ECHILD))
             return;
         if (ended < 0 && errno != EINTR)
@@ -109,22 +113,41 @@ static bool wait_for_socket(const char *path, int tenths) {
     return false;
 }
 
-/* Whether the card every compositor here renders on has been published. */
-static bool card_is_there(void) {
-    struct stat status;
-    if (stat(DRM_CARD, &status) != 0)
+static bool card_is_there(bool report) {
+    DIR *dir = opendir(DRM_DIR);
+    if (!dir) {
+        if (report)
+            complain("cannot open " DRM_DIR);
         return false;
-    return S_ISCHR(status.st_mode);
-}
-
-/* Wait for the card, in tenths of a second. False when it did not appear. */
-static bool wait_for_card(int tenths) {
-    for (int waited = 0; waited < tenths; ++waited) {
-        if (card_is_there())
-            return true;
-        (void)usleep(100000);
     }
-    return false;
+    bool found = false;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (entry == NULL) {
+            if (report && errno != 0)
+                complain("cannot read " DRM_DIR);
+            break;
+        }
+        const char *name = entry->d_name;
+        if (strncmp(name, "card", 4) || !name[4] ||
+            name[4 + strspn(name + 4, "0123456789")])
+            continue;
+        struct stat status;
+        if (fstatat(dirfd(dir), name, &status, 0) != 0) {
+            if (report)
+                complain(name);
+            continue;
+        }
+        if (S_ISCHR(status.st_mode)) {
+            (void)fprintf(stdout, "session: found %s/%s\n", DRM_DIR, name);
+            (void)fflush(stdout);
+            found = true;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
 }
 
 /* The same wait for the compositor, ended early by the compositor itself: a
@@ -136,8 +159,13 @@ static bool wait_for_compositor(const char *path, pid_t compositor,
         if (socket_is_there(path))
             return true;
         int status = 0;
-        if (waitpid(compositor, &status, WNOHANG) == compositor)
+        if (waitpid(compositor, &status, WNOHANG) == compositor) {
+            if (WIFSIGNALED(status))
+                say_number("child exited before binding its socket, signal", WTERMSIG(status));
+            else if (WIFEXITED(status))
+                say_number("child exited before binding its socket, status", WEXITSTATUS(status));
             return false;
+        }
         (void)usleep(100000);
     }
     return false;
@@ -169,6 +197,30 @@ static bool run(char *const argv[]) {
             return false;
     }
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+/* Capture the discovery messages in the session log while the display is
+ * still unavailable. */
+static void log_drm_probe(void) {
+    char *const probe[] = {"/bin/sh", "-c",
+                           "/usr/bin/dmesg --color=never | "
+                           "/usr/bin/grep -F 'drm: display/'",
+                           NULL};
+    (void)run(probe);
+}
+
+static bool wait_for_card(void) {
+    for (int waited = 0; waited < DRM_BOUND_TENTHS; ++waited) {
+        bool report = waited == 100;
+        if (card_is_there(report))
+            return true;
+        if (report) {
+            say("still waiting for a DRM primary node");
+            log_drm_probe();
+        }
+        (void)usleep(100000);
+    }
+    return card_is_there(true);
 }
 
 /* The session is over, and a person is left in front of a machine that is not
@@ -203,7 +255,8 @@ int main(int argc, char **argv) {
     /* The programs that search, and the ones the compositor starts for itself.
      */
     (void)setenv("PATH", "/bin:/usr/bin:/sbin:/usr/sbin", 1);
-    (void)setenv("HOME", "/root", 1);
+    if (!desktop)
+        (void)setenv("HOME", "/root", 1);
     (void)setenv("TERM", "vt100", 1);
 
     /* 1. */
@@ -338,6 +391,10 @@ int main(int argc, char **argv) {
         if (bus_daemon < 0 ||
             !wait_for_compositor(BUS_SOCKET, bus_daemon, UDEV_BOUND_TENTHS)) {
             say("the session bus did not start");
+            if (desktop || managed) {
+                stop_child(bus_daemon);
+                return 1;
+            }
             hand_over_to_a_shell();
         }
     }
@@ -360,9 +417,9 @@ int main(int argc, char **argv) {
     /* The boot does not wait for drivers, so a slow card can arrive after this
      * point. A machine without one fails below, as it always did, only later:
      * nothing tells "still starting" from "not there". */
-    if (!card_is_there()) {
+    if (!card_is_there(false)) {
         say("waiting for the graphics card");
-        if (wait_for_card(DRM_BOUND_TENTHS)) {
+        if (wait_for_card()) {
             /* The compositor finds the card through udev, not by its path. */
             char *const settle[] = {(char *)UDEV_ADMIN, (char *)"settle",
                                     (char *)"--timeout=20", NULL};
@@ -370,6 +427,7 @@ int main(int argc, char **argv) {
                 say("the udev daemon did not work through the card");
         } else {
             say("no graphics card appeared");
+            log_drm_probe();
         }
     }
 
@@ -408,7 +466,6 @@ int main(int argc, char **argv) {
     if (umbriel) {
         (void)setenv("WLR_BACKENDS", "drm,libinput", 0);
         (void)setenv("WLR_RENDERER", "gles2", 0);
-        (void)setenv("WLR_DRM_DEVICES", "/dev/dri/card0", 0);
         say("selected Umbriel");
     } else if (greeter) {
         (void)setenv("NOCTALIA_GREETER_LOG", "stderr", 0);
@@ -433,6 +490,11 @@ int main(int argc, char **argv) {
             char *const log[] = {"/usr/bin/cat",
                                  GREETER_RUNTIME_DIR "/session.log", NULL};
             (void)run(log);
+        }
+        if (desktop || managed) {
+            stop_child(compositor);
+            stop_child(bus_daemon);
+            return 1;
         }
         hand_over_to_a_shell();
     }

@@ -7,9 +7,11 @@ Conflicts=getty@tty1.service console-getty.service
 After=getty@tty1.service console-getty.service
 
 [Service]
-ExecStart=/usr/sbin/aether-session --managed
+ExecStart=/bin/bash /usr/lib/aether/log-service /var/log/aether/session.log /usr/sbin/aether-session --managed
 PassEnvironment=AETHER_COMPOSITOR
 Restart=on-failure
+LogsDirectory=aether
+LogsDirectoryMode=0750
 StandardInput=tty-force
 StandardOutput=journal+console
 TTYPath=/dev/tty1
