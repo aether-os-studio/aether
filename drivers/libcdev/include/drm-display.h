@@ -12,4 +12,6 @@ struct drm_display_ops {
 int drm_display_publish(aether_handle_t bus,
                         const struct aether_display_identity *identity,
                         const struct drm_display_ops *ops, uint32_t *number);
+/* Allow identity requests after the DRM character devices can be opened. */
+void drm_display_ready(void);
 #endif

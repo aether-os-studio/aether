@@ -39,6 +39,7 @@
 #include <unistd.h>
 
 #include <aether/boot.h>
+#include <aether/cdev.h>
 #include <aether/cpu.h>
 #include <aether/exec.h>
 
@@ -198,7 +199,8 @@ int __aether_fd_poll(int descriptor, int writing, int *ready, int *hangup,
         return EBADF;
     /* Shared streams retain their ring across probes; listening sockets and
        other descriptors still need the server's readiness query. */
-    if (__aether_stream_readiness(descriptor, writing ? 1 : 0, ready) == 0)
+    if (__aether_stream_readiness(descriptor, writing ? 1 : 0, ready, hangup) ==
+        0)
         return 0;
     if (__aether_socket_readiness(descriptor, writing, ready, hangup, failed) ==
         0)
@@ -365,6 +367,8 @@ static bool answer_is_written_back(uint32_t operation) {
 }
 
 static uint32_t granted_rights(uint32_t operation) {
+    if (operation == AETHER_POSIX_FD_CDEV)
+        return AETHER_CDEV_SHARE_RIGHTS;
     if (operation == AETHER_POSIX_WIFI_REGISTER)
         return AETHER_RIGHT_WRITE;
     /* A memfd's memory stops being the request's and becomes a file's, which

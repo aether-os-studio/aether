@@ -43,6 +43,7 @@ struct posix_pipe {
     struct pipe_message *message_tail;
     /* Whether this stream has been collected and given back. */
     bool collected;
+    bool duplex;
 };
 
 /* The ring's own lock, held for every read and write of its header and of the
@@ -198,6 +199,9 @@ static struct session_pool sessions;
 /* Whether the walk in `posix_pipe_poll` has anything to do before its next
  * scheduled turn. */
 static _Atomic uint32_t sessions_dirty;
+/* Workers notify the pipe service after publishing the last close. Only the
+ * service retires connected ends and tears down their stream sessions. */
+static _Atomic(struct posix_pipe_end *) closed_ends;
 
 static aether_handle_t queue;
 static uintptr_t queue_mapping;
@@ -208,10 +212,16 @@ static uint64_t next_tag = 1;
 static unsigned int status_countdown;
 
 static uint64_t tag_for(size_t id, bool session) {
-    if (next_tag >= (UINT64_C(1) << (63U - SESSION_ID_BITS)))
-        return 0;
-    return (next_tag++ << SESSION_ID_BITS) | (id + 1) |
-           (session ? SESSION_TAG : 0);
+    ulock_lock(&end_pool.lock);
+    uint64_t generation = next_tag;
+    if (generation < (UINT64_C(1) << (63U - SESSION_ID_BITS)))
+        ++next_tag;
+    else
+        generation = 0;
+    ulock_unlock(&end_pool.lock);
+    return generation == 0 ? 0
+                           : (generation << SESSION_ID_BITS) | (id + 1) |
+                                 (session ? SESSION_TAG : 0);
 }
 
 static size_t tag_id(uint64_t tag) { return (size_t)(tag & SESSION_ID_LIMIT); }
@@ -284,17 +294,16 @@ struct pipe_front {
     size_t plain;
 };
 
-/* Snapshot the bytes and ancillary boundary under the same pool lock. */
+/* Clients share the ring lock. Never wait for it with the message pool held. */
 static struct pipe_front message_front(struct posix_pipe *pipe) {
-    ulock_lock(&message_pool.lock);
     ring_lock(pipe);
+    ulock_lock(&message_pool.lock);
     struct pipe_front front = {
         .position =
             atomic_load_explicit(&pipe->header->written, memory_order_relaxed) -
             pipe->header->used,
         .used = pipe->header->used,
         .plain = pipe->header->used};
-    ring_unlock(pipe);
     struct pipe_message *message = pipe->message_head;
     while (message != NULL && message->start < front.position)
         message = message->next;
@@ -307,19 +316,12 @@ static struct pipe_front message_front(struct posix_pipe *pipe) {
     }
     front.message = session_pool_hold_locked(&message_pool, front.message);
     ulock_unlock(&message_pool.lock);
+    ring_unlock(pipe);
     return front;
 }
 
 static struct pipe_message *message_at_head(struct posix_pipe *pipe) {
     return message_front(pipe).message;
-}
-
-/* Whether the ring has a message to hand over now, which is the whole of what a
- * waiting receive is waiting for. */
-static bool message_waiting(struct posix_pipe *pipe) {
-    struct pipe_message *message = message_at_head(pipe);
-    session_pool_put(&message_pool, message);
-    return message != NULL;
 }
 
 static void ring_dispose(struct posix_pipe *pipe) {
@@ -376,6 +378,13 @@ static void ring_publish(struct posix_pipe *pipe) {
         ended |= AETHER_RING_READERS;
     if (writes_ended(pipe) && pipe->writers == 0)
         ended |= AETHER_RING_WRITERS;
+    if (pipe->duplex) {
+        if (reads_ended(pipe) || writes_ended(pipe))
+            ended |= AETHER_RING_FORWARD_SHUT;
+        if (!pipe->reader->open || !pipe->writer->open ||
+            pipe->reader->shut_writes || pipe->writer->shut_reads)
+            ended |= AETHER_RING_REVERSE_SHUT;
+    }
     /* Said without the ring's own lock, which is the one thing about this
      * function that is unlike the rest of this file. */
     aether_ring_publish(header, ended);
@@ -385,13 +394,12 @@ static void ring_publish(struct posix_pipe *pipe) {
 /* A stream is collected when nothing is left that could move a byte through
  * it: both of its ends are closed and no request is connected. */
 static void collect(struct posix_pipe *pipe) {
-    /* Whether the stream is over and the claim on it are one step: the two ends
-     * of a stream belong to two programs, so the closes that make it over
-     * arrive as two turns, and each of them walks the streams its own end is
-     * on. */
+    /* A worker can still be publishing EOF after clearing open. Retiring
+     * the end hands collection to this service thread after that last use. */
     ulock_lock(&ring_pool.lock);
-    bool over = !pipe->collected && pipe->memory != 0 && !pipe->reader->open &&
-                !pipe->writer->open && pipe->references == 0;
+    bool over = !pipe->collected && pipe->memory != 0 &&
+                pipe->reader->retired && pipe->writer->retired &&
+                pipe->references == 0;
     if (over)
         pipe->collected = true;
     ulock_unlock(&ring_pool.lock);
@@ -465,10 +473,11 @@ static void end_reference(struct posix_pipe_end *end, int delta) {
 }
 
 static void end_collect(struct posix_pipe_end *end) {
-    if (end->reads != NULL)
-        collect(end->reads);
-    if (end->writes != NULL && end->writes != end->reads)
-        collect(end->writes);
+    struct posix_pipe *reads = end->reads, *writes = end->writes;
+    if (reads != NULL)
+        collect(reads);
+    if (writes != NULL && writes != reads)
+        collect(writes);
 }
 
 /* An end made and then abandoned, before anything else lists it: there is no
@@ -574,18 +583,10 @@ static void clear_payload(struct pipe_session *session) {
     session->payload_offset = 0;
 }
 
-/* The two questions the walks below ask of a session when they take the list
- * rather than walking it in place -- see `session_pool_collect`. */
 static bool every_session(const void *element, void *context) {
     (void)element;
     (void)context;
     return true;
-}
-
-static bool session_of_end(const void *element, void *context) {
-    const struct pipe_session *session = element;
-    const struct posix_pipe_end *end = context;
-    return session->end == end && !session->pending && !session->responding;
 }
 
 static void release_session(struct pipe_session *session) {
@@ -608,10 +609,6 @@ void posix_pipe_close(struct posix_pipe_end *end) {
         1)
         return;
     end->open = false;
-    /* An end that has closed is a session the walk has to see -- what it does
-     * about it is let go of the session that was holding it -- and the client
-     * asking for this is nowhere near the queue the walk is driven from. */
-    atomic_store_explicit(&sessions_dirty, 1, memory_order_release);
     (void)aether_channel_close(end->channel);
     (void)aether_destroy_handle(end->channel);
     end->channel = 0;
@@ -620,21 +617,12 @@ void posix_pipe_close(struct posix_pipe_end *end) {
      * collects the ring, and a ring that has been given back has nowhere to say
      * anything. */
     end_publish(end);
-    /* Every request through this end, which is the list of the requests there
-     * are rather than the table they were in. */
-    size_t count = 0;
-    void **through =
-        session_pool_collect(&sessions, session_of_end, end, &count);
-    for (size_t at = 0; at < count; ++at) {
-        struct pipe_session *session = through[at];
-        release_session(session);
-        /* The collector's reference, and the pool's with it: the release above
-         * took the session off the list, and this is what gives its room back.
-         */
-        session_pool_put(&sessions, session);
-    }
-    ufree(through);
-    end_collect(end);
+    struct posix_pipe_end *head =
+        atomic_load_explicit(&closed_ends, memory_order_relaxed);
+    do {
+        end->closed_next = head;
+    } while (!atomic_compare_exchange_weak_explicit(
+        &closed_ends, &head, end, memory_order_release, memory_order_relaxed));
 }
 
 int posix_pipe_shutdown(struct posix_pipe_end *end, uint32_t how) {
@@ -859,13 +847,11 @@ bool posix_pipe_inject_message(struct posix_pipe_end *end, const void *bytes,
      * below: a program on the far end of this ring reads it as the server
      * writes, and a message that fitted when it was looked for may not fit when
      * it is written. */
-    ulock_lock(&message_pool.lock);
     ring_lock(pipe);
     uint32_t used = pipe->header->used;
     if (PIPE_CAPACITY - used < length) {
         ring_unlock(pipe);
-        session_pool_release_locked(&message_pool, message);
-        ulock_unlock(&message_pool.lock);
+        session_pool_release(&message_pool, message);
         return false;
     }
     message->length = length;
@@ -878,7 +864,9 @@ bool posix_pipe_inject_message(struct posix_pipe_end *end, const void *bytes,
     message->source_known = true;
     message->unix_source_length = 0;
     message->arrived = 0;
+    ulock_lock(&message_pool.lock);
     message_append_locked(pipe, message);
+    ulock_unlock(&message_pool.lock);
     size_t tail = ((size_t)pipe->header->begin + used) % PIPE_CAPACITY;
     size_t first = PIPE_CAPACITY - tail;
     if (first > length)
@@ -889,7 +877,6 @@ bool posix_pipe_inject_message(struct posix_pipe_end *end, const void *bytes,
     atomic_fetch_add_explicit(&pipe->header->written, length,
                               memory_order_relaxed);
     ring_unlock(pipe);
-    ulock_unlock(&message_pool.lock);
     /* A reader asleep on an empty ring is waiting for a message, and there is
      * one however it got here. */
     ring_moved(pipe, true);
@@ -946,8 +933,10 @@ int posix_pipe_pair(struct posix_pipe_end **first,
     one->reads = out;
     out->writer = zero;
     out->reader = one;
+    out->duplex = true;
     back->writer = one;
     back->reader = zero;
+    back->duplex = true;
     *first = zero;
     *second = one;
     return AETHER_OK;
@@ -1455,7 +1444,11 @@ bool posix_pipe_message_ready(struct posix_process *process,
      * parked before that send must resume for those bytes too. */
     if (atomic_load_explicit(&ring->header->used, memory_order_acquire) != 0)
         return true;
-    if (message_waiting(ring))
+    /* A zero-length datagram publishes a message without adding bytes.
+     * The dispatcher holds the request pool here. Leave taking the shared
+     * ring lock and checking the head to the receiving worker. */
+    if (atomic_load_explicit(&ring->header->messages, memory_order_acquire) !=
+        0)
         return true;
     /* And the end of the stream is a reason to run a receive again, because a
      * read of a ring whose writers are gone answers with nothing and does so at
@@ -1528,7 +1521,14 @@ int posix_pipe_poll_fd(struct posix_process *process,
                 atomic_load_explicit(&ring->header->messages,
                                      memory_order_relaxed) != 0;
     }
-    control->arguments[0] = ready ? 1 : 0;
+    uint32_t ended =
+        atomic_load_explicit(&ring->header->ended, memory_order_acquire);
+    uint32_t both = AETHER_RING_FORWARD_SHUT | AETHER_RING_REVERSE_SHUT;
+    control->arguments[0] = ready || (ended & AETHER_RING_FORWARD_SHUT);
+    control->arguments[2] = (ended & both) == both;
+    control->arguments[4] =
+        (ended & (direction ? AETHER_RING_REVERSE_SHUT
+                            : AETHER_RING_FORWARD_SHUT)) != 0;
     return AETHER_OK;
 }
 
@@ -1749,22 +1749,22 @@ int posix_pipe_send_message(struct posix_process *process,
                 memcpy(message->control, carried_control, carried_length);
         }
         /* Publish ancillary data together with its bytes. */
-        if (message != NULL)
-            ulock_lock(&message_pool.lock);
         ring_lock(ring);
         uint32_t used = ring->header->used;
         if ((size_t)used + (size_t)payload > PIPE_CAPACITY) {
             ring_unlock(ring);
             if (message != NULL) {
-                ulock_unlock(&message_pool.lock);
                 for (uint64_t index = 0; index < count; ++index)
                     posix_description_put(message->descriptors[index]);
                 session_pool_release(&message_pool, message);
             }
             result = AETHER_POSIX_WOULD_BLOCK;
         } else {
-            if (message != NULL)
+            if (message != NULL) {
+                ulock_lock(&message_pool.lock);
                 message_append_locked(ring, message);
+                ulock_unlock(&message_pool.lock);
+            }
             size_t tail = ((size_t)ring->header->begin + used) % PIPE_CAPACITY;
             size_t first = PIPE_CAPACITY - tail;
             if (first > payload)
@@ -1778,8 +1778,6 @@ int posix_pipe_send_message(struct posix_process *process,
                                       memory_order_relaxed);
             control->arguments[0] = payload;
             ring_unlock(ring);
-            if (message != NULL)
-                ulock_unlock(&message_pool.lock);
             /* A reader asleep on an empty ring is waiting for bytes, and these
              * are bytes however they arrived. */
             ring_moved(ring, true);
@@ -1790,16 +1788,14 @@ int posix_pipe_send_message(struct posix_process *process,
 }
 
 /* Consume bytes only if the absolute read position is unchanged. */
-static size_t ring_take_at(struct posix_pipe *ring, unsigned char *target,
-                           size_t amount, uint64_t start) {
-    ring_lock(ring);
+static size_t ring_take_at_locked(struct posix_pipe *ring,
+                                  unsigned char *target, size_t amount,
+                                  uint64_t start) {
     uint64_t position =
         atomic_load_explicit(&ring->header->written, memory_order_relaxed) -
         ring->header->used;
-    if (position != start) {
-        ring_unlock(ring);
+    if (position != start)
         return 0;
-    }
     uint32_t used = ring->header->used;
     if (amount > used)
         amount = used;
@@ -1813,7 +1809,6 @@ static size_t ring_take_at(struct posix_pipe *ring, unsigned char *target,
     }
     ring->header->begin = (uint32_t)((head + amount) % PIPE_CAPACITY);
     ring->header->used = (uint32_t)(used - amount);
-    ring_unlock(ring);
     return amount;
 }
 
@@ -2029,14 +2024,16 @@ int posix_pipe_receive_message(struct posix_process *process,
             message->length < payload_room ? message->length : payload_room;
         size_t taken = 0;
         bool consumed = false;
+        ring_lock(ring);
         ulock_lock(&message_pool.lock);
         if (message->ring == ring) {
-            taken = ring_take_at(ring, region, amount, message->start);
+            taken = ring_take_at_locked(ring, region, amount, message->start);
             consumed = taken != 0 || amount == 0;
             if (consumed)
                 message_unlink_locked(message);
         }
         ulock_unlock(&message_pool.lock);
+        ring_unlock(ring);
         if (!consumed) {
             session_pool_put(&message_pool, message);
             (void)aether_unmap(0, (uint64_t)window, size);
@@ -2116,13 +2113,16 @@ int posix_pipe_receive_message(struct posix_process *process,
          * answered is what was there rather than what was there a moment ago:
          * the far end of the ring is a program that may have written more, or
          * read some of it, in between. */
-        control->arguments[0] =
-            peeking ? ring_peek(ring, region, (size_t)payload_room)
-                    : ring_take_at(ring, region,
-                                   bound < (size_t)payload_room
-                                       ? bound
-                                       : (size_t)payload_room,
-                                   front.position);
+        if (peeking)
+            control->arguments[0] =
+                ring_peek(ring, region, (size_t)payload_room);
+        else {
+            size_t amount = bound < payload_room ? bound : (size_t)payload_room;
+            ring_lock(ring);
+            control->arguments[0] =
+                ring_take_at_locked(ring, region, amount, front.position);
+            ring_unlock(ring);
+        }
         if (!peeking && control->arguments[0] == 0 && bound != 0) {
             (void)aether_unmap(0, (uint64_t)window, size);
             return receive_without_a_message(process, ring, flags, completion);
@@ -2163,7 +2163,17 @@ void posix_pipe_observe(struct aether_queue_wait *wait) {
 }
 
 bool posix_pipe_poll(uint64_t now) {
-    bool work = false;
+    struct posix_pipe_end *end =
+        atomic_exchange_explicit(&closed_ends, NULL, memory_order_acquire);
+    bool work = end != NULL;
+    if (work)
+        atomic_store_explicit(&sessions_dirty, 1, memory_order_release);
+    while (end != NULL) {
+        struct posix_pipe_end *next = end->closed_next;
+        end->retired = true;
+        end_collect(end);
+        end = next;
+    }
     for (size_t count = 0; count < 32; ++count) {
         struct aether_completion completion;
         aether_handle_t payload;

@@ -999,7 +999,11 @@ int posix_pty_terminal_request(struct posix_process *process,
     if (operation == AETHER_POSIX_TERMINAL_ACQUIRE)
         return arguments[2] <= 1 ? acquire(process, pty, arguments[2] != 0)
                                  : AETHER_INVALID;
-    if (process->pty != pty || pty->session != process->sid)
+    bool master_query =
+        posix_pty_side_of(description->entry.device) == POSIX_PTY_MASTER &&
+        (operation == AETHER_POSIX_TERMINAL_GET_GROUP ||
+         operation == AETHER_POSIX_TERMINAL_GET_SESSION);
+    if (!master_query && (process->pty != pty || pty->session != process->sid))
         return AETHER_POSIX_NOT_TERMINAL;
     if (operation == AETHER_POSIX_TERMINAL_RELEASE) {
         posix_pty_exit(process);
@@ -1010,6 +1014,8 @@ int posix_pty_terminal_request(struct posix_process *process,
         return AETHER_OK;
     }
     if (operation == AETHER_POSIX_TERMINAL_GET_SESSION) {
+        if (pty->session == 0)
+            return AETHER_POSIX_NOT_TERMINAL;
         arguments[0] = pty->session;
         return AETHER_OK;
     }

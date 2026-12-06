@@ -6,7 +6,10 @@
  * the receiver maps and may hand on. */
 static uint32_t capability_rights(uint32_t operation) {
     switch (operation) {
+    case AETHER_CDEV_SHARE:
+        return AETHER_CDEV_SHARE_RIGHTS;
     case AETHER_CDEV_OPEN:
+    case AETHER_CDEV_REOPEN:
         return AETHER_RIGHT_WRITE;
     case AETHER_CDEV_ATTACH:
     case AETHER_CDEV_MMAP:

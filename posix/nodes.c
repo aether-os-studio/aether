@@ -1201,22 +1201,23 @@ static struct posix_node_mount *mount_new(const char *path, uint32_t mode,
      * mounted under goes in the room's own fields -- and a name that will not
      * fit gives the room back, so a mount that was never made holds nothing. */
     size_t id = 0;
-    struct posix_node_mount *mount = session_pool_acquire(&mount_pool, &id);
+    ulock_lock(&mount_pool.lock);
+    struct posix_node_mount *mount =
+        session_pool_acquire_locked(&mount_pool, &id);
     if (mount == NULL) {
+        ulock_unlock(&mount_pool.lock);
         node_put(root);
         return NULL;
     }
-    /* The link the pool put in is the pool's, so it is put back over the copy
-     * rather than being written over by it. */
-    struct session_link link = mount->link;
-    *mount =
-        (struct posix_node_mount){.root = root->identifier, .devices = devices};
-    mount->link = link;
+    mount->root = root->identifier;
+    mount->devices = devices;
     if (posix_vfs_name_add(&mount->names, path) != AETHER_OK) {
+        session_pool_release_locked(&mount_pool, mount);
+        ulock_unlock(&mount_pool.lock);
         node_put(root);
-        session_pool_release(&mount_pool, mount);
         return NULL;
     }
+    ulock_unlock(&mount_pool.lock);
     return mount;
 }
 

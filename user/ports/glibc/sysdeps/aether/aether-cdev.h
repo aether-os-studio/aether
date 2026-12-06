@@ -1,5 +1,5 @@
 /* Character devices whose driver is a server on the bus (`aether/cdev.h`).
-   The session is this library's; posix only owns the descriptor number. */
+   The session is local to this library. POSIX holds the driver file. */
 
 #ifndef AETHER_CDEV_GLIBC_H
 #define AETHER_CDEV_GLIBC_H
@@ -22,9 +22,6 @@ bool __aether_cdev_ioctl(int descriptor, unsigned long request, void *argument,
                          int64_t *result) attribute_hidden;
 int64_t __aether_sync_file_ioctl(int fd, unsigned long request,
                                  void *argument) attribute_hidden;
-
-/* Attach a descriptor opened before this program was (exec) or before fork. */
-bool __aether_cdev_adopt(int descriptor) attribute_hidden;
 
 bool __aether_cdev_write(int descriptor, const void *buffer, size_t size,
                          ssize_t *actual, int *error) attribute_hidden;

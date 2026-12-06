@@ -20,6 +20,7 @@
 #include "pollwatch.h"
 #include "vfs.h"
 #include <aether/ambus.h>
+#include <aether/cdev.h>
 #include <aether/syscall.h>
 #include <aether/string.h>
 #include <aether/umalloc.h>
@@ -444,6 +445,7 @@ static void publish_descriptor(struct posix_descriptor *descriptor) {
         &view->status_flags,
         description != NULL
             ? description->status |
+                  (description->cdev != 0 ? AETHER_POSIX_CDEV : 0) |
                   (descriptor->poll != NULL ? AETHER_POSIX_DIRECT_POLL : 0) |
                   (description->file_watch != NULL &&
                            description->file_watch->source->consume_on_poll
@@ -554,25 +556,20 @@ struct posix_process *posix_create(struct posix_process *parent, uint32_t pid,
         return NULL;
     }
     *error = AETHER_OK;
-    /* The link the pool put in is the pool's, so it is put back over the copy
-     * rather than being written over by it. */
-    struct session_link link = process->link;
-    *process = (struct posix_process){
-        .pid = pid != 0 ? pid
-                        : (uint32_t)atomic_fetch_add_explicit(
-                              &next_pid, 1, memory_order_relaxed),
-        .slot = (uint32_t)slot,
-        .ppid = parent != NULL ? parent->pid : 0,
-        .state = AETHER_POSIX_RUNNING,
-        /* A process is made by a parent or by nobody, and only the first of
-           those is the server starting one: `accept_root` is the call that
-           reaches here with no parent, and it is the one that answers a program
-           which connected. */
-        .connected = parent == NULL,
-        .view = (void *)(uintptr_t)address,
-        .view_memory = (uint64_t)memory,
-        .view_size = size};
-    process->link = link;
+    /* The pool cleared the record. Its live-list links may already be changing
+     * as other workers create processes. */
+    process->pid = pid != 0 ? pid
+                            : (uint32_t)atomic_fetch_add_explicit(
+                                  &next_pid, 1, memory_order_relaxed);
+    process->slot = (uint32_t)slot;
+    process->ppid = parent != NULL ? parent->pid : 0;
+    process->state = AETHER_POSIX_RUNNING;
+    process->start_ticks =
+        (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) / UINT64_C(10000000);
+    process->connected = parent == NULL;
+    process->view = (void *)(uintptr_t)address;
+    process->view_memory = (uint64_t)memory;
+    process->view_size = size;
     posix_cgroupfs_inherit(process, parent);
     process->pgid = parent != NULL ? parent->pgid : process->pid;
     process->parent_pgid = parent != NULL ? parent->pgid : 0;
@@ -682,6 +679,10 @@ static void description_release(struct posix_description *description) {
     posix_pty_close(description);
     if (description->channel != 0)
         (void)aether_destroy_handle(description->channel);
+    if (description->cdev != 0) {
+        (void)aether_channel_close(description->cdev);
+        (void)aether_destroy_handle(description->cdev);
+    }
     if (description->kind == POSIX_DESCRIPTION_SYNC)
         (void)aether_destroy_handle(description->sync_memory);
     /* The memory object a memfd stands for goes with the last descriptor of it,
@@ -1044,10 +1045,13 @@ static int install_description(struct posix_process *process, uint32_t minimum,
             UINT64_MAX)
         return AETHER_LIMIT;
     size_t slot = 0;
+    ulock_lock(&descriptions.lock);
     struct posix_description *description =
-        session_pool_acquire(&descriptions, &slot);
-    if (description == NULL)
+        session_pool_acquire_locked(&descriptions, &slot);
+    if (description == NULL) {
+        ulock_unlock(&descriptions.lock);
         return AETHER_LIMIT;
+    }
     /* The link the pool put in is the pool's, so it is put back over the copy
      * rather than being written over by it. */
     struct session_link link = description->link;
@@ -1059,6 +1063,7 @@ static int install_description(struct posix_process *process, uint32_t minimum,
     description->input_position = POSIX_INPUT_POSITION_NEW;
     description->identifier =
         atomic_fetch_add_explicit(&next_description, 1, memory_order_relaxed);
+    ulock_unlock(&descriptions.lock);
     attach_descriptor(&process->descriptors[minimum], description, flags);
     return (int)minimum;
 }
@@ -1201,6 +1206,49 @@ int posix_install_device(struct posix_process *process,
 void posix_advance(struct posix_description *description, uint64_t offset) {
     description->offset = offset;
     posix_description_publish(description);
+}
+
+int posix_fd_cdev(struct posix_process *process, uint64_t descriptor,
+                  uint64_t object, aether_handle_t capability) {
+    if (descriptor >= AETHER_POSIX_FD_LIMIT)
+        return AETHER_BAD_HANDLE;
+    struct posix_description *description =
+        process->descriptors[descriptor].description;
+    if (description == NULL || description->identifier != object)
+        return AETHER_BAD_HANDLE;
+    if (description->kind != POSIX_DESCRIPTION_DEVICE ||
+        (description->entry.mode & 0170000U) != 0020000U ||
+        (description->status & AETHER_POSIX_PATH) != 0)
+        return AETHER_WRONG_TYPE;
+
+    ulock_lock(&descriptions.lock);
+    int result;
+    if (capability != 0) {
+        result = description->cdev != 0
+                     ? AETHER_EXISTS
+                     : aether_cdev_send(capability, AETHER_CDEV_BIND, AETHER_OK,
+                                        0, 0, 0, NULL);
+        if (result == AETHER_OK) {
+            description->cdev = capability;
+            process->request->capability = 0;
+            for (struct posix_descriptor *alias = description->aliases;
+                 alias != NULL; alias = alias->next)
+                publish_descriptor(alias);
+        }
+    } else if (description->cdev != 0) {
+        int64_t copy = aether_duplicate_handle(
+            description->cdev, 0, AETHER_RIGHT_WRITE | AETHER_RIGHT_TRANSFER);
+        result = copy < 0 ? (int)copy : AETHER_OK;
+        if (result == AETHER_OK) {
+            process->request->response_owned =
+                process->request->response.capability = (aether_handle_t)copy;
+            process->request->response.rights = AETHER_RIGHT_WRITE;
+        }
+    } else {
+        result = AETHER_NOT_FOUND;
+    }
+    ulock_unlock(&descriptions.lock);
+    return result;
 }
 
 int posix_install_character(struct posix_process *process,

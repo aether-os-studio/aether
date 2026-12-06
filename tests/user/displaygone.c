@@ -1,11 +1,12 @@
-/* A display that goes away: it registers, answers the connection and what it
- * is, then gives its queue up, so the server lets the card go. */
+/* A display that goes away: it registers, becomes ready after the first
+ * identity probe, then gives its queue up once its nodes are published. */
 
 #include <aether/ambus.h>
 #include <aether/boot.h>
 #include <aether/display.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
+#include <stdbool.h>
 
 #define REPLY_RIGHTS (AETHER_RIGHT_READ | AETHER_RIGHT_MAP)
 
@@ -24,6 +25,17 @@ static void connected(aether_handle_t recipient, uint64_t cookie,
     struct aether_message response = {.capability = (uint64_t)session,
                                       .cookie = cookie,
                                       .rights = AMBUS_CHANNEL_RIGHTS,
+                                      .control_length = sizeof(control)};
+    memcpy(response.control, &control, sizeof(control));
+    (void)aether_channel_send(recipient, &response);
+}
+
+static void identity_busy(aether_handle_t recipient, uint64_t cookie) {
+    struct aether_display_control control = {.version = AETHER_DISPLAY_VERSION,
+                                             .operation =
+                                                 AETHER_DISPLAY_IDENTITY,
+                                             .status = AETHER_BUSY};
+    struct aether_message response = {.cookie = cookie,
                                       .control_length = sizeof(control)};
     memcpy(response.control, &control, sizeof(control));
     (void)aether_channel_send(recipient, &response);
@@ -100,6 +112,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     /* The channel the answers go back on, which is the one the connection
      * request offered. */
     aether_handle_t recipient = 0;
+    bool ready = false;
     for (;;) {
         struct aether_completion completion;
         aether_handle_t capability = 0;
@@ -134,13 +147,18 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             if (recipient != 0 && session > 0)
                 connected(recipient, completion.cookie, session);
         } else if (control.operation == AETHER_DISPLAY_IDENTITY) {
+            if (ready) {
+                if (recipient != 0)
+                    identified(recipient, completion.cookie);
+                const char left[] =
+                    "displaygone: the card answered and now goes away";
+                (void)aether_log_print(AETHER_LOG_INFO, left, sizeof(left) - 1);
+                linger();
+                break;
+            }
             if (recipient != 0)
-                identified(recipient, completion.cookie);
-            const char left[] =
-                "displaygone: the card answered and now goes away";
-            (void)aether_log_print(AETHER_LOG_INFO, left, sizeof(left) - 1);
-            linger();
-            break;
+                identity_busy(recipient, completion.cookie);
+            ready = true;
         }
         if (capability != 0)
             (void)aether_destroy_handle(capability);

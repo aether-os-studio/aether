@@ -37,6 +37,11 @@ int ambus_lookup(aether_handle_t bus, aether_handle_t reply, const char *name,
     return request(bus, reply, name, cookie, AMBUS_LOOKUP);
 }
 
+int ambus_lookup_owner(aether_handle_t bus, aether_handle_t reply,
+                       const char *name, uint64_t cookie) {
+    return request(bus, reply, name, cookie, AMBUS_LOOKUP_OWNER);
+}
+
 int ambus_watch(aether_handle_t bus, aether_handle_t notices,
                 const char *prefix, uint64_t cookie) {
     return request(bus, notices, prefix, cookie, AMBUS_WATCH);

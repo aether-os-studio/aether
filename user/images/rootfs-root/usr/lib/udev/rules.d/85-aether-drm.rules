@@ -1,0 +1,2 @@
+# Expose KMS card readiness to the system manager after udev has processed it.
+SUBSYSTEM=="drm", ENV{DEVTYPE}=="drm_minor", KERNEL=="card[0-9]*", TAG+="systemd"

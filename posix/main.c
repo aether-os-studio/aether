@@ -1040,6 +1040,7 @@ static void dispatch(struct posix_request *request,
     unsigned int used = 0;
     switch (control.operation) {
     case AETHER_POSIX_WAIT:
+    case AETHER_POSIX_FD_CDEV:
     case AETHER_POSIX_FD_SETFD:
     case AETHER_POSIX_FD_SETFL:
     case AETHER_POSIX_SETPGID:
@@ -1327,6 +1328,7 @@ static void dispatch(struct posix_request *request,
                    control.operation == AETHER_POSIX_MEMFD_ADOPT ||
                    control.operation == AETHER_POSIX_GROUPS ||
                    control.operation == AETHER_POSIX_FD_INSTALL ||
+                   control.operation == AETHER_POSIX_FD_CDEV ||
                    control.operation == AETHER_POSIX_WIFI_REGISTER;
     if (completion->control_length != sizeof(control) ||
         !arguments_valid(&control, used) || (!carries && capability != 0))
@@ -1764,6 +1766,16 @@ static void dispatch(struct posix_request *request,
             arguments[1] =
                 process->descriptors[arguments[0]].description->identifier;
         result = posix_close_fd(process, (uint32_t)arguments[0]);
+        break;
+    case AETHER_POSIX_FD_CDEV:
+        if (capability == 0 || completion->flags == AETHER_COMPLETION_CHANNEL) {
+            result =
+                posix_fd_cdev(process, arguments[0], arguments[1], capability);
+            capability = request->capability;
+            if (result == AETHER_OK)
+                arguments[0] = process->descriptors[arguments[0]]
+                                   .description->entry.device;
+        }
         break;
     case AETHER_POSIX_FD_DUP: {
         if (arguments[1] > UINT32_MAX || arguments[2] > 1 ||

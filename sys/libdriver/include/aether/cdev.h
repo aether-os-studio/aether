@@ -7,7 +7,7 @@
 /* A character device served by a driver, found on the bus as `cdev/<major>`.
  * Its ioctls run in the driver, which reaches back for user memory. */
 
-#define AETHER_CDEV_VERSION 0x43440001U
+#define AETHER_CDEV_VERSION 0x43440002U
 #define AETHER_CDEV_SLOTS 6U
 #define AETHER_CDEV_PREFIX "cdev/"
 
@@ -38,6 +38,7 @@ enum aether_cdev_operation {
     /* Session: map; the reply carries a memory object per range. */
     AETHER_CDEV_MMAP,
     AETHER_CDEV_READ,
+    /* A reply with cookie zero reports that the file has closed. */
     AETHER_CDEV_CLOSE,
     /* Session: the window and status page, sent once after OPEN. */
     AETHER_CDEV_ATTACH,
@@ -52,11 +53,21 @@ enum aether_cdev_operation {
     AETHER_CDEV_FD_EXPORT,
     /* Client to driver: the answer to one of the five above. */
     AETHER_CDEV_ANSWER,
-    /* Session: dup a file in place, for fork and SCM_RIGHTS peers. */
+    /* File endpoint: attach a new peer, carrying its reply channel. */
     AETHER_CDEV_REOPEN,
-    AETHER_CDEV_WRITE
+    AETHER_CDEV_WRITE,
+    /* Session: get the file endpoint for the POSIX open description. */
+    AETHER_CDEV_SHARE,
+    /* File endpoint: POSIX has taken responsibility for closing it. */
+    AETHER_CDEV_BIND,
+    /* Sent after OPEN/REOPEN: where the peer sends callback answers. */
+    AETHER_CDEV_ANSWER_CHANNEL
 };
-#define AETHER_CDEV_OPERATION_MAX AETHER_CDEV_WRITE
+#define AETHER_CDEV_OPERATION_MAX AETHER_CDEV_ANSWER_CHANNEL
+
+#define AETHER_CDEV_SHARE_RIGHTS                                               \
+    (AETHER_RIGHT_WRITE | AETHER_RIGHT_MANAGE | AETHER_RIGHT_TRANSFER |        \
+     AETHER_RIGHT_DUPLICATE)
 
 /* FD_MEMORY arguments[1] and FD_EXPORT arguments[2]. */
 #define AETHER_CDEV_EXPORT_DMABUF 0U
@@ -93,8 +104,8 @@ struct aether_cdev_node {
     uint32_t kind;
 };
 
-/* Slots of each message, named so the two ends agree. OPEN: minor, flags,
- * program; reply: file identifier, file token. */
+/* Slots of each message, named so the two ends agree. OPEN: minor, flags;
+ * OPEN/REOPEN reply: file identifier, file token, features. */
 #define AETHER_CDEV_OPEN_MINOR 0U
 #define AETHER_CDEV_OPEN_FLAGS 1U
 #define AETHER_CDEV_OPEN_FILE 0U

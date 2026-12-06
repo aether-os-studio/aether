@@ -94,7 +94,6 @@ static void instance_dispose(struct posix_inotify *instance) {
      * collected: both of its ends are now closed and nothing is reading. */
     if (instance->source != NULL)
         posix_pipe_close(instance->source);
-    session_pool_release(&instance_pool, instance);
 }
 
 /* Forget the instances that are over, so that the room they take can be used
@@ -115,12 +114,13 @@ static void sweep(void) {
              * that is over. */
             if (instance->reader == NULL)
                 continue;
-            if (!instance_live(instance)) {
+            if (link->holders == 1 && !instance_live(instance)) {
                 dead = instance;
+                session_pool_hold_locked(&instance_pool, dead);
+                session_pool_release_locked(&instance_pool, dead);
                 break;
             }
         }
-        session_pool_hold_locked(&instance_pool, dead);
         ulock_unlock(&instance_pool.lock);
         if (dead == NULL)
             return;
@@ -149,18 +149,19 @@ int posix_inotify_create(struct posix_process *process, uint32_t status,
      * not be taken leaves the stream to be closed, which is what collects it.
      */
     size_t id = 0;
-    struct posix_inotify *instance = session_pool_acquire(&instance_pool, &id);
+    ulock_lock(&instance_pool.lock);
+    struct posix_inotify *instance =
+        session_pool_acquire_locked(&instance_pool, &id);
     if (instance == NULL) {
+        ulock_unlock(&instance_pool.lock);
         (void)posix_close_fd(process, number);
         posix_pipe_close(source);
         return AETHER_LIMIT;
     }
-    /* The link the pool put in is the pool's, so it is put back over the copy
-     * rather than being written over by it. */
-    struct session_link link = instance->link;
-    *instance = (struct posix_inotify){
-        .reader = reader, .source = source, .next_watch = 1};
-    instance->link = link;
+    instance->reader = reader;
+    instance->source = source;
+    instance->next_watch = 1;
+    ulock_unlock(&instance_pool.lock);
     *descriptor = number;
     return AETHER_OK;
 }
@@ -254,6 +255,9 @@ int posix_inotify_watch(struct posix_inotify *instance, const char *path,
                    AETHER_POSIX_IN_EVENT_FLAGS)) != 0)
         return AETHER_INVALID;
     mask = asked & AETHER_POSIX_IN_ALL_EVENTS;
+    size_t length = strlen(path);
+    if (length >= AETHER_POSIX_PATH_MAX)
+        return AETHER_POSIX_NAME_TOO_LONG;
     /* Watching a name that is already watched changes what the watch is about
      * rather than making a second one, which is Linux's rule and the one a
      * program relies on when it re-reads a configuration and asks for the same
@@ -269,8 +273,8 @@ int posix_inotify_watch(struct posix_inotify *instance, const char *path,
         struct posix_inotify_watch *watch = (struct posix_inotify_watch *)link;
         if (watch->instance != instance)
             continue;
-        if (strlen(watch->path) != strlen(path) ||
-            memcmp(watch->path, path, strlen(path)) != 0)
+        if (strlen(watch->path) != length ||
+            memcmp(watch->path, path, length) != 0)
             continue;
         watch->mask =
             (asked & AETHER_POSIX_IN_MASK_ADD) != 0 ? watch->mask | mask : mask;
@@ -278,21 +282,21 @@ int posix_inotify_watch(struct posix_inotify *instance, const char *path,
         ulock_unlock(&watch_pool.lock);
         return AETHER_OK;
     }
-    ulock_unlock(&watch_pool.lock);
-    size_t length = strlen(path);
-    if (length >= AETHER_POSIX_PATH_MAX)
-        return AETHER_POSIX_NAME_TOO_LONG;
     /* The room is taken once the name is known to fit, so a name that is too
      * long holds nothing and the watch is not left half made. */
     size_t id = 0;
-    struct posix_inotify_watch *watch = session_pool_acquire(&watch_pool, &id);
-    if (watch == NULL)
+    struct posix_inotify_watch *watch =
+        session_pool_acquire_locked(&watch_pool, &id);
+    if (watch == NULL) {
+        ulock_unlock(&watch_pool.lock);
         return AETHER_LIMIT;
+    }
     watch->instance = instance;
     watch->number = instance->next_watch++;
     watch->mask = mask;
     memcpy(watch->path, path, length + 1);
     *number = watch->number;
+    ulock_unlock(&watch_pool.lock);
     return AETHER_OK;
 }
 

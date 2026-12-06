@@ -151,10 +151,15 @@ static inline void *session_pool_hold_locked(struct session_pool *pool,
     return (void *)element;
 }
 
-/* The session an id names, or NULL when the id space has not reached it. */
+/* Table slots survive removal. Only members of the live list can be found
+ * by id, even when an existing holder still pins a detached record. */
 static inline void *session_pool_find_locked(struct session_pool *pool,
                                              size_t id) {
-    return id < pool->table_capacity ? pool->table[id] : NULL;
+    struct session_link *link =
+        id < pool->table_capacity ? pool->table[id] : NULL;
+    return link != NULL && (link->previous != NULL || pool->live == link)
+               ? link
+               : NULL;
 }
 
 /* The three a caller uses when it is not already inside the pool. */

@@ -531,3 +531,52 @@
  /**
   * lkl_sys_epoll_wait - wrapper for lkl_sys_epoll_pwait
   */
+--- a/arch/lkl/kernel/time.c
++++ b/arch/lkl/kernel/time.c
+@@ -39,6 +39,14 @@
+ 	*ts = ns_to_timespec64(lkl_ops->time());
+ }
+ 
++/* Userspace shares the host's monotonic clock with DRM. */
++void __init read_persistent_wall_and_boot_offset(struct timespec64 *wall_time,
++						 struct timespec64 *boot_offset)
++{
++	read_persistent_clock64(wall_time);
++	*boot_offset = *wall_time;
++}
++
+ /*
+  * Scheduler clock - returns current time in nanosec units.
+  *
+@@ -63,6 +71,20 @@
+ 	.flags	= CLOCK_SOURCE_IS_CONTINUOUS,
+ 	.mask	= CLOCKSOURCE_MASK(64),
+ };
++
++struct clocksource * __init clocksource_default_clock(void)
++{
++	static bool registered __initdata;
++
++	if (!registered) {
++		/* Start timekeeping on the host clock without an initial
++		 * interval measured by LKL jiffies. */
++		clocksource_register_khz(&clocksource, 1000000);
++		registered = true;
++	}
++
++	return &clocksource;
++}
+ 
+ static void *timer;
+ 
+@@ -132,10 +154,6 @@
+ 	if (ret)
+ 		pr_err("lkl: failed to request timer irq %u\n", timer_irq);
+ 
+-	ret = clocksource_register_khz(&clocksource, 1000000);
+-	if (ret)
+-		pr_err("lkl: unable to register clocksource\n");
+-
+ 	clockevents_config_and_register(&clockevent, NSEC_PER_SEC, 1, ULONG_MAX);
+ 
+ 	boot_time = lkl_ops->time();

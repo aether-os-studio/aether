@@ -9,6 +9,7 @@
 #include <aether/string.h>
 #include <aether/syscall.h>
 #include <aether/umalloc.h>
+#include <stdatomic.h>
 
 /* DRM clients use cdev. The display endpoint also serves fbcon and the
  * identity and dma-buf requests from posix. */
@@ -34,6 +35,7 @@ static struct {
     const struct drm_display_ops *ops;
     aether_handle_t memory;
     size_t identity_size;
+    atomic_bool ready;
 } display;
 
 static void connection_drop(size_t index) {
@@ -174,9 +176,15 @@ static void serve(size_t index) {
             aether_handle_t memory = 0;
             int result = AETHER_NOT_SUPPORTED;
             if (control.operation == AETHER_DISPLAY_IDENTITY) {
-                memory = display.memory;
-                length = out[0] = display.identity_size;
-                result = AETHER_OK;
+                /* The number is reserved before the DRM endpoint can be
+                 * registered. Publish its identity only once both can serve. */
+                result = AETHER_BUSY;
+                if (atomic_load_explicit(&display.ready,
+                                         memory_order_acquire)) {
+                    memory = display.memory;
+                    length = out[0] = display.identity_size;
+                    result = AETHER_OK;
+                }
             } else if (control.operation == AETHER_DISPLAY_HOLD &&
                        !connection->drawing) {
                 uint32_t id = 0;
@@ -338,4 +346,8 @@ int drm_display_publish(aether_handle_t bus,
     if (result != AETHER_OK)
         return result;
     return ops->start(display_main, NULL);
+}
+
+void drm_display_ready(void) {
+    atomic_store_explicit(&display.ready, true, memory_order_release);
 }

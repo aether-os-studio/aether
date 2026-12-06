@@ -436,8 +436,13 @@ int main(void) {
     assert(entries.live == &unused->link);
     memory_busy = false;
     unsigned int previous_closes = closes;
+    struct pager_entry *held = session_pool_find(&entries, index);
+    assert(held == unused);
     posix_pager_collect(PAGER_COLLECT_INTERVAL);
     assert(entries.live == NULL && closes == previous_closes + 1);
+    assert(session_pool_find(&entries, index) == NULL);
+    session_pool_put(&entries, held);
+    assert(session_pool_find(&entries, index) == NULL);
 
     struct aether_posix_control mapping = {
         .arguments = {0, 0, AETHER_PAGE_SIZE, AETHER_PROT_READ}};

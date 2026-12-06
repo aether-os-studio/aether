@@ -967,6 +967,7 @@ int lcompat_drm_serve(aether_handle_t bus, struct lcompat_pci *pci,
         goto out;
     }
     add_provider(&card);
+    drm_display_ready();
     fprintf(stderr, "%s: published /dev/dri/card%u and /dev/dri/renderD%u\n",
             identity.name, card.number, AETHER_DRM_RENDER_BASE + card.number);
     for (;;) {

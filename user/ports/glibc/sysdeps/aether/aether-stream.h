@@ -23,8 +23,8 @@ int __aether_stream_write(int descriptor, const void *buffer, size_t size,
 /* Readiness from a shared ring, mapped on first use; -1 requests a server
    probe. direction is AETHER_POSIX_STREAM_RING_READ or
    AETHER_POSIX_STREAM_RING_WRITE. */
-int __aether_stream_readiness(int descriptor, uint32_t direction,
-                              int *ready) attribute_hidden;
+int __aether_stream_readiness(int descriptor, uint32_t direction, int *ready,
+                              int *hangup) attribute_hidden;
 int __aether_socket_readiness(int descriptor, int writing, int *ready,
                               int *hangup, int *failed) attribute_hidden;
 

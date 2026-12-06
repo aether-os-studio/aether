@@ -133,6 +133,8 @@ enum aether_posix_vt_release {
 #define AETHER_POSIX_DSYNC 4096U
 #define AETHER_POSIX_SYNC 8192U
 #define AETHER_POSIX_PATH 16384U
+/* This open description holds one driver-backed character file. */
+#define AETHER_POSIX_CDEV 32768U
 
 #define AETHER_POSIX_POLL_READABLE 1U
 #define AETHER_POSIX_POLL_WRITABLE 2U
@@ -337,6 +339,8 @@ enum aether_posix_operation {
     AETHER_POSIX_FD_DUP,
     AETHER_POSIX_FD_SETFD,
     AETHER_POSIX_FD_SETFL,
+    /* fd, description identifier. Set with a file channel, get without one. */
+    AETHER_POSIX_FD_CDEV,
 
     /* I/O and readiness. */
     AETHER_POSIX_PIPE = 0x0400,

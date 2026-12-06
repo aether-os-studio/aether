@@ -1200,6 +1200,25 @@
         "boot": "drm"
       }
     },
+    "drm-fd": {
+      "architectures": [
+        "x86_64"
+      ],
+      "mode": "smoke",
+      "expect": "card: DRM open file survives sender close and cross-process SCM_RIGHTS",
+      "image_spec": {
+        "files": [
+          "tree / @repo/user/images/initramfs-root 0755",
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "@console",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /tests/drm-fd.elf @build/tests/drm-fd.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "drm-fd"
+      }
+    },
     "scroll": {
       "mode": "smoke",
       "expect": "scroll: the log is long enough to scroll",
@@ -2220,6 +2239,13 @@
       "await display/0",
       "service /tests/drm.elf"
     ],
+    "drm-fd": [
+      "bus /sbin/ambus.elf",
+      "@console",
+      "driver /drivers/display.elf",
+      "await display/0",
+      "session /tests/drm-fd.elf"
+    ],
     "scroll": [
       "@native",
       "driver /drivers/display.elf",
@@ -2739,6 +2765,15 @@
       "libraries": [
         "input",
         "udev"
+      ]
+    },
+    "drm-fd": {
+      "profile": "static",
+      "sources": [
+        "tests/user/drm-fd.c"
+      ],
+      "cflags": [
+        "-Idrivers/gpu/libdrmdrv/include"
       ]
     },
     "card": {

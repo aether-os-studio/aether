@@ -675,10 +675,14 @@ int channel_status(struct channel *channel) {
 }
 
 void channel_close(struct channel *channel) {
-    atomic_store_explicit(&channel->closed, true, memory_order_release);
+    if (atomic_exchange_explicit(&channel->closed, true, memory_order_acq_rel))
+        return;
     if (channel->fast)
         atomic_store_explicit(&header(channel->queue)->fast_closed, 1,
                               memory_order_release);
+    atomic_fetch_add_explicit(&control(channel->queue)->generation, 1,
+                              memory_order_release);
+    wait_notify(&channel->queue->waiters);
 }
 
 int64_t channel_map(struct channel *channel, struct address_space *space,

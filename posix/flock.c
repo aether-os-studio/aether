@@ -123,19 +123,17 @@ int posix_flock(struct posix_process *process, uint32_t descriptor,
         ulock_unlock(&lock_pool.lock);
         return AETHER_OK;
     }
-    ulock_unlock(&lock_pool.lock);
     size_t id = 0;
-    struct posix_lock *taken = session_pool_acquire(&lock_pool, &id);
-    if (taken == NULL)
+    struct posix_lock *taken = session_pool_acquire_locked(&lock_pool, &id);
+    if (taken == NULL) {
+        ulock_unlock(&lock_pool.lock);
         return AETHER_LIMIT;
-    /* The link the pool put in is the pool's, so it is put back over the copy
-     * rather than being written over by it. */
-    struct session_link link = taken->link;
-    *taken = (struct posix_lock){.owner = description,
-                                 .inode = inode,
-                                 .filesystem = filesystem,
-                                 .exclusive = exclusive};
-    taken->link = link;
+    }
+    taken->owner = description;
+    taken->inode = inode;
+    taken->filesystem = filesystem;
+    taken->exclusive = exclusive;
+    ulock_unlock(&lock_pool.lock);
     return AETHER_OK;
 }
 

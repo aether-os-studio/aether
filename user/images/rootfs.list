@@ -32,4 +32,3 @@ config PLASMA link /etc/systemd/system/default.target /usr/lib/systemd/system/gr
 config PLASMA link /etc/systemd/system/display-manager.service /usr/lib/systemd/system/plasmalogin.service
 config !PLASMA link /etc/systemd/system/default.target /usr/lib/systemd/system/multi-user.target
 link /etc/systemd/system/multi-user.target.wants/NetworkManager.service /usr/lib/systemd/system/NetworkManager.service
-link /etc/systemd/system/multi-user.target.wants/aether-pacman-keyring.service /etc/systemd/system/aether-pacman-keyring.service

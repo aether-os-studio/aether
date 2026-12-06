@@ -22,10 +22,7 @@ Sign in as `void` with the initial password `void`. The account belongs to
 `wheel` and can run `sudo` using its own password. Change the initial password
 before exposing the system to other users.
 
-The image registers installed packages with pacman, including Aether's libc.
-The first boot generates the local pacman key and imports the Arch signing keys.
-If initialization is still running when you first use pacman,
-`sudo systemctl start aether-pacman-keyring.service` waits for it to finish.
+To use pacman, please init the keyring using `pacman-key --init` and `pacman-key --populate archlinux`
 
 Use `pacman -Q` to list installed packages and `sudo pacman -Sy` to synchronize
 the repositories before the first install.

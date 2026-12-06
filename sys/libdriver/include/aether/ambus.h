@@ -20,6 +20,9 @@ enum ambus_operation {
     AMBUS_NOTICE,
     AMBUS_UNREGISTER,
     AMBUS_ENUMERATE,
+    /* Like lookup, with the registering program in the first eight bytes of
+     * the reply's name field. */
+    AMBUS_LOOKUP_OWNER,
 };
 
 struct ambus_control {
@@ -34,6 +37,8 @@ int ambus_register(aether_handle_t bus, aether_handle_t endpoint,
                    const char *name, uint64_t cookie);
 int ambus_lookup(aether_handle_t bus, aether_handle_t reply, const char *name,
                  uint64_t cookie);
+int ambus_lookup_owner(aether_handle_t bus, aether_handle_t reply,
+                       const char *name, uint64_t cookie);
 /* Returns the next name after `after` under `prefix`, in byte order. */
 int ambus_enumerate(aether_handle_t bus, aether_handle_t reply,
                     const char *prefix, const char *after, uint64_t cookie);

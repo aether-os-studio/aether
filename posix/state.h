@@ -75,6 +75,7 @@ struct posix_description {
     _Atomic uint64_t offset;
     uint64_t inode;
     aether_handle_t channel;
+    aether_handle_t cdev;
     _Atomic uint32_t status;
     struct posix_description *async_next;
     int32_t async_owner;
@@ -139,6 +140,8 @@ int posix_install_character(struct posix_process *process,
                             const struct aether_archive_entry *entry,
                             aether_handle_t channel, uint32_t status,
                             uint32_t flags);
+int posix_fd_cdev(struct posix_process *process, uint64_t descriptor,
+                  uint64_t object, aether_handle_t capability);
 /* A socket that is not connected to anything yet, which is what a program that
  * makes one of its own is given: a descriptor with a socket on it and no
  * stream, which every call that moves bytes refuses as not connected. */
@@ -328,6 +331,7 @@ struct posix_process {
     uint32_t pgid;
     uint32_t sid;
     uint32_t state;
+    uint64_t start_ticks;
     _Atomic size_t cgroup;
     /* Who this process is. */
     uint32_t uid;

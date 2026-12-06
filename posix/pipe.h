@@ -18,7 +18,9 @@ struct posix_pipe_end {
      * it: one for a pipe end, two for a socket end. */
     unsigned int streams;
     _Atomic size_t references;
-    bool open;
+    _Atomic bool open;
+    struct posix_pipe_end *closed_next;
+    bool retired;
     /* Which ways of this end have been shut down. */
     bool shut_reads;
     bool shut_writes;

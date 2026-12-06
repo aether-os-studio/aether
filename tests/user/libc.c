@@ -2756,6 +2756,24 @@ static int check_epoll(void) {
         return 318;
     if (close(pair[0]) != 0 || close(pair[1]) != 0 || close(set) != 0)
         return 319;
+    /* A compositor watches EPOLLIN and expects an unrequested EPOLLHUP
+     * when a client disconnects. A write-half shutdown still allows replies. */
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0)
+        return 319;
+    set = epoll_create1(EPOLL_CLOEXEC);
+    event.events = EPOLLIN | EPOLLRDHUP;
+    if (set < 0 || epoll_ctl(set, EPOLL_CTL_ADD, pair[0], &event) != 0 ||
+        shutdown(pair[1], SHUT_WR) != 0 ||
+        epoll_wait(set, events, 1, 100) != 1 ||
+        events[0].events != (EPOLLIN | EPOLLRDHUP) ||
+        write(pair[0], &byte, 1) != 1 || read(pair[1], &byte, 1) != 1)
+        return 319;
+    event.events = EPOLLIN;
+    if (epoll_ctl(set, EPOLL_CTL_MOD, pair[0], &event) != 0 ||
+        close(pair[1]) != 0 || epoll_wait(set, events, 1, 100) != 1 ||
+        events[0].events != (EPOLLIN | EPOLLHUP) ||
+        read(pair[0], &byte, 1) != 0 || close(pair[0]) != 0 || close(set) != 0)
+        return 319;
     const char passed[] =
         "libc: epoll registration, readiness, timeout and close passed";
     return aether_log_print(AETHER_LOG_INFO, passed, sizeof(passed) - 1);

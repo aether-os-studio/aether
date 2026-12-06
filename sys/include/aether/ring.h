@@ -15,6 +15,10 @@
 /* Which ways of a stream are over. */
 #define AETHER_RING_READERS 1U
 #define AETHER_RING_WRITERS 2U
+/* On a duplex socket, poll needs the shutdown state of both directions even
+ * when it is watching only one of the two rings. */
+#define AETHER_RING_FORWARD_SHUT 4U
+#define AETHER_RING_REVERSE_SHUT 8U
 /* The receiver needs authenticated ancillary data for each write. Such writes
  * go through the POSIX server, which owns the sender's credentials. */
 #define AETHER_RING_METADATA 1U

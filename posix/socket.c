@@ -396,15 +396,21 @@ static int netlink_bind(struct posix_socket *socket,
         return AETHER_POSIX_NOT_SUPPORTED;
     if (named.port != 0)
         return AETHER_POSIX_ADDRESS_IN_USE;
-    if (socket->inbox != NULL)
-        return AETHER_INVALID;
+    struct posix_pipe_end *reading = NULL;
+    struct posix_pipe_end *writing = NULL;
+    int result = posix_pipe_simplex_pair(&reading, &writing);
+    if (result != AETHER_OK)
+        return result;
     /* The room and the port are one step under one hold, because a port is only
      * free until somebody else takes it: a search that gave the lock up before
      * recording what it found would be a search two sockets can win. */
     size_t id = 0;
     ulock_lock(&netlink_pool.lock);
-    struct netlink_listener *entry =
-        session_pool_acquire_locked(&netlink_pool, &id);
+    struct netlink_listener *entry = NULL;
+    if (socket->inbox != NULL)
+        result = AETHER_INVALID;
+    else if ((entry = session_pool_acquire_locked(&netlink_pool, &id)) == NULL)
+        result = AETHER_LIMIT;
     if (entry != NULL) {
         uint32_t port = process->pid != 0 ? process->pid : 1;
         for (;;) {
@@ -424,24 +430,18 @@ static int netlink_bind(struct posix_socket *socket,
                 port = 1;
         }
         entry->port = port;
+        entry->socket = socket;
+        entry->source = writing;
+        entry->groups = named.groups;
+        socket->inbox = reading->reads;
+        socket->inbox_end = reading;
     }
     ulock_unlock(&netlink_pool.lock);
-    if (entry == NULL)
-        return AETHER_LIMIT;
-    struct posix_pipe_end *reading = NULL;
-    struct posix_pipe_end *writing = NULL;
-    int result = posix_pipe_simplex_pair(&reading, &writing);
     if (result != AETHER_OK) {
-        /* A ring that was not made is a bind that did not happen, so the room
-         * goes back rather than being held by a socket with no address. */
-        session_pool_release(&netlink_pool, entry);
+        posix_pipe_close(reading);
+        posix_pipe_close(writing);
         return result;
     }
-    socket->inbox = reading->reads;
-    socket->inbox_end = reading;
-    entry->socket = socket;
-    entry->source = writing;
-    entry->groups = named.groups;
     /* Everything the machine already has, to the socket that just asked for its
      * events. */
     posix_uevent_replay(socket);
@@ -475,17 +475,15 @@ static void netlink_close(struct posix_socket *socket) {
     ufree(socket->filter);
     socket->filter = NULL;
     socket->filter_count = 0;
+    struct netlink_listener *entry = netlink_listener_of_locked(socket);
+    struct posix_pipe_end *source = entry != NULL ? entry->source : NULL;
+    if (entry != NULL)
+        session_pool_release_locked(&netlink_pool, entry);
     ulock_unlock(&netlink_pool.lock);
-    struct netlink_listener *entry = netlink_listener_of(socket);
-    if (entry == NULL)
-        return;
-    if (entry->source != NULL)
-        posix_pipe_close(entry->source);
-    /* The room goes back to the pool, which clears it; a second close of the
-     * same socket finds nothing, because a released listener is off the list
-     * this looked it up on. */
-    session_pool_release(&netlink_pool, entry);
-    session_pool_put(&netlink_pool, entry);
+    if (source != NULL)
+        posix_pipe_close(source);
+    if (socket->inbox_end != NULL)
+        posix_pipe_close(socket->inbox_end);
 }
 
 /* One record, for every socket that asked for the group it belongs to -- and

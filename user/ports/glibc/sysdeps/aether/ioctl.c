@@ -48,6 +48,7 @@
 #include <sys/vt.h>
 #include <net/if.h>
 #include <termios.h>
+#include <unistd.h>
 
 #include <aether/posix.h>
 #include <aether/terminal.h>
@@ -237,6 +238,23 @@ int __ioctl(int fd, unsigned long int request, ...) {
         return __fcntl64(fd, F_SETFL, flags);
     }
 
+    if (request == TIOCGPGRP || request == TIOCGSID || request == TIOCSPGRP) {
+        if (argument == NULL)
+            return __aether_finish(EFAULT);
+        pid_t *id = argument;
+        if (request == TIOCSPGRP)
+            return __tcsetpgrp(fd, *id);
+        uint32_t result;
+        int error = __aether_terminal_group(
+            fd,
+            request == TIOCGPGRP ? AETHER_POSIX_TERMINAL_GET_GROUP
+                                 : AETHER_POSIX_TERMINAL_GET_SESSION,
+            0, &result);
+        if (error != 0)
+            return __aether_finish(error);
+        *id = (pid_t)result;
+        return 0;
+    }
     if (request == TIOCGPTPEER) {
         uintptr_t flags = (uintptr_t)argument;
         if ((flags & ~(uintptr_t)(O_ACCMODE | O_CLOEXEC | O_NOCTTY |
@@ -405,9 +423,6 @@ int __ioctl(int fd, unsigned long int request, ...) {
     if (_IOC_TYPE(request) == 0x64) {
         uint32_t number = 0;
         if (__aether_card_number(fd, &number)) {
-            if (__aether_cdev_adopt(fd) &&
-                __aether_cdev_ioctl(fd, request, argument, &value))
-                return value >= 0 ? (int)value : __aether_finish((int)-value);
             return __aether_finish(
                 __aether_card_ioctl(fd, number, request, argument));
         }
@@ -444,10 +459,6 @@ int __ioctl(int fd, unsigned long int request, ...) {
            the first request on a card that has to find that out, and the
            device number is what says so -- a request carries pointers, so the
            server's refusal is not an answer that could be worked around. */
-        /* A driver's descriptor inherited across exec or fork. */
-        if (error == ENOTTY && __aether_cdev_adopt(fd) &&
-            __aether_cdev_ioctl(fd, request, argument, &value))
-            return value >= 0 ? (int)value : __aether_finish((int)-value);
         if (error == ENOTTY && _IOC_SIZE(request) != 0) {
             uint32_t number = 0;
             if (__aether_card_number(fd, &number))

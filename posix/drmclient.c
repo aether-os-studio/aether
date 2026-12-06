@@ -89,6 +89,8 @@ static bool watching;
 /* A notice named something under the prefix, so the cards already published
  * are asked about again: the one that changed may be one of them. */
 static bool recheck_pending;
+static bool recheck_retry;
+static uint64_t recheck_deadline;
 static uint32_t recheck_next;
 /* Whether the lookup in flight is one the walk made or a card asked about
  * again, and which number it is about either way. */
@@ -152,6 +154,14 @@ static void release_display(void) {
     }
 }
 
+static void retry_probe(void) {
+    release_display();
+    if (rechecking)
+        recheck_retry = true;
+    rechecking = false;
+    phase = DRM_IDLE;
+}
+
 /* A card's own node, `/dev/dri/card<n>`. */
 static void card_node_name(uint32_t number, char name[16]) {
     usnprintf(name, 16, "dri/card%u", number);
@@ -162,17 +172,17 @@ static void render_node_name(uint32_t number, char name[16]) {
     usnprintf(name, 16, "dri/renderD%u", AETHER_DRM_RENDER_BASE + number);
 }
 
-/* Both names of one card, published together. */
+/* Publish the render node before the KMS card can trigger a udev consumer. */
 static int publish(uint32_t number) {
     struct posix_device node = {.mode = 0020666U,
-                                .device = AETHER_DEVICE_DRM_CARD(number),
+                                .device = AETHER_DEVICE_DRM_RENDER(number),
                                 .subsystem = "drm"};
-    card_node_name(number, node.name);
+    render_node_name(number, node.name);
     int result = posix_nodes_devtmpfs_publish(&node);
     if (result != AETHER_OK && result != AETHER_EXISTS)
         return result;
-    node.device = AETHER_DEVICE_DRM_RENDER(number);
-    render_node_name(number, node.name);
+    node.device = AETHER_DEVICE_DRM_CARD(number);
+    card_node_name(number, node.name);
     result = posix_nodes_devtmpfs_publish(&node);
     return result == AETHER_EXISTS ? AETHER_OK : result;
 }
@@ -203,15 +213,13 @@ static void lost(uint32_t number) {
  * that found it, the walk moves on to the next name. */
 static void found(const struct aether_display_identity *identity) {
     uint32_t number = target;
-    bool walked = !rechecking;
-    rechecking = false;
     ulock_lock(&cards_lock);
     if (number >= card_count) {
         size_t count = (size_t)number + 1;
         struct drm_card *grown = urealloc(cards, count * sizeof(*cards));
         if (!grown) {
             ulock_unlock(&cards_lock);
-            phase = DRM_IDLE;
+            retry_probe();
             return;
         }
         memset(grown + card_count, 0, (count - card_count) * sizeof(*cards));
@@ -221,18 +229,19 @@ static void found(const struct aether_display_identity *identity) {
     cards[number].identity = *identity;
     cards[number].present = true;
     ulock_unlock(&cards_lock);
-    phase = DRM_IDLE;
     int result = publish(number);
     if (result != AETHER_OK) {
         log_probe(AETHER_LOG_WARN, "devtmpfs publish failed", result);
         lost(number);
-        if (!walked && number < recheck_next)
-            recheck_next = number;
+        retry_probe();
         return;
     }
     log_probe(AETHER_LOG_INFO, "DRM nodes ready", AETHER_OK);
-    if (!walked)
+    phase = DRM_IDLE;
+    if (rechecking) {
+        rechecking = false;
         return;
+    }
     ++index;
     /* Asked about the next name at once rather than on the next interval: a
      * machine whose first card answered has said nothing about whether it has a
@@ -243,19 +252,20 @@ static void found(const struct aether_display_identity *identity) {
 
 /* What the display said about itself, taken out of the memory it made for the
  * answer. */
-static void take_identity(const struct aether_completion *completion,
+static bool take_identity(const struct aether_completion *completion,
                           aether_handle_t memory, size_t length,
                           struct aether_display_identity *identity) {
     size_t wanted = sizeof(*identity);
     if (length < wanted || memory == 0 ||
         completion->flags != AETHER_COMPLETION_MEMORY ||
-        completion->offset != 0)
-        return;
+        completion->offset != 0 || completion->length != length)
+        return false;
     int64_t window = aether_map_any(0, memory, 0, length, AETHER_PROT_READ);
     if (window < 0)
-        return;
+        return false;
     memcpy(identity, (const void *)(uintptr_t)window, wanted);
     (void)aether_unmap(0, (uint64_t)window, length);
+    return true;
 }
 
 /* Ask the bus again about a published card: one nothing answers to went away,
@@ -277,12 +287,18 @@ static int ask_bus(uint32_t number, uint64_t now) {
 static void recheck(uint64_t now) {
     while (recheck_next < index) {
         uint32_t number = recheck_next++;
-        if (ask_bus(number, now) != AETHER_OK)
+        if (ask_bus(number, now) != AETHER_OK) {
+            recheck_retry = true;
             continue;
+        }
         rechecking = true;
         return;
     }
-    recheck_pending = false;
+    /* Finish checking the other cards before retrying a returning card. */
+    recheck_pending = recheck_retry;
+    recheck_retry = false;
+    recheck_next = 0;
+    recheck_deadline = now + DRM_RETRY_INTERVAL;
 }
 
 int posix_drmclient_start(aether_handle_t bus_handle) {
@@ -305,13 +321,9 @@ int posix_drmclient_start(aether_handle_t bus_handle) {
                            : phase == DRM_CONNECTING ? "connect timed out"
                                                      : "identity timed out";
         log_probe(AETHER_LOG_WARN, step, AETHER_TIMED_OUT);
-        release_display();
-        phase = DRM_IDLE;
-        if (rechecking && target < recheck_next)
-            recheck_next = target;
-        rechecking = false;
+        retry_probe();
     }
-    if (recheck_pending) {
+    if (recheck_pending && (uint64_t)now >= recheck_deadline) {
         recheck((uint64_t)now);
         if (phase == DRM_RESOLVING)
             return AETHER_OK;
@@ -385,12 +397,16 @@ static bool connected(aether_handle_t capability,
 static void identified(const struct aether_completion *completion,
                        aether_handle_t capability,
                        const struct aether_display_control *control) {
-    struct aether_display_identity identity = {0};
-    if (control->status == AETHER_OK && capability != 0)
-        take_identity(completion, capability, (size_t)control->arguments[0],
-                      &identity);
+    struct aether_display_identity identity;
+    bool ready = control->status == AETHER_OK &&
+                 take_identity(completion, capability,
+                               (size_t)control->arguments[0], &identity);
     if (capability != 0)
         (void)aether_destroy_handle(capability);
+    if (!ready) {
+        retry_probe();
+        return;
+    }
     release_display();
     found(&identity);
 }
@@ -417,18 +433,7 @@ static void answered(const struct aether_completion *completion,
                               DRM_ANSWER_TIMEOUT;
             return;
         }
-        /* The connection did not come back, or the question did not go out. */
-        release_display();
-        if (rechecking) {
-            /* A card asked about again that will not answer is one it cannot
-             * be reached at any more, whatever the bus said about its name. */
-            rechecking = false;
-            if (target < AETHER_DRM_RENDER_BASE)
-                lost(target);
-            phase = DRM_IDLE;
-            return;
-        }
-        found(&(struct aether_display_identity){0});
+        retry_probe();
         return;
     }
     if (control.operation == AETHER_DISPLAY_IDENTITY) {
@@ -465,7 +470,9 @@ bool posix_drmclient_poll(void) {
                 /* Something under the prefix appeared or went away: the cards
                  * already published are asked about again. */
                 recheck_pending = true;
+                recheck_retry = false;
                 recheck_next = 0;
+                recheck_deadline = 0;
                 lookup_deadline = 0;
                 if (capability != 0)
                     (void)aether_destroy_handle(capability);
@@ -513,8 +520,10 @@ bool posix_drmclient_poll(void) {
                     continue;
                 }
                 log_probe(AETHER_LOG_WARN, "connect request failed", asked);
-                release_display();
-            } else if (capability != 0) {
+                retry_probe();
+                continue;
+            }
+            if (capability != 0) {
                 (void)aether_destroy_handle(capability);
             }
             /* Nothing answers to that name yet, so the walk stays where it is:

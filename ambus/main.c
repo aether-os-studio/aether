@@ -1,4 +1,5 @@
 #include <aether/ambus.h>
+#include <aether/string.h>
 #include <aether/boot.h>
 #include <aether/hashmap.h>
 #include <aether/syscall.h>
@@ -288,6 +289,7 @@ static void dispatch(struct response *response,
                 announce(control.name);
         }
     } else if (control.operation == AMBUS_LOOKUP ||
+               control.operation == AMBUS_LOOKUP_OWNER ||
                control.operation == AMBUS_ENUMERATE) {
         if (control.operation == AMBUS_ENUMERATE) {
             record = next_registration(&control, completion->tag);
@@ -304,6 +306,10 @@ static void dispatch(struct response *response,
             } else {
                 response->message.capability = (uint64_t)copy;
                 response->message.rights = AMBUS_CHANNEL_RIGHTS;
+                if (control.operation == AMBUS_LOOKUP_OWNER) {
+                    memset(control.name, 0, sizeof(control.name));
+                    memcpy(control.name, &record->owner, sizeof(record->owner));
+                }
             }
         }
     } else if (control.operation == AMBUS_WATCH) {

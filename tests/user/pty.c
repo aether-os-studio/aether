@@ -280,6 +280,14 @@ static int the_signals_arrive(void) {
             "pty: waiting for the program on the slave to take the terminal"))
         return 0;
 
+    pid_t group = 0, session = 0;
+    if (tcgetpgrp(master) != child || tcgetsid(master) != child ||
+        ioctl(master, TIOCGPGRP, &group) != 0 || group != child ||
+        ioctl(master, TIOCGSID, &session) != 0 || session != child ||
+        tcsetpgrp(master, child) != -1 || errno != ENOTTY) {
+        complain("pty: foreground group or session on the emulator's master");
+        return 0;
+    }
     /* `^C`, which must not reach the program as a byte. */
     if (write(master, "\x03", 1) != 1) {
         complain("pty: an interrupt cannot be typed at a terminal");

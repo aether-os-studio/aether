@@ -595,7 +595,8 @@ int __aether_stream_pending(int descriptor, int *pending) {
 
 /* Map on the first readiness probe so an idle stream's later polls stay local.
    These predicates match posix_pipe_poll_fd. */
-int __aether_stream_readiness(int descriptor, uint32_t direction, int *ready) {
+int __aether_stream_readiness(int descriptor, uint32_t direction, int *ready,
+                              int *hangup) {
     struct aether_posix_snapshot snapshot;
     if (__aether_posix_state((uint32_t)descriptor, &snapshot) != 0)
         return -1;
@@ -625,13 +626,22 @@ int __aether_stream_readiness(int descriptor, uint32_t direction, int *ready) {
     } else
         __aether_poll_fallback();
     uint32_t used = atomic_load_explicit(&ring->used, memory_order_relaxed);
-    uint32_t ended = atomic_load_explicit(&ring->ended, memory_order_relaxed);
+    uint32_t ended = atomic_load_explicit(&ring->ended, memory_order_acquire);
     if (direction == AETHER_POSIX_STREAM_RING_WRITE) {
         *ready = used < ring->capacity || (ended & AETHER_RING_READERS) != 0;
     } else {
         *ready =
             used != 0 || (ended & AETHER_RING_WRITERS) != 0 ||
             atomic_load_explicit(&ring->messages, memory_order_relaxed) != 0;
+    }
+    if (ended & AETHER_RING_FORWARD_SHUT)
+        *ready = 1;
+    if (hangup != NULL) {
+        uint32_t both = AETHER_RING_FORWARD_SHUT | AETHER_RING_REVERSE_SHUT;
+        uint32_t read_shut =
+            direction ? AETHER_RING_REVERSE_SHUT : AETHER_RING_FORWARD_SHUT;
+        *hangup = ((ended & both) == both ? AETHER_POSIX_POLL_HANGUP : 0) |
+                  (ended & read_shut ? AETHER_POSIX_POLL_READ_HANGUP : 0);
     }
     __aether_signal_release();
     if (!pinned)

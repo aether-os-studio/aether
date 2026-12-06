@@ -1,7 +1,9 @@
 #include "procfs.h"
 #include "cgroupfs.h"
+#include "credential.h"
 #include "files.h"
 #include "state.h"
+#include <aether/format.h>
 #include <aether/info.h>
 #include <aether/posix.h>
 #include <aether/string.h>
@@ -28,6 +30,7 @@ enum posix_proc_kind {
     POSIX_PROC_HOSTNAME,
     POSIX_PROC_MEMINFO,
     POSIX_PROC_EXE,
+    POSIX_PROC_STATUS,
 };
 
 /* Where /proc/mounts points. */
@@ -102,8 +105,9 @@ enum posix_proc_process_entry {
     POSIX_PROC_PROCESS_OOM_SCORE_ADJ,
     POSIX_PROC_PROCESS_STAT,
     POSIX_PROC_PROCESS_EXE,
+    POSIX_PROC_PROCESS_STATUS,
 };
-#define PROC_PROCESS_ENTRY_COUNT 9
+#define PROC_PROCESS_ENTRY_COUNT 10
 /* What a process's directory holds, in the order it is listed. The directory
  * itself is not one of its own entries, which is why this starts after it. */
 #define PROC_PROCESS_FIRST_ENTRY 1
@@ -113,10 +117,11 @@ enum posix_proc_process_entry {
 static const enum posix_proc_kind proc_process_kinds[] = {
     POSIX_PROC_DIRECTORY,     POSIX_PROC_MOUNTS,    POSIX_PROC_MOUNTINFO,
     POSIX_PROC_DIRECTORY,     POSIX_PROC_DIRECTORY, POSIX_PROC_CGROUP,
-    POSIX_PROC_OOM_SCORE_ADJ, POSIX_PROC_STAT,      POSIX_PROC_EXE};
+    POSIX_PROC_OOM_SCORE_ADJ, POSIX_PROC_STAT,      POSIX_PROC_EXE,
+    POSIX_PROC_STATUS};
 static const char *const proc_process_names[] = {
-    "",       "mounts",        "mountinfo", "fd", "fdinfo",
-    "cgroup", "oom_score_adj", "stat",      "exe"};
+    "",       "mounts",        "mountinfo", "fd",  "fdinfo",
+    "cgroup", "oom_score_adj", "stat",      "exe", "status"};
 
 /* Whether one of a process's entries is one of the things a process has. */
 static bool proc_process_listed(unsigned int entry) {
@@ -492,10 +497,35 @@ static size_t proc_stat_line(char *bytes, size_t capacity, size_t offset,
     memcpy(text + at, unknown, sizeof(unknown) - 1U);
     at += sizeof(unknown) - 1U;
     at += proc_digits(text + at, info.runtime_ns / UINT64_C(10000000), false);
+    /* stime, cutime, cstime, priority and nice. */
+    static const char scheduling[] = " 0 0 0 20 0 ";
+    memcpy(text + at, scheduling, sizeof(scheduling) - 1);
+    at += sizeof(scheduling) - 1;
+    struct aether_program_info program = {0};
+    if (known)
+        (void)aether_program_info(process->thread, &program);
+    at += proc_digits(text + at, program.members, false);
     text[at++] = ' ';
     text[at++] = '0';
+    text[at++] = ' ';
+    at += proc_digits(text + at, process->start_ticks, false);
     text[at++] = '\n';
     return proc_window(text, at, bytes, capacity, offset);
+}
+
+static size_t proc_status(char *bytes, size_t capacity, size_t offset,
+                          uint32_t pid) {
+    struct posix_process *process = posix_find(pid);
+    if (process == NULL)
+        return 0;
+    struct posix_identity id = posix_credential_save(process);
+    char text[192];
+    int length = usnprintf(text, sizeof(text),
+                           "Tgid:\t%u\nPid:\t%u\nPPid:\t%u\n"
+                           "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n",
+                           pid, pid, process->ppid, id.uid, id.euid, id.suid,
+                           id.euid, id.gid, id.egid, id.sgid, id.egid);
+    return proc_window(text, (size_t)length, bytes, capacity, offset);
 }
 
 /* What a process has asked to be scored as when the machine runs out of memory,
@@ -662,7 +692,7 @@ static size_t proc_size(uint64_t identifier, enum posix_proc_kind kind) {
     if (kind == POSIX_PROC_MEMINFO)
         return PROC_MEMINFO_SIZE;
     if (kind == POSIX_PROC_CGROUP || kind == POSIX_PROC_OOM_SCORE_ADJ ||
-        kind == POSIX_PROC_STAT) {
+        kind == POSIX_PROC_STAT || kind == POSIX_PROC_STATUS) {
         uint32_t pid = 0;
         unsigned int which = 0;
         if (!proc_is_process(identifier, &pid, &which))
@@ -671,6 +701,8 @@ static size_t proc_size(uint64_t identifier, enum posix_proc_kind kind) {
             return proc_cgroup(NULL, 0, 0, pid);
         if (kind == POSIX_PROC_OOM_SCORE_ADJ)
             return proc_oom_score_adj(NULL, 0, 0, pid);
+        if (kind == POSIX_PROC_STATUS)
+            return proc_status(NULL, 0, 0, pid);
         return proc_stat_line(NULL, 0, 0, pid);
     }
     return 0;
@@ -1249,6 +1281,8 @@ static int proc_read_bytes(void *context, uint64_t identifier, uint64_t offset,
         size = proc_oom_score_adj((char *)bytes, length, (size_t)offset, pid);
     else if (kind == POSIX_PROC_STAT)
         size = proc_stat_line((char *)bytes, length, (size_t)offset, pid);
+    else if (kind == POSIX_PROC_STATUS)
+        size = proc_status((char *)bytes, length, (size_t)offset, pid);
     else if (kind == POSIX_PROC_MOUNTINFO)
         size = posix_vfs_mountinfo((char *)bytes, length, (size_t)offset);
     else

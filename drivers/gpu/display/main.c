@@ -1658,7 +1658,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
 #ifdef AETHER_SIMPLE_DISPLAY
         static const char absent[] = "simple: no boot framebuffer\n";
 #else
-        static const char absent[] = "display: no virtio-gpu device\n";
+        static const char absent[] = "display: no GPU device\n";
 #endif
         log_text(AETHER_LOG_INFO, absent, sizeof(absent) - 1);
         return AETHER_OK;
