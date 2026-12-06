@@ -196,6 +196,7 @@ struct blockfs_request {
     uint32_t create_mode;
     uint32_t create_uid;
     uint32_t create_gid;
+    uint32_t link_length;
 
     uint32_t parent_inode;
     struct aether_fs_stat parent_stat;

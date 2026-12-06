@@ -328,6 +328,7 @@ struct drmdrv_crtc {
 struct drmdrv_framebuffer {
     struct drmdrv_framebuffer *next, *previous;
     uint32_t id;
+    uint32_t width, height;
     struct drmdrv_buffer *buffer;
 };
 
@@ -411,6 +412,9 @@ struct drmdrv {
  * console underneath from drawing over the top of it. */
 int drmdrv_framebuffer_add(struct drmdrv *drm, uint32_t handle,
                            uint32_t *framebuffer);
+int drmdrv_framebuffer_add_view(struct drmdrv *drm, uint32_t handle,
+                                uint32_t width, uint32_t height,
+                                uint32_t *framebuffer);
 int drmdrv_framebuffer_remove(struct drmdrv *drm, uint32_t framebuffer);
 
 int drmdrv_open(struct drmdrv *drm, aether_handle_t endpoint, uint64_t cookie);

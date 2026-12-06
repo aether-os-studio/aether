@@ -142,8 +142,8 @@ enum aether_log_level {
  * Permission changes preserve private backing and fork isolation; they do not
  * unseal transferable memory objects. */
 #define AETHER_MAP_ANONYMOUS (1U << 1)
-/* Private pages backed by a pager object. Unfaulted pages retain their pager
- * across a clone; writes affect only the mapping's private copy. */
+/* Private pages can be writable with a read-only backing handle. Unfaulted
+ * pages retain their pager across a clone; writes affect only private pages. */
 #define AETHER_MAP_PRIVATE (1U << 2)
 /* With FIXED, replace any mappings in the range without exposing a free hole
  * to concurrent address allocation. Without this flag FIXED rejects overlap. */

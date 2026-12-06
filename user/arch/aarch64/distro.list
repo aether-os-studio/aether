@@ -38,6 +38,7 @@ iputils
 iperf3
 curl
 shadow
+sudo
 kbd
 
 # The service manager and the bus. The released rootfs boots systemd, and the
@@ -55,18 +56,10 @@ tcl
 # Python's optional _tkinter module needs Tk as well as Tcl.
 tk
 
-# The compositor and the graphics stack under it. `mesa-utils` is the package
-# the Mesa demos moved to upstream: `eglinfo` and `es2gears_wayland`, the two
-weston
-noctalia
+# Graphics libraries, diagnostics, and applications.
 alacritty
 xorg-xwayland
 xorg-xmessage
-wlroots0.20
-nlohmann-json
-tomlplusplus
-stb
-greetd
 mesa
 mesa-utils
 mesa-demos

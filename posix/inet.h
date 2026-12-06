@@ -20,7 +20,8 @@ int posix_inet_bind(struct posix_socket *, struct posix_process *, const void *,
                     size_t);
 int posix_inet_connect(struct posix_socket *, const void *, size_t,
                        struct posix_process *, uint32_t);
-int posix_inet_listen(struct posix_socket *, uint32_t);
+int posix_inet_listen(struct posix_socket *, uint32_t,
+                      const struct posix_process *);
 int posix_inet_accept(struct posix_socket *, struct posix_process *, uint32_t,
                       uint32_t, uint32_t *, uint32_t *);
 int posix_inet_address(const struct posix_socket *, bool, void *, size_t,

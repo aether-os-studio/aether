@@ -31,6 +31,7 @@ pkgs.mkShell {
     pkgs.dtc
     pkgs.e2fsprogs
     pkgs.glib.dev
+    pkgs.glibc.bin
     pkgs.shared-mime-info
     pkgs.systemd
     pkgs.p11-kit

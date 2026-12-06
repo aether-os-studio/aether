@@ -271,6 +271,31 @@ static int utimens_request(uint64_t inode,
                    &length);
 }
 
+static int check_symlink(uint32_t target_length, bool inline_target) {
+    const char name[] = "wlink";
+    char target[61];
+    memset(target, 't', target_length);
+    target[target_length] = 0;
+    memcpy(buffer(), name, sizeof(name));
+    memcpy(buffer() + sizeof(name), target, target_length + 1);
+    uint32_t length = 0;
+    int result = create_request(AETHER_FS_CREATE, ROOT_INODE, 0120777, 0, 0,
+                                sizeof(name) + target_length + 1, &length);
+    if (result != AETHER_OK || length != sizeof(struct aether_fs_stat))
+        return result != AETHER_OK ? result : AETHER_FAULT;
+
+    struct aether_fs_stat link;
+    result = lookup(ROOT_INODE, name, &link);
+    if (result != AETHER_OK || link.mode != 0120777 ||
+        link.size != target_length || (link.blocks == 0) != inline_target)
+        return result != AETHER_OK ? result : AETHER_FAULT;
+    result = request(AETHER_FS_READ, link.inode, 0, target_length, &length);
+    if (result != AETHER_OK || length != target_length ||
+        memcmp(buffer(), target, length) != 0)
+        return result != AETHER_OK ? result : AETHER_FAULT;
+    return name_request(AETHER_FS_UNLINK, ROOT_INODE, name, NULL);
+}
+
 /* Which step a run got to, said out loud when one of them refuses. The check
    succeeds silently, so this is only ever read from a failing boot log. */
 static int failed(const char *where, int result) {
@@ -360,6 +385,24 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     if (result != AETHER_OK || reread.mode != specific.mode ||
         reread.uid != 7 || reread.gid != 11)
         return result != AETHER_OK ? result : AETHER_INVALID;
+    struct aether_fs_stat socket;
+    result = create_as(AETHER_FS_CREATE, ROOT_INODE, "wsocket", 0140600, 7, 11,
+                       &socket);
+    if (result != AETHER_OK || socket.mode != 0140600)
+        return result != AETHER_OK ? result : AETHER_INVALID;
+    result = lookup(ROOT_INODE, "wsocket", &reread);
+    if (result != AETHER_OK || reread.mode != socket.mode ||
+        reread.inode != socket.inode)
+        return result != AETHER_OK ? result : AETHER_INVALID;
+    result = name_request(AETHER_FS_UNLINK, ROOT_INODE, "wsocket", NULL);
+    if (result != AETHER_OK)
+        return result;
+    result = check_symlink(59, true);
+    if (result != AETHER_OK)
+        return failed("inline symlink", result);
+    result = check_symlink(60, false);
+    if (result != AETHER_OK)
+        return failed("block-backed symlink", result);
     result = name_request(AETHER_FS_CREATE, ROOT_INODE, "wfile", NULL);
     if (result != AETHER_EXISTS)
         return result == AETHER_OK ? AETHER_INVALID : result;

@@ -38,9 +38,10 @@ struct xhci {
     uint64_t command_pointer;
     int64_t deadline, health_at;
     uint32_t pending;
-    bool command_pending, failed, halted, forced_handoff;
+    bool command_pending, halted, forced_handoff;
+    int failure;
     struct xhci_device **devices;
-    /* What xhci_start was doing when it returned. */
+    /* Startup step or the first fatal error during operation. */
     const char *step;
 };
 

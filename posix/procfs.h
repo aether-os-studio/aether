@@ -37,9 +37,9 @@ int posix_procfs_mount(const char *path,
  * or stopping -- and so the one thing here a program waits to see change. */
 bool posix_procfs_mount_table(uint64_t identifier);
 
-/* Resolve the object behind a memfd link, whose readlink text is only a
- * display name and cannot be used to open the file. */
-int posix_procfs_memfd(const struct posix_process *requester,
-                       uint64_t identifier, struct posix_description **file);
+/* Resolve anonymous files for open, or a socket path descriptor for connect. */
+int posix_procfs_reopen(const struct posix_process *requester,
+                        uint64_t identifier, bool socket,
+                        struct posix_description **file);
 
 #endif

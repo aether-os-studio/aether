@@ -779,7 +779,9 @@ int posix_inet_connect(struct posix_socket *socket, const void *address,
         return AETHER_POSIX_IN_PROGRESS;
     return result;
 }
-int posix_inet_listen(struct posix_socket *socket, uint32_t backlog) {
+int posix_inet_listen(struct posix_socket *socket, uint32_t backlog,
+                      const struct posix_process *process) {
+    (void)process;
     if (socket->inet->route)
         return AETHER_NOT_SUPPORTED;
     struct aether_net_control control = {.operation = AETHER_NET_LISTEN,

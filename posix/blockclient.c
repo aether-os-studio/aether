@@ -438,6 +438,13 @@ static void refreshed(size_t index, const struct aether_block_control *control,
     record(device, index, control, session);
 }
 
+static void complete_job(int status) {
+    job.status = status;
+    job_deadline =
+        (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + BLOCK_ANSWER_TIMEOUT;
+    job_state = BLOCK_JOB_DONE;
+}
+
 /* A device the bus no longer answers for: its session and channel are let go
  * of and its node leaves devtmpfs, so a device put back is found again. */
 static void lost(size_t index) {
@@ -454,6 +461,12 @@ static void lost(size_t index) {
     device->session = 0;
     device->endpoint = 0;
     ulock_unlock(&device_pool.lock);
+    /* The old session cannot answer. A pending raw transfer would also
+     * keep the dispatcher from retrying other parked file requests. */
+    if (job.index == index && (job_state == BLOCK_JOB_OUT ||
+                               (job_state == BLOCK_JOB_DONE && job.merging &&
+                                job.status == AETHER_OK)))
+        complete_job(AETHER_POSIX_NO_DEVICE);
     char node[AMBUS_NAME_SIZE];
     if (device->node[0] != 0) {
         posix_nodes_devtmpfs_unpublish(device->node);
@@ -591,7 +604,7 @@ static bool poll_locked(void) {
         }
         if (job_state == BLOCK_JOB_OUT && completion.cookie == job.wire) {
             struct aether_block_control control;
-            job.status = aether_block_decode(&completion, &control) == AETHER_OK
+            int status = aether_block_decode(&completion, &control) == AETHER_OK
                              ? control.status
                              : AETHER_INVALID;
             /* An answer to a request answers it and carries nothing: a handle
@@ -599,13 +612,21 @@ static bool poll_locked(void) {
              * that installed it is the only place that can. */
             if (capability != 0)
                 (void)aether_destroy_handle(capability);
-            job_state = BLOCK_JOB_DONE;
-            job_deadline = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
-                           BLOCK_ANSWER_TIMEOUT;
+            complete_job(status);
             continue;
         }
         if (capability != 0)
             (void)aether_destroy_handle(capability);
+    }
+    if (job_state == BLOCK_JOB_OUT) {
+        const struct block_device *device = device_of(job.index);
+        if (device != NULL && device->session != 0 &&
+            aether_channel_status(device->session) == AETHER_CLOSED) {
+            lost(job.index);
+            retry_at = 0;
+            scan_after[0] = 0;
+            work = true;
+        }
     }
     return work;
 }
@@ -639,6 +660,11 @@ static int transfer_locked(uint64_t cookie, bool write, uint64_t device,
     *actual = 0;
     if (transfer_memory == 0 || transfer_offset > UINT64_MAX - (uint64_t)count)
         return AETHER_INVALID;
+    if (job_state == BLOCK_JOB_DONE && job.request == cookie &&
+        job.status != AETHER_OK) {
+        job_state = BLOCK_JOB_NONE;
+        return job.status;
+    }
     uint32_t index = AETHER_DEVICE_MINOR(device);
     const struct block_device *target = device_of(index);
     if (target == NULL || target->session == 0)
@@ -659,11 +685,6 @@ static int transfer_locked(uint64_t cookie, bool write, uint64_t device,
             /* What came back was the read half of a read-modify-write: the
              * caller's bytes go over the old ones in the scratch and the whole
              * span goes out again. */
-            if (job.status != AETHER_OK) {
-                int status = job.status;
-                job_state = BLOCK_JOB_NONE;
-                return status;
-            }
             int copied =
                 aether_memory_copy(job.transfer_memory, job.transfer_offset,
                                    memory, job.skip, job.served);

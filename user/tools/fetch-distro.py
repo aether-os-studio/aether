@@ -39,6 +39,7 @@ usage: fetch-distro.py --root DIR package [package ...]
 import argparse
 import errno
 import fcntl
+import filecmp
 import hashlib
 import http.client
 import io
@@ -60,17 +61,11 @@ from pathlib import Path
 # beside it rather than a package.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import elf  # noqa: E402
-from package_tree import (METADATA_FILES, PACKAGE_FILES, image_path,
-                          read_ownership, write_ownership)
+from package_tree import (DISTRO_TARGETS, METADATA_FILES, PACKAGE_FILES,
+                          image_path, read_ownership, read_package_files, write_ownership)
+from pacman_db import archive_metadata
 
-DEFAULT_MIRROR = "https://mirrors.ustc.edu.cn/archlinux"
 DEFAULT_REPOS = ("core", "extra")
-DISTRO_TARGETS = {
-    "x86_64": (DEFAULT_MIRROR, "{repo}/os/{arch}"),
-    "riscv64": ("https://mirror.iscas.ac.cn/archriscv/repo", "{repo}"),
-    # Arch Linux ARM; its redirector sends some regions to dead mirrors.
-    "aarch64": ("http://fl.us.mirror.archlinuxarm.org", "{arch}/{repo}"),
-}
 
 # Arch's BusyBox is a static Linux binary and cannot use Aether's libc.
 # Debian's glibc-linked package uses the same runtime as the other tools.
@@ -103,11 +98,16 @@ UNPACKED_ELSEWHERE = {"glibc"}
 # installed it and not to the system root.
 SKIPPED_FILES = re.compile(r"^\.(PKGINFO|BUILDINFO|MTREE|INSTALL)$|^\.INSTALL/")
 FILES_FILE = PACKAGE_FILES
+PACKAGE_UNPACK_VERSION = 1
 
 
 
 class LookupError_(Exception):
     """A package or a dependency of one is not in any repository read."""
+
+
+class RepositoriesChanged(Exception):
+    """The package selection must be rebuilt from the refreshed databases."""
 
 
 def open_url(url, timeout):
@@ -184,34 +184,32 @@ def fetch(url, cache, name, timeout):
         progress(f"{name} is cached")
         return path
     progress(f"downloading {name}")
-    failure = None
-    for _ in range(2):
-        try:
-            with open_url(url, timeout) as response:
-                data = response.read()
-        except urllib.error.HTTPError as error:
-            if (error.code != 404 or '.pkg.tar.' not in name or
-                    not name.endswith(('-x86_64.pkg.tar.zst', '-any.pkg.tar.zst'))):
+    with tempfile.TemporaryDirectory(dir=cache, prefix='.download-') as temporary:
+        payload = Path(temporary) / 'payload'
+
+        def download(address):
+            with open_url(address, timeout) as response, payload.open('wb') as stream:
+                length = getattr(response, 'length', None)
+                shutil.copyfileobj(response, stream)
+                if length is not None and stream.tell() != length:
+                    raise http.client.IncompleteRead(b'', length - stream.tell())
+
+        failure = None
+        for _ in range(2):
+            try:
+                download(url)
+            except urllib.error.HTTPError as error:
+                if error.code == 404:
+                    raise
+                error.close()
                 failure = error
                 continue
-            # A cached repository index can outlive a package on a rolling
-            # mirror. Arch's archive preserves x86_64 and shared packages.
-            package = name.rsplit('-', 3)[0]
-            archive_url = (f'https://archive.archlinux.org/packages/'
-                           f'{package[0]}/{package}/{name}')
-            progress(f'{name} left the mirror; trying the package archive')
-            try:
-                with open_url(archive_url, timeout) as response:
-                    data = response.read()
-            except OSError as archive_error:
-                failure = archive_error
+            except (OSError, http.client.HTTPException) as error:
+                failure = error
                 continue
-        except OSError as error:
-            failure = error
-            continue
-        path.write_bytes(data)
-        return path
-    raise failure
+            os.replace(payload, path)
+            return path
+        raise failure
 
 
 def read_repo(path, repo):
@@ -242,11 +240,30 @@ def read_repo(path, repo):
                         "filename": fields["FILENAME"][0],
                         "sha256": fields.get("SHA256SUM", [None])[0],
                         "depends": fields.get("DEPENDS", []),
+                        "optional": fields.get("OPTDEPENDS", []),
                         "provides": fields.get("PROVIDES", []),
                         "repo": repo,
                     }
                 )
     return entries
+
+
+def refresh_repositories(options, repos, cache):
+    # Download into a separate directory so a failed check keeps the old indexes.
+    with tempfile.TemporaryDirectory(dir=cache, prefix='.repo-refresh-') as temporary:
+        updates = {}
+        for repo in repos:
+            name = f'{options.arch}-{repo}.db'
+            url = repository_url(options, repo, f'{repo}.db')
+            replacement = fetch(url, Path(temporary), name, options.timeout)
+            if not filecmp.cmp(cache / name, replacement, shallow=False):
+                if not read_repo(replacement, repo):
+                    raise LookupError_(f'{repo}.db contains no packages')
+                updates[repo] = replacement
+        for repo, replacement in updates.items():
+            (cache / f'{options.arch}-{repo}.files').unlink(missing_ok=True)
+            os.replace(replacement, cache / replacement.name)
+    return list(updates)
 
 
 def index(entries):
@@ -269,10 +286,12 @@ def file_providers(path, by_name):
 
     Optional helpers and plugins often link libraries omitted from DEPENDS
     and PROVIDES. The files database identifies their actual owning package.
+    Report whether it covers the package versions selected by the resolver.
     """
     providers = {}
     scores = {}
     pending = {}
+    matched = set()
     with tarfile.open(path, 'r|gz') as archive:
         for member in archive:
             directory, separator, kind = member.name.rpartition('/')
@@ -287,8 +306,9 @@ def file_providers(path, by_name):
             if match is None:
                 continue
             entry = by_name.get(match[1])
-            if entry is None:
+            if entry is None or directory.removeprefix('./') != f"{entry['name']}-{entry['version']}":
                 continue
+            matched.add(entry['name'])
             for filename in record['files'].splitlines():
                 basename = filename.rsplit('/', 1)[-1]
                 if '.so' in basename:
@@ -299,7 +319,23 @@ def file_providers(path, by_name):
                     if basename not in scores or score < scores[basename]:
                         scores[basename] = score
                         providers[basename] = entry
-    return providers
+    return providers, matched == by_name.keys()
+
+
+def repository_file_providers(options, repo, cache, entries):
+    filename = f'{repo}.files'
+    cached = f'{options.arch}-{filename}'
+    url = repository_url(options, repo, filename)
+    was_cached = (cache / cached).exists()
+    providers, current = file_providers(fetch(url, cache, cached, options.timeout), entries)
+    if not was_cached or current:
+        return providers, current
+    progress(f'{filename} does not match {repo}.db. Refreshing the file index')
+    with tempfile.TemporaryDirectory(dir=cache, prefix='.files-refresh-') as temporary:
+        replacement = fetch(url, Path(temporary), cached, options.timeout)
+        providers, current = file_providers(replacement, entries)
+        os.replace(replacement, cache / cached)
+    return providers, current
 
 
 def dependency_name(requirement):
@@ -307,7 +343,19 @@ def dependency_name(requirement):
     return re.split(r"[<>=]", requirement, maxsplit=1)[0].strip()
 
 
-def closure(wanted, by_name, by_provide):
+def dependency_index(by_name, by_provide, wanted):
+    dependencies = by_provide | by_name
+    # A requested package can satisfy virtual dependencies that would
+    # otherwise select the distribution's default provider.
+    for name in reversed(wanted):
+        entry = by_name.get(name)
+        if entry is not None:
+            for provided in entry['provides']:
+                dependencies[dependency_name(provided)] = entry
+    return dependencies
+
+
+def closure(wanted, by_name, dependencies):
     """Everything `wanted` needs, in the order it is safe to unpack.
 
     The order is the dependency order, because a package's files are unpacked
@@ -317,32 +365,23 @@ def closure(wanted, by_name, by_provide):
     resolved, missing = {}, set()
     visiting = set()
 
-    def visit(name):
-        if name in resolved or name in visiting:
-            return
-        entry = by_name.get(name) or by_provide.get(name)
+    def visit(name, requested=False):
+        entry = (by_name.get(name) if requested else None) or dependencies.get(name)
         if entry is None:
             missing.add(name)
+            return
+        name = entry['name']
+        if name in resolved or name in visiting:
             return
         visiting.add(name)
         for requirement in entry["depends"]:
             visit(dependency_name(requirement))
         visiting.discard(name)
-        resolved.setdefault(entry["name"], entry)
+        resolved[name] = entry
 
     for name in wanted:
-        visit(name)
+        visit(name, requested=True)
     return list(resolved.values()), missing
-
-
-def elf_needed(path):
-    """The names one object asks the loader to load, in its own words.
-
-    The reader itself is `user/tools/elf.py`, which `mkimage.py` uses for the
-    same question about the same objects; this name is what the rest of this
-    file has always called it.
-    """
-    return elf.needed(path)
 
 
 def sonames_in(root):
@@ -396,7 +435,7 @@ def drop_dangling_links(root):
     return gone
 
 
-def missing_sonames(root, answered):
+def missing_sonames(root, answered, architecture):
     """What the root's objects ask for that nothing in it or the tree answers.
 
     The second half of the answer is the objects that could not be *asked*.
@@ -412,7 +451,7 @@ def missing_sonames(root, answered):
         if path.is_symlink() or not path.is_file():
             continue
         try:
-            needed = elf_needed(path)
+            needed = elf.needed(path, architecture)
         except OSError:
             unreadable.append(path)
             continue
@@ -420,6 +459,24 @@ def missing_sonames(root, answered):
             if soname not in answered:
                 wanted.setdefault(soname, path)
     return wanted, unreadable
+
+
+def package_needed(root, files, architecture):
+    needed = {}
+    for filename in sorted(files):
+        target = image_path(root, filename)
+        if not target.is_file() or target.is_symlink():
+            continue
+        mode = target.stat().st_mode
+        try:
+            if not mode & stat.S_IRUSR:
+                target.chmod(mode | stat.S_IRUSR)
+            for soname in elf.needed(target, architecture):
+                needed.setdefault(soname, filename)
+        finally:
+            if not mode & stat.S_IRUSR:
+                target.chmod(mode)
+    return needed
 
 
 def provider_of(soname, by_name, by_provide):
@@ -525,8 +582,16 @@ def leaves(root, member):
     return path != root and not path.startswith(root + os.sep)
 
 
+def package_archive(path):
+    if path.suffix == ".deb":
+        payload = subprocess.check_output(["llvm-ar", "p", str(path), "data.tar.xz"])
+        return tarfile.open(fileobj=io.BytesIO(payload), mode="r:xz")
+    # Arch Linux ARM still compresses its packages with xz.
+    return tarfile.open(path, "r:xz" if path.name.endswith(".pkg.tar.xz") else "r:zst")
+
+
 def unpack(path, root, written, ownership=None, directory_modes=None,
-           package_files=None):
+           package_files=None, alpm=None):
     """One package into the root, minus the paths it must not overwrite.
 
     Skips are by *file* as well as by package, because a package that depends
@@ -540,15 +605,9 @@ def unpack(path, root, written, ownership=None, directory_modes=None,
     """
     skipped = []
     links = []
-    if path.suffix == ".deb":
-        payload = subprocess.check_output(["llvm-ar", "p", str(path), "data.tar.xz"])
-        archive = tarfile.open(fileobj=io.BytesIO(payload), mode="r:xz")
-    elif path.name.endswith(".pkg.tar.xz"):
-        # Arch Linux ARM still compresses its packages with xz.
-        archive = tarfile.open(path, "r:xz")
-    else:
-        archive = tarfile.open(path, "r:zst")
-    with archive:
+    with package_archive(path) as archive:
+        if alpm is not None:
+            alpm.update(archive_metadata(archive))
         members = []
         for member in safe_members(archive):
             if Path(member.name).as_posix() in METADATA_FILES:
@@ -566,6 +625,12 @@ def unpack(path, root, written, ownership=None, directory_modes=None,
             clear_the_way(root, member)
             members.append(member)
         def package_filter(member, destination):
+            # tarfile opens regular files in place. Remove a previous link at
+            # the destination so opening the file cannot overwrite its target.
+            if member.isfile():
+                target = root / member.name
+                if target.is_symlink() and target.parent.resolve().is_relative_to(root.resolve()):
+                    target.unlink()
             # Retain tar's containment checks, but install guest permissions
             # faithfully. Never chown files on the build host: guest IDs are
             filtered = tarfile.tar_filter(member, destination)
@@ -592,25 +657,6 @@ def unpack(path, root, written, ownership=None, directory_modes=None,
             if member.isdir():
                 directory_modes[Path(member.name).as_posix()] = member.mode & 0o7777
     return skipped
-
-
-def read_package_files(root):
-    """Read package file ownership, or report that the tree is legacy."""
-    path = root / FILES_FILE
-    if not path.exists():
-        return None
-    records = json.loads(path.read_text())
-    if not isinstance(records, dict):
-        raise ValueError(f'invalid package file metadata: {path}')
-    for name, record in records.items():
-        if (not name or not isinstance(record, dict) or
-                not isinstance(record.get('version'), str) or
-                not isinstance(record.get('files'), list) or
-                any(not isinstance(item, str) or not item or
-                    Path(item).is_absolute() or item in METADATA_FILES or
-                    '..' in Path(item).parts for item in record['files'])):
-            raise ValueError(f'invalid package file metadata: {name!r}')
-    return records
 
 
 def write_package_files(root, records):
@@ -686,31 +732,97 @@ def main():
     parser.add_argument('--package-list', type=Path,
                         help='native packages providing libraries at runtime')
     options = parser.parse_args()
-    if options.runtime_root is None:
-        return install(options)
-    destination = options.runtime_root.resolve()
-    if destination == options.root.resolve():
+    if options.runtime_root is not None and options.runtime_root.resolve() == options.root.resolve():
         parser.error('--runtime-root must differ from the build sysroot')
+    return install(options)
+
+
+def install(options):
+    # Use the same connection policy for every request in the run.
+    socket.create_connection = racing_connector(options.timeout)
+    repos = options.repo or list(DEFAULT_REPOS)
+    root = options.root.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    cache = (options.cache or root.parent / (root.name + "-cache")).resolve()
+    cache.mkdir(parents=True, exist_ok=True)
+    checked_repositories = False
+
+    def check_repositories(reason):
+        nonlocal checked_repositories
+        if checked_repositories:
+            return
+        checked_repositories = True
+        progress(f'{reason}. Checking repository databases ({", ".join(repos)})')
+        try:
+            updated = refresh_repositories(options, repos, cache)
+        except (OSError, http.client.HTTPException, tarfile.TarError, LookupError_) as failure:
+            progress(f'could not check repository databases: {failure}')
+            return
+        if updated:
+            progress(f'updated repository databases ({", ".join(updated)}). Resolving packages again')
+            raise RepositoriesChanged from None
+        progress('repository databases are up to date')
+
+    def fetch_package(entry):
+        filename = entry['filename']
+        repo = entry['repo']
+        url = entry.get('url') or repository_url(options, repo, filename)
+        try:
+            return fetch(url, cache, filename, options.timeout)
+        except urllib.error.HTTPError as error:
+            if error.code != 404 or repo not in repos:
+                raise
+            error.close()
+            check_repositories(f'{filename} returned HTTP 404')
+            if options.arch != 'x86_64':
+                raise
+        name = entry['name']
+        archive_url = f'https://archive.archlinux.org/packages/{name[0]}/{name}/{filename}'
+        progress(f'{filename} returned HTTP 404. Trying the package archive')
+        return fetch(archive_url, cache, filename, options.timeout)
+
+    # The cache can serve both the image and the standalone check root.
+    with (cache / f'.{options.arch}-repos.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        while True:
+            entries = []
+            for repo in repos:
+                url = repository_url(options, repo, f'{repo}.db')
+                cached = f'{options.arch}-{repo}.db'
+                entries += read_repo(fetch(url, cache, cached, options.timeout), repo)
+            try:
+                return install_tree(options, root, cache, repos, entries,
+                                    fetch_package, check_repositories)
+            except RepositoriesChanged:
+                continue
+
+
+def install_tree(options, root, cache, repos, entries, fetch_package, check_repositories):
+    replace_runtime = options.runtime_root is not None
+    destination = options.runtime_root.resolve() if replace_runtime else root
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=destination.parent,
-                                     prefix='.distro-runtime-') as temporary:
-        runtime = Path(temporary) / 'root'
-        records = read_package_files(destination)
-        if records is not None and all(
-                all(isinstance(record.get(key), dict)
-                    for key in ('needed', 'ownership', 'modes'))
-                for record in records.values()):
-            shutil.copytree(destination, runtime, symlinks=True, copy_function=copy_file)
+    prefix = '.distro-runtime-' if replace_runtime else '.distro-root-'
+    # A 404 can come from an ELF dependency discovered after unpacking.
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=prefix) as temporary:
+        staging = Path(temporary) / 'root'
+        records = read_package_files(destination) if replace_runtime else None
+        if not replace_runtime or (records is not None and all(
+            record.get('unpack_version') == PACKAGE_UNPACK_VERSION and
+            all(isinstance(record.get(key), dict) for key in ('needed', 'ownership', 'modes'))
+            for record in records.values()
+        )):
+            shutil.copytree(destination, staging, symlinks=True, copy_function=copy_file)
         else:
-            runtime.mkdir()
-        result = install(options, runtime)
-        if result != 0:
+            staging.mkdir()
+        result = install_snapshot(options, root, cache, repos, entries,
+                                  fetch_package, check_repositories, staging)
+        if not replace_runtime or result != 0:
             return result
         previous = Path(temporary) / 'previous'
         if destination.exists():
             os.replace(destination, previous)
         try:
-            os.replace(runtime, destination)
+            os.replace(staging, destination)
         except OSError:
             if previous.exists():
                 os.replace(previous, destination)
@@ -718,27 +830,14 @@ def main():
     return 0
 
 
-def install(options, runtime=None):
-
-    # Installed for the whole run, because it is every request that has to make
-    # a connection and not one of them. It has to be *this* name: `http.client`
-    socket.create_connection = racing_connector(options.timeout)
-
-    repos = options.repo or list(DEFAULT_REPOS)
-    root = options.root.resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    cache = options.cache or root.parent / (root.name + "-cache")
-    cache.mkdir(parents=True, exist_ok=True)
-
-    entries = []
-    for repo in repos:
-        url = repository_url(options, repo, f"{repo}.db")
-        # Keyed by architecture: one cache can serve several targets.
-        cached = f"{options.arch}-{repo}.db"
-        entries += read_repo(fetch(url, cache, cached, options.timeout), repo)
+def install_snapshot(options, root, cache, repos, entries, fetch_package,
+                     check_repositories, scan_root):
+    runtime = scan_root if options.runtime_root is not None else None
     by_name, by_provide = index(entries)
     if "busybox" in options.packages:
         by_name["busybox"] = busybox_package(options.arch)
+    dependencies = dependency_index(by_name, by_provide, options.packages)
+    optional = {}
 
     excluded = UNPACKED_ELSEWHERE | set(options.leave)
     # An excluded package is still followed: what it depends on is wanted, and
@@ -748,7 +847,8 @@ def install(options, runtime=None):
             print(f"fetch-distro: {name} is answered by this tree", file=sys.stderr)
             return 1
 
-    ordered, missing = closure(options.packages, by_name, by_provide)
+    ordered, missing = closure(options.packages, by_name, dependencies)
+    record_alpm = runtime is not None and any(entry['name'] == 'pacman' for entry in ordered)
     if missing:
         print(
             "fetch-distro: no package provides " + ", ".join(sorted(missing)),
@@ -770,19 +870,29 @@ def install(options, runtime=None):
     else:
         providers = [options.sysroot] if options.sysroot else []
     answered = {path.name for tree in providers for path in tree.rglob('*.so*')}
-    scan_root = runtime if runtime is not None else root
     old_records = (read_package_files(runtime) or {}) if runtime is not None else {}
     ownership = read_ownership(runtime) if old_records else {}
     directory_modes = {}
     records = {}
     unpacked = {}
-    wanted, written = [], set()
+    pending, written = [], set()
 
     actual_owners = {}
     for name, record in sorted(old_records.items(), key=lambda item: item[1].get('order', 0)):
         for filename in record['files']:
             if filename not in record.get('modes', {}):
                 actual_owners[image_path(runtime, filename)] = name
+
+    def verified_archive(entry):
+        filename = entry['filename']
+        path = fetch_package(entry)
+        if entry['sha256']:
+            with path.open('rb') as stream:
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            if digest != entry['sha256']:
+                print(f"fetch-distro: {filename} is not the file named", file=sys.stderr)
+                return None
+        return path
 
     def install_entry(entry, force=False):
         name = entry['name']
@@ -791,55 +901,74 @@ def install(options, runtime=None):
         old = old_records.get(name, {})
         identity = {key: entry.get(key) for key in ('version', 'filename', 'sha256')}
         unpacked[name] = entry
+        optional[name] = {
+            provider['name']
+            for requirement in entry.get('optional', [])
+            if (provider := dependencies.get(
+                dependency_name(requirement.partition(': ')[0]))) is not None
+        }
         if not force and old and all(old.get(key) == value for key, value in identity.items()):
+            if old.get('needed_arch') != options.arch:
+                old['needed'] = package_needed(runtime, old['files'], options.arch)
+                old['needed_arch'] = options.arch
+            if record_alpm and 'alpm' not in old:
+                path = verified_archive(entry)
+                if path is None:
+                    return False
+                with package_archive(path) as archive:
+                    old['alpm'] = archive_metadata(archive)
             records[name] = old
             written.update(old['files'])
             directory_modes.update(old.get('modes', {}))
             return True
-        url = entry.get('url') or repository_url(options, entry['repo'], entry['filename'])
-        path = fetch(url, cache, entry['filename'], options.timeout)
-        if entry['sha256'] and hashlib.sha256(path.read_bytes()).hexdigest() != entry['sha256']:
-            print(f"fetch-distro: {entry['filename']} is not the file named", file=sys.stderr)
+        path = verified_archive(entry)
+        if path is None:
             return False
         files = set()
-        skipped = unpack(path, root, written, package_files=files)
-        if runtime is not None:
+        if runtime is None:
+            unpack(path, scan_root, written)
+        else:
             modes = {}
             ids = {}
-            unpack(path, runtime, set(), ids, modes,
-                   package_files=files)
-            needed = {}
-            for filename in sorted(files):
-                target = image_path(runtime, filename)
-                if target.is_file() and not target.is_symlink():
-                    mode = target.stat().st_mode
-                    try:
-                        if not mode & stat.S_IRUSR:
-                            target.chmod(mode | stat.S_IRUSR)
-                        for soname in elf_needed(target):
-                            needed.setdefault(soname, filename)
-                    finally:
-                        if not mode & stat.S_IRUSR:
-                            target.chmod(mode)
+            alpm = {} if record_alpm else None
+            unpack(path, runtime, written, ids, modes,
+                   package_files=files, alpm=alpm)
+            needed = package_needed(runtime, files, options.arch)
             records[name] = dict(identity, files=sorted(files), needed=needed,
-                                 modes=modes, ownership=ids)
+                                 needed_arch=options.arch,
+                                 modes=modes, ownership=ids,
+                                 unpack_version=PACKAGE_UNPACK_VERSION)
+            if alpm is not None:
+                records[name]['alpm'] = alpm
             directory_modes.update(modes)
             for filename in files - modes.keys():
                 actual_owners[image_path(runtime, filename)] = name
-        wanted.append((entry, skipped))
+        pending.append((entry, path))
         progress(f"unpacked {name} {entry['version']}")
         return True
 
-    def absent_libraries():
+    def library_provider(soname, files):
+        return provider_of(soname, by_name, by_provide) or files.get(soname)
+
+    def absent_libraries(files):
         if runtime is None:
-            return missing_sonames(scan_root, answered | sonames_in(scan_root))
+            return missing_sonames(scan_root, answered | sonames_in(scan_root),
+                                   options.arch)
         available = answered | {
             Path(filename).name for record in records.values()
             for filename in record['files'] if '.so' in Path(filename).name
         }
-        return ({soname: runtime / filename for record in records.values()
-                 for soname, filename in record['needed'].items()
-                 if soname not in available}, [])
+        absent = {}
+        for name, record in records.items():
+            for soname, filename in record['needed'].items():
+                if soname in available:
+                    continue
+                # Optional modules can link libraries the main package does not need.
+                provider = library_provider(soname, files)
+                if provider is not None and provider['name'] in optional[name]:
+                    continue
+                absent[soname] = runtime / filename
+        return absent, []
 
     for entry in ordered:
         if not install_entry(entry):
@@ -849,28 +978,34 @@ def install(options, runtime=None):
     # one nothing declared, which is the case the first pass cannot see.
     progress("the declared packages are unpacked; asking the objects what they need")
     unreadable = []
-    by_file = None
+    by_file = {}
+    searched_files = False
+    files_match = True
     for _ in range(len(by_name)):
-        absent, unreadable = absent_libraries()
+        absent, unreadable = absent_libraries(by_file)
         if not absent:
             break
-        if by_file is None and any(
+        if not searched_files and any(
             provider_of(soname, by_name, by_provide) is None for soname in absent
         ):
-            by_file = {}
+            searched_files = True
             for repo in repos:
-                filename = f'{repo}.files'
-                url = repository_url(options, repo, filename)
-                providers = file_providers(
-                    fetch(url, cache, filename, options.timeout), by_name)
+                repo_entries = {name: entry for name, entry in by_name.items()
+                                if entry['repo'] == repo}
+                if not repo_entries:
+                    continue
+                providers, current = repository_file_providers(options, repo, cache, repo_entries)
+                files_match &= current
                 for soname, provider in providers.items():
                     by_file.setdefault(soname, provider)
+            absent, unreadable = absent_libraries(by_file)
+        if not files_match and any(library_provider(soname, by_file) is None for soname in absent):
+            check_repositories('repository file indexes differ from the package databases')
         following = []
-        for soname, where in absent.items():
-            provider = (provider_of(soname, by_name, by_provide) or
-                        (by_file or {}).get(soname))
+        for soname in absent:
+            provider = library_provider(soname, by_file)
             if provider is not None and provider["name"] not in unpacked and provider["name"] not in excluded:
-                following += closure([provider["name"]], by_name, by_provide)[0]
+                following += closure([provider["name"]], by_name, dependencies)[0]
         if not following:
             break
         for entry in following:
@@ -900,15 +1035,19 @@ def install(options, runtime=None):
                 else:
                     ownership.pop(path, None)
 
-    for entry, skipped in wanted:
+    # Every download and checksum now belongs to the same repository snapshot.
+    for entry, path in pending:
+        skipped = unpack(path, root, written)
         note = f", {len(skipped)} path(s) not unpacked" if skipped else ""
         print(f"fetch-distro: {entry['name']} {entry['version']}{note}")
+    if runtime is None:
+        scan_root = root
     for path in (drop_dangling_links(root) if runtime is None else []):
         print(f"fetch-distro: {path.relative_to(root)} points at nothing in"
               " this root; removed", file=sys.stderr)
     # A dependency installed in a later round can answer an earlier gap.
     # Only report what is still absent from the completed installation.
-    unresolved, unreadable = absent_libraries()
+    unresolved, unreadable = absent_libraries(by_file)
     # A root filled by an earlier fetch carries objects this list does not
     # name, and one of those may ask for a library nothing here provides. That
     missing_here, left_over = {}, {}
@@ -932,8 +1071,15 @@ def install(options, runtime=None):
         "".join(f"{e['name']} {e['version']}\n" for e in sorted(unpacked.values(), key=lambda e: e["name"]))
     )
     if runtime is not None:
+        requested = set(options.packages)
         for order, name in enumerate(unpacked):
-            records[name]['order'] = order
+            entry = unpacked[name]
+            record = records[name]
+            record.update(order=order, explicit=name in requested, repo=entry['repo'])
+            if record_alpm:
+                desc = record['alpm']['desc']
+                desc.setdefault('DEPENDS', entry['depends'])
+                desc.setdefault('PROVIDES', entry['provides'])
         # Later archives make existing parents writable during extraction.
         # Restore the final package directory modes once installation ends.
         for name, mode in sorted(directory_modes.items(), reverse=True):

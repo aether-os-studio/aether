@@ -9,6 +9,7 @@
 
 struct posix_loader {
     const struct posix_process *process;
+    const struct aether_archive_entry *program;
     size_t count;
     struct {
         aether_handle_t memory;
@@ -24,19 +25,19 @@ int posix_loader_init(uint32_t page_size);
 /* Start a load for `process`, whose working directory decides what a relative
  * path means. Call this once per attempt, before asking for the program. */
 int posix_loader_source(const struct posix_process *process,
+                        const struct aether_archive_entry *program,
                         struct posix_loader *loader,
                         struct aether_image_source *source);
 void posix_loader_release(struct posix_loader *loader);
 
-/* The first `room` bytes of a file that is about to be run, resolved and
- * checked exactly as `posix_loader_source`'s open resolves and checks the file
- * it hands over. */
-int posix_loader_head(const struct posix_process *process, const char *path,
-                      uint8_t *bytes, size_t room, size_t *length);
+int posix_loader_resolve(const struct posix_process *process, const char *path,
+                         struct aether_archive_entry *entry, char *canonical);
 
-/* What the file at `path` asks of the identity of whoever runs it -- see
- * `struct posix_setid`, which is what this fills in. */
-int posix_loader_setid(const struct posix_process *process, const char *path,
-                       struct posix_setid *asked);
+/* The first `room` bytes of the resolved executable. */
+int posix_loader_head(const struct aether_archive_entry *entry, uint8_t *bytes,
+                      size_t room, size_t *length);
+
+struct posix_setid posix_loader_setid(const struct aether_archive_entry *entry,
+                                      const char *canonical);
 
 #endif

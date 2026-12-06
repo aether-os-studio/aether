@@ -18,6 +18,7 @@
 #define TRB_CHAIN (1U << 4)
 #define TRB_IOC (1U << 5)
 #define TRB_ISP (1U << 2)
+#define COMP_CONTEXT_STATE_ERROR 19U
 
 static int poll_events(struct xhci *xhci, int64_t now);
 static int clear_halt(struct usb_host *host, uint8_t slot, uint8_t address);
@@ -55,10 +56,18 @@ static int halt(struct xhci *xhci) {
     return result;
 }
 
+static int fail_controller(struct xhci *xhci, const char *step, int error) {
+    if (xhci->failure == AETHER_OK) {
+        xhci->step = step;
+        xhci->failure = error;
+    }
+    return xhci->halted ? AETHER_OK : halt(xhci);
+}
+
 static int command(struct xhci *xhci, uint8_t type, uint8_t slot,
                    uint8_t endpoint, uint64_t parameter) {
-    if (xhci->failed || xhci->command_pending)
-        return xhci->failed ? AETHER_CLOSED : AETHER_BUSY;
+    if (xhci->failure != AETHER_OK || xhci->command_pending)
+        return xhci->failure != AETHER_OK ? AETHER_CLOSED : AETHER_BUSY;
     struct xhci_ring_batch batch;
     int result = xhci_ring_begin(&xhci->commands, 1, &batch);
     if (result != AETHER_OK)
@@ -91,8 +100,7 @@ static int command(struct xhci *xhci, uint8_t type, uint8_t slot,
             result = AETHER_TIMED_OUT;
     }
     if (result != AETHER_OK) {
-        xhci->failed = true;
-        (void)halt(xhci);
+        (void)fail_controller(xhci, "command ring", result);
         return result;
     }
     return xhci->command_code == 1 ? AETHER_OK : AETHER_FAULT;
@@ -166,8 +174,7 @@ static int release_device(struct usb_host *host, uint8_t slot) {
         return AETHER_NOT_FOUND;
     int result = xhci->halted ? AETHER_OK : command(xhci, 10, slot, 0, 0);
     if (result != AETHER_OK && !xhci->halted) {
-        xhci->failed = true;
-        result = halt(xhci);
+        result = fail_controller(xhci, "disable slot", result);
         if (result != AETHER_OK)
             return result;
     }
@@ -353,7 +360,8 @@ static int hub_configure(struct usb_host *host, uint8_t slot, uint8_t ports,
 static int port_status(struct usb_host *host, uint8_t port,
                        struct usb_port_status *status) {
     struct xhci *xhci = host->state;
-    if (port == 0 || port > host->ports || status == NULL || xhci->failed)
+    if (port == 0 || port > host->ports || status == NULL ||
+        xhci->failure != AETHER_OK)
         return AETHER_INVALID;
     uint32_t offset =
         xhci->operational + OP_PORTS + (uint32_t)(port - 1U) * 16U;
@@ -379,7 +387,7 @@ static int port_status(struct usb_host *host, uint8_t port,
 
 static int port_reset(struct usb_host *host, uint8_t port) {
     struct xhci *xhci = host->state;
-    if (port == 0 || port > host->ports || xhci->failed)
+    if (port == 0 || port > host->ports || xhci->failure != AETHER_OK)
         return AETHER_INVALID;
     uint32_t offset =
         xhci->operational + OP_PORTS + (uint32_t)(port - 1U) * 16U;
@@ -400,7 +408,7 @@ static int submit(struct usb_host *host, uint8_t slot,
     int result = usb_transfer_validate(transfer);
     if (result != AETHER_OK)
         return result;
-    if (xhci->failed || slot == 0 || slot > xhci->slots ||
+    if (xhci->failure != AETHER_OK || slot == 0 || slot > xhci->slots ||
         xhci->devices[slot] == NULL)
         return AETHER_CLOSED;
     if (transfer->type == USB_ISOCHRONOUS)
@@ -511,8 +519,7 @@ static int submit(struct usb_host *host, uint8_t slot,
     if (result != AETHER_OK) {
         endpoint->transfer = NULL;
         (void)xhci_ring_retire(&endpoint->ring, count);
-        xhci->failed = true;
-        (void)halt(xhci);
+        (void)fail_controller(xhci, "transfer ring DMA sync", result);
         return result;
     }
     if (xhci->pending++ == 0 || endpoint->deadline < xhci->deadline)
@@ -542,10 +549,19 @@ static int cancel_status(struct usb_host *host, uint8_t slot,
         struct xhci_endpoint *endpoint = xhci->devices[slot]->endpoints[id];
         if (endpoint == NULL || endpoint->transfer != transfer)
             continue;
+        if (xhci->halted) {
+            finish(xhci, endpoint, AETHER_CLOSED, 0);
+            return AETHER_OK;
+        }
         int result = command(xhci, 15, slot, id, 0);
-        if (result != AETHER_OK)
+        /* The command wait can consume the transfer event. A transfer that
+         * halted the endpoint then makes Stop Endpoint reject its state. */
+        if (result != AETHER_OK &&
+            (xhci->failure != AETHER_OK ||
+             xhci->command_code != COMP_CONTEXT_STATE_ERROR ||
+             endpoint->transfer == transfer))
             return result;
-        if (endpoint == NULL || endpoint->transfer != transfer)
+        if (endpoint->transfer != transfer)
             return AETHER_OK;
         endpoint->transfer = NULL;
         --xhci->pending;
@@ -719,13 +735,12 @@ static int poll_events(struct xhci *xhci, int64_t now) {
 
 static int poll(struct usb_host *host) {
     struct xhci *xhci = host->state;
-    if (xhci->failed)
+    if (xhci->failure != AETHER_OK)
         return AETHER_CLOSED;
     int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
     int result = poll_events(xhci, now);
     if (result != AETHER_OK) {
-        xhci->failed = true;
-        (void)halt(xhci);
+        (void)fail_controller(xhci, "event ring or controller status", result);
         return result;
     }
     if (xhci->pending == 0 || now < xhci->deadline)
@@ -742,8 +757,10 @@ static int poll(struct usb_host *host) {
             if (now >= endpoint->deadline) {
                 result = cancel_status(host, slot, endpoint->transfer,
                                        AETHER_TIMED_OUT);
-                if (result != AETHER_OK)
+                if (result != AETHER_OK) {
+                    (void)fail_controller(xhci, "cancel transfer", result);
                     return result;
+                }
             }
             if (endpoint->transfer != NULL &&
                 endpoint->deadline < xhci->deadline)

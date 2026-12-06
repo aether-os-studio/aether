@@ -4,6 +4,8 @@
 #include "vfs.h"
 #include <aether/archive.h>
 
+struct posix_file_identity;
+
 /* The in-memory filesystems: tmpfs, which holds whatever a program writes into
  * it, and devtmpfs, which holds the device nodes. */
 /* Every mount of this filesystem is its own directory tree, so a program that
@@ -36,7 +38,7 @@ void posix_nodes_init(void);
 /* Mount a tmpfs at `path`: an empty directory that holds whatever is written
  * into it. */
 int posix_nodes_mount(const char *path, const struct posix_mount_origin *origin,
-                      struct posix_owner owner);
+                      uint32_t mode, struct posix_owner owner);
 /* Mount a devtmpfs at `path`: the devices the server has published, as they
  * stand. */
 int posix_nodes_devtmpfs(const char *path,
@@ -74,6 +76,12 @@ int posix_nodes_memory(uint64_t identifier, aether_handle_t *memory,
                        uint64_t *size, uint64_t *capacity);
 int posix_nodes_refresh(uint64_t identifier,
                         struct aether_archive_entry *entry);
+bool posix_nodes_access(const struct posix_file_identity *identity,
+                        uint64_t identifier, uint32_t access, bool *allowed);
+int posix_nodes_xattr(const struct posix_process *process, uint64_t identifier,
+                      uint32_t operation, const char *name, uint32_t flags,
+                      aether_handle_t memory, size_t offset, size_t size,
+                      uint64_t *actual);
 /* The canonical path of a node, rebuilt by walking up to its mount root. */
 int posix_nodes_path(uint64_t identifier, char *path, size_t capacity);
 

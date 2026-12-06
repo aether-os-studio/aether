@@ -89,6 +89,8 @@ pid_t __aether_clone_request(void *entry, void *stack,
     if (control.arguments[0] == 0 || control.arguments[0] > INT32_MAX)
         return (pid_t)__aether_finish(EPROTO);
     pid_t child = (pid_t)control.arguments[0];
+    if ((args->flags & CLONE_PIDFD) != 0)
+        *(int *)(uintptr_t)args->pidfd = (int)control.arguments[1];
     if ((args->flags & CLONE_PARENT_SETTID) != 0 && args->parent_tid != 0)
         *(pid_t *)(uintptr_t)args->parent_tid = child;
     return child;

@@ -12,6 +12,32 @@ OWNERSHIP_FILE = '.distro-ownership.json'
 PACKAGE_FILES = '.distro-files.json'
 METADATA_FILES = {OWNERSHIP_FILE, PACKAGE_FILES, '.distro-packages'}
 
+# The package reader and the installed package manager use the same mirrors.
+DISTRO_TARGETS = {
+    "x86_64": ("https://mirrors.ustc.edu.cn/archlinux", "{repo}/os/{arch}"),
+    "riscv64": ("https://mirror.iscas.ac.cn/archriscv/repo", "{repo}"),
+    "aarch64": ("https://mirrors.ustc.edu.cn/archlinuxarm", "{arch}/{repo}"),
+}
+
+
+def read_package_files(root):
+    """Read package file ownership, or report that the tree is legacy."""
+    path = root / PACKAGE_FILES
+    if not path.exists():
+        return None
+    records = json.loads(path.read_text())
+    if not isinstance(records, dict):
+        raise ValueError(f'invalid package file metadata: {path}')
+    for name, record in records.items():
+        if (not name or not isinstance(record, dict) or
+                not isinstance(record.get('version'), str) or
+                not isinstance(record.get('files'), list) or
+                any(not isinstance(item, str) or not item or
+                    Path(item).is_absolute() or item in METADATA_FILES or
+                    '..' in Path(item).parts for item in record['files'])):
+            raise ValueError(f'invalid package file metadata: {name!r}')
+    return records
+
 
 def read_ownership(root):
     """Guest ownership is archive metadata, never the build host's identity."""

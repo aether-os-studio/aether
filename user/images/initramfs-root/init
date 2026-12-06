@@ -118,8 +118,7 @@ if [ "$root" != "$device" ]; then
 	echo "init: $device is not a root; using $root"
 fi
 
-# Keep sysfs with the new root: udev resolves DEVPATH under /sys, and Weston
-# enumerates /sys/class/drm even when the device nodes and udev database exist.
+# Keep sysfs with the new root so udev and DRM clients can discover devices.
 for name in dev proc sys tmp; do
 	if [ -d "$newroot/$name" ]; then
 		if ! mount --move "/$name" "$newroot/$name"; then

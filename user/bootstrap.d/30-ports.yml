@@ -147,34 +147,6 @@ packages:
           AETHER_BUILD: "@THIS_BUILD_DIR@"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-lcompat-driver.sh", "gpu/nvidia-open", "-lcdev"]
-  - name: umbriel
-    labels: [desktop-only]
-    architecture: "@OPTION:arch@"
-    from_source: umbriel
-    pkgs_required: ["glibc"]
-    build:
-      - containerless: true
-        environ:
-          AETHER_ARCH: "@OPTION:arch@"
-          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
-          AETHER_BUILD: "@THIS_BUILD_DIR@"
-          AETHER_SYSROOT: "@SYSROOT_DIR@"
-          DESTDIR: "@THIS_COLLECT_DIR@"
-        args: ["@SOURCE_ROOT@/tools/build-desktop.sh", "umbriel"]
-  - name: noctalia-greeter
-    labels: [desktop-only]
-    architecture: "@OPTION:arch@"
-    from_source: noctalia-greeter
-    pkgs_required: ["glibc"]
-    build:
-      - containerless: true
-        environ:
-          AETHER_ARCH: "@OPTION:arch@"
-          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
-          AETHER_BUILD: "@THIS_BUILD_DIR@"
-          AETHER_SYSROOT: "@SYSROOT_DIR@"
-          DESTDIR: "@THIS_COLLECT_DIR@"
-        args: ["@SOURCE_ROOT@/tools/build-desktop.sh", "noctalia-greeter"]
   # The kernel's headers, as a system root carries them. Nothing links against
   # this package: what it installs is a directory of headers, and what needs it
   - name: linux-headers

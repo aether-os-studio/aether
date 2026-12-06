@@ -64,6 +64,8 @@
 #include <sys/times.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
+#include <grp.h>
 #include <time.h>
 #include <termios.h>
 #include <unistd.h>
@@ -251,6 +253,52 @@ long int syscall(long int number, ...) {
         break;
     }
 
+    case SYS_setreuid: {
+        uid_t real = (uid_t)va_arg(arguments, long int);
+        uid_t effective = (uid_t)va_arg(arguments, long int);
+        result = setreuid(real, effective);
+        break;
+    }
+
+    case SYS_setregid: {
+        gid_t real = (gid_t)va_arg(arguments, long int);
+        gid_t effective = (gid_t)va_arg(arguments, long int);
+        result = setregid(real, effective);
+        break;
+    }
+
+    case SYS_getresuid: {
+        uid_t *real = va_arg(arguments, uid_t *);
+        uid_t *effective = va_arg(arguments, uid_t *);
+        uid_t *saved = va_arg(arguments, uid_t *);
+        result = getresuid(real, effective, saved);
+        break;
+    }
+
+    case SYS_getresgid: {
+        gid_t *real = va_arg(arguments, gid_t *);
+        gid_t *effective = va_arg(arguments, gid_t *);
+        gid_t *saved = va_arg(arguments, gid_t *);
+        result = getresgid(real, effective, saved);
+        break;
+    }
+
+    case SYS_setresuid: {
+        uid_t real = (uid_t)va_arg(arguments, long int);
+        uid_t effective = (uid_t)va_arg(arguments, long int);
+        uid_t saved = (uid_t)va_arg(arguments, long int);
+        result = setresuid(real, effective, saved);
+        break;
+    }
+
+    case SYS_setresgid: {
+        gid_t real = (gid_t)va_arg(arguments, long int);
+        gid_t effective = (gid_t)va_arg(arguments, long int);
+        gid_t saved = (gid_t)va_arg(arguments, long int);
+        result = setresgid(real, effective, saved);
+        break;
+    }
+
 #ifdef SYS_getpgrp
     case SYS_getpgrp:
         result = (long int)getpgrp();
@@ -276,15 +324,17 @@ long int syscall(long int number, ...) {
 
     case SYS_clone: {
         unsigned long flags = va_arg(arguments, unsigned long);
+        if ((flags & (CLONE_PIDFD | CLONE_PARENT_SETTID)) ==
+            (CLONE_PIDFD | CLONE_PARENT_SETTID)) {
+            result = __aether_finish(EINVAL);
+            break;
+        }
         void *stack = va_arg(arguments, void *);
         struct clone_args args = {.flags = flags & ~UINT64_C(0xff),
                                   .exit_signal = flags & UINT64_C(0xff)};
         __aether_linux_clone_args(flags, &arguments, &args);
-        if (stack != NULL) {
-            __set_errno(ENOSYS);
-            result = -1;
-        } else
-            result = __aether_clone3(&args, sizeof(args));
+        result = stack != NULL ? __aether_finish(ENOSYS)
+                               : __aether_clone3(&args, sizeof(args));
         break;
     }
 
@@ -297,10 +347,30 @@ long int syscall(long int number, ...) {
     }
 #endif
 
+    case SYS_waitid: {
+        idtype_t type = (idtype_t)va_arg(arguments, long int);
+        id_t id = (id_t)va_arg(arguments, long int);
+        siginfo_t *info = va_arg(arguments, siginfo_t *);
+        int options = (int)va_arg(arguments, long int);
+        struct rusage *usage = va_arg(arguments, struct rusage *);
+        siginfo_t ignored;
+        result = __waitid(type, id, info != NULL ? info : &ignored, options);
+        if (result == 0 && usage != NULL)
+            *usage = (struct rusage){0};
+        break;
+    }
+
     case SYS_getgroups: {
         int count = (int)va_arg(arguments, long int);
         void *list = va_arg(arguments, void *);
         result = (long int)getgroups(count, list);
+        break;
+    }
+
+    case SYS_setgroups: {
+        size_t count = (size_t)va_arg(arguments, unsigned long int);
+        const gid_t *list = va_arg(arguments, const gid_t *);
+        result = setgroups(count, list);
         break;
     }
 
@@ -354,6 +424,29 @@ long int syscall(long int number, ...) {
         int resource = (int)va_arg(arguments, long int);
         void *limit = va_arg(arguments, void *);
         result = (long int)setrlimit(resource, limit);
+        break;
+    }
+
+    case SYS_getpriority: {
+        int which = (int)va_arg(arguments, long int);
+        id_t who = (id_t)va_arg(arguments, long int);
+        int saved = errno;
+        __set_errno(0);
+        int nice = getpriority(which, who);
+        if (nice == -1 && errno != 0) {
+            result = -1;
+        } else {
+            __set_errno(saved);
+            result = (long)(20 - nice);
+        }
+        break;
+    }
+
+    case SYS_setpriority: {
+        int which = (int)va_arg(arguments, long int);
+        id_t who = (id_t)va_arg(arguments, long int);
+        int priority = (int)va_arg(arguments, long int);
+        result = setpriority(which, who, priority);
         break;
     }
 
@@ -708,6 +801,15 @@ long int syscall(long int number, ...) {
         break;
     }
 
+    case SYS_faccessat2: {
+        int directory = (int)va_arg(arguments, long int);
+        const char *path = va_arg(arguments, const char *);
+        int mode = (int)va_arg(arguments, long int);
+        int flags = (int)va_arg(arguments, long int);
+        result = (long int)faccessat(directory, path, mode, flags);
+        break;
+    }
+
 #ifdef SYS_chmod
     case SYS_chmod: {
         const char *path = va_arg(arguments, const char *);
@@ -992,6 +1094,15 @@ long int syscall(long int number, ...) {
         void *address = va_arg(arguments, void *);
         size_t length = (size_t)va_arg(arguments, unsigned long int);
         result = (long int)munmap(address, length);
+        break;
+    }
+
+    case SYS_mlock:
+    case SYS_munlock: {
+        const void *address = va_arg(arguments, const void *);
+        size_t length = (size_t)va_arg(arguments, unsigned long int);
+        result = number == SYS_mlock ? mlock(address, length)
+                                     : munlock(address, length);
         break;
     }
 

@@ -7,6 +7,19 @@
 #include <stddef.h>
 #include "sessions.h"
 
+struct posix_process;
+struct posix_file_watch;
+
+/* Filesystem attributes that become pollable when their contents change. */
+struct posix_file_events {
+    struct ulock lock;
+    struct posix_file_watch *readers;
+    bool consume_on_poll;
+};
+
+void posix_file_events_notify(struct posix_file_events *events);
+extern struct posix_file_events posix_mount_events;
+
 /* A region of addressable bytes that regular files are served out of. */
 /* How many regions of bytes can be registered at once, and how many mounts
  * there can be, is what the machine and its programs are doing rather than a
@@ -108,11 +121,12 @@ struct posix_filesystem {
     int (*read)(void *context, uint64_t identifier, uint64_t offset,
                 aether_handle_t memory, uint64_t memory_offset, size_t length,
                 size_t *actual);
+    struct posix_file_events *(*events)(void *context, uint64_t identifier);
     /* Move bytes a volume cannot describe, and set a file's length. `actual`
      * is how much moved, and may be short. */
-    int (*write)(void *context, uint64_t identifier, uint64_t offset,
-                 aether_handle_t memory, uint64_t memory_offset, size_t length,
-                 size_t *actual);
+    int (*write)(void *context, const struct posix_process *process,
+                 uint64_t identifier, uint64_t offset, aether_handle_t memory,
+                 uint64_t memory_offset, size_t length, size_t *actual);
     int (*truncate)(void *context, uint64_t identifier, uint64_t length);
     /* Set an inode's permissions. */
     int (*chmod)(void *context, uint64_t identifier, uint32_t mode);
@@ -157,6 +171,8 @@ int posix_vfs_next(const char *path, uint64_t *position,
  * rather than the entry alone: creating, removing, truncating. */
 const struct posix_filesystem *posix_vfs_driver(const char *path,
                                                 void **context);
+const struct posix_filesystem *
+posix_vfs_driver_hold(const char *path, void **context, void **hold);
 /* The filesystem an inode belongs to, for the same reason once the path is
  * gone. NULL when no mounted filesystem claims it. */
 const struct posix_filesystem *posix_vfs_owner(uint64_t identifier,
@@ -187,14 +203,15 @@ int posix_vfs_rename(const char *from, const char *to);
 /* The volume holding `data`, or NULL when the bytes are not in one. */
 const struct posix_volume *posix_vfs_volume_of(const uint8_t *data);
 void posix_vfs_release_volume(const struct posix_volume *volume);
-/* How much room the filesystem `path` is in has. */
-int posix_vfs_space(const char *path, struct posix_filesystem_space *space);
-/* What kind of filesystem the mount covering `path` is, as the number Linux
- * reports for the same kind. */
-uint32_t posix_vfs_filesystem_type(const char *path);
+/* Space and Linux filesystem type for a path or an already held mount. */
+int posix_vfs_space(const char *path, struct posix_filesystem_space *space,
+                    uint32_t *type);
+int posix_vfs_mount_space(const void *hold,
+                          struct posix_filesystem_space *space, uint32_t *type);
 /* What the mount covering `path` was asked to be, as the AETHER_POSIX_MOUNT_
  * bits, or zero when no mount covers it. */
 uint32_t posix_vfs_mount_flags(const char *path);
+uint32_t posix_vfs_held_mount_flags(const void *hold);
 /* Whether the mount covering `path` was asked to keep everything under it as it
  * is. */
 bool posix_vfs_read_only(const char *path);

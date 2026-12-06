@@ -19,6 +19,7 @@ enum state {
 /* File types stored in a directory entry once the filetype feature is on. */
 #define DIR_TYPE_FILE 1U
 #define DIR_TYPE_DIRECTORY 2U
+#define DIR_TYPE_SOCKET 6U
 #define DIR_TYPE_SYMLINK 7U
 
 /* Largest byte offset a request may name.  Files stay inside a 32 bit i_size
@@ -633,6 +634,13 @@ static void get_inode(struct blockfs_request *request) {
     read_block(request, block, INODE);
 }
 
+static bool inline_symlink(const struct blockfs_request *request) {
+    return (request->stat.mode & 0170000U) == 0120000U &&
+           (request->stat.size < sizeof(request->inline_data) ||
+            (request->stat.size == sizeof(request->inline_data) &&
+             request->stat.blocks == 0));
+}
+
 static void parse_inode(struct blockfs_request *request, const uint8_t *bytes) {
     struct blockfs *fs = request->fs;
     uint32_t mode = le16(bytes);
@@ -688,8 +696,7 @@ static void parse_inode(struct blockfs_request *request, const uint8_t *bytes) {
         parse_inode_mutation(request, type);
         return;
     }
-    if (type == 0120000U &&
-        request->stat.size <= sizeof(request->inline_data)) {
+    if (inline_symlink(request)) {
         uint32_t amount = 0;
         if (request->position < request->stat.size) {
             amount = (uint32_t)(request->stat.size - request->position);
@@ -1731,6 +1738,10 @@ static void release_run(struct blockfs_request *request, int result) {
 /* Free every block of the active inode at or beyond logical block `keep`. */
 static void release_start(struct blockfs_request *request, uint32_t keep,
                           blockfs_resume resume) {
+    if (inline_symlink(request)) {
+        resume(request, AETHER_OK);
+        return;
+    }
     request->release_resume = resume;
     request->release_keep = keep;
     request->release_level = 1;
@@ -1988,7 +1999,33 @@ static void create_parent_written(struct blockfs_request *request, int result) {
     mutated(request, AETHER_OK);
 }
 
+static void create_no_space(struct blockfs_request *request, int result) {
+    finish(request, result == AETHER_OK ? AETHER_NO_SPACE : result);
+}
+
+static void create_release_inode(struct blockfs_request *request, int result) {
+    if (result != AETHER_OK) {
+        finish(request, result);
+        return;
+    }
+    free_inode(request, (uint32_t)request->image_stat.inode, create_no_space);
+}
+
+static void create_discarded(struct blockfs_request *request, int result) {
+    if (result == AETHER_OK && request->image_stat.blocks != 0) {
+        free_block(request, request->image_pointers[0], create_release_inode);
+        return;
+    }
+    create_release_inode(request, result);
+}
+
 static void create_linked(struct blockfs_request *request, int result) {
+    if (result == AETHER_NO_SPACE) {
+        write_inode(request, (uint32_t)request->image_stat.inode,
+                    &request->image_stat, request->image_pointers, true,
+                    create_discarded);
+        return;
+    }
     if (result != AETHER_OK) {
         finish(request, result);
         return;
@@ -2002,8 +2039,45 @@ static void create_inode_written(struct blockfs_request *request, int result) {
         finish(request, result);
         return;
     }
-    dir_insert(request, (uint32_t)request->image_stat.inode, DIR_TYPE_FILE,
+    uint32_t type = DIR_TYPE_FILE;
+    if ((request->image_stat.mode & 0170000U) == 0140000U)
+        type = DIR_TYPE_SOCKET;
+    else if ((request->image_stat.mode & 0170000U) == 0120000U)
+        type = DIR_TYPE_SYMLINK;
+    dir_insert(request, (uint32_t)request->image_stat.inode, type,
                create_linked);
+}
+
+static void create_write_inode(struct blockfs_request *request, int result) {
+    if (result != AETHER_OK) {
+        finish(request, result);
+        return;
+    }
+    write_inode(request, (uint32_t)request->image_stat.inode,
+                &request->image_stat, request->image_pointers, false,
+                create_inode_written);
+}
+
+static const uint8_t *link_target(const struct blockfs_request *request) {
+    return (const uint8_t *)request->output + request->name_length + 1;
+}
+
+static void create_link_block(struct blockfs_request *request, int result) {
+    if (result == AETHER_NO_SPACE) {
+        create_release_inode(request, AETHER_OK);
+        return;
+    }
+    if (result != AETHER_OK) {
+        finish(request, result);
+        return;
+    }
+    uint32_t block_size = request->fs->block_size;
+    request->image_stat.blocks = block_size / 512;
+    request->image_pointers[0] = request->allocated;
+    memset(request->buffer_data, 0, block_size);
+    memcpy(request->buffer_data, link_target(request), request->link_length);
+    write_block(request, request->allocated, request->buffer_data,
+                create_write_inode);
 }
 
 static void create_allocated(struct blockfs_request *request, int result) {
@@ -2018,19 +2092,32 @@ static void create_allocated(struct blockfs_request *request, int result) {
     }
     /* What the file is, and who it belongs to, come from the request rather
      * than from the directory it is being made in. */
-    request->image_stat =
-        (struct aether_fs_stat){.inode = request->allocated,
-                                .mode = 0100000U | request->create_mode,
-                                .uid = request->create_uid,
-                                .gid = request->create_gid,
-                                .atime = fs->time,
-                                .mtime = fs->time,
-                                .ctime = fs->time,
-                                .links = 1};
+    uint32_t mode = request->create_mode;
+    if ((mode & 0170000U) == 0)
+        mode |= 0100000U;
+    request->image_stat = (struct aether_fs_stat){.inode = request->allocated,
+                                                  .size = request->link_length,
+                                                  .mode = mode,
+                                                  .uid = request->create_uid,
+                                                  .gid = request->create_gid,
+                                                  .atime = fs->time,
+                                                  .mtime = fs->time,
+                                                  .ctime = fs->time,
+                                                  .links = 1};
     memset(request->image_pointers, 0, sizeof(request->image_pointers));
-    write_inode(request, (uint32_t)request->image_stat.inode,
-                &request->image_stat, request->image_pointers, false,
-                create_inode_written);
+    if (request->link_length >= sizeof(request->inline_data)) {
+        alloc_block(request, create_link_block);
+        return;
+    }
+    if (request->link_length != 0) {
+        memset(request->inline_data, 0, sizeof(request->inline_data));
+        memcpy(request->inline_data, link_target(request),
+               request->link_length);
+        for (unsigned int index = 0; index < 15; ++index)
+            request->image_pointers[index] =
+                le32(request->inline_data + index * 4);
+    }
+    create_write_inode(request, AETHER_OK);
 }
 
 static void create_checked(struct blockfs_request *request, int result) {
@@ -2244,8 +2331,6 @@ static void unlink_entry_written(struct blockfs_request *request, int result) {
         finish(request, result);
         return;
     }
-    request->stat.size = 0;
-    request->stat.blocks = 0;
     release_start(request, 0, unlink_released);
 }
 
@@ -2862,8 +2947,6 @@ static void rename_replaced_stripped(struct blockfs_request *request,
     request->stat = request->replaced_stat;
     memcpy(request->pointers, request->replaced_pointers,
            sizeof(request->replaced_pointers));
-    request->stat.size = 0;
-    request->stat.blocks = 0;
     release_start(request, 0, rename_replaced_released);
 }
 
@@ -3162,23 +3245,16 @@ int blockfs_start(struct blockfs *fs, struct blockfs_request *request,
         return AETHER_INVALID;
     if (operation < AETHER_FS_STAT || operation > AETHER_FS_FLUSH)
         return AETHER_NOT_SUPPORTED;
-    /* What a creation is made of belongs to the two operations that make
-     * something and to no others, and the rule is checked in both directions: a
-     * creation with no mode would make an inode nobody can reach, and a request
-     * that is not a creation carrying one is a caller that has misunderstood
-     * what it is asking for -- and it would be refused for the one of the two
-     * that is the caller's fault rather than the filesystem's. */
     bool creating =
         operation == AETHER_FS_CREATE || operation == AETHER_FS_MKDIR;
-    if (creating || operation == AETHER_FS_CHOWN) {
-        /* The two operations that make an inode and the one that hands it to
-         * somebody else are the three that carry an owner. */
-        if ((creating && (mode & ~(uint64_t)07777) != 0) ||
-            (!creating && mode != 0) || uid > UINT32_MAX || gid > UINT32_MAX)
-            return AETHER_INVALID;
-    } else if (mode != 0 || uid != 0 || gid != 0) {
+    uint32_t type = mode & 0170000U;
+    if ((mode & ~0177777U) != 0 || (!creating && mode != 0) ||
+        (type != 0 &&
+         (operation != AETHER_FS_CREATE ||
+          (type != 0100000U && type != 0140000U && type != 0120000U))))
         return AETHER_INVALID;
-    }
+    if (!creating && operation != AETHER_FS_CHOWN && (uid != 0 || gid != 0))
+        return AETHER_INVALID;
     bool mutating = operation >= AETHER_FS_CREATE;
     if (mutating && fs->write == NULL)
         return AETHER_DENIED;
@@ -3310,6 +3386,16 @@ int blockfs_start(struct blockfs *fs, struct blockfs_request *request,
             request->busy = false;
             return AETHER_INVALID;
         }
+    }
+    if (type == 0120000U) {
+        const uint8_t *target = link_target(request);
+        size_t available = length - request->name_length - 1;
+        size_t size = strnlen((const char *)target, available);
+        if (size == 0 || size == available || size >= fs->block_size) {
+            request->busy = false;
+            return AETHER_INVALID;
+        }
+        request->link_length = (uint32_t)size;
     }
     if (operation == AETHER_FS_RENAME) {
         /* The first walk is the source parent's, and both of its inodes are

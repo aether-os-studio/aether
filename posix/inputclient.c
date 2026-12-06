@@ -296,7 +296,7 @@ static void node_name(uint32_t index, char *name) {
 
 /* The node, and the event that says it is there. */
 static void publish(uint32_t index) {
-    struct posix_device node = {.mode = 0020666U,
+    struct posix_device node = {.mode = 0020600U,
                                 .device = AETHER_DEVICE_INPUT_EVENT(index),
                                 .subsystem = "input"};
     node_name(index, node.name);

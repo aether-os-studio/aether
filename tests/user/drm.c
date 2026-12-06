@@ -224,6 +224,21 @@ static int check_ioctls(uint32_t width, uint32_t height,
         connector_ids[0] != DRMDRV_CONNECTOR_ID ||
         encoder_ids[0] != DRMDRV_ENCODER_ID)
         return AETHER_FAULT;
+
+    struct drm_mode_crtc crtc = {.crtc_id = crtc_ids[0]};
+    struct drm_mode_crtc_lut lut = {.crtc_id = crtc.crtc_id};
+    if (drmdrv_ioctl(&drm, DRM_IOCTL_MODE_GETCRTC, &crtc) != AETHER_OK ||
+        crtc.gamma_size != 0 ||
+        drmdrv_ioctl(&drm, DRM_IOCTL_MODE_GETGAMMA, &lut) != AETHER_OK ||
+        drmdrv_ioctl(&drm, DRM_IOCTL_MODE_SETGAMMA, &lut) != AETHER_OK)
+        return AETHER_FAULT;
+    lut.gamma_size = 1;
+    if (drmdrv_ioctl(&drm, DRM_IOCTL_MODE_GETGAMMA, &lut) != AETHER_INVALID ||
+        drmdrv_ioctl(&drm, DRM_IOCTL_MODE_SETGAMMA, &lut) != AETHER_INVALID)
+        return AETHER_FAULT;
+    lut = (struct drm_mode_crtc_lut){0};
+    if (drmdrv_ioctl(&drm, DRM_IOCTL_MODE_SETGAMMA, &lut) != AETHER_NOT_FOUND)
+        return AETHER_FAULT;
     /* The counts come back as what there *is* and not what was offered, so the
      * names past the end were never written -- a compositor walks the array for
      * `count_fbs` and would otherwise read a name that is not there. */
@@ -361,7 +376,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                                   &front_pixels);
     if (result != AETHER_OK)
         return result;
-    result = drmdrv_buffer_create(&drm, width, height,
+    result = drmdrv_buffer_create(&drm, width, height + 1,
                                   AETHER_DISPLAY_FORMAT_XRGB8888, &back,
                                   &back_pixels);
     if (result != AETHER_OK)
@@ -380,9 +395,21 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     result = drmdrv_framebuffer_add(&drm, front.handle, &front.framebuffer);
     if (result != AETHER_OK)
         return result;
-    result = drmdrv_framebuffer_add(&drm, back.handle, &back.framebuffer);
+    struct drm_mode_fb_cmd2 frame = {
+        .width = width,
+        .height = height,
+        .pixel_format = AETHER_DISPLAY_FORMAT_XRGB8888,
+        .handles = {back.handle},
+        .pitches = {back.pitch},
+    };
+    ++frame.pitches[0];
+    if (drmdrv_ioctl(&drm, DRM_IOCTL_MODE_ADDFB2, &frame) != AETHER_INVALID)
+        return AETHER_FAULT;
+    frame.pitches[0] = back.pitch;
+    result = drmdrv_ioctl(&drm, DRM_IOCTL_MODE_ADDFB2, &frame);
     if (result != AETHER_OK)
         return result;
+    back.framebuffer = frame.fb_id;
 
     /* The card node, now that there is something on it to find. */
     result = check_ioctls(width, height, 2);

@@ -215,7 +215,8 @@ int __aether_fd_poll(int descriptor, int writing, int *ready, int *hangup,
     if (hangup != NULL)
         *hangup =
             (control.arguments[2] != 0 ? AETHER_POSIX_POLL_HANGUP : 0) |
-            (control.arguments[4] != 0 ? AETHER_POSIX_POLL_READ_HANGUP : 0);
+            (control.arguments[4] != 0 ? AETHER_POSIX_POLL_READ_HANGUP : 0) |
+            (control.arguments[5] != 0 ? AETHER_POSIX_POLL_PRIORITY : 0);
     if (failed != NULL)
         *failed = control.arguments[3] != 0;
     return 0;
@@ -223,7 +224,8 @@ int __aether_fd_poll(int descriptor, int writing, int *ready, int *hangup,
 
 int64_t aether_wireless_register(aether_handle_t requests) {
     struct aether_posix_control control = {.version = AETHER_POSIX_VERSION,
-                                            .operation = AETHER_POSIX_WIFI_REGISTER};
+                                           .operation =
+                                               AETHER_POSIX_WIFI_REGISTER};
     aether_handle_t response;
     int error = __aether_posix_request(&control, requests, 0, NULL, &response);
     return error ? -(int64_t)error : (int64_t)response;
@@ -231,7 +233,9 @@ int64_t aether_wireless_register(aether_handle_t requests) {
 
 int64_t aether_pci_open_bar(uint32_t index) {
     struct aether_posix_control request = {.version = AETHER_POSIX_VERSION,
-        .operation = AETHER_POSIX_PCI_OPEN_BAR, .arguments = {index}};
+                                           .operation =
+                                               AETHER_POSIX_PCI_OPEN_BAR,
+                                           .arguments = {index}};
     aether_handle_t resource;
     int error = __aether_posix_request(&request, 0, 0, NULL, &resource);
     return error ? -(int64_t)error : (int64_t)resource;
@@ -239,7 +243,8 @@ int64_t aether_pci_open_bar(uint32_t index) {
 
 int64_t aether_net_link_endpoint(void) {
     struct aether_posix_control request = {.version = AETHER_POSIX_VERSION,
-        .operation = AETHER_POSIX_NET_LINK_ENDPOINT};
+                                           .operation =
+                                               AETHER_POSIX_NET_LINK_ENDPOINT};
     aether_handle_t endpoint;
     int error = __aether_posix_request(&request, 0, 0, NULL, &endpoint);
     return error ? -(int64_t)error : (int64_t)endpoint;
@@ -463,10 +468,16 @@ static void demux(uint64_t cookie, const struct aether_posix_control *control,
     unlock();
 }
 
+/* Even a short burst of filesystem requests can keep several client threads
+   busy spinning. Give a completion on another CPU a chance to arrive, then
+   let the queue or the reader wake the caller. */
+#define POSIX_REPLY_SPINS 64U
+
 /* Read the queue until this thread's own call has been answered, handing each
    answer to the call it belongs to as it comes. `AETHER_OK` means the caller
    should look at its own call. */
 static int serve(struct request *mine, uint64_t deadline) {
+    unsigned int spins = aether_online_cpus() > 1 ? POSIX_REPLY_SPINS : 0;
     for (;;) {
         if (__atomic_load_n(&mine->answered, __ATOMIC_ACQUIRE) != 0 ||
             __atomic_load_n(&connection->broken, __ATOMIC_ACQUIRE) != 0)
@@ -489,7 +500,7 @@ static int serve(struct request *mine, uint64_t deadline) {
             __aether_signal_release();
             /* Another turn is reading the queue, and the answer lands in this
              * call's flag, so the flag is what is looked at. */
-            for (unsigned int spin = 0; spin < AETHER_IPC_SPIN; ++spin) {
+            for (unsigned int spin = 0; spin < spins; ++spin) {
                 if (__atomic_load_n(&mine->answered, __ATOMIC_ACQUIRE) != 0)
                     break;
                 aether_cpu_relax();
@@ -528,7 +539,6 @@ static int serve(struct request *mine, uint64_t deadline) {
         /* The answer is written into a page this side has mapped, so it is
          * looked at rather than waited for: a look costs nothing, where a sleep
          * costs a system call to wake and another to be woken. */
-        unsigned int spins = aether_online_cpus() > 1 ? AETHER_IPC_SPIN : 0;
         for (unsigned int spin = 0; spin < spins; ++spin) {
             if (__atomic_load_n(&mine->answered, __ATOMIC_ACQUIRE) != 0)
                 break;
@@ -1229,7 +1239,8 @@ int __aether_message_receive(int descriptor, struct msghdr *message, int flags,
         offered += message->msg_iov[index].iov_len;
     size_t source_room = message->msg_name ? sizeof(struct sockaddr_storage)
                                            : AETHER_POSIX_MESSAGE_SOURCE_MAX;
-    size_t overhead = message_part(0, descriptor_room) + control_room + source_room;
+    size_t overhead =
+        message_part(0, descriptor_room) + control_room + source_room;
     size_t payload_room = capacity > overhead ? capacity - overhead : 0;
     if (payload_room > offered)
         payload_room = offered;
@@ -1286,8 +1297,10 @@ int __aether_message_receive(int descriptor, struct msghdr *message, int flags,
         size_t size = (size_t)control.arguments[5];
         if (size > source_room)
             return EPROTO;
-        size_t tail = (control.arguments[3] & AETHER_POSIX_MESSAGE_EXTENDED_ADDRESS)
-                          ? size : AETHER_POSIX_MESSAGE_SOURCE_MAX;
+        size_t tail =
+            (control.arguments[3] & AETHER_POSIX_MESSAGE_EXTENDED_ADDRESS)
+                ? size
+                : AETHER_POSIX_MESSAGE_SOURCE_MAX;
         if (size > tail)
             return EPROTO;
         memcpy(message->msg_name, region + capacity - tail,
@@ -1515,6 +1528,63 @@ int __aether_path_pair_request(struct aether_posix_control *control,
     return error;
 }
 
+ssize_t __aether_xattr(uint32_t operation, const char *path, uint64_t selector,
+                       const char *name, const void *value, void *room,
+                       size_t size, int flags) {
+    bool list = operation == AETHER_POSIX_LISTXATTR;
+    bool set = operation == AETHER_POSIX_SETXATTR;
+    bool copy_out = list || operation == AETHER_POSIX_GETXATTR;
+    if (path == NULL || (!list && name == NULL) ||
+        (size != 0 && (set ? value == NULL : room == NULL)))
+        return __aether_finish(EFAULT);
+    if (size > AETHER_POSIX_XATTR_SIZE_MAX) {
+        if (set)
+            return __aether_finish(E2BIG);
+        size = AETHER_POSIX_XATTR_SIZE_MAX;
+    }
+    size_t path_length = strnlen(path, AETHER_POSIX_PATH_MAX);
+    size_t name_length = list ? 0 : strnlen(name, AETHER_POSIX_NAME_MAX) + 1;
+    if (path_length == AETHER_POSIX_PATH_MAX)
+        return __aether_finish(ENAMETOOLONG);
+    if (name_length > AETHER_POSIX_NAME_MAX)
+        return __aether_finish(ERANGE);
+    if (name_length == 1)
+        return __aether_finish(EINVAL);
+    ++path_length;
+
+    size_t prefix = path_length + name_length;
+    size_t total = prefix + size;
+    size_t mapped =
+        (total + AETHER_PAGE_SIZE - 1) & ~(size_t)(AETHER_PAGE_SIZE - 1);
+    struct request_buffer buffer;
+    int error = request_buffer_take(mapped, &buffer);
+    if (error != 0)
+        return __aether_finish(error);
+    char *bytes = (void *)buffer.address;
+    memcpy(bytes, path, path_length);
+    if (name_length != 0)
+        memcpy(bytes + path_length, name, name_length);
+    if (set && size != 0)
+        memcpy(bytes + prefix, value, size);
+    struct aether_posix_control control = {
+        .version = AETHER_POSIX_VERSION,
+        .operation = operation,
+        .arguments = {list ? size : path_length, list ? 0 : size,
+                      (uint32_t)flags, selector}};
+    error = __aether_posix_request(&control, buffer.memory, total, NULL, NULL);
+    uint64_t actual = 0;
+    if (error == 0 && copy_out) {
+        actual = control.arguments[0];
+        if (actual > AETHER_POSIX_XATTR_SIZE_MAX ||
+            (size != 0 && actual > size))
+            error = EIO;
+        else if (size != 0 && actual != 0)
+            memcpy(room, bytes + prefix, (size_t)actual);
+    }
+    request_buffer_release(&buffer, error);
+    return error == 0 ? (ssize_t)actual : __aether_finish(error);
+}
+
 int __aether_stat_fill(struct stat *status, uint64_t inode, uint64_t size,
                        uint64_t mode_links, uint64_t owners, uint64_t modified,
                        uint64_t device, uint64_t mount) {
@@ -1567,7 +1637,7 @@ int __aether_open_at(int directory, const char *path, int flags, mode_t mode,
        already does. */
     if ((flags & ~(O_ACCMODE | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW | O_CREAT |
                    O_EXCL | O_TRUNC | O_APPEND | O_NONBLOCK | O_NOCTTY |
-                   O_NOATIME | O_LARGEFILE | O_PATH)) != 0)
+                   O_NOATIME | O_LARGEFILE | O_PATH | O_SYNC | O_DSYNC)) != 0)
         return ENOSYS;
 
     /* Linux folds `O_PATH` into the access mode -- it is 010000000, which is
@@ -1586,6 +1656,12 @@ int __aether_open_at(int directory, const char *path, int flags, mode_t mode,
         status |= AETHER_POSIX_APPEND;
     if ((flags & O_NONBLOCK) != 0)
         status |= AETHER_POSIX_NONBLOCK;
+    if ((flags & O_PATH) == 0) {
+        if ((flags & O_SYNC) == O_SYNC)
+            status |= AETHER_POSIX_SYNC;
+        else if ((flags & O_DSYNC) != 0)
+            status |= AETHER_POSIX_DSYNC;
+    }
     uint32_t options =
         AETHER_POSIX_OPEN_NO_MEMORY |
         ((flags & O_DIRECTORY) != 0 ? AETHER_POSIX_OPEN_DIRECTORY : 0) |
@@ -1832,6 +1908,8 @@ int __aether_errno(int result) {
         return ENOTTY;
     case AETHER_POSIX_NO_DEVICE:
         return ENXIO;
+    case AETHER_POSIX_DEVICE_REVOKED:
+        return ENODEV;
     case AETHER_POSIX_IO_ERROR:
         return EIO;
     case AETHER_POSIX_NOT_EMPTY:
@@ -1866,6 +1944,8 @@ int __aether_errno(int result) {
         return ENOPROTOOPT;
     case AETHER_POSIX_NO_DATA:
         return ENODATA;
+    case AETHER_POSIX_RANGE:
+        return ERANGE;
     case AETHER_POSIX_WOULD_BLOCK:
         return EWOULDBLOCK;
     case AETHER_POSIX_ACCESS:
@@ -1915,17 +1995,6 @@ int __aether_getcwd(char *buffer, size_t size, size_t *used) {
     return __aether_room_request(&control, buffer, size, used);
 }
 
-/* The path a descriptor was opened by, which is what a `fstatfs` needs and the
-   only way it can be had: the filesystem question is asked of a name. */
-static int descriptor_path(int descriptor, char *buffer, size_t size,
-                           size_t *used) {
-    struct aether_posix_control control = {
-        .version = AETHER_POSIX_VERSION,
-        .operation = AETHER_POSIX_FD_PATH,
-        .arguments = {(uint64_t)(uint32_t)descriptor}};
-    return __aether_room_request(&control, buffer, size, used);
-}
-
 static int statfs_fill(struct statfs *space, uint32_t type,
                        const uint64_t *arguments) {
     /* The reply's flag word is where the kind of filesystem travels, because
@@ -1965,16 +2034,16 @@ int __aether_fd_statfs(int descriptor, struct statfs *space, uint32_t *type) {
         return EFAULT;
     if (descriptor < 0 || descriptor >= (int)AETHER_POSIX_FD_LIMIT)
         return EBADF;
-    char path[AETHER_POSIX_PATH_MAX];
-    size_t length = 0;
-    int error = descriptor_path(descriptor, path, sizeof(path), &length);
+    struct aether_posix_control control = {
+        .version = AETHER_POSIX_VERSION,
+        .operation = AETHER_POSIX_FD_STATFS,
+        .arguments = {(uint64_t)(uint32_t)descriptor}};
+    int error = __aether_posix_request(&control, 0, 0, NULL, NULL);
     if (error != 0)
         return error;
-    /* The server writes the path and its null, and a caller that reads a
-       length it did not expect is being told the two ends disagree. */
-    if (length == 0 || length > sizeof(path) || path[length - 1] != '\0')
-        return EPROTO;
-    return __aether_path_statfs(path, space, type);
+    if (type != NULL)
+        *type = control.flags;
+    return statfs_fill(space, control.flags, control.arguments);
 }
 
 int __aether_memfd_memory(int descriptor, aether_handle_t *memory,

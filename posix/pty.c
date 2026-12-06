@@ -7,6 +7,8 @@
 #include <aether/posix.h>
 #include <aether/string.h>
 
+#define LINUX_FIONREAD 0x541bU
+
 /* The signals the discipline raises, by the numbers the C library's header
  * gives them. */
 enum {
@@ -826,6 +828,32 @@ int posix_pty_ioctl(struct posix_description *description, uint64_t request,
     if (description->kind != POSIX_DESCRIPTION_PTY)
         return AETHER_POSIX_NOT_TERMINAL;
     struct posix_pty *pty = description->pty;
+    if (request == LINUX_FIONREAD) {
+        if (buffer == NULL || length != sizeof(int32_t))
+            return AETHER_INVALID;
+        int32_t available = 0;
+        if (posix_pty_side_of(description->entry.device) == POSIX_PTY_MASTER) {
+            available = (int32_t)pty->output_count;
+        } else {
+            /* Canonical reads stop at complete lines. EOF is a delimiter
+             * without a byte of its own. */
+            int32_t complete = 0;
+            for (size_t offset = 0; offset < pty->input_count; ++offset) {
+                size_t index =
+                    (pty->input_head + offset) % POSIX_PTY_INPUT_CAPACITY;
+                uint16_t byte = pty->input[index];
+                if ((byte & POSIX_PTY_INPUT_EOF) == 0)
+                    ++available;
+                if ((byte & POSIX_PTY_INPUT_END) != 0)
+                    complete = available;
+            }
+            if (canonical(pty))
+                available = complete;
+        }
+        memcpy(buffer, &available, sizeof(available));
+        *actual = sizeof(available);
+        return AETHER_OK;
+    }
     if (request == AETHER_POSIX_PTY_TERMINAL) {
         if (buffer == NULL || length != sizeof(struct aether_terminal))
             return AETHER_INVALID;

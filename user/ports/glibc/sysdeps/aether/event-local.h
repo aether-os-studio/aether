@@ -116,6 +116,7 @@ struct aether_epoll_watch {
     /* The edges the server has counted for a descriptor it watches. */
     uint32_t read_edge;
     uint32_t write_edge;
+    uint32_t priority_edge;
     /* Last notification generations, zero for unsupported directions. */
     uint64_t stamp;
     uint64_t write_stamp;
@@ -190,8 +191,8 @@ extern struct aether_signalfd aether_local_signalfds[AETHER_SIGNALFD_LIMIT];
 struct aether_local_descriptor *__aether_local_for(int descriptor);
 struct aether_epoll_set *__aether_epoll_for(int descriptor);
 int __aether_eventfd_create(unsigned int count, int flags) attribute_hidden;
-int __aether_eventfd_memory(int descriptor, aether_handle_t *memory)
-    attribute_hidden;
+int __aether_eventfd_memory(int descriptor,
+                            aether_handle_t *memory) attribute_hidden;
 struct aether_timerfd *__aether_timerfd_for(int descriptor);
 struct aether_signalfd *__aether_signalfd_for(int descriptor);
 

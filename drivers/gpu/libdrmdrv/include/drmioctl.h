@@ -152,6 +152,14 @@ struct drm_mode_crtc {
     struct drm_mode_modeinfo mode;
 };
 
+struct drm_mode_crtc_lut {
+    uint32_t crtc_id;
+    uint32_t gamma_size;
+    uint64_t red;
+    uint64_t green;
+    uint64_t blue;
+};
+
 /* `DRM_IOCTL_MODE_GETCONNECTOR`: what is plugged in. */
 struct drm_mode_get_connector {
     uint64_t encoders_ptr;
@@ -454,6 +462,7 @@ struct drm_mode_fb_cmd {
 };
 
 #define DRM_MODE_FB_PLANE_COUNT 4U
+#define DRM_MODE_FB_MODIFIERS 2U
 #define DRM_FORMAT_MOD_INVALID 0x00FFFFFFFFFFFFFFULL
 
 struct drm_mode_fb_cmd2 {
@@ -654,7 +663,10 @@ _Static_assert(sizeof(struct drm_virtgpu_3d_transfer_from_host) == 44,
     DRM_IOCTL(DRM_IOCTL_DIR_READWRITE, 0xA3, sizeof(struct drm_mode_cursor))
 #define DRM_IOCTL_MODE_CURSOR2                                                 \
     DRM_IOCTL(DRM_IOCTL_DIR_READWRITE, 0xBB, sizeof(struct drm_mode_cursor2))
-#define DRM_IOCTL_MODE_GETGAMMA DRM_IOCTL(DRM_IOCTL_DIR_READWRITE, 0xA4, 32)
+#define DRM_IOCTL_MODE_GETGAMMA                                                \
+    DRM_IOCTL(DRM_IOCTL_DIR_READWRITE, 0xA4, sizeof(struct drm_mode_crtc_lut))
+#define DRM_IOCTL_MODE_SETGAMMA                                                \
+    DRM_IOCTL(DRM_IOCTL_DIR_READWRITE, 0xA5, sizeof(struct drm_mode_crtc_lut))
 #define DRM_IOCTL_MODE_GETENCODER                                              \
     DRM_IOCTL(DRM_IOCTL_DIR_READWRITE, 0xA6,                                   \
               sizeof(struct drm_mode_get_encoder))

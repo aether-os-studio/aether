@@ -98,6 +98,9 @@ int __aether_path_room_request(struct aether_posix_control *control,
 int __aether_path_pair_request(struct aether_posix_control *control,
                                const char *first,
                                const char *second) attribute_hidden;
+ssize_t __aether_xattr(uint32_t operation, const char *path, uint64_t selector,
+                       const char *name, const void *value, void *room,
+                       size_t size, int flags) attribute_hidden;
 
 /* The name in a socket address, when that name is one a path resolves: the
    `sun_path` of an `AF_UNIX` address that does not begin with the null an

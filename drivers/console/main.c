@@ -38,6 +38,7 @@ struct connection {
     bool management;
     bool pending;
     bool admitted;
+    uint64_t admitted_epoch;
     bool responding;
     bool closing;
     uint64_t deadline;
@@ -509,9 +510,13 @@ static void poll_connection(struct connection *connection) {
                         : connection->request.operation == AETHER_CONSOLE_READ
                             ? AETHER_TERMINAL_ACCESS_READ
                             : AETHER_TERMINAL_ACCESS_WRITE;
-    if (access == AETHER_OK && !connection->admitted &&
-        (peer.access & required) == 0)
+    if (access == AETHER_OK && (peer.access & required) == 0 &&
+        (!connection->admitted ||
+         connection->request.operation == AETHER_CONSOLE_TERMINAL))
         access = AETHER_DENIED;
+    if (access == AETHER_OK && connection->admitted &&
+        connection->admitted_epoch != peer.epoch)
+        access = AETHER_TERMINAL_IO_ERROR;
     if (access != AETHER_OK) {
         size_t count = connection->transferred;
         release_buffer(connection);
@@ -519,6 +524,8 @@ static void poll_connection(struct connection *connection) {
         return;
     }
     connection->admitted = true;
+    connection->admitted_epoch = peer.epoch;
+    terminal_input_route(&serial, peer.epoch);
     access = authorize_background(connection, &peer);
     if (access == AETHER_BUSY)
         return;

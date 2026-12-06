@@ -25,4 +25,8 @@ void posix_clone_progress(struct posix_process *process);
 int posix_clone_ready(struct posix_process *process, int64_t status);
 void posix_clone_discard(struct posix_process *process);
 
+static inline bool posix_cloning(const struct posix_process *process) {
+    return process->cloning && !process->clone_ready;
+}
+
 #endif

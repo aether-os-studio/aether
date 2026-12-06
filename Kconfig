@@ -58,6 +58,12 @@ config FBCON
 	help
 	  A text console drawn on the firmware framebuffer.
 
+config PLASMA
+	bool "KDE Plasma Wayland desktop"
+	depends on ARCH_X86_64
+	help
+	  Install the Plasma session, KWin, and desktop applications in the rootfs.
+
 endmenu
 
 menu "Input"

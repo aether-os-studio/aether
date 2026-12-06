@@ -366,12 +366,11 @@ static int questions_are_answered(void) {
         goto done;
     }
     unsigned char properties[sizeof(unsigned long)];
-    memset(properties, 0, sizeof(properties));
-    if (ioctl(descriptor, EVIOCGPROP(sizeof(properties)), properties) != -1 ||
-        errno != EINVAL) {
-        complain_number("evdev: a machine with no device properties answered "
-                        "anyway; errno",
-                        errno);
+    const unsigned char empty[sizeof(properties)] = {0};
+    memset(properties, 0xff, sizeof(properties));
+    if (ioctl(descriptor, EVIOCGPROP(sizeof(properties)), properties) != 0 ||
+        memcmp(properties, empty, sizeof(properties)) != 0) {
+        complain("evdev: the keyboard's property bitmap is not empty");
         goto done;
     }
     result = 0;
@@ -691,6 +690,33 @@ static int a_press_arrives(void) {
     return 0;
 }
 
+static int check_revoke(void) {
+    char path[32];
+    node_path(KEYBOARD, path);
+    int revoked = open(path, O_RDONLY | O_NONBLOCK);
+    if (revoked < 0)
+        return 1;
+    int alias = dup(revoked);
+    int separate = open(path, O_RDONLY | O_NONBLOCK);
+    struct input_event event;
+    struct pollfd watched = {.fd = alias, .events = POLLIN};
+    int version;
+    bool passed = alias >= 0 && separate >= 0 &&
+                  ioctl(revoked, EVIOCREVOKE, (void *)0) == 0 &&
+                  read(alias, &event, sizeof(event)) == -1 && errno == ENODEV &&
+                  poll(&watched, 1, 0) == 1 &&
+                  (watched.revents & POLLHUP) != 0 &&
+                  ioctl(separate, EVIOCGVERSION, &version) == 0;
+    (void)close(revoked);
+    if (alias >= 0)
+        (void)close(alias);
+    if (separate >= 0)
+        (void)close(separate);
+    if (!passed)
+        complain("evdev: revoke did not isolate the open description");
+    return passed ? 0 : 1;
+}
+
 int main(void) {
     if (nodes_are_published() != 0)
         return 1;
@@ -701,6 +727,8 @@ int main(void) {
     if (questions_are_answered() != 0)
         return 1;
     if (the_pointer_is_described() != 0)
+        return 1;
+    if (check_revoke() != 0)
         return 1;
 
     const char named[] = "evdev: two devices, at /dev/input/event0 and "

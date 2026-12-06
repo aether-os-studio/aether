@@ -5,6 +5,7 @@
 #include "sessions.h"
 #include "vfs.h"
 
+#include <aether/format.h>
 #include <aether/info.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
@@ -35,6 +36,9 @@ struct pager_entry {
     uint64_t pending_page;
     size_t pending_pages;
     struct posix_description *description;
+    bool shareable;
+    bool shared_file;
+    uint64_t data_generation;
     uint64_t base;
     uint64_t length;
     /* The size of the object these pages are copied into, which is the mapped
@@ -154,6 +158,41 @@ failed:
 
 static bool page_filled(const struct pager_entry *entry, uint64_t index) {
     return (entry->filled[index / 8] & (1U << (index % 8))) != 0;
+}
+
+int posix_pager_written(uint64_t inode, uint64_t offset, aether_handle_t memory,
+                        size_t length) {
+    uint64_t end = offset + length;
+    int result = AETHER_OK;
+    ulock_lock(&entries.lock);
+    for (struct session_link *link = entries.live; link != NULL;
+         link = link->next) {
+        struct pager_entry *entry = (void *)link;
+        if (!entry->shared_file ||
+            entry->description->entry.identifier != inode)
+            continue;
+        if (end > entry->length)
+            entry->length = end;
+        uint64_t first = offset > entry->base ? offset : entry->base;
+        uint64_t map_end = entry->base + entry->size;
+        uint64_t limit = end < map_end ? end : map_end;
+        for (uint64_t at = first; at < limit;) {
+            uint64_t within = at - entry->base;
+            size_t bytes = page - (size_t)(within % page);
+            if (bytes > limit - at)
+                bytes = (size_t)(limit - at);
+            if (page_filled(entry, within / page)) {
+                result = aether_memory_copy(memory, at - offset, entry->memory,
+                                            within, bytes);
+                if (result != AETHER_OK)
+                    goto done;
+            }
+            at += bytes;
+        }
+    }
+done:
+    ulock_unlock(&entries.lock);
+    return result;
 }
 
 /* Grow only across sequential misses. Under pressure leave room for the page
@@ -280,7 +319,10 @@ int posix_pager_sync(struct posix_process *process, uint32_t descriptor,
     for (struct session_link *link = entries.live; link != NULL;
          link = link->next) {
         struct pager_entry *entry = (void *)link;
-        if (!entry->used || entry->description != description)
+        if (!entry->used ||
+            (entry->description != description &&
+             !(entry->shared_file && entry->description->entry.identifier ==
+                                         description->entry.identifier)))
             continue;
         uint64_t map_end = entry->base + entry->size;
         if (map_end > entry->length)
@@ -322,8 +364,9 @@ int posix_pager_sync(struct posix_process *process, uint32_t descriptor,
                 break;
             size_t actual = 0;
             result = description->filesystem->write(
-                description->filesystem_context, description->entry.identifier,
-                position, sync_scratch, 0, (size_t)count, &actual);
+                description->filesystem_context, process,
+                description->entry.identifier, position, sync_scratch, 0,
+                (size_t)count, &actual);
             if (result != AETHER_OK || actual != (size_t)count) {
                 if (result == AETHER_OK)
                     result = AETHER_NO_MEMORY;
@@ -522,8 +565,12 @@ bool posix_pager_serve(void) {
             }
         }
         int result = AETHER_BUSY;
+        /* Complete a shared page read before writes can update its inode. */
+        uint64_t inode =
+            entry->shared_file ? entry->description->entry.identifier : 0;
         if (demand->slot < PAGER_READS &&
-            posix_fsclient_begin(PAGER_COOKIE(demand->slot)) == AETHER_OK)
+            posix_fsclient_begin_file(PAGER_COOKIE(demand->slot), inode,
+                                      false) == AETHER_OK)
             result = fill_chunk(entry, demand->page, &buffers[demand->slot]);
         ulock_unlock(&entries.lock);
         if (result == AETHER_BUSY) {
@@ -591,9 +638,12 @@ int posix_map_file(struct posix_process *process,
     uint64_t descriptor = arguments[AETHER_POSIX_MAP_FILE_DESCRIPTOR];
     uint64_t offset = arguments[AETHER_POSIX_MAP_FILE_OFFSET];
     uint64_t length = arguments[AETHER_POSIX_MAP_FILE_LENGTH];
+    uint64_t flags = arguments[AETHER_POSIX_MAP_FILE_FLAGS];
     uint32_t protections =
         (uint32_t)arguments[AETHER_POSIX_MAP_FILE_PROTECTIONS];
     if (descriptor >= AETHER_POSIX_FD_LIMIT || length == 0 ||
+        (flags & ~(uint64_t)AETHER_POSIX_MAP_FILE_SHARED) != 0 ||
+        length > SIZE_MAX - (page - 1) ||
         (offset & ((uint64_t)page - 1)) != 0 || offset > UINT64_MAX - length) {
         map_note("posix map_file: invalid arguments\n");
         return AETHER_INVALID;
@@ -609,13 +659,19 @@ int posix_map_file(struct posix_process *process,
     }
     struct posix_description *description =
         process->descriptors[descriptor].description;
-    /* Only a file whose bytes are somewhere else than here. */
+    /* Memory-backed files and devices use their own mapping paths. */
     if (description == NULL || !description->file ||
         description->kind == POSIX_DESCRIPTION_MEMFD ||
-        description->pipe != NULL || description->entry.device != 0) {
-        map_note("posix map_file: descriptor is not a file\n");
+        description->pipe != NULL || description->entry.device != 0)
         return AETHER_NOT_SUPPORTED;
-    }
+    bool shared = (flags & AETHER_POSIX_MAP_FILE_SHARED) != 0;
+    if (shared && ((description->status & AETHER_POSIX_READ) == 0 ||
+                   ((protections & AETHER_PROT_WRITE) != 0 &&
+                    (description->status & AETHER_POSIX_WRITE) == 0)))
+        return AETHER_POSIX_ACCESS;
+    bool shared_file = shared &&
+                       description->filesystem == &posix_fsclient_filesystem &&
+                       (description->entry.mode & 0170000U) == 0100000U;
     size_t size = (size_t)align_up(length);
     if (description->initramfs && offset < description->entry.size) {
         size_t remaining = (size_t)(description->entry.size - offset);
@@ -630,41 +686,63 @@ int posix_map_file(struct posix_process *process,
         if (view != AETHER_NOT_SUPPORTED)
             return (int)view;
     }
-    /* Archive bytes are immutable. Concurrent readers can use one pager. */
-    if (description->initramfs && (protections & AETHER_PROT_WRITE) == 0) {
-        ulock_lock(&entries.lock);
-        for (struct session_link *link = entries.live; link != NULL;
-             link = link->next) {
-            struct pager_entry *entry = (void *)link;
-            if (!entry->used || !entry->description->initramfs ||
-                entry->description->entry.data != description->entry.data ||
-                entry->base != offset || entry->size != size ||
-                entry->protections != protections)
-                continue;
-            int result = reply_with_pager(process, entry);
-            ulock_unlock(&entries.lock);
-            return result;
-        }
-        ulock_unlock(&entries.lock);
-    }
     ulock_lock(&start_lock);
     int started = pager_start();
     ulock_unlock(&start_lock);
     if (started != AETHER_OK)
         return started;
+    ulock_lock(&entries.lock);
+    uint64_t data_generation = 0;
+    bool shareable = shared_file ||
+                     ((protections & AETHER_PROT_WRITE) == 0 &&
+                      (description->initramfs ||
+                       (description->filesystem == &posix_fsclient_filesystem &&
+                        posix_fsclient_data_generation(&data_generation))));
+    if (shareable) {
+        for (struct session_link *link = entries.live; link != NULL;
+             link = link->next) {
+            struct pager_entry *entry = (void *)link;
+            const struct posix_description *source = entry->description;
+            if (!entry->shareable || entry->shared_file != shared_file ||
+                source->initramfs != description->initramfs ||
+                (!shared_file && (entry->data_generation != data_generation ||
+                                  entry->length != description->entry.size)) ||
+                entry->base != offset || entry->size != size ||
+                entry->protections != protections)
+                continue;
+            bool same_file =
+                description->initramfs
+                    ? source->entry.data == description->entry.data
+                    : source->entry.identifier == description->entry.identifier;
+            if (!same_file)
+                continue;
+            int result = reply_with_pager(process, entry);
+            ulock_unlock(&entries.lock);
+            return result;
+        }
+    }
     int64_t object = aether_memory_create(size, protections);
     if (object < 0) {
-        map_note("posix map_file: memory create failed\n");
+        ulock_unlock(&entries.lock);
+        struct aether_kernel_info info = {0};
+        (void)aether_get_kernel_info(AETHER_INFO_BASIC, 0, &info, sizeof(info));
+        char message[192];
+        usnprintf(message, sizeof(message),
+                  "posix map_file: memory create failed (%s, pid %u, size %zu, "
+                  "protections %#x, status %d, free pages %llu)\n",
+                  process->comm, process->pid, size, protections, (int)object,
+                  (unsigned long long)info.available_pages);
+        map_note(message);
         return (int)object;
     }
     size_t pages = size / page;
     uint8_t *filled = ucalloc((pages + 7) / 8, 1);
     if (filled == NULL) {
+        ulock_unlock(&entries.lock);
         map_note("posix map_file: pager allocation failed\n");
         (void)aether_destroy_handle((aether_handle_t)object);
         return AETHER_NO_MEMORY;
     }
-    ulock_lock(&entries.lock);
     size_t slot;
     struct pager_entry *entry = session_pool_acquire_locked(&entries, &slot);
     if (entry == NULL) {
@@ -682,6 +760,9 @@ int posix_map_file(struct posix_process *process,
                                   .cookie = cookie,
                                   .filled = filled,
                                   .description = description,
+                                  .shareable = shareable,
+                                  .shared_file = shared_file,
+                                  .data_generation = data_generation,
                                   .base = offset,
                                   .length = description->entry.size,
                                   .size = size,

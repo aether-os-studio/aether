@@ -27,6 +27,8 @@ int __aether_clone_args(struct clone_args *args, const void *input,
         ((args->stack == 0) != (args->stack_size == 0)) ||
         args->stack_size > UINT64_MAX - args->stack)
         return EINVAL;
+    if ((args->flags & CLONE_PIDFD) != 0 && args->pidfd == 0)
+        return EFAULT;
     return 0;
 }
 
@@ -38,6 +40,11 @@ int __clone3(struct clone_args *input, size_t size, int (*function)(void *),
     int error = __aether_clone_args(&args, input, size);
     if (error != 0)
         return __aether_finish(error);
+    /* The vfork callback uses a COW address space so it can reconnect
+       libc's per-process IPC and TLS. The caller waits for exec or exit. */
+    if ((args.flags & (CLONE_VM | CLONE_VFORK | CLONE_THREAD)) ==
+        (CLONE_VM | CLONE_VFORK))
+        args.flags &= ~(uint64_t)CLONE_VM;
     if ((args.flags & CLONE_VM) != 0)
         return __aether_clone_thread(&args, function, argument);
     return __aether_clone_callback(&args, function, argument);

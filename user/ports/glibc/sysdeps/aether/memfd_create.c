@@ -20,10 +20,10 @@
 #include "aether-posix.h"
 
 static int create(const char *name, uint64_t flags) {
-    struct aether_posix_control control = {
-        .version = AETHER_POSIX_VERSION,
-        .operation = AETHER_POSIX_MEMFD_CREATE,
-        .arguments = {flags}};
+    struct aether_posix_control control = {.version = AETHER_POSIX_VERSION,
+                                           .operation =
+                                               AETHER_POSIX_MEMFD_CREATE,
+                                           .arguments = {flags}};
     struct aether_completion details;
     aether_handle_t file = 0;
     int error = __aether_path_request(&control, name, &details, &file);

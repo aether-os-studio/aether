@@ -47,6 +47,9 @@ int __clone(int (*function)(void *), void *child_stack, int flags,
     if (function == NULL || child_stack == NULL)
         return __aether_finish(EINVAL);
     uint64_t options = (uint32_t)flags;
+    if ((options & (CLONE_PIDFD | CLONE_PARENT_SETTID)) ==
+        (CLONE_PIDFD | CLONE_PARENT_SETTID))
+        return __aether_finish(EINVAL);
     struct clone_args args = {.flags = options & ~UINT64_C(0xff),
                               .exit_signal = options & UINT64_C(0xff)};
     /* clone's optional arguments keep their ABI positions, including unused

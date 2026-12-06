@@ -57,6 +57,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import elf  # noqa: E402
 from package_tree import fingerprint, image_path, merge_tree, package_roots
+import pacman_db
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "tools"))
@@ -660,11 +661,14 @@ def build_rootfs(entries, output, block_size, minimum_blocks, mkfs, e2fsck,
                  debugfs="debugfs", package_trees=(),
                  schema_compiler="glib-compile-schemas",
                  mime_database="update-mime-database", hwdb_compiler="systemd-hwdb",
-                 sysusers="systemd-sysusers", journalctl="journalctl"):
+                 sysusers="systemd-sysusers", journalctl="journalctl",
+                 distro_root=None, architecture="x86_64"):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         ownership = stage(entries, root, package_trees)
+        if distro_root is not None:
+            pacman_db.prepare(root, distro_root, package_trees[1:], architecture)
         compile_schemas(root, schema_compiler)
         compile_mime_database(root, mime_database)
         compile_hwdb(root, hwdb_compiler)
@@ -803,7 +807,7 @@ def main():
                      options.strip, options.mime_database, options.hwdb_compiler,
                      options.sysusers, options.journalctl)).encode()
     settings += options.manifest.read_bytes() + repr(sorted(config.items())).encode()
-    for script in ('mkimage.py', 'package_tree.py', 'elf.py'):
+    for script in ('mkimage.py', 'package_tree.py', 'pacman_db.py', 'elf.py'):
         settings += Path(__file__).with_name(script).read_bytes()
     signature = fingerprint(entries, package_trees, settings) if options.state else None
     if (options.state is not None and options.output.exists() and
@@ -821,7 +825,8 @@ def main():
                 entries, image, options.block_size, options.minimum_blocks,
                 options.mkfs, options.e2fsck, options.debugfs, package_trees,
                 options.schema_compiler, options.mime_database, options.hwdb_compiler,
-                options.sysusers, options.journalctl)
+                options.sysusers, options.journalctl,
+                distro_root=options.runtime_root, architecture=options.arch)
             image.chmod(0o644)
             os.replace(image, options.output)
         print(f"{options.output}: {len(entries)} directives, {blocks * options.block_size} bytes")

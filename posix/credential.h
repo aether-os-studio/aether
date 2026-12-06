@@ -18,8 +18,7 @@ int posix_prctl_request(struct posix_process *process,
 void posix_capability_uid_fixup(struct posix_process *process,
                                 const struct posix_identity *previous);
 
-/* Whether this process's identity includes `group`, which is the question a
- * permission check asks of the supplementary list. */
+/* Whether the group is effective or supplementary for file access. */
 bool posix_credential_group(const struct posix_process *process,
                             uint32_t group);
 
@@ -40,6 +39,22 @@ void posix_credential_restore(struct posix_process *process,
 #define POSIX_ACCESS_EXECUTE 1U
 #define POSIX_ACCESS_WRITE 2U
 #define POSIX_ACCESS_READ 4U
+
+struct posix_file_identity {
+    uint32_t uid, gid;
+    const uint32_t *groups;
+    uint32_t group_count;
+    uint64_t capabilities;
+};
+
+struct posix_file_identity
+posix_credential_file_identity(const struct posix_process *process,
+                               bool effective);
+bool posix_file_identity_group(const struct posix_file_identity *identity,
+                               uint32_t group);
+bool posix_file_identity_access(const struct posix_file_identity *identity,
+                                const struct aether_archive_entry *entry,
+                                uint32_t access);
 
 /* Whether this process may do `access` to this entry, by its mode. */
 bool posix_credential_access(const struct posix_process *process,

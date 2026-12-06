@@ -1,9 +1,0 @@
-#%PAM-1.0
-# Authenticate and check account/password expiry against the shadow database.
-auth       required pam_unix.so
-account    required pam_unix.so
-password   required pam_unix.so sha512 shadow
-session    required pam_unix.so
-session    required pam_env.so
-# aether-session owns the runtime directory and session bus. pam_systemd
-# also requires a systemd service manager for session scopes.

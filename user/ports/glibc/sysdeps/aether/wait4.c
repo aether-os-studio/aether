@@ -13,11 +13,10 @@
    `AETHER_NOT_FOUND` -- the same answer a file that is not there gets, and the
    one place where that mapping has to be undone.
 
-   The options are Linux's numbers and not the protocol's, because the caller
-   is a Linux program: `WCONTINUED` is 8 here and 4 there, and `WNOWAIT` is
-   `0x01000000` against 8. The `rusage` is zeroes -- the server keeps no
-   accounting per child, so a caller is told nothing rather than told
-   something false. */
+   Translate the Linux options to the wire flags. The server currently
+   creates only children with SIGCHLD exit notification, so __WALL selects
+   the same children as the default. The server does not track per-child
+   resource usage. */
 
 #include <errno.h>
 #include <sys/resource.h>
@@ -26,20 +25,14 @@
 
 #include "aether-posix.h"
 
-#define WAIT_WNOHANG 0x00000001
-#define WAIT_WUNTRACED 0x00000002
-#define WAIT_WCONTINUED 0x00000008
-#define WAIT_WNOWAIT 0x01000000
-
 static int wait_flags(int options, uint32_t *flags) {
-    if ((options & ~(WAIT_WNOHANG | WAIT_WUNTRACED | WAIT_WCONTINUED |
-                     WAIT_WNOWAIT)) != 0)
+    if ((options & ~(WNOHANG | WUNTRACED | WCONTINUED | WNOWAIT | __WALL)) != 0)
         return EINVAL;
     *flags = 0;
-    *flags |= (options & WAIT_WNOHANG) != 0 ? AETHER_POSIX_WNOHANG : 0;
-    *flags |= (options & WAIT_WUNTRACED) != 0 ? AETHER_POSIX_WUNTRACED : 0;
-    *flags |= (options & WAIT_WCONTINUED) != 0 ? AETHER_POSIX_WCONTINUED : 0;
-    *flags |= (options & WAIT_WNOWAIT) != 0 ? AETHER_POSIX_WNOWAIT : 0;
+    *flags |= (options & WNOHANG) != 0 ? AETHER_POSIX_WNOHANG : 0;
+    *flags |= (options & WUNTRACED) != 0 ? AETHER_POSIX_WUNTRACED : 0;
+    *flags |= (options & WCONTINUED) != 0 ? AETHER_POSIX_WCONTINUED : 0;
+    *flags |= (options & WNOWAIT) != 0 ? AETHER_POSIX_WNOWAIT : 0;
     return 0;
 }
 

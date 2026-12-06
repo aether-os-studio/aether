@@ -63,13 +63,6 @@ static struct drmdrv_buffer *buffer_with_handle(struct drmdrv *drm,
     return uhashmap_get(&drm->handles, handle);
 }
 
-static struct drmdrv_buffer *buffer_with_framebuffer(struct drmdrv *drm,
-                                                     uint32_t framebuffer) {
-    struct drmdrv_framebuffer *record =
-        uhashmap_get(&drm->framebuffers, framebuffer);
-    return record != NULL ? record->buffer : NULL;
-}
-
 static struct drmdrv_crtc *crtc_with_id(struct drmdrv *drm, uint32_t crtc) {
     for (unsigned int index = 0; index < DRMDRV_CRTC_LIMIT; ++index) {
         struct drmdrv_crtc *state = &drm->crtcs[index];
@@ -558,16 +551,21 @@ static int answer_set_plane(struct drmdrv *drm,
      * `SETCRTC` with no framebuffer does too. */
     if (set->fb_id == 0)
         return drmdrv_set_crtc(drm, DRMDRV_CRTC_ID, 0);
-    struct drmdrv_buffer *buffer = buffer_with_framebuffer(drm, set->fb_id);
-    if (buffer == NULL)
+    const struct drmdrv_framebuffer *frame =
+        uhashmap_get(&drm->framebuffers, set->fb_id);
+    if (frame == NULL)
         return AETHER_NOT_FOUND;
+    uint32_t width = frame->width != 0 ? frame->width : frame->buffer->width;
+    uint32_t height =
+        frame->height != 0 ? frame->height : frame->buffer->height;
     if (set->crtc_x != 0 || set->crtc_y != 0)
         return AETHER_NOT_SUPPORTED;
-    if (set->crtc_w != buffer->width || set->crtc_h != buffer->height)
+    if (set->crtc_w != width || set->crtc_h != height)
         return AETHER_NOT_SUPPORTED;
     if (set->src_x != 0 || set->src_y != 0)
         return AETHER_NOT_SUPPORTED;
-    if (set->src_w != buffer->width << 16 || set->src_h != buffer->height << 16)
+    if (set->src_w != ((uint64_t)width << 16) ||
+        set->src_h != ((uint64_t)height << 16))
         return AETHER_NOT_SUPPORTED;
     return drmdrv_set_crtc(drm, DRMDRV_CRTC_ID, set->fb_id);
 }
@@ -888,9 +886,19 @@ static int add_framebuffer2(struct drmdrv *drm,
     struct drmdrv_buffer *buffer = buffer_with_handle(drm, command->handles[0]);
     if (buffer == NULL)
         return AETHER_NOT_FOUND;
-    if (command->width != buffer->width || command->height != buffer->height)
+    if (command->width == 0 || command->height == 0 ||
+        command->pitches[0] != buffer->pitch || command->offsets[0] != 0)
         return AETHER_INVALID;
-    return drmdrv_framebuffer_add(drm, buffer->handle, &command->fb_id);
+    if ((command->flags & ~DRM_MODE_FB_MODIFIERS) != 0 ||
+        command->modifier[0] != 0)
+        return AETHER_NOT_SUPPORTED;
+    for (size_t index = 0; index < PLANE_FORMAT_COUNT; ++index) {
+        if (plane_formats[index] == command->pixel_format)
+            return drmdrv_framebuffer_add_view(drm, buffer->handle,
+                                               command->width, command->height,
+                                               &command->fb_id);
+    }
+    return AETHER_NOT_SUPPORTED;
 }
 
 /* Framebuffers hold their own buffer references, independent of GEM handles. */
@@ -1306,8 +1314,8 @@ int drmdrv_ioctl(struct drmdrv *drm, unsigned long request, void *argument) {
             } while (candidate == 0);
             uint32_t empty = 0;
             (void)__atomic_compare_exchange_n(&drm->magic, &empty, candidate,
-                                               false, __ATOMIC_RELEASE,
-                                               __ATOMIC_RELAXED);
+                                              false, __ATOMIC_RELEASE,
+                                              __ATOMIC_RELAXED);
             magic = __atomic_load_n(&drm->magic, __ATOMIC_ACQUIRE);
         }
         ((struct drm_auth *)argument)->magic = magic;
@@ -1320,6 +1328,14 @@ int drmdrv_ioctl(struct drmdrv *drm, unsigned long request, void *argument) {
         return answer_resources(drm, (struct drm_mode_card_res *)argument);
     case DRM_IOCTL_MODE_GETCRTC:
         return answer_crtc(drm, (struct drm_mode_crtc *)argument);
+    case DRM_IOCTL_MODE_GETGAMMA:
+    case DRM_IOCTL_MODE_SETGAMMA: {
+        const struct drm_mode_crtc_lut *lut = argument;
+        if (crtc_with_id(drm, lut->crtc_id) == NULL)
+            return AETHER_NOT_FOUND;
+        /* The CRTC advertises an empty ramp. There are no entries to copy. */
+        return lut->gamma_size == 0 ? AETHER_OK : AETHER_INVALID;
+    }
     case DRM_IOCTL_MODE_CURSOR:
     case DRM_IOCTL_MODE_CURSOR2: {
         const struct drm_mode_cursor *cursor = argument;

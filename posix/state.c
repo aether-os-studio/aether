@@ -1,4 +1,5 @@
 #include "state.h"
+#include "cgroupfs.h"
 #include "dmabuf.h"
 #include "exec.h"
 #include "flock.h"
@@ -22,6 +23,84 @@
 #include <aether/syscall.h>
 #include <aether/string.h>
 #include <aether/umalloc.h>
+
+struct posix_file_watch {
+    struct posix_file_watch *next;
+    struct posix_file_events *source;
+    struct posix_poll_state poll;
+};
+
+static struct posix_file_watch *
+file_watch_open(struct posix_file_events *source) {
+    struct posix_file_watch *watch = ucalloc(1, sizeof(*watch));
+    if (watch == NULL)
+        return NULL;
+    watch->source = source;
+    watch->poll.events = AETHER_POSIX_POLL_READABLE;
+    if (!source->consume_on_poll)
+        watch->poll.events |= AETHER_POSIX_POLL_WRITABLE;
+    ulock_lock(&source->lock);
+    watch->next = source->readers;
+    source->readers = watch;
+    ulock_unlock(&source->lock);
+    return watch;
+}
+
+static void file_watch_close(struct posix_file_watch *watch) {
+    struct posix_file_events *source = watch->source;
+    ulock_lock(&source->lock);
+    struct posix_file_watch **link = &source->readers;
+    while (*link != watch)
+        link = &(*link)->next;
+    *link = watch->next;
+    ulock_unlock(&source->lock);
+    ufree(watch);
+}
+
+void posix_file_watch_acknowledge(struct posix_file_watch *watch) {
+    struct posix_file_events *source = watch->source;
+    if (source->consume_on_poll)
+        return;
+    ulock_lock(&source->lock);
+    uint32_t ready = AETHER_POSIX_POLL_READABLE | AETHER_POSIX_POLL_WRITABLE;
+    if (watch->poll.events != ready)
+        posix_poll_publish(&watch->poll, ready);
+    ulock_unlock(&source->lock);
+}
+
+void posix_file_events_notify(struct posix_file_events *source) {
+    uint32_t ready = AETHER_POSIX_POLL_READABLE | AETHER_POSIX_POLL_PRIORITY |
+                     AETHER_POSIX_POLL_ERROR;
+    if (!source->consume_on_poll)
+        ready |= AETHER_POSIX_POLL_WRITABLE;
+    ulock_lock(&source->lock);
+    for (struct posix_file_watch *watch = source->readers; watch != NULL;
+         watch = watch->next) {
+        if (watch->poll.events != ready)
+            posix_poll_publish(&watch->poll, ready);
+    }
+    ulock_unlock(&source->lock);
+}
+
+/* Mount changes are consumed by polling and shared by duplicates of the fd. */
+int posix_file_poll_consume(struct posix_process *process,
+                            struct aether_posix_control *control) {
+    uint64_t fd = control->arguments[0];
+    struct posix_description *description =
+        fd < AETHER_POSIX_FD_LIMIT ? process->descriptors[fd].description
+                                   : NULL;
+    if (description == NULL || description->identifier != control->arguments[1])
+        return AETHER_BAD_HANDLE;
+    struct posix_file_watch *watch = description->file_watch;
+    if (watch == NULL || !watch->source->consume_on_poll)
+        return AETHER_INVALID;
+    ulock_lock(&watch->source->lock);
+    control->arguments[0] = watch->poll.events;
+    if (watch->poll.events != AETHER_POSIX_POLL_READABLE)
+        posix_poll_publish(&watch->poll, AETHER_POSIX_POLL_READABLE);
+    ulock_unlock(&watch->source->lock);
+    return AETHER_OK;
+}
 
 /* How many processes one chunk of the pool holds. */
 #define POSIX_PROCESS_CHUNK 4U
@@ -331,16 +410,24 @@ uint32_t posix_set_umask(struct posix_process *process, uint32_t mask) {
                                     memory_order_acq_rel);
 }
 
+struct posix_poll_state *
+posix_description_poll_source(const struct posix_description *description) {
+    if (description == NULL)
+        return NULL;
+    if (description->file_watch != NULL)
+        return &description->file_watch->poll;
+    return description->socket != NULL
+               ? posix_socket_poll_source(description->socket)
+               : NULL;
+}
+
 static void publish_descriptor(struct posix_descriptor *descriptor) {
     struct posix_process *process = descriptor->process;
     struct posix_description *description = descriptor->description;
     struct aether_posix_fd_view *view =
         &process->view->descriptors[descriptor->number];
     posix_poll_follow(&descriptor->poll,
-                      description != NULL && description->socket != NULL
-                          ? posix_socket_poll_source(description->socket)
-                          : NULL,
-                      &view->poll);
+                      posix_description_poll_source(description), &view->poll);
     view_begin(process);
     atomic_store_explicit(&view->object,
                           description != NULL ? description->identifier : 0,
@@ -358,6 +445,10 @@ static void publish_descriptor(struct posix_descriptor *descriptor) {
         description != NULL
             ? description->status |
                   (descriptor->poll != NULL ? AETHER_POSIX_DIRECT_POLL : 0) |
+                  (description->file_watch != NULL &&
+                           description->file_watch->source->consume_on_poll
+                       ? AETHER_POSIX_CONSUMABLE_POLL
+                       : 0) |
                   (description->pipe != NULL ? AETHER_POSIX_SHARED_RING : 0) |
                   (description->kind == POSIX_DESCRIPTION_PIDFD ||
                            description->kind == POSIX_DESCRIPTION_SYNC
@@ -482,6 +573,7 @@ struct posix_process *posix_create(struct posix_process *parent, uint32_t pid,
         .view_memory = (uint64_t)memory,
         .view_size = size};
     process->link = link;
+    posix_cgroupfs_inherit(process, parent);
     process->pgid = parent != NULL ? parent->pgid : process->pid;
     process->parent_pgid = parent != NULL ? parent->pgid : 0;
     const char *cwd = parent != NULL ? parent->cwd : "/";
@@ -580,6 +672,8 @@ static void description_release(struct posix_description *description) {
         posix_socket_close(description->socket);
         ufree(description->socket);
     }
+    if ((description->status & AETHER_POSIX_PATH) != 0)
+        posix_socket_path_put(description->socket_path);
     if (description->pipe != NULL)
         posix_pipe_close(description->pipe);
     /* An end of a pty is let go here for the same reason and before the same
@@ -606,6 +700,8 @@ static void description_release(struct posix_description *description) {
      * it gives up may be the file itself. */
     if (description->file)
         posix_nodes_release(description->inode);
+    if (description->file_watch != NULL)
+        file_watch_close(description->file_watch);
     /* The filesystem this file was opened in is let go after the file itself: a
      * release reaches the filesystem it is in, and a mount given back before
      * that is a mount that filesystem was found in no longer there. */
@@ -699,6 +795,7 @@ void posix_request_end(struct posix_request *request) {
         posix_fsclient_release(request->identifier);
     if (request->mount_waiting)
         posix_fsclient_release(request->identifier);
+    posix_socket_connect_release(request);
     posix_files_release_window(request);
     if (request->capability != 0)
         (void)aether_destroy_handle(request->capability);
@@ -927,14 +1024,17 @@ static int install_description(struct posix_process *process, uint32_t minimum,
                                const struct posix_description *initial,
                                uint32_t flags) {
     uint32_t status = initial->status;
-    /* Everything the status may carry, which is two different things and are
-     * told apart by whether a program can ask for them. */
+    bool socket_path = status == AETHER_POSIX_PATH &&
+                       initial->kind == POSIX_DESCRIPTION_FILE &&
+                       (initial->entry.mode & 0170000U) == 0140000U;
     if (minimum >= AETHER_POSIX_FD_LIMIT ||
         (flags & ~AETHER_POSIX_FD_CLOEXEC) != 0 ||
-        (status & ~(AETHER_POSIX_READ | AETHER_POSIX_WRITE |
-                    AETHER_POSIX_APPEND | AETHER_POSIX_NONBLOCK |
-                    AETHER_POSIX_DATAGRAM | AETHER_POSIX_MESSAGE)) != 0 ||
-        (status & (AETHER_POSIX_READ | AETHER_POSIX_WRITE)) == 0)
+        (!socket_path &&
+         ((status & ~(AETHER_POSIX_READ | AETHER_POSIX_WRITE |
+                      AETHER_POSIX_APPEND | AETHER_POSIX_NONBLOCK |
+                      AETHER_POSIX_DATAGRAM | AETHER_POSIX_MESSAGE |
+                      AETHER_POSIX_DSYNC | AETHER_POSIX_SYNC)) != 0 ||
+          (status & (AETHER_POSIX_READ | AETHER_POSIX_WRITE)) == 0)))
         return AETHER_INVALID;
     while (minimum < AETHER_POSIX_FD_LIMIT &&
            process->descriptors[minimum].description != NULL)
@@ -1027,8 +1127,13 @@ int posix_install_file(struct posix_process *process,
         memcpy(copied, path, length + 1);
         initial.path = copied;
     }
+    if ((status & AETHER_POSIX_PATH) != 0 &&
+        (entry->mode & 0170000U) == 0140000U)
+        initial.socket_path = posix_socket_path_hold(entry->identifier);
     int result = install_description(process, 0, &initial, flags);
     if (result < 0) {
+        if ((status & AETHER_POSIX_PATH) != 0)
+            posix_socket_path_put(initial.socket_path);
         ufree(copied);
         return result;
     }
@@ -1039,11 +1144,27 @@ int posix_install_file(struct posix_process *process,
      * them is still resolvable, and held with the description: a read of an
      * open file is a read of that file even after the mount it was opened in
      * has been moved out of the table. */
-    if (description->entry.data == NULL &&
-        !posix_nodes_owns(description->entry.identifier))
+    if (path != NULL)
+        description->filesystem =
+            posix_vfs_driver_hold(path, &description->filesystem_context,
+                                  &description->filesystem_hold);
+    else if (description->entry.data == NULL)
         description->filesystem = posix_vfs_owner_hold(
             description->entry.identifier, &description->filesystem_context,
             &description->filesystem_hold);
+    if (description->filesystem != NULL &&
+        description->filesystem->events != NULL) {
+        struct posix_file_events *events = description->filesystem->events(
+            description->filesystem_context, description->inode);
+        if (events != NULL) {
+            description->file_watch = file_watch_open(events);
+            if (description->file_watch == NULL) {
+                (void)posix_close_fd(process, (uint32_t)result);
+                return AETHER_LIMIT;
+            }
+            posix_description_publish(description);
+        }
+    }
     /* A file of the initramfs is read out of the memory the image is mapped in,
      * and the root moving gives that memory up: this description is what keeps
      * it, for as long as it reads the file. */
@@ -1133,8 +1254,12 @@ int posix_install_pipe(struct posix_process *process,
         description->kind =
             socket != NULL ? POSIX_DESCRIPTION_SOCKET : POSIX_DESCRIPTION_PIPE;
         description->socket = socket;
-        description->entry = (struct aether_archive_entry){
-            .mode = mode, .links = 1, .identifier = inode};
+        struct posix_owner owner = posix_credential_owner(process);
+        description->entry = (struct aether_archive_entry){.mode = mode,
+                                                           .uid = owner.uid,
+                                                           .gid = owner.gid,
+                                                           .links = 1,
+                                                           .identifier = inode};
         if (shape != NULL)
             posix_pipe_socket_options(end, shape->options);
         description_hold(description);
@@ -1144,6 +1269,36 @@ int posix_install_pipe(struct posix_process *process,
         posix_description_publish(description);
     } else if (socket != NULL) {
         posix_socket_free(socket);
+    }
+    return result;
+}
+
+int posix_reopen_pipe(struct posix_process *process,
+                      const struct posix_description *source, uint32_t status,
+                      uint32_t flags) {
+    const uint32_t access = AETHER_POSIX_READ | AETHER_POSIX_WRITE;
+    if ((status & access) != (source->status & access))
+        return AETHER_POSIX_ACCESS;
+    int64_t channel =
+        aether_duplicate_handle(source->channel, 0, AMBUS_CHANNEL_RIGHTS);
+    if (channel < 0)
+        return (int)channel;
+    const struct posix_description initial = {
+        .file = true,
+        .entry = source->entry,
+        .inode = source->inode,
+        .status = status | AETHER_POSIX_MESSAGE,
+        .kind = POSIX_DESCRIPTION_PIPE,
+        .pipe = source->pipe,
+        .channel = (aether_handle_t)channel,
+    };
+    posix_pipe_hold(source->pipe);
+    int result = install_description(process, 0, &initial, flags);
+    if (result >= 0) {
+        description_hold(process->descriptors[result].description);
+    } else {
+        posix_pipe_close(source->pipe);
+        (void)aether_destroy_handle((aether_handle_t)channel);
     }
     return result;
 }
@@ -1255,7 +1410,7 @@ int posix_install_socket(struct posix_process *process, uint64_t inode,
 
 int posix_connect_description(struct posix_process *process,
                               uint32_t descriptor, struct posix_pipe_end *end,
-                              uint32_t peer) {
+                              struct posix_peer_credentials peer) {
     if (descriptor >= AETHER_POSIX_FD_LIMIT || end == NULL)
         return AETHER_BAD_HANDLE;
     struct posix_description *description =
@@ -1271,10 +1426,7 @@ int posix_connect_description(struct posix_process *process,
     description->pipe = end;
     description->channel = (uint64_t)channel;
     description->status |= AETHER_POSIX_READ | AETHER_POSIX_WRITE;
-    description->socket->peer_pid = peer;
-    description->socket->peer_uid = 0;
-    description->socket->peer_gid = 0;
-    description->socket->peer_known = peer != 0;
+    description->socket->peer = peer;
     posix_pipe_socket_options(end, description->socket->options);
     posix_description_publish(description);
     return AETHER_OK;
@@ -1381,11 +1533,13 @@ int posix_set_status(struct posix_process *process, uint32_t descriptor,
     if (descriptor >= AETHER_POSIX_FD_LIMIT ||
         process->descriptors[descriptor].description == NULL)
         return AETHER_BAD_HANDLE;
+    struct posix_description *description =
+        process->descriptors[descriptor].description;
+    if ((description->status & AETHER_POSIX_PATH) != 0)
+        return AETHER_BAD_HANDLE;
     if ((status & ~(AETHER_POSIX_APPEND | AETHER_POSIX_NONBLOCK |
                     AETHER_POSIX_ASYNC)) != 0)
         return AETHER_INVALID;
-    struct posix_description *description =
-        process->descriptors[descriptor].description;
     if (description->pipe == NULL && description->socket == NULL &&
         description->kind != POSIX_DESCRIPTION_PTY)
         status &= ~AETHER_POSIX_ASYNC;
@@ -1404,8 +1558,9 @@ int posix_set_status(struct posix_process *process, uint32_t descriptor,
                          &description->async_write_stamp);
     }
     description->status =
-        (description->status & (AETHER_POSIX_READ | AETHER_POSIX_WRITE |
-                                AETHER_POSIX_DATAGRAM | AETHER_POSIX_MESSAGE)) |
+        (description->status &
+         (AETHER_POSIX_READ | AETHER_POSIX_WRITE | AETHER_POSIX_DATAGRAM |
+          AETHER_POSIX_MESSAGE | AETHER_POSIX_DSYNC | AETHER_POSIX_SYNC)) |
         status;
     ulock_unlock(&async_lock);
     posix_description_publish(description);

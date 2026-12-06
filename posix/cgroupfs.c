@@ -1,4 +1,5 @@
 #include "cgroupfs.h"
+#include "credential.h"
 #include "state.h"
 #include <aether/string.h>
 #include <aether/syscall.h>
@@ -43,13 +44,20 @@ static const struct {
     {"cgroup.freeze", 0100644U},
 };
 
-/* A cgroup. */
+struct cgroup_attributes {
+    uint32_t mode;
+    struct posix_owner owner;
+};
+
 struct posix_cgroup {
     /* The pool these live in links them through here, which is why it comes
      * first: see `sessions.h`. */
     struct session_link link;
     size_t parent;
+    size_t depth;
     bool used;
+    struct cgroup_attributes directory;
+    struct cgroup_attributes files[POSIX_CGROUP_FILE_COUNT];
 };
 
 /* The name a cgroup answers to, kept beside it rather than inside it for the
@@ -62,28 +70,19 @@ struct posix_cgroup_name {
     char name[AETHER_POSIX_NAME_MAX];
 };
 
-/* Where a process was put. A process that is in no group is in the root, which
- * is what makes the root the whole system rather than one more group in it. */
-struct posix_cgroup_member {
-    struct session_link link;
-    size_t group;
-    uint32_t pid;
-};
-
 /* A place this filesystem is mounted at. */
 struct posix_cgroup_mount {
     struct session_link link;
     struct posix_mount_names names;
 };
 
-/* The groups, the names and the members are each a pool rather than a table of
+/* The groups and the names are each a pool rather than a table of
  * fixed length: how many a machine has is what its programs make, and a number
  * written into the binary is a boot that stops being able to make a cgroup
  * while it is still making them -- which is what a boot with systemd does, one
  * cgroup for every unit it starts. */
 #define CGROUP_GROUP_CHUNK 1U
 #define CGROUP_NAME_CHUNK 8U
-#define CGROUP_MEMBER_CHUNK 16U
 #define CGROUP_MOUNT_CHUNK 1U
 static struct session_pool group_pool = {.live = NULL,
                                          .free = NULL,
@@ -105,16 +104,6 @@ static struct session_pool name_pool = {.live = NULL,
                                             sizeof(struct posix_cgroup_name),
                                         .chunk = CGROUP_NAME_CHUNK,
                                         .live_count = 0};
-static struct session_pool member_pool = {
-    .live = NULL,
-    .free = NULL,
-    .table = NULL,
-    .table_capacity = 0,
-    .next_id = 0,
-    .id_limit = (size_t)-1,
-    .element_size = sizeof(struct posix_cgroup_member),
-    .chunk = CGROUP_MEMBER_CHUNK,
-    .live_count = 0};
 static struct session_pool cgroup_mount_pool = {
     .live = NULL,
     .free = NULL,
@@ -129,6 +118,18 @@ static bool started;
 
 static const struct posix_filesystem cgroup_filesystem;
 
+static void cgroup_initialize(struct posix_cgroup *group, size_t parent,
+                              size_t depth, uint32_t mode,
+                              struct posix_owner owner) {
+    group->parent = parent;
+    group->depth = depth;
+    group->directory = (struct cgroup_attributes){mode, owner};
+    for (unsigned int i = 0; i < POSIX_CGROUP_FILE_COUNT; ++i)
+        group->files[i] =
+            (struct cgroup_attributes){cgroup_files[i].mode, owner};
+    group->used = true;
+}
+
 int posix_cgroupfs_init(void) {
     if (started)
         return AETHER_OK;
@@ -138,8 +139,7 @@ int posix_cgroupfs_init(void) {
     struct posix_cgroup *root = session_pool_acquire(&group_pool, &id);
     if (root == NULL)
         return AETHER_LIMIT;
-    root->parent = 0;
-    root->used = true;
+    cgroup_initialize(root, 0, 0, 0040755U, (struct posix_owner){0});
     started = true;
     return AETHER_OK;
 }
@@ -201,80 +201,24 @@ static size_t cgroup_children(size_t group) {
     return count;
 }
 
-/* Whether a process is one that is still in the cgroup it was put in, which is
- * the same question as whether it is still running. */
-static bool pid_live(uint32_t pid) {
-    for (size_t index = 0; index < posix_process_capacity; ++index) {
-        const struct posix_process *process = posix_processes[index];
-        if (process != NULL && process->pid == pid)
-            return process->state == AETHER_POSIX_RUNNING;
-    }
-    return false;
+static size_t group_of(const struct posix_process *process) {
+    return atomic_load_explicit(&process->cgroup, memory_order_relaxed);
 }
 
-/* The entry for a process, with the pool's lock held by the caller. */
-static struct posix_cgroup_member *member_of_locked(uint32_t pid) {
-    for (struct session_link *link = member_pool.live; link != NULL;
-         link = link->next) {
-        struct posix_cgroup_member *candidate =
-            (struct posix_cgroup_member *)link;
-        if (candidate->pid == pid)
-            return candidate;
-    }
-    return NULL;
+void posix_cgroupfs_inherit(struct posix_process *process,
+                            const struct posix_process *parent) {
+    if (parent == NULL)
+        return;
+    // Keep the parent's group live until the child has joined it.
+    ulock_lock(&group_pool.lock);
+    atomic_store_explicit(&process->cgroup, group_of(parent),
+                          memory_order_relaxed);
+    ulock_unlock(&group_pool.lock);
 }
 
-/* Forget the members that have exited, so that the room they take can be used
- * again. */
-static void member_prune(void) {
-    ulock_lock(&member_pool.lock);
-    for (struct session_link *link = member_pool.live; link != NULL;) {
-        struct posix_cgroup_member *member = (struct posix_cgroup_member *)link;
-        link = link->next;
-        /* A member with no pid yet is one being *made* and not one whose
-         * process has gone: `session_pool_acquire` puts the room on this list
-         * and `member_add` writes the pid into it afterwards, so between those
-         * two moments an entry sits here with nothing in it. */
-        if (member->pid == 0)
-            continue;
-        if (!pid_live(member->pid))
-            session_pool_release_locked(&member_pool, member);
-    }
-    ulock_unlock(&member_pool.lock);
-}
-
-static bool member_add(size_t group, uint32_t pid) {
-    /* A slot a member that has left gave back is one the next can be taken
-     * from, so the pool is swept when it has none rather than on every add: the
-     * sweep is every member against every process, and there is no reason to
-     * pay for it while there is room. */
-    if (member_pool.free == NULL)
-        member_prune();
-    size_t id = 0;
-    struct posix_cgroup_member *member =
-        session_pool_acquire(&member_pool, &id);
-    if (member == NULL)
-        return false;
-    member->group = group;
-    member->pid = pid;
-    return true;
-}
-
-/* Which group a process is in. A process that is in no group is in the root,
- * which is why the root is not asked of the table. */
-static size_t group_of(uint32_t pid) {
-    ulock_lock(&member_pool.lock);
-    const struct posix_cgroup_member *member = member_of_locked(pid);
-    size_t group = member == NULL ? 0 : member->group;
-    ulock_unlock(&member_pool.lock);
-    return group;
-}
-
-/* Whether a process is in a group, which it can only be while it is still in
- * the system: a name that has stopped answering belongs to no group, and a
- * group that holds only such names holds nothing. */
-static bool pid_in_group(size_t group, uint32_t pid) {
-    return pid_live(pid) && group_of(pid) == group;
+static bool in_group(const struct posix_process *process, size_t group) {
+    return process != NULL && process->pid != 0 &&
+           process->state == AETHER_POSIX_RUNNING && group_of(process) == group;
 }
 
 int posix_cgroupfs_path(uint32_t pid, char *path, size_t capacity) {
@@ -286,7 +230,11 @@ int posix_cgroupfs_path(uint32_t pid, char *path, size_t capacity) {
      * and at the root last, and the answer is read the other way round. */
     size_t used = capacity;
     path[--used] = 0;
-    for (size_t group = group_of(pid); group != 0;) {
+    ulock_lock(&posix_process_pool.lock);
+    const struct posix_process *process = posix_find(pid);
+    size_t membership = process != NULL ? group_of(process) : 0;
+    ulock_unlock(&posix_process_pool.lock);
+    for (size_t group = membership; group != 0;) {
         /* The step and the two fields it needs -- the name and the parent to
          * walk up to -- are read under one hold of the lock, because the name
          * being taken is what the step is, and a group does not change its
@@ -330,12 +278,9 @@ int posix_cgroupfs_path(uint32_t pid, char *path, size_t capacity) {
 
 /* Whether a group has anything in it, directly or below it. */
 static bool group_populated_locked(size_t group) {
-    for (size_t index = 0; index < posix_process_capacity; ++index) {
-        const struct posix_process *process = posix_processes[index];
-        uint32_t pid = process != NULL ? process->pid : 0;
-        if (pid != 0 && pid_in_group(group, pid))
+    for (size_t index = 0; index < posix_process_scan_limit(); ++index)
+        if (in_group(posix_processes[index], group))
             return true;
-    }
     for (struct session_link *link = name_pool.live; link != NULL;
          link = link->next) {
         struct posix_cgroup_name *name = (struct posix_cgroup_name *)link;
@@ -348,7 +293,9 @@ static bool group_populated_locked(size_t group) {
 /* Whether a group has anything in it, directly or below it. */
 static bool group_populated(size_t group) {
     ulock_lock(&name_pool.lock);
+    ulock_lock(&posix_process_pool.lock);
     bool populated = group_populated_locked(group);
+    ulock_unlock(&posix_process_pool.lock);
     ulock_unlock(&name_pool.lock);
     return populated;
 }
@@ -392,14 +339,15 @@ static void put_number(struct posix_cgroup_text *text, uint64_t value) {
 /* Every process in a group and nothing else: the ones that were put there, and
  * the ones that were never put anywhere when the group is the root. */
 static void put_members(struct posix_cgroup_text *text, size_t group) {
-    for (size_t index = 0; index < posix_process_capacity; ++index) {
+    ulock_lock(&posix_process_pool.lock);
+    for (size_t index = 0; index < posix_process_scan_limit(); ++index) {
         const struct posix_process *process = posix_processes[index];
-        uint32_t pid = process != NULL ? process->pid : 0;
-        if (pid == 0 || !pid_in_group(group, pid))
+        if (!in_group(process, group))
             continue;
-        put_number(text, pid);
+        put_number(text, process->pid);
         put_text(text, "\n");
     }
+    ulock_unlock(&posix_process_pool.lock);
 }
 
 static size_t group_descendants_locked(size_t group) {
@@ -481,19 +429,24 @@ static size_t cgroup_size(size_t group, unsigned int file) {
  * POSIX_CGROUP_DIRECTORY for the group's own directory. */
 static int cgroup_entry(size_t group, unsigned int which,
                         struct aether_archive_entry *entry) {
-    const struct posix_cgroup *record = session_pool_find(&group_pool, group);
-    bool present = record != NULL && record->used;
-    session_pool_put(&group_pool, record);
-    if (!present)
-        return AETHER_NOT_FOUND;
     bool directory = which == POSIX_CGROUP_DIRECTORY;
+    ulock_lock(&group_pool.lock);
+    const struct posix_cgroup *record =
+        session_pool_find_locked(&group_pool, group);
+    if (record == NULL || !record->used) {
+        ulock_unlock(&group_pool.lock);
+        return AETHER_NOT_FOUND;
+    }
+    struct cgroup_attributes attr =
+        directory ? record->directory : record->files[which];
+    ulock_unlock(&group_pool.lock);
     *entry = (struct aether_archive_entry){
         .name = NULL,
         .data = NULL,
         .size = directory ? 0 : cgroup_size(group, which),
-        .mode = directory ? 0040755U : cgroup_files[which].mode,
-        .uid = 0,
-        .gid = 0,
+        .mode = attr.mode,
+        .uid = attr.owner.uid,
+        .gid = attr.owner.gid,
         .links = directory ? (uint32_t)(2 + cgroup_children(group)) : 1,
         .modified = 0,
         .identifier = POSIX_CGROUP_IDENTIFIER_BASE +
@@ -663,15 +616,56 @@ static int cgroup_read_bytes(void *context, uint64_t identifier,
     return AETHER_OK;
 }
 
+static int cgroup_set_attributes(uint64_t identifier,
+                                 const struct posix_owner *owner,
+                                 uint32_t mode) {
+    size_t group;
+    unsigned int which;
+    if (!cgroup_decoded(identifier, &group, &which))
+        return AETHER_NOT_FOUND;
+
+    ulock_lock(&group_pool.lock);
+    struct posix_cgroup *record = session_pool_find_locked(&group_pool, group);
+    if (record == NULL || !record->used) {
+        ulock_unlock(&group_pool.lock);
+        return AETHER_NOT_FOUND;
+    }
+    struct cgroup_attributes *attr = which == POSIX_CGROUP_DIRECTORY
+                                         ? &record->directory
+                                         : &record->files[which];
+    if (owner == NULL)
+        attr->mode = (attr->mode & 0170000U) | mode;
+    else
+        attr->owner = *owner;
+    ulock_unlock(&group_pool.lock);
+    return AETHER_OK;
+}
+
+static int cgroup_chmod(void *context, uint64_t identifier, uint32_t mode) {
+    (void)context;
+    return cgroup_set_attributes(identifier, NULL, mode);
+}
+
+static int cgroup_chown(void *context, uint64_t identifier, uint32_t uid,
+                        uint32_t gid) {
+    (void)context;
+    return cgroup_set_attributes(identifier, &(struct posix_owner){uid, gid},
+                                 0);
+}
+
 static bool is_space(uint8_t byte) {
     return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r';
 }
 
-/* How many processes a written list names, or a negative answer. */
-static int cgroup_process_list(const uint8_t *bytes, size_t length,
-                               uint32_t *pids, size_t limit) {
+struct cgroup_migration {
+    uint32_t pid;
+    struct posix_process *process;
+};
+
+static int parse_processes(const uint8_t *bytes, size_t length,
+                           struct cgroup_migration *moves, size_t *count) {
     size_t position = 0;
-    size_t count = 0;
+    *count = 0;
     while (position < length) {
         while (position < length && is_space(bytes[position]))
             ++position;
@@ -682,45 +676,86 @@ static int cgroup_process_list(const uint8_t *bytes, size_t length,
         uint64_t pid = 0;
         while (position < length && bytes[position] >= '0' &&
                bytes[position] <= '9') {
-            pid = pid * 10 + (uint64_t)(bytes[position] - '0');
+            pid = pid * 10 + (uint64_t)(bytes[position++] - '0');
             if (pid > UINT32_MAX)
                 return AETHER_INVALID;
-            ++position;
         }
         if (position < length && !is_space(bytes[position]))
             return AETHER_INVALID;
-        if (count == limit)
-            return AETHER_LIMIT;
-        if (pid == 0 || !pid_live((uint32_t)pid))
-            return AETHER_POSIX_NO_PROCESS;
-        pids[count++] = (uint32_t)pid;
+        moves[(*count)++].pid = (uint32_t)pid;
     }
-    return (int)count;
+    return AETHER_OK;
 }
 
-/* Move processes into a group. */
-static int cgroup_move(size_t group, const uint8_t *bytes, size_t length,
-                       size_t *actual) {
-    uint32_t pids[POSIX_PROCESS_LIMIT];
-    int counted = cgroup_process_list(bytes, length, pids, POSIX_PROCESS_LIMIT);
-    if (counted < 0)
-        return counted;
-    for (int index = 0; index < counted; ++index) {
-        /* A process is in one group, so one that was already written down
-         * leaves the group it was in before it is put in this one. */
-        /* Finding the old entry and giving it back is one critical section: the
-         * search is for the entry this is about to release, so the release has
-         * to be of the one that was found. */
-        ulock_lock(&member_pool.lock);
-        struct posix_cgroup_member *member = member_of_locked(pids[index]);
-        if (member != NULL)
-            session_pool_release_locked(&member_pool, member);
-        ulock_unlock(&member_pool.lock);
-        if (group != 0 && !member_add(group, pids[index]))
-            return AETHER_LIMIT;
+static struct posix_cgroup *live_group_locked(size_t id) {
+    struct posix_cgroup *group = session_pool_find_locked(&group_pool, id);
+    return group != NULL && group->used ? group : NULL;
+}
+
+static bool may_move_locked(const struct posix_process *process,
+                            struct posix_cgroup *source,
+                            struct posix_cgroup *target) {
+    if (source == NULL)
+        return false;
+    struct cgroup_attributes procs = target->files[POSIX_CGROUP_PROCS];
+    struct aether_archive_entry entry = {
+        .mode = procs.mode, .uid = procs.owner.uid, .gid = procs.owner.gid};
+    if (!posix_credential_access(process, &entry, POSIX_ACCESS_WRITE))
+        return false;
+    // A delegated subtree must have write access to the common ancestor.
+    while (source != target) {
+        size_t source_depth = source->depth;
+        size_t target_depth = target->depth;
+        if (source_depth >= target_depth)
+            source = live_group_locked(source->parent);
+        if (target_depth >= source_depth)
+            target = live_group_locked(target->parent);
     }
-    *actual = length;
-    return AETHER_OK;
+    procs = target->files[POSIX_CGROUP_PROCS];
+    entry = (struct aether_archive_entry){
+        .mode = procs.mode, .uid = procs.owner.uid, .gid = procs.owner.gid};
+    return posix_credential_access(process, &entry, POSIX_ACCESS_WRITE);
+}
+
+static int cgroup_move(const struct posix_process *process, size_t group,
+                       const uint8_t *bytes, size_t length, size_t *actual) {
+    // Each PID after the first needs at least a separator and one digit.
+    size_t maximum = length / 2 + 1;
+    struct cgroup_migration *moves = umalloc(maximum * sizeof(*moves));
+    if (moves == NULL)
+        return AETHER_NO_MEMORY;
+    size_t count;
+    int result = parse_processes(bytes, length, moves, &count);
+    if (result != AETHER_OK) {
+        ufree(moves);
+        return result;
+    }
+
+    ulock_lock(&group_pool.lock);
+    ulock_lock(&posix_process_pool.lock);
+    struct posix_cgroup *destination = live_group_locked(group);
+    if (destination == NULL)
+        result = AETHER_NOT_FOUND;
+    for (size_t index = 0; result == AETHER_OK && index < count; ++index) {
+        uint32_t pid = moves[index].pid == 0 ? process->pid : moves[index].pid;
+        struct posix_process *target = posix_find(pid);
+        moves[index].process = target;
+        if (target == NULL || target->state != AETHER_POSIX_RUNNING)
+            result = AETHER_POSIX_NO_PROCESS;
+        else if (!may_move_locked(process, live_group_locked(group_of(target)),
+                                  destination))
+            result = AETHER_POSIX_PERMISSION;
+    }
+    if (result == AETHER_OK) {
+        for (size_t index = 0; index < count; ++index)
+            atomic_store_explicit(&moves[index].process->cgroup, group,
+                                  memory_order_relaxed);
+        *actual = length;
+    }
+    ulock_unlock(&posix_process_pool.lock);
+    ulock_unlock(&group_pool.lock);
+    ufree(moves);
+    return result;
 }
 
 /* What a written controller list asks for. */
@@ -739,10 +774,10 @@ static int cgroup_subtree(size_t group, const uint8_t *bytes, size_t length,
     return AETHER_OK;
 }
 
-static int cgroup_write_bytes(void *context, uint64_t identifier,
-                              uint64_t offset, const uint8_t *bytes,
-                              size_t length, size_t *actual) {
-    (void)context;
+static int cgroup_write_bytes(const struct posix_process *process,
+                              uint64_t identifier, uint64_t offset,
+                              const uint8_t *bytes, size_t length,
+                              size_t *actual) {
     size_t group = 0;
     unsigned int which = 0;
     if (!cgroup_decoded(identifier, &group, &which))
@@ -757,7 +792,7 @@ static int cgroup_write_bytes(void *context, uint64_t identifier,
     switch (which) {
     case POSIX_CGROUP_PROCS:
     case POSIX_CGROUP_THREADS:
-        return cgroup_move(group, bytes, length, actual);
+        return cgroup_move(process, group, bytes, length, actual);
     case POSIX_CGROUP_SUBTREE_CONTROL:
         return cgroup_subtree(group, bytes, length, actual);
     case POSIX_CGROUP_FREEZE: {
@@ -808,9 +843,11 @@ static int cgroup_read(void *context, uint64_t identifier, uint64_t offset,
     return result;
 }
 
-static int cgroup_write(void *context, uint64_t identifier, uint64_t offset,
+static int cgroup_write(void *context, const struct posix_process *process,
+                        uint64_t identifier, uint64_t offset,
                         aether_handle_t memory, uint64_t memory_offset,
                         size_t length, size_t *actual) {
+    (void)context;
     uint8_t *bytes = umalloc(length == 0 ? 1 : length);
     if (bytes == NULL)
         return AETHER_NO_MEMORY;
@@ -818,7 +855,7 @@ static int cgroup_write(void *context, uint64_t identifier, uint64_t offset,
                      ? AETHER_OK
                      : aether_memory_read(memory, memory_offset, bytes, length);
     if (result == AETHER_OK)
-        result = cgroup_write_bytes(context, identifier, offset, bytes, length,
+        result = cgroup_write_bytes(process, identifier, offset, bytes, length,
                                     actual);
     ufree(bytes);
     return result;
@@ -928,11 +965,6 @@ static int split(const char *path, char *parent, size_t parent_capacity,
 static int cgroup_create(void *context, const char *path, uint32_t mode,
                          struct posix_owner owner,
                          struct aether_archive_entry *entry) {
-    /* A group is the hierarchy's rather than anyone's: who asked for one is not
-     * written down anywhere, and the entry this reports is made up out of the
-     * table rather than stored, so there is nothing here for an owner to be
-     * kept in. */
-    (void)owner;
     if ((mode & 0170000U) != 0040000U)
         return AETHER_POSIX_READ_ONLY;
     char parent[AETHER_POSIX_PATH_MAX];
@@ -952,26 +984,40 @@ static int cgroup_create(void *context, const char *path, uint32_t mode,
     unsigned int which = 0;
     if (!cgroup_decoded(directory.identifier, &holder, &which))
         return AETHER_NOT_FOUND;
-    /* The slots are taken last, after everything that can refuse without one,
-     * and the group before the name so that a name that could not be made
-     * leaves no group behind it. */
-    size_t slot = 0;
-    struct posix_cgroup *group = session_pool_acquire(&group_pool, &slot);
-    if (group == NULL)
-        return AETHER_LIMIT;
-    size_t name_id = 0;
-    struct posix_cgroup_name *named =
-        session_pool_acquire(&name_pool, &name_id);
-    if (named == NULL) {
-        session_pool_release(&group_pool, group);
-        return AETHER_LIMIT;
-    }
-    group->parent = holder;
-    group->used = true;
-    named->parent = holder;
-    named->child = slot;
     size_t length = strlen(name);
-    memcpy(named->name, name, length + 1);
+    size_t slot;
+    ulock_lock(&group_pool.lock);
+    ulock_lock(&name_pool.lock);
+    struct posix_cgroup *parent_group = live_group_locked(holder);
+    if (parent_group == NULL)
+        result = AETHER_NOT_FOUND;
+    else if (child_named_locked(holder, name, length) != SIZE_MAX)
+        result = AETHER_EXISTS;
+    else {
+        struct posix_cgroup *group =
+            session_pool_acquire_locked(&group_pool, &slot);
+        if (group == NULL)
+            result = AETHER_NO_MEMORY;
+        else {
+            size_t name_id;
+            struct posix_cgroup_name *named =
+                session_pool_acquire_locked(&name_pool, &name_id);
+            if (named == NULL) {
+                session_pool_release_locked(&group_pool, group);
+                result = AETHER_NO_MEMORY;
+            } else {
+                cgroup_initialize(group, holder, parent_group->depth + 1, mode,
+                                  owner);
+                named->parent = holder;
+                named->child = slot;
+                memcpy(named->name, name, length + 1);
+            }
+        }
+    }
+    ulock_unlock(&name_pool.lock);
+    ulock_unlock(&group_pool.lock);
+    if (result != AETHER_OK)
+        return result;
     return cgroup_entry(slot, POSIX_CGROUP_DIRECTORY, entry);
 }
 
@@ -990,31 +1036,38 @@ static int cgroup_unlink(void *context, const char *path, bool directory) {
     unsigned int which = 0;
     if (!cgroup_decoded(holding.identifier, &holder, &which))
         return AETHER_NOT_FOUND;
-    size_t group = child_named(holder, name, strlen(name));
-    if (group == SIZE_MAX)
-        return AETHER_NOT_FOUND;
-    if (!directory)
-        return AETHER_POSIX_IS_DIRECTORY;
-    if (cgroup_children(group) != 0 || group_populated(group))
-        return AETHER_POSIX_NOT_EMPTY;
-    /* The name goes first and the group after it, so the tree a walk up sees
-     * never has a group whose name is already gone. */
-    /* The last thing the group is asked about and the last thing it is, done
-     * under one hold: the name is taken away because the group is going, and
-     * between the two a walk up from a process in it would be reading a tree
-     * the group is halfway out of. */
+    ulock_lock(&group_pool.lock);
     ulock_lock(&name_pool.lock);
-    struct posix_cgroup_name *named = name_of_locked(group);
-    if (named != NULL)
-        session_pool_release_locked(&name_pool, named);
-    ulock_unlock(&name_pool.lock);
-    struct posix_cgroup *record = session_pool_find(&group_pool, group);
-    if (record != NULL) {
-        session_pool_release(&group_pool, record);
-        /* The lookup's reference, and the pool's with it. */
-        session_pool_put(&group_pool, record);
+    size_t group = child_named_locked(holder, name, strlen(name));
+    if (group == SIZE_MAX)
+        result = AETHER_NOT_FOUND;
+    else if (!directory)
+        result = AETHER_POSIX_IS_DIRECTORY;
+    else {
+        ulock_lock(&posix_process_pool.lock);
+        bool populated = group_populated_locked(group);
+        ulock_unlock(&posix_process_pool.lock);
+        if (populated)
+            result = AETHER_POSIX_NOT_EMPTY;
+        else {
+            for (struct session_link *link = name_pool.live; link;
+                 link = link->next) {
+                if (((struct posix_cgroup_name *)link)->parent == group) {
+                    result = AETHER_POSIX_NOT_EMPTY;
+                    break;
+                }
+            }
+        }
+        if (result == AETHER_OK) {
+            struct posix_cgroup *record = live_group_locked(group);
+            record->used = false;
+            session_pool_release_locked(&name_pool, name_of_locked(group));
+            session_pool_release_locked(&group_pool, record);
+        }
     }
-    return AETHER_OK;
+    ulock_unlock(&name_pool.lock);
+    ulock_unlock(&group_pool.lock);
+    return result;
 }
 
 /* A cgroup holds nothing, so it has no room to report -- and it is right to say
@@ -1054,6 +1107,8 @@ static const struct posix_filesystem cgroup_filesystem = {
     .stat = cgroup_stat,
     .read = cgroup_read,
     .write = cgroup_write,
+    .chmod = cgroup_chmod,
+    .chown = cgroup_chown,
     .stats = cgroup_stats,
     .path = cgroup_path,
     .attach = cgroup_attach,

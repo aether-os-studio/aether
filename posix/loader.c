@@ -186,9 +186,9 @@ static int fetch(void *context, const struct aether_archive_entry *entry,
 }
 
 /* A path on its way to being run, resolved and checked. */
-static int loader_resolve(void *context, const char *path,
-                          struct aether_archive_entry *entry, char *canonical) {
-    int result = posix_resolve(context, path, true, entry, canonical);
+int posix_loader_resolve(const struct posix_process *process, const char *path,
+                         struct aether_archive_entry *entry, char *canonical) {
+    int result = posix_resolve(process, path, true, entry, canonical);
     if (result != AETHER_OK)
         return result;
     /* Asked of the resolved path rather than the one written: a mount is a
@@ -200,42 +200,36 @@ static int loader_resolve(void *context, const char *path,
      * for it: Unix runs a script that is executable and refuses one that is
      * not, whatever the interpreter would have done with it. */
     if ((entry->mode & 0170000U) != 0100000U ||
-        !posix_credential_access(context, entry, POSIX_ACCESS_EXECUTE))
+        !posix_credential_access(process, entry, POSIX_ACCESS_EXECUTE))
         return AETHER_DENIED;
     return AETHER_OK;
 }
 
-int posix_loader_setid(const struct posix_process *process, const char *path,
-                       struct posix_setid *asked) {
-    struct aether_archive_entry entry;
-    char canonical[AETHER_POSIX_PATH_MAX];
-    int result =
-        loader_resolve((void *)(uintptr_t)process, path, &entry, canonical);
-    if (result != AETHER_OK)
-        return result;
+struct posix_setid posix_loader_setid(const struct aether_archive_entry *entry,
+                                      const char *canonical) {
     /* A mount made `nosuid` is a promise that the bits *below* it do not count,
      * and the path is asked rather than the file for the same reason the noexec
      * question is asked that way: a mount is a property of where a file is and
      * not of how a program spelled the way there. */
     if ((posix_vfs_mount_flags(canonical) & AETHER_POSIX_MOUNT_NOSUID) != 0)
-        return AETHER_OK;
-    *asked = (struct posix_setid){
-        .uid = entry.uid,
-        .gid = entry.gid,
-        .user = (entry.mode & 04000U) != 0,
+        return (struct posix_setid){0};
+    return (struct posix_setid){
+        .uid = entry->uid,
+        .gid = entry->gid,
+        .user = (entry->mode & 04000U) != 0,
         /* The group bit counts only when the file is also executable by its
            group, which is the reading Linux gives the same bit. */
-        .group = (entry.mode & 02010U) == 02010U};
-    return AETHER_OK;
+        .group = (entry->mode & 02010U) == 02010U};
 }
 
 static int loader_open(void *context, const char *path, const void **data,
                        size_t *size) {
+    struct posix_loader *loader = context;
+    if (loader->count == 0)
+        return fetch(loader, loader->program, data, size);
     struct aether_archive_entry entry;
     char canonical[AETHER_POSIX_PATH_MAX];
-    struct posix_loader *loader = context;
-    int result = loader_resolve((void *)(uintptr_t)loader->process, path,
-                                &entry, canonical);
+    int result = posix_loader_resolve(loader->process, path, &entry, canonical);
     if (result != AETHER_OK)
         return result;
     return fetch(context, &entry, data, size);
@@ -243,22 +237,17 @@ static int loader_open(void *context, const char *path, const void **data,
 
 /* The first bytes of a file that is about to be run, and no more of it than the
  * caller asked for. */
-int posix_loader_head(const struct posix_process *process, const char *path,
-                      uint8_t *bytes, size_t room, size_t *length) {
+int posix_loader_head(const struct aether_archive_entry *entry, uint8_t *bytes,
+                      size_t room, size_t *length) {
     *length = 0;
     if (bytes == NULL || room == 0)
         return AETHER_INVALID;
-    struct aether_archive_entry entry;
-    char canonical[AETHER_POSIX_PATH_MAX];
-    int result =
-        loader_resolve((void *)(uintptr_t)process, path, &entry, canonical);
-    if (result != AETHER_OK)
-        return result;
-    size_t want = (size_t)entry.size < room ? (size_t)entry.size : room;
-    const struct posix_volume *volume = posix_vfs_volume_of(entry.data);
+    int result;
+    size_t want = entry->size < room ? (size_t)entry->size : room;
+    const struct posix_volume *volume = posix_vfs_volume_of(entry->data);
     if (volume != NULL) {
         uintptr_t base = (uintptr_t)volume->data;
-        uintptr_t data = (uintptr_t)entry.data;
+        uintptr_t data = (uintptr_t)entry->data;
         uint64_t offset = data >= base ? data - base : UINT64_MAX;
         result = offset > volume->size || want > volume->size - offset
                      ? AETHER_INVALID
@@ -272,7 +261,7 @@ int posix_loader_head(const struct posix_process *process, const char *path,
     }
     void *driver_context;
     const struct posix_filesystem *driver =
-        posix_vfs_owner(entry.identifier, &driver_context);
+        posix_vfs_owner(entry->identifier, &driver_context);
     if (driver == NULL || driver->read == NULL)
         return AETHER_NOT_SUPPORTED;
     if (want == 0)
@@ -283,7 +272,7 @@ int posix_loader_head(const struct posix_process *process, const char *path,
     if (scratch < 0)
         return (int)scratch;
     size_t actual = 0;
-    result = driver->read(driver_context, entry.identifier, 0,
+    result = driver->read(driver_context, entry->identifier, 0,
                           (aether_handle_t)scratch, 0, want, &actual);
     if (result == AETHER_OK && actual != 0)
         result = aether_memory_read((aether_handle_t)scratch, 0, bytes, actual);
@@ -317,11 +306,12 @@ static int64_t loader_view(void *context, const void *data, size_t file_size,
 }
 
 int posix_loader_source(const struct posix_process *process,
+                        const struct aether_archive_entry *program,
                         struct posix_loader *loader,
                         struct aether_image_source *source) {
     if (page == 0)
         return AETHER_NOT_SUPPORTED;
-    *loader = (struct posix_loader){.process = process};
+    *loader = (struct posix_loader){.process = process, .program = program};
     *source = (struct aether_image_source){.open = loader_open,
                                            .close = loader_close,
                                            .context = loader,

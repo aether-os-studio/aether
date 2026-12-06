@@ -69,8 +69,7 @@ struct memory {
     struct memory *dma_next;
     struct channel *pager;
     uint64_t pager_cookie;
-    unsigned char *page_queued;
-    unsigned char *page_filled;
+    unsigned char *page_state;
     struct wait_source page_waiters;
     _Atomic uint64_t page_sequence;
     _Atomic uint32_t page_closed;

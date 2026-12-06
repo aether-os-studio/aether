@@ -69,11 +69,10 @@ static int descriptor_flags(uint32_t flags) {
     return (flags & AETHER_POSIX_FD_CLOEXEC) != 0 ? FD_CLOEXEC : 0;
 }
 
-/* The description's flags, which are Linux's `O_*`. A description that may be
-   read and written is `O_RDWR`, and one that may do neither -- a descriptor
-   opened with `O_PATH` -- is answered as read-only, which is the closest of
-   the three and what `open` was told. */
+/* Translate the description's flags to Linux's `O_*`. */
 static int open_flags(uint32_t status) {
+    if ((status & AETHER_POSIX_PATH) != 0)
+        return O_PATH;
     uint32_t access = status & (AETHER_POSIX_READ | AETHER_POSIX_WRITE);
     int flags = access == AETHER_POSIX_READ    ? O_RDONLY
                 : access == AETHER_POSIX_WRITE ? O_WRONLY
@@ -84,6 +83,10 @@ static int open_flags(uint32_t status) {
         flags |= O_NONBLOCK;
     if ((status & AETHER_POSIX_ASYNC) != 0)
         flags |= O_ASYNC;
+    if ((status & AETHER_POSIX_SYNC) != 0)
+        flags |= O_SYNC;
+    else if ((status & AETHER_POSIX_DSYNC) != 0)
+        flags |= O_DSYNC;
     return flags;
 }
 

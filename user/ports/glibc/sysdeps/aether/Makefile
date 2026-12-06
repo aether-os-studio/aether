@@ -352,15 +352,8 @@ endif
 #     process is a whole object the server hands a handle to, and the wait it
 #     has is `AETHER_POSIX_WAIT`; there is no number to open a descriptor onto.
 #
-#   * `sys/vt.h` and `sys/kd.h` were on this list and are not any more, which
-#     is a correction rather than a change of mind. The reasoning was that
-#     `AETHER_POSIX_VT` is the interface and the console driver's ioctls are
-#     not passed through -- but the ones these two files are really about
-#     (`VT_GETSTATE`, `VT_ACTIVATE`, `KDGETMODE`, `KDSETMODE`) *are* answered,
-#     by the console driver through that same route, and `tests/user/vt.c` is a
-#     program that includes both headers and passes. What they carry besides
-#     those is not answered, and a caller of the rest gets the refusal every
-#     other unimplemented ioctl gets.
+#   * `sys/vt.h` and `sys/kd.h` expose the VT ioctls. libc forwards switching,
+#     graphics mode, and keyboard mode requests to the POSIX server.
 
 # The port's own routines.
 #

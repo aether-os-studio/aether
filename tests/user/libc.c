@@ -1,6 +1,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <link.h>
+#include <limits.h>
+#include <linux/magic.h>
 #include <linux/netlink.h>
 #include <linux/reboot.h>
 #include <linux/sched.h>
@@ -432,12 +434,22 @@ static int check_console(void) {
     if (master < 0 || grantpt(master) != 0 || unlockpt(master) != 0)
         return 43;
     int slave = ioctl(master, TIOCGPTPEER, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    int available = -1;
     if (slave < 0 || (fcntl(slave, F_GETFD) & FD_CLOEXEC) == 0 ||
-        !isatty(slave) || write(slave, "peer", 4) != 4)
+        !isatty(slave) || ioctl(master, FIONREAD, &available) != 0 ||
+        available != 0 || write(slave, "peer", 4) != 4 ||
+        ioctl(master, FIONREAD, &available) != 0 || available != 4)
         return 43;
     char peer_bytes[4];
     if (read(master, peer_bytes, sizeof(peer_bytes)) != sizeof(peer_bytes) ||
         memcmp(peer_bytes, "peer", sizeof(peer_bytes)) != 0 ||
+        ioctl(master, FIONREAD, &available) != 0 || available != 0 ||
+        write(master, "ab", 2) != 2 ||
+        ioctl(slave, FIONREAD, &available) != 0 || available != 0 ||
+        write(master, "\n", 1) != 1 ||
+        ioctl(slave, FIONREAD, &available) != 0 || available != 3 ||
+        read(slave, peer_bytes, sizeof(peer_bytes)) != 3 ||
+        memcmp(peer_bytes, "ab\n", 3) != 0 ||
         ioctl(slave, TIOCGPTPEER, O_RDWR | O_NOCTTY) != -1 || errno != ENOTTY ||
         close(slave) != 0 || close(master) != 0)
         return 43;
@@ -932,6 +944,23 @@ static int check_raw_futex(void) {
     return 0;
 }
 
+static int clone_exit_callback(void *argument) {
+    (void)argument;
+    struct timespec delay = {.tv_nsec = 100000000};
+    if (nanosleep(&delay, NULL) != 0)
+        return 1;
+    return 42;
+}
+
+static bool check_clone_pidfd(pid_t child, int descriptor, int status,
+                              int options) {
+    siginfo_t info = {0};
+    return child > 0 && fcntl(descriptor, F_GETFD) == FD_CLOEXEC &&
+           waitid(P_PIDFD, (id_t)descriptor, &info, WEXITED | options) == 0 &&
+           info.si_pid == child && info.si_code == CLD_EXITED &&
+           info.si_status == status && close(descriptor) == 0;
+}
+
 static int check_clone(void) {
     size_t stack_size = 65536;
     void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE,
@@ -955,6 +984,15 @@ static int check_clone(void) {
         waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
         WEXITSTATUS(status) != 37 || check.value != 31 || check.child_tid != -1)
         return 82;
+    int pidfd = -1;
+    if (syscall(SYS_waitid, P_PIDFD, INT_MAX, NULL, WEXITED | WNOHANG, NULL) !=
+            -1 ||
+        errno != EBADF)
+        return 82;
+    child = clone(clone_exit_callback, (char *)stack + stack_size,
+                  SIGCHLD | CLONE_VM | CLONE_VFORK | CLONE_PIDFD, NULL, &pidfd);
+    if (!check_clone_pidfd(child, pidfd, 42, WNOHANG))
+        return 82;
     if (clone(NULL, (char *)stack + stack_size, SIGCHLD, NULL) != -1 ||
         errno != EINVAL ||
         clone(clone_callback, (char *)stack + stack_size, SIGCHLD | CLONE_NEWNS,
@@ -976,6 +1014,14 @@ static int check_clone(void) {
         _exit(39);
     if (child <= 0 || waitpid(child, &status, 0) != child ||
         !WIFEXITED(status) || WEXITSTATUS(status) != 39)
+        return 85;
+
+    pidfd = -1;
+    child = (pid_t)syscall(SYS_clone, (unsigned long)(SIGCHLD | CLONE_PIDFD),
+                           NULL, &pidfd);
+    if (child == 0)
+        _exit(43);
+    if (!check_clone_pidfd(child, pidfd, 43, 0))
         return 85;
 
     struct {
@@ -1346,7 +1392,7 @@ static int check_stop_continue(void) {
     int status;
     if (close(ready[1]) != 0 || close(input[0]) != 0 ||
         read(ready[0], &byte, 1) != 1 || kill(child, SIGTSTP) != 0 ||
-        waitpid(child, &status, WNOHANG | WUNTRACED) != 0 ||
+        waitpid(child, &status, __WALL | WNOHANG | WUNTRACED) != 0 ||
         kill(child, SIGCONT) != 0 || kill(child, SIGSTOP) != 0 ||
         waitpid(child, &status, WUNTRACED) != child || !WIFSTOPPED(status) ||
         WSTOPSIG(status) != SIGSTOP || waitpid(child, &status, WNOHANG) != 0 ||
@@ -1625,7 +1671,11 @@ static int job_leader(void) {
         ioctl(alias, TIOCNOTTY, 0) != 0 || open("/dev/tty", O_RDWR) != -1 ||
         errno != ENXIO || tcgetsid(terminal) != -1 || errno != ENOTTY)
         return 96;
-    int acquired = open("/dev/console", O_RDWR);
+    int console = open("/dev/console", O_RDWR);
+    if (console < 0 || tcgetsid(console) != -1 || errno != ENOTTY ||
+        close(console) != 0)
+        return 96;
+    int acquired = open("/dev/tty1", O_RDWR);
     if (acquired < 0 || tcgetsid(acquired) != getpid())
         return 96;
     return 0;
@@ -2284,9 +2334,86 @@ static void *socket_delayed_event(void *pointer) {
                                       sizeof(wake->address)) != 1);
 }
 
+static int check_unix_backlog(void) {
+    const char path[] = "/tmp/aether-unix-backlog";
+    for (unsigned int abstract = 0; abstract < 2; ++abstract) {
+        struct socket_wake wake = {.address = {.sun_family = AF_UNIX}};
+        memcpy(wake.address.sun_path + abstract, path, sizeof(path));
+        if (!abstract)
+            (void)unlink(path);
+        int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+        int queued = socket(AF_UNIX, SOCK_STREAM, 0);
+        int nonblocking = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        wake.socket = socket(AF_UNIX, SOCK_STREAM, 0);
+        struct sockaddr *address = (void *)&wake.address;
+        socklen_t length = sizeof(wake.address);
+        if (listener < 0 || queued < 0 || nonblocking < 0 || wake.socket < 0 ||
+            bind(listener, address, length) != 0 || listen(listener, 0) != 0 ||
+            connect(queued, address, length) != 0 ||
+            connect(nonblocking, address, length) != -1 || errno != EAGAIN)
+            return 1;
+        pthread_t worker;
+        if (pthread_create(&worker, NULL, socket_delayed_event, &wake) != 0)
+            return 1;
+        usleep(20000);
+        int first = accept(listener, NULL, NULL);
+        void *result = NULL;
+        if (first < 0 || pthread_join(worker, &result) != 0 || result != NULL)
+            return 1;
+        int second = accept(listener, NULL, NULL);
+        if (second < 0 || close(first) != 0 || close(second) != 0 ||
+            close(listener) != 0 || close(queued) != 0 ||
+            close(nonblocking) != 0 || close(wake.socket) != 0 ||
+            (!abstract && unlink(path) != 0))
+            return 1;
+    }
+    return 0;
+}
+
+static int check_socket_path(void) {
+    struct sockaddr_un name = {.sun_family = AF_UNIX,
+                               .sun_path = "/tmp/libc-socket-path"};
+    (void)unlink(name.sun_path);
+    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (listener < 0 || bind(listener, (void *)&name, sizeof(name)) != 0 ||
+        listen(listener, 1) != 0)
+        return 1;
+    int path = open(name.sun_path, O_PATH | O_CLOEXEC);
+    struct stat st;
+    char byte;
+    if (path < 0 || fcntl(path, F_GETFL) != O_PATH ||
+        fcntl(path, F_GETFD) != FD_CLOEXEC || fstat(path, &st) != 0 ||
+        !S_ISSOCK(st.st_mode) || fcntl(path, F_SETFL, O_NONBLOCK) != -1 ||
+        errno != EBADF || read(path, &byte, 1) != -1 || errno != EBADF ||
+        unlink(name.sun_path) != 0)
+        return 1;
+    int replacement = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int peer = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (replacement < 0 || peer < 0 ||
+        bind(replacement, (void *)&name, sizeof(name)) != 0 ||
+        listen(replacement, 1) != 0)
+        return 1;
+    struct sockaddr_un link = {.sun_family = AF_UNIX};
+    snprintf(link.sun_path, sizeof(link.sun_path), "/proc/self/fd/%d", path);
+    if (connect(peer, (void *)&link, sizeof(link)) != 0)
+        return 1;
+    int accepted = accept(listener, NULL, NULL);
+    if (accepted < 0 || close(accepted) != 0 || close(peer) != 0 ||
+        close(listener) != 0)
+        return 1;
+    peer = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (peer < 0 || connect(peer, (void *)&link, sizeof(link)) != -1 ||
+        errno != ECONNREFUSED || close(peer) != 0 || close(path) != 0 ||
+        close(replacement) != 0 || unlink(name.sun_path) != 0)
+        return 1;
+    return 0;
+}
+
 static int check_socket_notifications(void) {
+    if (check_unix_backlog() != 0)
+        return 1;
     /* Recreate each source to exercise mapping retirement and descriptor reuse.
-       Alternate poll with edge-triggered epoll after an empty scan. */
+       Wait on the socket, on epoll, and on the epoll descriptor itself. */
     for (unsigned int turn = 0; turn < 32; ++turn) {
         unsigned int kind = turn % 2;
         int source = socket(
@@ -2312,18 +2439,29 @@ static int check_socket_notifications(void) {
         struct epoll_event event = {.events = EPOLLIN | EPOLLET,
                                     .data.u32 = turn};
         struct pollfd entry = {.fd = source, .events = POLLIN};
+        bool poll_set = (turn & 4U) != 0;
+        bool wait_set = (turn & 2U) != 0;
         if (set < 0 || epoll_ctl(set, EPOLL_CTL_ADD, source, &event) != 0 ||
-            poll(&entry, 1, 0) != 0 || epoll_wait(set, &event, 1, 0) != 0)
+            poll(&entry, 1, 0) != 0 ||
+            (!poll_set && epoll_wait(set, &event, 1, 0) != 0))
             return 1;
         pthread_t worker;
         if (pthread_create(&worker, NULL, socket_delayed_event, &wake) != 0)
             return 1;
-        int ready = (turn / 2) % 2 ? epoll_wait(set, &event, 1, 1000)
-                                   : poll(&entry, 1, 1000);
+        int ready;
+        if (poll_set) {
+            struct pollfd epoll = {.fd = set, .events = POLLIN};
+            if (poll(&epoll, 1, 1000) != 1 || epoll.revents != POLLIN)
+                return 1;
+            ready = epoll_wait(set, &event, 1, 0);
+        } else {
+            ready = wait_set ? epoll_wait(set, &event, 1, 1000)
+                             : poll(&entry, 1, 1000);
+        }
         void *result = NULL;
         if (pthread_join(worker, &result) != 0 || result != NULL || ready != 1)
             return 1;
-        if ((turn / 2) % 2 &&
+        if ((poll_set || wait_set) &&
             (event.data.u32 != turn || event.events != EPOLLIN))
             return 1;
         if (kind == 0) {
@@ -2423,9 +2561,12 @@ static int check_pidfd_notifications(void) {
         int watched = (int)syscall(SYS_pidfd_open, child, 0);
         int alias = dup(watched);
         int set = epoll_create1(EPOLL_CLOEXEC);
+        struct statfs space;
         struct epoll_event event = {.events = EPOLLIN | EPOLLOUT | EPOLLET,
                                     .data.fd = alias};
         if (watched < 0 || alias < 0 || set < 0 ||
+            fstatfs(alias, &space) != 0 ||
+            space.f_type != ANON_INODE_FS_MAGIC ||
             epoll_ctl(set, EPOLL_CTL_ADD, alias, &event) != 0)
             return 1;
         struct pollfd probe = {.fd = watched, .events = POLLIN | POLLOUT};
@@ -2457,8 +2598,9 @@ static int check_pidfd_notifications(void) {
 /* poll(2), which is the readiness call a program falls back to when it has no
  * epoll. */
 static int check_poll(void) {
-    if (check_poll_notifications() != 0 || check_socket_notifications() != 0 ||
-        check_poll_cache() != 0 || check_pidfd_notifications() != 0)
+    if (check_socket_path() != 0 || check_poll_notifications() != 0 ||
+        check_socket_notifications() != 0 || check_poll_cache() != 0 ||
+        check_pidfd_notifications() != 0)
         return 63;
     int pair[2];
     if (pipe(pair) != 0)
@@ -2775,6 +2917,19 @@ static int check_eventfd(void) {
         eventfd_read(counter, &value) != 0 || value != UINT64_MAX - 1 ||
         eventfd_write(counter, UINT64_MAX) != -1 || errno != EINVAL)
         return 329;
+    pid_t child = fork();
+    if (child < 0)
+        return 329;
+    if (child == 0) {
+        usleep(20000);
+        _exit(eventfd_write(waiting, 42) != 0);
+    }
+    bool shared = poll(&blocked, 1, 2000) == 1 &&
+                  eventfd_read(waiting, &value) == 0 && value == 42;
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0 || !shared)
+        return 329;
     if (close(waiting) != 0 || close(counter) != 0)
         return 329;
     if (!eventfd_concurrent(0) || !eventfd_concurrent(EFD_SEMAPHORE))
@@ -2927,7 +3082,7 @@ static int check_noexec(void) {
     if (used <= 0 || close(listing) != 0)
         return 336;
     table[used] = 0;
-    const char *line = strstr(table, "/tmp/noexec ");
+    char *line = strstr(table, "/tmp/noexec ");
     if (line == NULL || strstr(line, "noexec") == NULL)
         return 337;
     line = strstr(table, "/tmp/plain ");
@@ -3101,18 +3256,63 @@ static int check_mount_by_descriptor(void) {
      * pass whether the mount landed or not. */
     if (mount("cgroup2", target, "cgroup2", 0, NULL) != 0)
         return 399;
-    if (close(file) != 0)
+    struct statfs space;
+    if (fstatfs(file, &space) != 0 || space.f_type != CHECK_TMPFS_MAGIC ||
+        close(file) != 0)
         return 400;
     /* Read through the name the program gave rather than through the one it
      * mounted at: what the mount is of is a directory of a filesystem, and the
      * path it is reached by afterwards is the ordinary one. */
-    struct statfs space;
     if (statfs("/tmp/place", &space) != 0)
         return 401;
     if (space.f_type != CHECK_CGROUP2_MAGIC)
         return 402;
     const char passed[] = "libc: a mount asked for by descriptor lands where "
                           "the descriptor points";
+    return aether_log_print(AETHER_LOG_INFO, passed, sizeof(passed) - 1);
+}
+
+static void *mount_for_poll(void *path) {
+    usleep(20000);
+    return mount("tmpfs", path, "tmpfs", 0, NULL) == 0 ? NULL : path;
+}
+
+static int check_mount_notifications(void) {
+    char path[] = "/tmp/mount-watch";
+    if (mkdir(path, 0700) != 0)
+        return 1;
+    int table = open("/proc/self/mountinfo", O_RDONLY);
+    int alias = dup(table);
+    int mounts = open("/proc/mounts", O_RDONLY);
+    int set = epoll_create1(0);
+    struct pollfd changed = {.fd = table, .events = POLLPRI};
+    struct pollfd nested = {.fd = set, .events = POLLIN};
+    struct epoll_event event = {.events = EPOLLPRI | EPOLLET};
+    if (table < 0 || alias < 0 || mounts < 0 || set < 0 ||
+        epoll_ctl(set, EPOLL_CTL_ADD, mounts, &event) != 0 ||
+        poll(&changed, 1, 0) != 0 || poll(&nested, 1, 0) != 0)
+        return 1;
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, mount_for_poll, path) != 0)
+        return 1;
+    int ready = poll(&changed, 1, 2000);
+    void *result;
+    if (pthread_join(worker, &result) != 0 || result != NULL || ready != 1 ||
+        changed.revents != (POLLERR | POLLPRI))
+        return 1;
+    changed.fd = alias;
+    if (poll(&changed, 1, 0) != 0 || poll(&nested, 1, 0) != 1 ||
+        epoll_wait(set, &event, 1, 0) != 1 ||
+        event.events != (EPOLLERR | EPOLLPRI) || umount(path) != 0 ||
+        epoll_wait(set, &event, 1, 0) != 1 ||
+        event.events != (EPOLLERR | EPOLLPRI) || poll(&nested, 1, 0) != 0 ||
+        poll(&changed, 1, 0) != 1 || changed.revents != (POLLERR | POLLPRI) ||
+        poll(&changed, 1, 0) != 0)
+        return 1;
+    if (close(set) != 0 || close(mounts) != 0 || close(alias) != 0 ||
+        close(table) != 0 || rmdir(path) != 0)
+        return 1;
+    const char passed[] = "libc: mount table readiness notifications passed";
     return aether_log_print(AETHER_LOG_INFO, passed, sizeof(passed) - 1);
 }
 
@@ -3133,6 +3333,8 @@ static int check_mount_context(void) {
     int context = fsopen("tmpfs", FSOPEN_CLOEXEC);
     if (context < 0 ||
         fsconfig(context, FSCONFIG_SET_STRING, "mode", "0700", 0) ||
+        fsconfig(context, FSCONFIG_SET_STRING, "uid", "1000", 0) ||
+        fsconfig(context, FSCONFIG_SET_STRING, "gid", "1001", 0) ||
         fsconfig(context, FSCONFIG_CMD_CREATE, NULL, NULL, 0))
         return 1101;
     errno = 0;
@@ -3150,6 +3352,10 @@ static int check_mount_context(void) {
     if (length < 0)
         return 1104;
     path[length] = 0;
+    struct stat root;
+    if (fstat(tree, &root) != 0 || (root.st_mode & 07777) != 0700 ||
+        root.st_uid != 1000 || root.st_gid != 1001)
+        return 1112;
     if (fsconfig(context, FSCONFIG_SET_FLAG, "ro", NULL, 0) ||
         fsconfig(context, FSCONFIG_CMD_RECONFIGURE, NULL, NULL, 0))
         return 1105;
@@ -3299,7 +3505,44 @@ static int check_truncate(void) {
     errno = 0;
     if (truncate("/tmp", 0) != -1 || errno != EISDIR)
         return 116;
-    if (unlink(path) != 0)
+    if (chmod(path, 0444) != 0)
+        return 117;
+    int directory = open("/tmp", O_RDONLY | O_DIRECTORY);
+    const char link[] = "/tmp/libc-access-link";
+    if (directory < 0 || symlink("libc-access-missing", link) != 0 ||
+        faccessat(directory, "libc-access-link", F_OK, AT_SYMLINK_NOFOLLOW) !=
+            0 ||
+        faccessat(directory, "libc-access-link", F_OK, 0) != -1 ||
+        errno != ENOENT || unlink(link) != 0)
+        return 117;
+    pid_t child = fork();
+    if (child == 0) {
+        if (setresuid(1000, 0, 0) != 0 || access(path, W_OK) != -1 ||
+            errno != EACCES ||
+            faccessat(directory, "libc-truncate", W_OK, AT_EACCESS) != 0 ||
+            euidaccess(path, W_OK) != 0 || faccessat(-1, path, R_OK, 0) != 0 ||
+            faccessat(AT_FDCWD, path, R_OK | X_OK, AT_EACCESS) != -1 ||
+            errno != EACCES || setuid(1000) != 0)
+            _exit(1);
+        int readable = open(path, O_RDONLY);
+        if (readable < 0 || faccessat(readable, "", R_OK, AT_EMPTY_PATH) != 0 ||
+            faccessat(readable, "", W_OK, AT_EMPTY_PATH) != -1 ||
+            errno != EACCES || euidaccess(path, W_OK) != -1 ||
+            errno != EACCES ||
+            syscall(SYS_faccessat2, (long)readable, "", (long)W_OK,
+                    (long)AT_EMPTY_PATH) != -1 ||
+            errno != EACCES || close(readable) != 0)
+            _exit(2);
+        if (open(path, O_RDONLY | O_TRUNC) != -1 || errno != EACCES)
+            _exit(3);
+        _exit(0);
+    }
+    int status;
+    if (child < 0 || waitpid(child, &status, 0) != child ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+        stat(path, &info) != 0 || info.st_size != 10)
+        return 117;
+    if (close(directory) != 0 || unlink(path) != 0)
         return 117;
     const char passed[] = "libc: truncate and ftruncate set the length passed";
     return aether_log_print(AETHER_LOG_INFO, passed, sizeof(passed) - 1);
@@ -3474,6 +3717,23 @@ static int check_socketpair(void) {
         fstat(pair[1], &info) != 0 || !S_ISSOCK(info.st_mode))
         return 119;
     int alias = dup(pair[0]);
+    uint64_t first_cookie, second_cookie, alias_cookie;
+    socklen_t cookie_size = sizeof(first_cookie) - 1;
+    if (getsockopt(pair[0], SOL_SOCKET, SO_COOKIE, &first_cookie,
+                   &cookie_size) != -1 ||
+        errno != EINVAL)
+        return 119;
+    cookie_size = sizeof(first_cookie);
+    if (getsockopt(pair[0], SOL_SOCKET, SO_COOKIE, &first_cookie,
+                   &cookie_size) != 0 ||
+        cookie_size != sizeof(first_cookie) || first_cookie == 0 ||
+        getsockopt(pair[1], SOL_SOCKET, SO_COOKIE, &second_cookie,
+                   &cookie_size) != 0 ||
+        second_cookie == 0 || first_cookie == second_cookie || alias < 0 ||
+        getsockopt(alias, SOL_SOCKET, SO_COOKIE, &alias_cookie, &cookie_size) !=
+            0 ||
+        alias_cookie != first_cookie)
+        return 119;
     int nonblocking = 1;
     char byte;
     if (alias < 0 || ioctl(pair[0], FIONBIO, &nonblocking) != 0 ||
@@ -3704,6 +3964,41 @@ static int check_messages(void) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0)
         return 200;
+    /* Wayland batches buffer descriptors in a single stream message. */
+    enum { wayland_fds = 28 };
+    int sent_fds[wayland_fds];
+    for (size_t index = 0; index < wayland_fds; ++index)
+        sent_fds[index] = pair[0];
+    union {
+        struct cmsghdr header;
+        unsigned char bytes[CMSG_SPACE(sizeof(sent_fds))];
+    } batch_control = {0};
+    char batch_byte = 'b';
+    struct iovec batch_iov = {.iov_base = &batch_byte, .iov_len = 1};
+    struct msghdr batch = {.msg_iov = &batch_iov,
+                           .msg_iovlen = 1,
+                           .msg_control = batch_control.bytes,
+                           .msg_controllen = sizeof(batch_control.bytes)};
+    struct cmsghdr *batch_cmsg = CMSG_FIRSTHDR(&batch);
+    batch_cmsg->cmsg_level = SOL_SOCKET;
+    batch_cmsg->cmsg_type = SCM_RIGHTS;
+    batch_cmsg->cmsg_len = CMSG_LEN(sizeof(sent_fds));
+    memcpy(CMSG_DATA(batch_cmsg), sent_fds, sizeof(sent_fds));
+    if (sendmsg(pair[0], &batch, 0) != 1)
+        return 1124;
+    batch_byte = 0;
+    memset(batch_control.bytes, 0, sizeof(batch_control.bytes));
+    if (recvmsg(pair[1], &batch, MSG_CMSG_CLOEXEC) != 1 || batch_byte != 'b' ||
+        batch.msg_flags != 0 || batch_cmsg->cmsg_level != SOL_SOCKET ||
+        batch_cmsg->cmsg_type != SCM_RIGHTS ||
+        batch_cmsg->cmsg_len != CMSG_LEN(sizeof(sent_fds)))
+        return 1125;
+    int received_fds[wayland_fds];
+    memcpy(received_fds, CMSG_DATA(batch_cmsg), sizeof(received_fds));
+    for (size_t index = 0; index < wayland_fds; ++index)
+        if (fcntl(received_fds[index], F_GETFD) != FD_CLOEXEC ||
+            close(received_fds[index]) != 0)
+            return 1126;
     char *large = malloc(128 * 1024);
     if (large == NULL)
         return 1108;
@@ -4114,6 +4409,33 @@ static int check_concurrent_calls(void) {
     return check_idle_receivers();
 }
 
+static pid_t connect_as_user(const struct sockaddr_un *address, int error) {
+    pid_t child = fork();
+    if (child < 0)
+        return -1;
+    if (child == 0) {
+        int peer = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (peer < 0 || setgid(1000) != 0 || setuid(1000) != 0)
+            _exit(1);
+        int result =
+            connect(peer, (const struct sockaddr *)address, sizeof(*address));
+        if (error != 0)
+            _exit(result != -1 || errno != error);
+        struct ucred credentials;
+        socklen_t size = sizeof(credentials);
+        _exit(result != 0 ||
+              getsockopt(peer, SOL_SOCKET, SO_PEERCRED, &credentials, &size) !=
+                  0 ||
+              credentials.pid != getppid() || credentials.uid != 0 ||
+              credentials.gid != 0);
+    }
+    int status;
+    return waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+                   WEXITSTATUS(status) == 0
+               ? child
+               : -1;
+}
+
 /* A socket that is given a name, and a connection made to that name. */
 static int check_named_sockets(void) {
     const char *path = "/tmp/aether-libc-socket";
@@ -4239,6 +4561,18 @@ static int check_named_sockets(void) {
     if (fcntl(listener, F_SETFL, status) < 0)
         return 266;
     if (close(connection) != 0 || close(peer) != 0)
+        return 267;
+    if (chmod(path, 0600) != 0 || connect_as_user(&address, EACCES) < 0 ||
+        chmod(path, 0666) != 0)
+        return 267;
+    pid_t child = connect_as_user(&address, 0);
+    if (child < 0 || (connection = accept(listener, NULL, NULL)) < 0)
+        return 267;
+    size = sizeof(credentials);
+    if (getsockopt(connection, SOL_SOCKET, SO_PEERCRED, &credentials, &size) !=
+            0 ||
+        credentials.pid != child || credentials.uid != 1000 ||
+        credentials.gid != 1000 || close(connection) != 0)
         return 267;
     /* The name can be taken away, and what is left is a name that is gone:
      * taking it away does not close the socket that had it, it stops that
@@ -4829,7 +5163,7 @@ static int check_uevents(void) {
          * next would have neither. */
         if (length < 32 || record[length - 1] != '\0')
             return 78;
-        if (memcmp(record, "add@/class/", sizeof("add@/class/") - 1U) != 0)
+        if (memcmp(record, "add@/", sizeof("add@/") - 1U) != 0)
             return 78;
         /* Where it came from: the machine, which is port zero of the group the
          * kernel's own events go to. */
@@ -4914,6 +5248,19 @@ static int check_pipes(void) {
         atomic_load_explicit(&io_interrupts, memory_order_relaxed) != 1 ||
         sigaction(SIGPIPE, &previous, NULL) != 0)
         return 72;
+    if (pipe(pair) != 0)
+        return 76;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", pair[0]);
+    int reopened = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (reopened < 0 || fcntl(reopened, F_GETFD) != FD_CLOEXEC ||
+        (fcntl(pair[0], F_GETFL) & O_NONBLOCK) != 0 ||
+        read(reopened, buffer, 1) != -1 || errno != EAGAIN ||
+        close(pair[0]) != 0 || write(pair[1], "p", 1) != 1 ||
+        close(pair[1]) != 0 || read(reopened, buffer, 1) != 1 ||
+        buffer[0] != 'p' || read(reopened, buffer, 1) != 0 ||
+        close(reopened) != 0)
+        return 76;
     int returned[2];
     if (pipe(pair) != 0 || pipe(returned) != 0)
         return 73;
@@ -5191,8 +5538,7 @@ static int check_memfd(void) {
         return 109;
     if (memcmp(taken, "the keymap", 10) != 0)
         return 110;
-    /* And the mapping weston makes of the file it is copying *to*, which asks
-     * to write and not to read. */
+    /* A shared destination mapping can request write-only protection. */
     char *writing = mmap(NULL, FIRST, PROT_WRITE, MAP_SHARED, keymap, 0);
     if (writing == MAP_FAILED)
         return 112;
@@ -5291,11 +5637,10 @@ static int check_jit_memory(void) {
     write_test_code(code, 29);
     /* A range containing both populated and untouched backing must preserve
      * the code and leave the untouched page zero-filled. */
-    if (mprotect(code, 2 * page, rx) != 0 || ((int (*)(void))code)() != 29 ||
+    if (mprotect(code, page + 1, rx) != 0 || ((int (*)(void))code)() != 29 ||
         code[page] != 0)
         return 5;
-    if (mprotect(code, page, rw | PROT_EXEC) != 0 ||
-        ((int (*)(void))code)() != 29)
+    if (mprotect(code, 1, rw | PROT_EXEC) != 0 || ((int (*)(void))code)() != 29)
         return 6;
     pid_t child = fork();
     if (child < 0)
@@ -5325,7 +5670,23 @@ static int check_jit_memory(void) {
     if (mprotect(code, 2 * page, rx) != 0 || ((int (*)(void))code)() != 29 ||
         ((int (*)(void))(code + page))() != 53)
         return 11;
-    return munmap(area, 4 * page) != 0 ? 12 : 0;
+    if (munmap(area, 4 * page) != 0)
+        return 12;
+
+    int fd = memfd_create("jit-private", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, (off_t)(2 * page)) != 0 ||
+        pwrite(fd, "X", 1, (off_t)page) != 1)
+        return 14;
+    code = mmap(NULL, page, rw, MAP_PRIVATE, fd, (off_t)page);
+    if (code == MAP_FAILED || code[0] != 'X')
+        return 15;
+    write_test_code(code, 61);
+    char original;
+    if (mprotect(code, page, rw | PROT_EXEC) != 0 ||
+        ((int (*)(void))code)() != 61 ||
+        pread(fd, &original, 1, (off_t)page) != 1 || original != 'X')
+        return 16;
+    return munmap(code, page) != 0 || close(fd) != 0 ? 17 : 0;
 }
 
 static int check_paged_shared(void) {
@@ -5681,8 +6042,37 @@ static int stage_signal_stack(void) {
     return 0;
 }
 
+static void *fault_worker(void *address) { return *(void *volatile *)address; }
+
+static int check_worker_fault(void) {
+    pid_t child = fork();
+    if (child < 0)
+        return 1;
+    if (child == 0) {
+        void *address = mmap(NULL, (size_t)sysconf(_SC_PAGESIZE), PROT_NONE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        pthread_t worker;
+        if (address == MAP_FAILED ||
+            pthread_create(&worker, NULL, fault_worker, address) != 0)
+            _exit(2);
+        sleep(3);
+        _exit(3);
+    }
+    int status;
+    return waitpid(child, &status, 0) == child && WIFSIGNALED(status) &&
+                   WTERMSIG(status) == SIGSEGV
+               ? 0
+               : 4;
+}
+
 static int stage_supervision(void) {
     int error = check_waitid();
+    if (error == 0) {
+        error = check_worker_fault();
+        if (error != 0)
+            fprintf(stderr,
+                    "libc: worker fault did not terminate the process\n");
+    }
     if (error == 0)
         error = check_named_sockets();
     if (error == 0)
@@ -5904,6 +6294,13 @@ int main(int count, char **arguments) {
         strcmp(arguments[2], "last") != 0 || getenv("CHECK") == NULL ||
         strcmp(getenv("CHECK"), "keep") != 0 || initialized != 7)
         return 1;
+    if ((uintptr_t)arguments[1] !=
+            (uintptr_t)arguments[0] + strlen(arguments[0]) + 1 ||
+        (uintptr_t)arguments[2] !=
+            (uintptr_t)arguments[1] + strlen(arguments[1]) + 1 ||
+        (uintptr_t)getenv("CHECK") !=
+            (uintptr_t)arguments[2] + strlen(arguments[2]) + sizeof("CHECK="))
+        return 1;
     if (strcmp(arguments[1], "after-libc") == 0) {
         char path[64], data[4];
         if (getenv("PID") == NULL ||
@@ -5998,6 +6395,8 @@ int main(int count, char **arguments) {
         pipe_error = check_cgroup();
     if (pipe_error == 0)
         pipe_error = check_mount_by_descriptor();
+    if (pipe_error == 0)
+        pipe_error = check_mount_notifications();
     if (pipe_error == 0)
         pipe_error = check_mount_context();
     if (pipe_error == 0)
@@ -6150,7 +6549,11 @@ int main(int count, char **arguments) {
         return 28;
     mapping[0] = 0x35;
     mapping[2 * page] = 0x72;
-    if (munmap(mapping + page, 1) != 0 ||
+    if (mlock(mapping + 1, 2 * page) != 0 ||
+        syscall(SYS_munlock, mapping + 1, 2 * page) != 0 ||
+        munmap(mapping + page, 1) != 0 ||
+        syscall(SYS_mlock, mapping + 1, 2 * page) != -1 || errno != ENOMEM ||
+        munlock(mapping, 3 * page) != -1 || errno != ENOMEM ||
         syscall(SYS_mincore, mapping, 3 * page, resident) != -1 ||
         errno != ENOMEM || syscall(SYS_mincore, mapping, page, resident) != 0 ||
         mprotect(mapping, 3 * page, PROT_NONE) != -1 || errno != ENOMEM ||

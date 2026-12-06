@@ -38,13 +38,14 @@ iputils
 iperf3
 curl
 shadow
+sudo
 kbd
 
 # The service manager and the bus. The released rootfs boots systemd, and the
 # checks that start a session instead run the same programs -- udev is a
 systemd
 dbus
-dbus-broker
+dbus-daemon-units
 networkmanager
 iw
 wpa_supplicant
@@ -55,18 +56,10 @@ tcl
 # Python's optional _tkinter module needs Tk as well as Tcl.
 tk
 
-# The compositor and the graphics stack under it. `mesa-utils` is the package
-# the Mesa demos moved to upstream: `eglinfo` and `es2gears_wayland`, the two
-weston
-noctalia
+# Graphics libraries, diagnostics, and applications.
 alacritty
 xorg-xwayland
 xorg-xmessage
-wlroots0.20
-nlohmann-json
-tomlplusplus
-stb
-greetd
 mesa
 mesa-utils
 mesa-demos
@@ -84,8 +77,15 @@ xkeyboard-config
 hwdata
 gsettings-desktop-schemas
 
+# KDE Plasma and the Wayland session.
+config PLASMA plasma-desktop plasma-workspace plasma-login-manager qt6-wayland
+config PLASMA kscreen plasma-nm konsole dolphin noto-fonts-cjk
+# Plasma's GPS geolocation plugin links libgps from gpsd.
+config PLASMA gpsd
+
 # Some useful apps
 pacman
+archlinux-keyring
 nginx
 apache
 firefox

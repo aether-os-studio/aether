@@ -5,10 +5,10 @@
 #include <aether/terminal.h>
 
 struct posix_terminal {
-    uint64_t inode;
-    uint32_t session;
-    uint32_t foreground;
-    uint64_t epoch;
+    struct posix_terminal *backend;
+    _Atomic uint32_t session;
+    _Atomic uint32_t foreground;
+    struct posix_terminal *routed;
     struct aether_terminal_route *view;
     aether_handle_t memory;
     aether_handle_t reply;
@@ -17,6 +17,11 @@ struct posix_terminal {
     uint32_t connecting;
     int error;
 };
+
+static inline struct posix_terminal *
+posix_terminal_backend(struct posix_terminal *terminal) {
+    return terminal->backend != NULL ? terminal->backend : terminal;
+}
 
 int posix_terminal_init(uint32_t page_size, aether_handle_t management);
 int posix_terminal_connect(struct posix_terminal *terminal,

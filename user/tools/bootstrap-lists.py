@@ -174,8 +174,7 @@ def input_paths(package, arch, sources):
     script = Path(args[0]).name
     paths = [ROOT / "tools" / script]
 
-    if script in ("build-native.sh", "build-session.sh", "build-glibc.sh",
-                  "build-desktop.sh", "build-busybox.sh",
+    if script in ("build-native.sh", "build-glibc.sh", "build-busybox.sh",
                   "build-nvidia-firmware.sh",
                   "build-nvidia-userspace.sh", "build-linux-headers.sh"):
         paths.append(ROOT / "tools" / "toolchain.sh")
@@ -218,18 +217,11 @@ def input_paths(package, arch, sources):
         paths.extend((REPO_ROOT / "drivers" / args[1] / "main.c",
                       REPO_ROOT / "drivers" / args[1] / (Path(args[1]).name + "@.service"),
                       ROOT / "tools/toolchain.sh"))
-    elif script == "build-session.sh":
-        paths.extend((REPO_ROOT / "user/session",
-                      REPO_ROOT / "sys/include/aether"))
     elif script == "build-glibc.sh":
         paths.extend(REPO_ROOT / path for path in GLIBC_INPUTS)
         paths.append(REPO_ROOT / "sys/libsys/arch" / arch)
     elif script == "build-busybox.sh":
         paths.append(ROOT / "ports/busybox")
-    elif script == "build-desktop.sh":
-        paths.extend(ROOT / "tools" / path for path in
-                     ("fetch-distro.py", "package_tree.py", "elf.py",
-                      "build-wayland-scanner.sh"))
 
     source_names = [package.get("from_source")]
     source_names.extend(package.get("sources_required", []))

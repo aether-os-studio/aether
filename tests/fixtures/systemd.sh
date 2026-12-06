@@ -32,4 +32,5 @@ done
 systemd-analyze time
 systemd-analyze blame --no-pager
 systemd-analyze critical-chain --no-pager
+/bin/sh /systemd-sudo.sh
 echo 'systemd: core services active; no failed units'

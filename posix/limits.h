@@ -12,5 +12,7 @@ int posix_rlimit_get(struct posix_process *process,
                      struct aether_posix_control *control);
 int posix_rlimit_set(struct posix_process *process,
                      struct aether_posix_control *control);
+int posix_priority(struct posix_process *process,
+                   struct aether_posix_control *control);
 
 #endif

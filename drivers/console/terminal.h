@@ -22,6 +22,7 @@ int terminal_access_snapshot(uint64_t program, uint32_t *slot,
 bool terminal_access_request(const struct aether_terminal_event *event);
 bool terminal_tostop(void);
 void terminal_poll(struct serial_device *serial);
+void terminal_input_route(struct serial_device *serial, uint64_t epoch);
 size_t terminal_write(const unsigned char *bytes, size_t length);
 size_t terminal_read(unsigned char *bytes, size_t length, bool *complete);
 bool terminal_canonical(void);

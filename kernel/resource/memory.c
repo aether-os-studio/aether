@@ -51,8 +51,7 @@ static void memory_destroy(struct resource *resource) {
     }
     if (memory->backing != NULL)
         resource_put(&memory->backing->resource);
-    (void)heap_free(memory->page_queued);
-    (void)heap_free(memory->page_filled);
+    (void)heap_free(memory->page_state);
     for (size_t index = 0; index < memory->size / PAGE_SIZE; ++index) {
         /* A page that was never touched was never allocated, and giving back
          * what was never taken is not a no-op to be relied on: `page_free`
@@ -269,7 +268,10 @@ struct memory *memory_private(struct memory *source) {
     if (source->cow && source->pager == NULL &&
         (source->protections & AETHER_PROT_WRITE) != 0)
         return memory_snapshot(source);
-    struct memory *memory = memory_create(source->size, source->protections);
+    /* Writes to a private view allocate new pages. The pager can supply the
+     * original data from a read-only object shared by all private views. */
+    struct memory *memory =
+        memory_create(source->size, source->protections | AETHER_PROT_WRITE);
     if (memory == NULL)
         return NULL;
     if (!resource_get(&source->resource)) {
@@ -395,37 +397,45 @@ int memory_set_pager(struct memory *memory, struct channel *pager,
                      uint64_t cookie) {
     if (memory == NULL || pager == NULL || memory->kind != MEMORY_PAGED)
         return AETHER_INVALID;
-    size_t pages = memory->size / PAGE_SIZE;
-    unsigned char *queued = heap_alloc(pages);
-    unsigned char *filled = heap_alloc(pages);
-    if (queued == NULL || filled == NULL) {
-        (void)heap_free(queued);
-        (void)heap_free(filled);
+    size_t bytes = (memory->size / PAGE_SIZE + 3) / 4;
+    unsigned char *state = heap_alloc(bytes);
+    if (state == NULL)
         return AETHER_NO_MEMORY;
-    }
-    for (size_t index = 0; index < pages; ++index) {
-        queued[index] = 0;
-        filled[index] = 0;
-    }
     if (!resource_get(channel_resource(pager))) {
-        (void)heap_free(queued);
-        (void)heap_free(filled);
+        (void)heap_free(state);
         return AETHER_LIMIT;
     }
     uint64_t flags = spin_lock_irqsave(&memory->lock);
     if (memory->pager != NULL) {
         spin_unlock_irqrestore(&memory->lock, flags);
         resource_put(channel_resource(pager));
-        (void)heap_free(queued);
-        (void)heap_free(filled);
+        (void)heap_free(state);
         return AETHER_BUSY;
     }
-    memory->pager = pager;
+    memory->page_state = state;
     memory->pager_cookie = cookie;
-    memory->page_queued = queued;
-    memory->page_filled = filled;
+    memory->pager = pager;
     spin_unlock_irqrestore(&memory->lock, flags);
     return AETHER_OK;
+}
+
+enum pager_page_state { PAGER_QUEUED = 1, PAGER_FILLED = 2 };
+
+static bool pager_page_has(const struct memory *memory, size_t index,
+                           enum pager_page_state state) {
+    const unsigned int shift = 2 * (index % 4);
+    return (__atomic_load_n(&memory->page_state[index / 4], __ATOMIC_ACQUIRE) &
+            ((unsigned int)state << shift)) != 0;
+}
+
+/* All changes hold the memory lock. Readers can check readiness unlocked. */
+static void pager_page_update(struct memory *memory, size_t index,
+                              unsigned int set, unsigned int clear) {
+    const unsigned int shift = 2 * (index % 4);
+    unsigned char *byte = &memory->page_state[index / 4];
+    unsigned int value = __atomic_load_n(byte, __ATOMIC_RELAXED);
+    value = (value & ~(clear << shift)) | (set << shift);
+    __atomic_store_n(byte, (unsigned char)value, __ATOMIC_RELEASE);
 }
 
 bool memory_page_supplied(const struct memory *memory, size_t index) {
@@ -436,13 +446,11 @@ bool memory_page_supplied(const struct memory *memory, size_t index) {
                memory_page_supplied(memory->backing, index);
     if (memory->pager == NULL)
         return true;
-    return memory->page_filled != NULL &&
-           __atomic_load_n(&memory->page_filled[index], __ATOMIC_ACQUIRE) != 0;
+    return pager_page_has(memory, index, PAGER_FILLED);
 }
 
 void memory_supply(struct memory *memory, size_t index, size_t count) {
-    if (memory == NULL || memory->pager == NULL ||
-        memory->page_filled == NULL || count == 0)
+    if (memory == NULL || memory->pager == NULL || count == 0)
         return;
     size_t pages = memory->size / PAGE_SIZE;
     if (index >= pages)
@@ -450,10 +458,8 @@ void memory_supply(struct memory *memory, size_t index, size_t count) {
     if (count > pages - index)
         count = pages - index;
     uint64_t flags = spin_lock_irqsave(&memory->lock);
-    for (size_t at = 0; at < count; ++at) {
-        __atomic_store_n(&memory->page_filled[index + at], 1, __ATOMIC_RELEASE);
-        memory->page_queued[index + at] = 0;
-    }
+    for (size_t at = 0; at < count; ++at)
+        pager_page_update(memory, index + at, PAGER_FILLED, PAGER_QUEUED);
     spin_unlock_irqrestore(&memory->lock, flags);
     /* Counted before the waiters are told: an arrival that lands while a fault
      * is registering itself is one the wait has to see and not sleep through,
@@ -480,9 +486,9 @@ bool memory_demand(struct memory *memory, size_t index, bool *parked) {
     if (atomic_load_explicit(&memory->page_closed, memory_order_acquire))
         return false;
     uint64_t flags = spin_lock_irqsave(&memory->lock);
-    bool queued = memory->page_queued[index] != 0;
+    bool queued = pager_page_has(memory, index, PAGER_QUEUED);
     if (!queued)
-        memory->page_queued[index] = 1;
+        pager_page_update(memory, index, PAGER_QUEUED, 0);
     struct channel *pager = memory->pager;
     uint64_t cookie = memory->pager_cookie;
     spin_unlock_irqrestore(&memory->lock, flags);
@@ -493,7 +499,7 @@ bool memory_demand(struct memory *memory, size_t index, bool *parked) {
              * never will; putting the demand back is what lets the fault ask
              * again either way. */
             flags = spin_lock_irqsave(&memory->lock);
-            memory->page_queued[index] = 0;
+            pager_page_update(memory, index, 0, PAGER_QUEUED);
             spin_unlock_irqrestore(&memory->lock, flags);
             if (sent == AETHER_CLOSED)
                 return false;
@@ -525,7 +531,7 @@ bool memory_demand(struct memory *memory, size_t index, bool *parked) {
     uint64_t elapsed = arch_time_ns() - started;
     if (elapsed >= UINT64_C(1000000000)) {
         flags = spin_lock_irqsave(&memory->lock);
-        memory->page_queued[index] = 0;
+        pager_page_update(memory, index, 0, PAGER_QUEUED);
         spin_unlock_irqrestore(&memory->lock, flags);
     }
     if (parked != NULL)

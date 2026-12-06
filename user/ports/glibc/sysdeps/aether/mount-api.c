@@ -69,6 +69,43 @@ static int copy_text(char *destination, size_t capacity, const char *source) {
     return 0;
 }
 
+static int set_mount_option(struct aether_mount_context *context,
+                            const char *key, const char *value) {
+    if (strchr(value, ',') != NULL)
+        return EINVAL;
+    size_t key_length = strlen(key);
+    size_t value_length = strlen(value);
+    char *options = context->options;
+    char *end = options + strlen(options);
+    for (char *option = options; option != end;) {
+        char *next = strchr(option, ',');
+        if (next == NULL)
+            next = end;
+        if ((size_t)(next - option) > key_length &&
+            memcmp(option, key, key_length) == 0 && option[key_length] == '=') {
+            char *previous = option + key_length + 1;
+            size_t suffix = (size_t)(end - next) + 1;
+            if ((size_t)(previous - options) + value_length + suffix >
+                sizeof(context->options))
+                return E2BIG;
+            memmove(previous + value_length, next, suffix);
+            memcpy(previous, value, value_length);
+            return 0;
+        }
+        option = next == end ? end : next + 1;
+    }
+    size_t length = (size_t)(end - options);
+    if (length + (length != 0) + key_length + 1 + value_length >=
+        sizeof(context->options))
+        return E2BIG;
+    if (length != 0)
+        *end++ = ',';
+    memcpy(end, key, key_length);
+    end[key_length] = '=';
+    strcpy(end + key_length + 1, value);
+    return 0;
+}
+
 static int mount_flags_from_attributes(unsigned int attributes,
                                        unsigned long *flags) {
     const unsigned int supported = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID |
@@ -151,15 +188,10 @@ int __fsconfig(int fd, unsigned int cmd, const char *key, const void *value,
         else if (strcmp(key, "source") == 0)
             error = copy_text(context.source, sizeof(context.source),
                               (const char *)value);
-        else if (strcmp(key, "mode") == 0) {
-            size_t length = strlen((const char *)value);
-            if (length + 5U >= sizeof(context.options))
-                error = E2BIG;
-            else {
-                memcpy(context.options, "mode=", 5);
-                memcpy(context.options + 5, value, length + 1);
-            }
-        } else if (strcmp(key, "size") == 0 || strcmp(key, "nr_inodes") == 0) {
+        else if (strcmp(key, "mode") == 0 || strcmp(key, "uid") == 0 ||
+                 strcmp(key, "gid") == 0)
+            error = set_mount_option(&context, key, value);
+        else if (strcmp(key, "size") == 0 || strcmp(key, "nr_inodes") == 0) {
             /* The in-memory filesystem has no quota knobs, but accepting
                these options preserves systemd's normal tmpfs setup path. */
         } else

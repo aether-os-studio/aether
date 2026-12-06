@@ -1,6 +1,7 @@
 #include "exec.h"
 #include "files.h"
 #include "loader.h"
+#include "pollwatch.h"
 #include "control.h"
 #include "signal.h"
 #include "group.h"
@@ -178,20 +179,12 @@ static int shebang_read(const uint8_t *bytes, size_t size,
 }
 
 static int64_t prepare(const struct aether_exec_arguments *arguments,
-                       aether_handle_t channel,
-                       const struct posix_process *process,
+                       aether_handle_t channel, struct posix_process *process,
                        struct posix_setid *asked, char *executable) {
     struct shebang shebangs[SHEBANG_DEPTH_MAX];
     const char *exec_vectors[AETHER_EXEC_MAX_VECTORS];
-    /* The path is handed over as the caller wrote it. */
-    int result;
     const char *path = arguments->path;
-    /* What the file asks of the identity, read here -- from the file the caller
-     * named and before the walk below replaces that name with what its `#!`
-     * line says. */
-    result = posix_loader_setid(process, path, asked);
-    if (result != AETHER_OK)
-        return result;
+    struct aether_archive_entry executable_entry;
     uint32_t count = arguments->argument_count;
     uint32_t total = count + arguments->environment_count;
     for (uint32_t index = 0; index < total; ++index)
@@ -203,7 +196,11 @@ static int64_t prepare(const struct aether_exec_arguments *arguments,
     for (; depth < SHEBANG_DEPTH_MAX; ++depth) {
         struct shebang *shebang = &shebangs[depth];
         size_t length = 0;
-        result = posix_loader_head(process, path, shebang->line,
+        int result =
+            posix_loader_resolve(process, path, &executable_entry, executable);
+        if (result != AETHER_OK)
+            return result;
+        result = posix_loader_head(&executable_entry, shebang->line,
                                    sizeof(shebang->line), &length);
         if (result != AETHER_OK)
             return result;
@@ -241,10 +238,11 @@ static int64_t prepare(const struct aether_exec_arguments *arguments,
      * long as it is allowed to be and has not ended. */
     if (depth == SHEBANG_DEPTH_MAX)
         return AETHER_LIMIT;
-    struct aether_archive_entry executable_entry;
-    result = posix_resolve(process, path, true, &executable_entry, executable);
-    if (result != AETHER_OK)
-        return result;
+    /* Only a directly executed binary can change credentials. */
+    struct posix_identity identity = posix_credential_save(process);
+    *asked = (struct posix_setid){0};
+    if (depth == 0 && !identity.capabilities.no_new_privs)
+        *asked = posix_loader_setid(&executable_entry, executable);
     const struct aether_spawn_options options = {
         .endpoint = boot->endpoint,
         .endpoint_rights = AMBUS_CHANNEL_RIGHTS,
@@ -254,10 +252,15 @@ static int64_t prepare(const struct aether_exec_arguments *arguments,
         .argument_count = count,
         .environment_count = arguments->environment_count,
         .argv = exec_vectors,
-        .envp = exec_vectors + count};
+        .envp = exec_vectors + count,
+        .uid = identity.uid,
+        .euid = asked->user ? asked->uid : identity.euid,
+        .gid = identity.gid,
+        .egid = asked->group ? asked->gid : identity.egid};
     struct posix_loader loader;
     struct aether_image_source source;
-    result = posix_loader_source(process, &loader, &source);
+    int result =
+        posix_loader_source(process, &executable_entry, &loader, &source);
     if (result != AETHER_OK)
         return result;
     int64_t thread = aether_process_prepare_source(&source, path, &options);
@@ -291,11 +294,9 @@ int posix_spawn_image(struct posix_process *parent, aether_handle_t memory,
         ((flags & AETHER_POSIX_SPAWN_CTTY) == 0 && terminal != 0) ||
         ((flags & AETHER_POSIX_SPAWN_CTTY) != 0 &&
          (flags & AETHER_POSIX_SPAWN_SETSID) == 0) ||
-        /* The init is a session leader with a controlling terminal; asking to
-           be the init without them is a mistake worth naming rather than a
-           process that holds PID 1 and cannot use a keyboard. */
+        /* PID 1 starts a session and may leave the terminal for a login. */
         ((flags & AETHER_POSIX_SPAWN_INIT) != 0 &&
-         (flags & session) != session))
+         (flags & AETHER_POSIX_SPAWN_SETSID) == 0))
         return AETHER_INVALID;
     uint8_t request_data[AETHER_EXEC_MAX_BYTES];
     struct aether_exec_arguments arguments;
@@ -487,6 +488,8 @@ void posix_exec_progress(struct posix_process *process) {
     }
     memcpy(process->executable, replacement.executable,
            strlen(replacement.executable) + 1);
+    posix_clone_discard(process);
+    posix_poll_watch_close(process);
     posix_close_exec(process);
     process->execed = true;
     posix_signal_exec(process);
@@ -510,9 +513,10 @@ static int clone_begin(struct posix_process *process, uint64_t entry,
         return AETHER_BUSY;
     if (entry == 0 || stack == 0)
         return AETHER_INVALID;
-    const uint64_t supported = AETHER_POSIX_CLONE_PARENT_SETTID |
-                               AETHER_POSIX_CLONE_CHILD_SETTID |
-                               AETHER_POSIX_CLONE_CLEAR_SIGHAND;
+    const uint64_t supported =
+        AETHER_POSIX_CLONE_PIDFD | AETHER_POSIX_CLONE_VFORK |
+        AETHER_POSIX_CLONE_PARENT_SETTID | AETHER_POSIX_CLONE_CHILD_SETTID |
+        AETHER_POSIX_CLONE_CLEAR_SIGHAND;
     if (clone == NULL || (clone->flags & ~supported) != 0)
         return AETHER_INVALID;
     /* Other exit signals require Linux's __WCLONE wait selection. */
@@ -534,6 +538,7 @@ static int clone_begin(struct posix_process *process, uint64_t entry,
     process->clone_deadline = deadline;
     process->clone_operation = operation;
     process->clone_args = *clone;
+    process->clone_pidfd = -1;
     return AETHER_OK;
 }
 
@@ -578,12 +583,16 @@ int posix_clone_begin(struct posix_process *process, uint64_t entry,
 
 static void clone_response(struct posix_process *process, int result,
                            uint32_t pid) {
-    process->cloning = false;
-    process->clone_child = 0;
     struct aether_posix_control control = {.version = AETHER_POSIX_VERSION,
                                            .operation =
                                                process->clone_operation,
                                            .arguments = {pid}};
+    if (process->clone_pidfd >= 0)
+        control.arguments[1] = (uint64_t)process->clone_pidfd;
+    process->clone_pidfd = -1;
+    process->clone_child = 0;
+    process->clone_ready = false;
+    process->cloning = false;
     posix_response(process, &control, result, process->clone_cookie);
 }
 
@@ -598,15 +607,39 @@ static int clone_death(const struct aether_thread_info *info) {
     return AETHER_FAULT;
 }
 
-void posix_clone_discard(struct posix_process *process) {
+static bool clone_discard(struct posix_process *process, bool failed) {
+    if (!process->cloning)
+        return false;
+    ulock_lock(&posix_process_pool.lock);
+    bool pending = !process->clone_ready;
+    if (failed && !pending) {
+        ulock_unlock(&posix_process_pool.lock);
+        return false;
+    }
     struct posix_process *child = posix_find(process->clone_child);
     process->clone_child = 0;
+    process->clone_ready = false;
     process->cloning = false;
-    if (child != NULL && child->pid != 0 &&
+    if (child != NULL && !child->tearing_down &&
         child->clone_origin == process->pid) {
         child->clone_origin = 0;
-        posix_reap(child);
+        ++child->working;
+    } else {
+        child = NULL;
     }
+    ulock_unlock(&posix_process_pool.lock);
+    if (pending && process->clone_pidfd >= 0)
+        (void)posix_close_fd(process, (uint32_t)process->clone_pidfd);
+    process->clone_pidfd = -1;
+    if (child != NULL) {
+        posix_reap(child);
+        posix_finish(child);
+    }
+    return true;
+}
+
+void posix_clone_discard(struct posix_process *process) {
+    (void)clone_discard(process, false);
 }
 
 int posix_clone_ready(struct posix_process *process, int64_t status) {
@@ -615,28 +648,52 @@ int posix_clone_ready(struct posix_process *process, int64_t status) {
      * than with a fault standing in for every one of them. */
     if (status > 0)
         return AETHER_INVALID;
+    ulock_lock(&posix_process_pool.lock);
     struct posix_process *parent = posix_find(process->clone_origin);
-    if (process->clone_origin == 0 || parent == NULL || !parent->cloning ||
+    if (parent == NULL || parent->tearing_down || !parent->cloning ||
         parent->clone_child != process->pid ||
         parent->state != AETHER_POSIX_RUNNING ||
-        process->state != AETHER_POSIX_RUNNING)
+        process->state != AETHER_POSIX_RUNNING) {
+        ulock_unlock(&posix_process_pool.lock);
         return AETHER_CLOSED;
+    }
     if (status != AETHER_OK) {
         process->clone_error = (int)status;
+        ulock_unlock(&posix_process_pool.lock);
         return AETHER_OK;
     }
-    if (process->reply == 0)
+    if (process->reply == 0) {
+        ulock_unlock(&posix_process_pool.lock);
         return AETHER_INVALID;
+    }
     process->clone_origin = 0;
-    clone_response(parent, AETHER_OK, process->pid);
+    parent->clone_ready = true;
+    ulock_unlock(&posix_process_pool.lock);
     return AETHER_OK;
 }
 
 void posix_clone_progress(struct posix_process *process) {
     if (!process->cloning || process->stop_signal != 0)
         return;
+    if (process->clone_ready) {
+        if ((process->clone_args.flags & AETHER_POSIX_CLONE_VFORK) == 0) {
+            clone_response(process, AETHER_OK, process->clone_child);
+            return;
+        }
+        /* Only the clone caller waits. The parent's other requests can run
+         * while the child executes its callback. */
+        ulock_lock(&posix_process_pool.lock);
+        struct posix_process *child = posix_find(process->clone_child);
+        bool complete = child == NULL || child->execed ||
+                        child->state != AETHER_POSIX_RUNNING;
+        ulock_unlock(&posix_process_pool.lock);
+        if (complete)
+            clone_response(process, AETHER_OK, process->clone_child);
+        return;
+    }
     struct aether_thread_info info;
     if (process->clone_child != 0) {
+        ulock_lock(&posix_process_pool.lock);
         struct posix_process *child = posix_find(process->clone_child);
         int result = child == NULL ? AETHER_CLOSED : child->clone_error;
         if (result == AETHER_OK) {
@@ -647,14 +704,13 @@ void posix_clone_progress(struct posix_process *process) {
                      info.state == AETHER_THREAD_STOPPING)
                 result = clone_death(&info);
         }
+        ulock_unlock(&posix_process_pool.lock);
         if (result == AETHER_OK &&
             (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) >=
                 process->clone_deadline)
             result = AETHER_TIMED_OUT;
-        if (result != AETHER_OK) {
-            posix_clone_discard(process);
+        if (result != AETHER_OK && clone_discard(process, true))
             clone_response(process, result, 0);
-        }
         return;
     }
     int result = aether_thread_info(process->thread, &info);
@@ -728,6 +784,17 @@ void posix_clone_progress(struct posix_process *process) {
     int resumed = aether_unblock_thread(process->thread);
     if (resumed != AETHER_OK && result == AETHER_OK)
         result = resumed;
+    /* Install after inheriting the descriptor table and before the child
+     * can run and exit. The pidfd belongs to the parent alone. */
+    if (result == AETHER_OK &&
+        (process->clone_args.flags & AETHER_POSIX_CLONE_PIDFD) != 0) {
+        int fd = posix_install_pidfd(process, child->pid, AETHER_POSIX_READ,
+                                     AETHER_POSIX_FD_CLOEXEC);
+        if (fd < 0)
+            result = fd;
+        else
+            process->clone_pidfd = fd;
+    }
     if (result == AETHER_OK)
         result = aether_unblock_thread(child->thread);
     if (result == AETHER_OK) {
@@ -738,5 +805,6 @@ void posix_clone_progress(struct posix_process *process) {
     }
     if (child != NULL)
         posix_reap(child);
+    posix_clone_discard(process);
     clone_response(process, result, 0);
 }

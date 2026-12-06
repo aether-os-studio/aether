@@ -74,20 +74,6 @@ sources:
     extract_path: open-gpu-kernel-modules-615.78.08
     patch-path-strip: 1
     checksum: sha256:eac0ecd52facab28ad2963cf7e03ae8d2289d596ad590c703b5f72d65899e2bf
-  - name: umbriel
-    subdir: sources
-    url: https://codeload.github.com/noctalia-dev/umbriel/tar.gz/b8fc2cf74fe1dec6de8a99108cafd49d3d0c4bed
-    format: tar.gz
-    extract_path: umbriel-b8fc2cf74fe1dec6de8a99108cafd49d3d0c4bed
-    patch-path-strip: 1
-    checksum: sha256:79a42a1dc7e4a1270135b9950549c57f225e578a6fb801600268c1c6b80133dd
-  - name: noctalia-greeter
-    subdir: sources
-    url: https://codeload.github.com/noctalia-dev/noctalia-greeter/tar.gz/05fc8e3763de7940233358b5e0b1a5ae1967bcf1
-    format: tar.gz
-    extract_path: noctalia-greeter-05fc8e3763de7940233358b5e0b1a5ae1967bcf1
-    patch-path-strip: 1
-    checksum: sha256:30ba1330b59eef1b47aad6e62a9f904e719eea0f07ee894458684e2a032bdda5
   - name: busybox
     subdir: sources
     url: https://busybox.net/downloads/busybox-1.37.0.tar.bz2

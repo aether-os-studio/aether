@@ -36,6 +36,7 @@
 #include <errno.h>
 #include <asm/sockios.h>
 #include <fcntl.h>
+#include <linux/input.h>
 #include <linux/sync_file.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -57,25 +58,31 @@
 #include "aether-stream.h"
 #include "aether-terminal.h"
 
-static int vt_request(uint64_t device, unsigned long request, void *argument) {
-    struct aether_posix_control control = {
-        .version = AETHER_POSIX_VERSION,
-        .operation = AETHER_POSIX_VT,
-        .arguments = {0, AETHER_DEVICE_MINOR(device)}};
+static int vt_request(int fd, unsigned long request, void *argument) {
+    struct aether_posix_control control = {.version = AETHER_POSIX_VERSION,
+                                           .operation = AETHER_POSIX_VT,
+                                           .arguments = {0, (uint32_t)fd}};
     switch (request) {
     case KDSETMODE:
         if ((uintptr_t)argument != KD_TEXT &&
             (uintptr_t)argument != KD_GRAPHICS)
             return EINVAL;
         control.arguments[0] = AETHER_POSIX_VT_SET_MODE;
-        control.arguments[2] = (uintptr_t)argument == KD_GRAPHICS
-                                   ? AETHER_POSIX_VT_GRAPHICS
-                                   : AETHER_POSIX_VT_TEXT;
+        control.arguments[2] = (uintptr_t)argument;
         break;
     case KDGETMODE:
         if (argument == NULL)
             return EFAULT;
         control.arguments[0] = AETHER_POSIX_VT_GET_MODE;
+        break;
+    case KDSKBMODE:
+        control.arguments[0] = AETHER_POSIX_VT_SET_KEYBOARD;
+        control.arguments[2] = (uintptr_t)argument;
+        break;
+    case KDGKBMODE:
+        if (argument == NULL)
+            return EFAULT;
+        control.arguments[0] = AETHER_POSIX_VT_GET_KEYBOARD;
         break;
     case VT_GETSTATE:
         if (argument == NULL)
@@ -94,7 +101,7 @@ static int vt_request(uint64_t device, unsigned long request, void *argument) {
             return EINVAL;
         control.arguments[0] = request == VT_ACTIVATE ? AETHER_POSIX_VT_ACTIVATE
                                                       : AETHER_POSIX_VT_WAIT;
-        control.arguments[1] = (uintptr_t)argument;
+        control.arguments[2] = (uintptr_t)argument;
         break;
     case VT_SETACTIVATE: {
         if (argument == NULL)
@@ -105,37 +112,47 @@ static int vt_request(uint64_t device, unsigned long request, void *argument) {
         if (value->console == 0 || value->console > AETHER_POSIX_VT_LIMIT)
             return EINVAL;
         control.arguments[0] = AETHER_POSIX_VT_ACTIVATE;
-        control.arguments[1] = value->console;
+        control.arguments[2] = value->console;
         break;
     }
-    case VT_SETMODE:
+    case VT_SETMODE: {
         if (argument == NULL)
             return EFAULT;
-        /* Automatic switching is implemented by the server. Process-driven
-           release/acquire signals need a separate VT ownership protocol. */
-        return ((const struct vt_mode *)argument)->mode == VT_AUTO ? 0
-                                                                   : ENOTSUP;
+        const struct vt_mode *value = argument;
+        control.arguments[0] = AETHER_POSIX_VT_SET_SWITCH;
+        control.arguments[2] = (unsigned char)value->mode;
+        control.arguments[3] = (unsigned char)value->waitv;
+        control.arguments[4] = (unsigned short)value->relsig;
+        control.arguments[5] = (unsigned short)value->acqsig;
+        break;
+    }
     case VT_GETMODE:
         if (argument == NULL)
             return EFAULT;
-        *(struct vt_mode *)argument = (struct vt_mode){.mode = VT_AUTO};
-        return 0;
+        control.arguments[0] = AETHER_POSIX_VT_GET_SWITCH;
+        break;
+    case VT_RELDISP:
+        control.arguments[0] = AETHER_POSIX_VT_RELEASE;
+        control.arguments[2] = (uintptr_t)argument;
+        break;
     default:
         return ENOTTY;
     }
     int error = __aether_posix_request(&control, 0, 0, NULL, NULL);
     if (error != 0)
         return error;
-    if (request == KDGETMODE)
-        *(int *)argument = control.arguments[0] == AETHER_POSIX_VT_GRAPHICS
-                               ? KD_GRAPHICS
-                               : KD_TEXT;
-    else if (request == VT_OPENQRY)
+    if (request == KDGETMODE || request == KDGKBMODE || request == VT_OPENQRY)
         *(int *)argument = (int)control.arguments[0];
     else if (request == VT_GETSTATE)
         *(struct vt_stat *)argument =
             (struct vt_stat){.v_active = (unsigned short)control.arguments[0],
                              .v_state = (unsigned short)control.arguments[2]};
+    else if (request == VT_GETMODE)
+        *(struct vt_mode *)argument =
+            (struct vt_mode){.mode = (char)control.arguments[0],
+                             .waitv = (char)control.arguments[1],
+                             .relsig = (short)control.arguments[2],
+                             .acqsig = (short)control.arguments[3]};
     return 0;
 }
 
@@ -283,11 +300,8 @@ int __ioctl(int fd, unsigned long int request, ...) {
        flag that says whether a terminal another session already holds may be
        taken. A forced transfer requires CAP_SYS_ADMIN in the server. */
     if (request == TIOCSCTTY) {
-        if ((uintptr_t)argument > 1)
-            return __aether_finish(EINVAL);
-        int error =
-            __aether_terminal_group(fd, AETHER_POSIX_TERMINAL_ACQUIRE,
-                                    (uint32_t)(uintptr_t)argument, NULL);
+        int error = __aether_terminal_group(fd, AETHER_POSIX_TERMINAL_ACQUIRE,
+                                            (uintptr_t)argument == 1, NULL);
         return error == 0 ? 0 : __aether_finish(error);
     }
     if (request == TIOCNOTTY) {
@@ -362,16 +376,10 @@ int __ioctl(int fd, unsigned long int request, ...) {
         return __aether_finish(error);
     }
 
-    if (request == KDSETMODE || request == KDGETMODE ||
+    if (request == KDSETMODE || request == KDGETMODE || request == KDSKBMODE ||
+        request == KDGKBMODE ||
         (request >= VT_OPENQRY && request <= VT_SETACTIVATE)) {
-        struct stat status;
-        if (fstat(fd, &status) != 0)
-            return -1;
-        if (!S_ISCHR(status.st_mode) ||
-            major(status.st_rdev) != AETHER_MAJOR_VT)
-            return __aether_finish(ENOTTY);
-        error = vt_request(AETHER_DEVICE_VT(minor(status.st_rdev)), request,
-                           argument);
+        error = vt_request(fd, request, argument);
         return error == 0 ? 0 : __aether_finish(error);
     }
 
@@ -408,6 +416,15 @@ int __ioctl(int fd, unsigned long int request, ...) {
     /* FICLONE encodes a size but carries a descriptor by value. */
     if (request == _IOW(0x94, 9, int))
         return __aether_finish(EOPNOTSUPP);
+
+    if (request == EVIOCREVOKE) {
+        if (argument != NULL)
+            return __aether_finish(EINVAL);
+        int release = 0;
+        error = device_request(fd, snapshot.object, request, _IOC_WRITE,
+                               &release, sizeof(release));
+        return __aether_finish(error);
+    }
 
     /* A pseudoterminal's number and its lock are the server's own requests
        rather than the device's: the number names the pair the descriptor is

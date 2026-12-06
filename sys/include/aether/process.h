@@ -21,6 +21,8 @@ struct aether_spawn_options {
     uint64_t initramfs_size;
     const char *const *argv;
     const char *const *envp;
+    uint32_t uid, euid;
+    uint32_t gid, egid;
 };
 
 /* Reserved option bit: the new program runs with service wake-up priority. */

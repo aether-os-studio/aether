@@ -26,6 +26,10 @@ int posix_map_file(struct posix_process *process,
 int posix_pager_readahead(struct posix_description *description,
                           uint64_t offset, uint64_t length);
 
+/* Keep resident shared pages coherent with filesystem writes. */
+int posix_pager_written(uint64_t inode, uint64_t offset, aether_handle_t memory,
+                        size_t length);
+
 /* Write a shared file mapping back to its filesystem. */
 int posix_pager_sync(struct posix_process *process, uint32_t descriptor,
                      uint64_t offset, uint64_t length);

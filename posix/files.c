@@ -19,6 +19,7 @@
 #include "vfs.h"
 #include "vt.h"
 #include <aether/ambus.h>
+#include <aether/input.h>
 #include <aether/lock.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
@@ -46,23 +47,20 @@ void posix_files_init(const struct aether_archive *source,
     (void)source;
     boot = bootstrap;
     page_size = page;
-    for (size_t index = 0;
-         index < sizeof(terminal_devices) / sizeof(terminal_devices[0]);
-         ++index)
-        terminal_devices[index].terminal.inode = AETHER_DEVICE_CONSOLE + index;
+    posix_vt_init(&terminal_devices[0].terminal);
 }
 
 /* Which entry of the driver table a device number names, or -1 when no console
  * driver is behind it. */
-static int terminal_index(const struct posix_process *process,
-                          uint64_t device) {
+static int terminal_index(struct posix_terminal *controlling, uint64_t device) {
     if (device == AETHER_DEVICE_TTY) {
-        if (process->terminal == NULL)
+        if (controlling == NULL)
             return -1;
         for (size_t index = 0;
              index < sizeof(terminal_devices) / sizeof(terminal_devices[0]);
              ++index)
-            if (process->terminal == &terminal_devices[index].terminal)
+            if (posix_terminal_backend(controlling) ==
+                &terminal_devices[index].terminal)
                 return (int)index;
         return -1;
     }
@@ -238,7 +236,13 @@ static int resolve_path_with_file(const struct posix_process *process,
                                   struct aether_archive_entry *entry,
                                   struct aether_archive_entry *holder,
                                   char canonical[AETHER_POSIX_PATH_MAX],
-                                  struct posix_description **file) {
+                                  struct posix_description **file, bool socket,
+                                  const struct posix_file_identity *identity) {
+    struct posix_file_identity effective;
+    if (identity == NULL) {
+        effective = posix_credential_file_identity(process, true);
+        identity = &effective;
+    }
     canonical[0] = 0;
     size_t length = strnlen(path, AETHER_POSIX_PATH_MAX);
     if (length == 0)
@@ -263,7 +267,7 @@ static int resolve_path_with_file(const struct posix_process *process,
         if (*cursor == 0)
             return AETHER_OK;
         /* Descending into `entry`. */
-        if (!posix_credential_access(process, entry, POSIX_ACCESS_EXECUTE))
+        if (!posix_file_identity_access(identity, entry, POSIX_ACCESS_EXECUTE))
             return AETHER_POSIX_ACCESS;
         if (holder != NULL)
             *holder = *entry;
@@ -308,12 +312,14 @@ static int resolve_path_with_file(const struct posix_process *process,
             if (++links > 40)
                 return AETHER_POSIX_SYMLINK_LOOP;
             if (file != NULL && *cursor == 0) {
-                result = posix_procfs_memfd(process, entry->identifier, file);
+                result = posix_procfs_reopen(process, entry->identifier, socket,
+                                             file);
                 if (result != AETHER_OK)
                     return result;
                 if (*file != NULL) {
                     *entry = (*file)->entry;
-                    entry->size = (*file)->memfd->length;
+                    if ((*file)->kind == POSIX_DESCRIPTION_MEMFD)
+                        entry->size = (*file)->memfd->length;
                     return AETHER_OK;
                 }
             }
@@ -359,7 +365,7 @@ static int resolve_path(const struct posix_process *process, const char *path,
                         struct aether_archive_entry *holder,
                         char canonical[AETHER_POSIX_PATH_MAX]) {
     return resolve_path_with_file(process, path, directory, follow, entry,
-                                  holder, canonical, NULL);
+                                  holder, canonical, NULL, false, NULL);
 }
 
 int posix_resolve(const struct posix_process *process, const char *path,
@@ -473,6 +479,72 @@ static int directory_path(const struct posix_process *process,
     if (!description->file || (description->entry.mode & 0170000U) != 0040000U)
         return AETHER_POSIX_NOT_DIRECTORY;
     return named_path(description, path, AETHER_POSIX_PATH_MAX);
+}
+
+static int path_access(struct posix_process *process, const char *path,
+                       const uint64_t *arguments,
+                       char canonical[AETHER_POSIX_PATH_MAX]) {
+    uint64_t mode = arguments[0], relative = arguments[1], flags = arguments[2];
+    if (mode > 7 || (flags & ~(uint64_t)(AETHER_POSIX_ACCESS_EFFECTIVE |
+                                         AETHER_POSIX_ACCESS_NOFOLLOW |
+                                         AETHER_POSIX_ACCESS_EMPTY_PATH)) != 0)
+        return AETHER_INVALID;
+
+    struct posix_file_identity identity = posix_credential_file_identity(
+        process, (flags & AETHER_POSIX_ACCESS_EFFECTIVE) != 0);
+    struct aether_archive_entry entry;
+    struct posix_description *description = NULL;
+    int result;
+    if (path[0] == 0) {
+        if ((flags & AETHER_POSIX_ACCESS_EMPTY_PATH) == 0)
+            return AETHER_NOT_FOUND;
+        if (relative != 0) {
+            if (relative > AETHER_POSIX_FD_LIMIT ||
+                process->descriptors[relative - 1].description == NULL)
+                return AETHER_BAD_HANDLE;
+            description = process->descriptors[relative - 1].description;
+            result = refresh(description);
+            entry = description->entry;
+        } else {
+            memcpy(canonical, process->cwd, strlen(process->cwd) + 1);
+            result = lookup(canonical, &entry);
+        }
+    } else {
+        char directory[AETHER_POSIX_PATH_MAX];
+        const char *base = process->cwd;
+        if (relative != 0 && path[0] != '/') {
+            result = directory_path(process, relative - 1, directory);
+            if (result != AETHER_OK)
+                return result;
+            base = directory;
+        }
+        result = resolve_path_with_file(
+            process, path, base, (flags & AETHER_POSIX_ACCESS_NOFOLLOW) == 0,
+            &entry, NULL, canonical, NULL, false, &identity);
+    }
+    if (result != AETHER_OK || mode == 0)
+        return result;
+    if (!posix_file_identity_access(&identity, &entry, (uint32_t)mode))
+        return AETHER_POSIX_ACCESS;
+
+    uint32_t type = entry.mode & 0170000U;
+    uint32_t mount =
+        description != NULL
+            ? posix_vfs_held_mount_flags(description->filesystem_hold)
+            : posix_vfs_mount_flags(canonical);
+    if (type == 0100000U && (mode & POSIX_ACCESS_EXECUTE) != 0 &&
+        (mount & AETHER_POSIX_MOUNT_NOEXEC) != 0)
+        return AETHER_POSIX_ACCESS;
+    if ((mode & POSIX_ACCESS_WRITE) != 0 &&
+        (type == 0100000U || type == 0040000U || type == 0120000U)) {
+        const struct posix_filesystem *filesystem =
+            description != NULL ? description->filesystem
+                                : posix_vfs_driver(canonical, NULL);
+        if ((mount & AETHER_POSIX_MOUNT_READ_ONLY) != 0 ||
+            (filesystem != NULL && filesystem->read_only))
+            return AETHER_POSIX_READ_ONLY;
+    }
+    return AETHER_OK;
 }
 
 /* "." and ".." are answered here rather than by any filesystem: they name the
@@ -603,12 +675,9 @@ static int path_snapshot(aether_handle_t memory,
     return AETHER_INVALID;
 }
 
-/* Whether an operation is one of the five that resolve a path and are then
- * refused: the four that read and write extended attributes and the one that
- * makes a handle of a name. */
-static bool extended_operation(uint32_t operation) {
+static bool xattr_operation(uint32_t operation) {
     return operation >= AETHER_POSIX_SETXATTR &&
-           operation <= AETHER_POSIX_NAME_TO_HANDLE;
+           operation <= AETHER_POSIX_REMOVEXATTR;
 }
 
 /* The path at the head of a request, for the calls that carry something after
@@ -639,6 +708,70 @@ static uint64_t mode_links(const struct aether_archive_entry *entry) {
 
 static uint64_t owners(const struct aether_archive_entry *entry) {
     return entry->uid | (uint64_t)entry->gid << 32;
+}
+
+static int xattr_request(struct posix_process *process,
+                         struct aether_posix_control *control,
+                         aether_handle_t memory, size_t length,
+                         const char *path, char *canonical) {
+    uint32_t operation = control->operation;
+    const uint64_t *args = control->arguments;
+    size_t offset = strlen(path) + 1;
+    bool list = operation == AETHER_POSIX_LISTXATTR;
+    bool remove = operation == AETHER_POSIX_REMOVEXATTR;
+    bool set = operation == AETHER_POSIX_SETXATTR;
+    uint64_t size = list ? args[0] : remove ? 0 : args[1];
+    uint64_t flags = set ? args[2] : 0;
+    if ((flags != 0 && flags != AETHER_POSIX_XATTR_CREATE &&
+         flags != AETHER_POSIX_XATTR_REPLACE) ||
+        (set && size > AETHER_POSIX_XATTR_SIZE_MAX) || size > length - offset)
+        return AETHER_INVALID;
+    size_t payload = length - (size_t)size;
+    char name[AETHER_POSIX_NAME_MAX];
+    if (!list) {
+        size_t name_length = payload - offset;
+        if (args[0] != offset || name_length < 2 || name_length > sizeof(name))
+            return AETHER_INVALID;
+        int result = aether_memory_read(memory, offset, name, name_length);
+        if (result != AETHER_OK)
+            return result;
+        if (strnlen(name, name_length) + 1 != name_length)
+            return AETHER_INVALID;
+    } else if (payload != offset)
+        return AETHER_INVALID;
+
+    uint64_t selector = args[3];
+    struct aether_archive_entry entry;
+    const char *changed = NULL;
+    if (selector == 0 || selector == AETHER_POSIX_XATTR_NOFOLLOW) {
+        int result =
+            posix_resolve(process, path, selector == 0, &entry, canonical);
+        if (result != AETHER_OK)
+            return result;
+        changed = canonical;
+    } else {
+        if (*path != 0)
+            return AETHER_INVALID;
+        if (selector > AETHER_POSIX_FD_LIMIT)
+            return AETHER_BAD_HANDLE;
+        struct posix_description *description =
+            process->descriptors[selector - 1].description;
+        if (description == NULL || !description->file)
+            return AETHER_BAD_HANDLE;
+        entry = description->entry;
+        if ((set || remove) && named_path(description, canonical,
+                                          AETHER_POSIX_PATH_MAX) == AETHER_OK)
+            changed = canonical;
+    }
+    if (changed != NULL && (set || remove) && posix_vfs_read_only(changed))
+        return AETHER_POSIX_READ_ONLY;
+    int result = posix_nodes_xattr(
+        process, entry.identifier, operation, list ? NULL : name,
+        (uint32_t)flags, memory, payload, (size_t)size, &control->arguments[0]);
+    if (result == AETHER_OK && changed != NULL && (set || remove))
+        posix_inotify_notify(changed, (entry.mode & 0170000U) == 0040000U,
+                             AETHER_POSIX_IN_ATTRIB, AETHER_POSIX_IN_ATTRIB);
+    return result;
 }
 
 /* What a client needs to act on an open descriptor without asking again: the
@@ -730,6 +863,8 @@ static int described(struct posix_process *process, uint64_t *arguments,
     if (description == NULL || description->identifier != arguments[1] ||
         !description->file || (description->status & access) != access)
         return AETHER_BAD_HANDLE;
+    if (description->input_revoked)
+        return AETHER_POSIX_DEVICE_REVOKED;
     int result = refresh(description);
     if (result != AETHER_OK)
         return result;
@@ -824,6 +959,10 @@ int posix_file_bytes(struct posix_description *description, uint64_t position,
         driver = posix_vfs_owner(description->entry.identifier, &context);
     if (driver == NULL || driver->read == NULL)
         return AETHER_NOT_SUPPORTED;
+    /* Arm before reading the current value so a concurrent update remains
+     * pending even if it happens while the filesystem is filling the buffer. */
+    if (position == 0 && count != 0 && description->file_watch != NULL)
+        posix_file_watch_acknowledge(description->file_watch);
     return driver->read(context, description->entry.identifier, position,
                         memory, memory_offset, count, actual);
 }
@@ -1143,11 +1282,20 @@ static int ioctl_request(struct posix_process *process,
             pending > INT32_MAX ? INT32_MAX : (int32_t)pending;
         result = AETHER_OK;
         actual = sizeof(int32_t);
-    } else if (posix_inputclient_owns(device))
-        result = posix_inputclient_ioctl(device, request,
-                                         (uint8_t *)(uintptr_t)window,
-                                         (size_t)count, &actual);
-    else if (posix_pty_owns(device))
+    } else if (posix_inputclient_owns(device)) {
+        if (request == AETHER_INPUT_IOCTL_REVOKE) {
+            const int32_t *argument = (const int32_t *)(uintptr_t)window;
+            if (count != sizeof(*argument) || *argument != 0)
+                result = AETHER_INVALID;
+            else {
+                description->input_revoked = true;
+                result = AETHER_OK;
+            }
+        } else
+            result = posix_inputclient_ioctl(device, request,
+                                             (uint8_t *)(uintptr_t)window,
+                                             (size_t)count, &actual);
+    } else if (posix_pty_owns(device))
         /* A pseudoterminal's own requests: its number, its lock, and the
          * terminal attributes a program reaches through `tcgetattr` rather than
          * through `ioctl`. */
@@ -1197,6 +1345,11 @@ bool posix_files_device_ready(struct posix_process *process,
         return true;
     }
     uint64_t device = description->entry.device;
+    if (description->input_revoked) {
+        *ready = 0;
+        *hangup = 1;
+        return true;
+    }
     /* An event node is a device a driver serves, and whether it has anything to
      * hand over is the driver's answer to give and not this server's -- so it
      * is asked on the program's behalf and the answer is what the last question
@@ -1324,8 +1477,9 @@ static int write_data_request(struct posix_process *process,
         if (driver == NULL || driver->write == NULL)
             result = AETHER_POSIX_READ_ONLY;
         else
-            result = driver->write(context, description->entry.identifier,
-                                   offset, memory, 0, (size_t)count, &actual);
+            result =
+                driver->write(context, process, description->entry.identifier,
+                              offset, memory, 0, (size_t)count, &actual);
     }
     int unmapped =
         !mapped ? AETHER_OK : aether_unmap(0, (uint64_t)window, size);
@@ -1334,9 +1488,24 @@ static int write_data_request(struct posix_process *process,
      * the bytes. */
     if (result != AETHER_OK && actual == 0)
         return unmapped != AETHER_OK ? unmapped : result;
+    int synced = AETHER_OK;
+    if (filesystem && actual != 0 &&
+        (description->status & (AETHER_POSIX_DSYNC | AETHER_POSIX_SYNC)) != 0) {
+        /* Both modes use the filesystem's full flush. A parked request
+         * replays the filesystem's write and flush results in order. */
+        synced = flush_inode(description->entry.identifier);
+        if (synced == AETHER_BUSY)
+            return synced;
+    }
     result = refresh(description);
     if (result == AETHER_BUSY)
         return result;
+    if (actual != 0 && description->filesystem == &posix_fsclient_filesystem) {
+        result = posix_pager_written(description->entry.identifier, offset,
+                                     memory, actual);
+        if (result != AETHER_OK)
+            return result;
+    }
     if (moving && !served)
         posix_advance(description, offset + actual);
     if (unmapped != AETHER_OK)
@@ -1353,7 +1522,7 @@ static int write_data_request(struct posix_process *process,
                                  AETHER_POSIX_IN_MODIFY);
     }
     arguments[0] = actual;
-    return AETHER_OK;
+    return synced;
 }
 
 static int getcwd_request(struct posix_process *process,
@@ -1419,6 +1588,65 @@ static int descriptor_path_request(struct posix_process *process,
     result = aether_unmap(0, (uint64_t)window, size);
     if (result == AETHER_OK)
         control->arguments[0] = length;
+    return result;
+}
+
+static void statfs_reply(struct aether_posix_control *control,
+                         const struct posix_filesystem_space *space,
+                         uint32_t type) {
+    uint64_t reserved = space->reserved_blocks > space->free_blocks
+                            ? space->free_blocks
+                            : space->reserved_blocks;
+    control->arguments[0] = space->block_size;
+    control->arguments[1] = space->blocks;
+    control->arguments[2] = space->free_blocks;
+    control->arguments[3] = space->free_blocks - reserved;
+    control->arguments[4] = space->inodes;
+    control->arguments[5] = space->free_inodes;
+    control->flags = type;
+}
+
+static int descriptor_statfs(struct posix_process *process,
+                             struct aether_posix_control *control) {
+    uint64_t fd = control->arguments[0];
+    if (fd >= AETHER_POSIX_FD_LIMIT)
+        return AETHER_BAD_HANDLE;
+    const struct posix_description *description =
+        process->descriptors[fd].description;
+    if (description == NULL)
+        return AETHER_BAD_HANDLE;
+
+    struct posix_filesystem_space space = {.block_size = page_size};
+    uint32_t type;
+    int result = AETHER_OK;
+    switch (description->kind) {
+    case POSIX_DESCRIPTION_PIDFD:
+    case POSIX_DESCRIPTION_SYNC:
+        type = 0x09041934U; /* ANON_INODE_FS_MAGIC */
+        break;
+    case POSIX_DESCRIPTION_PIPE:
+        type = 0x50495045U; /* PIPEFS_MAGIC */
+        break;
+    case POSIX_DESCRIPTION_SOCKET:
+        type = 0x534f434bU; /* SOCKFS_MAGIC */
+        break;
+    case POSIX_DESCRIPTION_MEMFD:
+        type = 0x01021994U; /* TMPFS_MAGIC */
+        break;
+    default:
+        if (description->filesystem_hold != NULL) {
+            result = posix_vfs_mount_space(description->filesystem_hold, &space,
+                                           &type);
+        } else {
+            char path[AETHER_POSIX_PATH_MAX];
+            result = named_path(description, path, sizeof(path));
+            if (result == AETHER_OK)
+                result = posix_vfs_space(path, &space, &type);
+        }
+        break;
+    }
+    if (result == AETHER_OK)
+        statfs_reply(control, &space, type);
     return result;
 }
 
@@ -1861,6 +2089,9 @@ int posix_file_request(struct posix_process *process,
                           posix_file_request_order(process, control), loading);
     if (begun != AETHER_OK)
         return begun;
+    if (control->operation == AETHER_POSIX_SEND_MESSAGE)
+        return posix_pipe_send_message(process, control, memory, completion,
+                                       page_size);
     if (control->operation == AETHER_POSIX_SENDFILE)
         return sendfile_request(process, control);
     if (control->operation == AETHER_POSIX_FD_SEEK) {
@@ -1916,6 +2147,8 @@ int posix_file_request(struct posix_process *process,
         return getcwd_request(process, control, memory, completion);
     if (control->operation == AETHER_POSIX_FD_PATH)
         return descriptor_path_request(process, control, memory, completion);
+    if (control->operation == AETHER_POSIX_FD_STATFS)
+        return descriptor_statfs(process, control);
     if (control->operation == AETHER_POSIX_READLINK)
         return readlink_request(process, control, memory, completion);
     if (control->operation == AETHER_POSIX_FD_READ_DATA)
@@ -2044,15 +2277,17 @@ int posix_file_request(struct posix_process *process,
                            (uint32_t)arguments[1] & 07777U);
     }
     char path[AETHER_POSIX_PATH_MAX], canonical[AETHER_POSIX_PATH_MAX];
-    /* The five calls whose request carries a second thing after the path are
-     * read by the reader that stops at the path's null; every other path
-     * request is the path and nothing else, which is what the reader that
-     * requires the whole request to be the path is for. */
-    int result = extended_operation(control->operation)
+    bool xattr = xattr_operation(control->operation);
+    int result = (xattr || control->operation == AETHER_POSIX_NAME_TO_HANDLE)
                      ? path_prefix(memory, completion, path)
                      : path_snapshot(memory, completion, path);
     if (result != AETHER_OK)
         return result;
+    if (xattr)
+        return xattr_request(process, control, memory,
+                             (size_t)completion->length, path, canonical);
+    if (control->operation == AETHER_POSIX_PATH_ACCESS)
+        return path_access(process, path, arguments, canonical);
     if (control->operation == AETHER_POSIX_SOCKET_BIND)
         return bind_path(process, path, arguments[0]);
     bool follow = true;
@@ -2159,6 +2394,9 @@ int posix_file_request(struct posix_process *process,
         base = directory;
     }
     struct posix_description *reopened = NULL;
+    bool connecting = control->operation == AETHER_POSIX_SOCKET_CONNECT;
+    bool reopening = control->operation == AETHER_POSIX_OPEN &&
+                     (arguments[2] & AETHER_POSIX_OPEN_PATH) == 0;
     if (empty_descriptor) {
         if (relative == 0 || relative - 1 >= AETHER_POSIX_FD_LIMIT ||
             process->descriptors[relative - 1].description == NULL)
@@ -2176,49 +2414,30 @@ int posix_file_request(struct posix_process *process,
     } else {
         result = resolve_path_with_file(
             process, path, base, follow, &entry, &holder, canonical,
-            control->operation == AETHER_POSIX_OPEN &&
-                    (arguments[2] & AETHER_POSIX_OPEN_PATH) == 0
-                ? &reopened
-                : NULL);
+            connecting || reopening ? &reopened : NULL, connecting, NULL);
     }
 
-    /* The four calls that read and write extended attributes, and the one that
-     * makes a handle of a name, are resolved here and refused here, and the
-     * resolving is the point of the refusing being here at all: a name that is
-     * not there is ENOENT and a name that leads through something that is not a
-     * directory is ENOTDIR, and both are facts this system has, where "this
-     * filesystem keeps no extended attributes" is a fact about the filesystem
-     * rather than about the name. */
-    if (extended_operation(control->operation))
+    if (control->operation == AETHER_POSIX_NAME_TO_HANDLE)
         return result == AETHER_OK ? AETHER_POSIX_NOT_SUPPORTED : result;
 
     /* Connecting follows the name all the way, unlike binding it: what a
      * connector is after is the socket a name leads to, and a link to a socket
      * is one way of naming it. */
-    if (control->operation == AETHER_POSIX_SOCKET_CONNECT) {
+    if (connecting) {
         if (result != AETHER_OK)
             return result;
-        return posix_socket_connect(process, arguments[0], canonical);
+        return posix_socket_connect(process, arguments[0], canonical, reopened);
     }
 
     if (control->operation == AETHER_POSIX_PATH_STATFS) {
         if (result != AETHER_OK)
             return result;
         struct posix_filesystem_space space;
-        result = posix_vfs_space(canonical, &space);
-        if (result != AETHER_OK)
-            return result;
-        uint64_t reserved = space.reserved_blocks > space.free_blocks
-                                ? space.free_blocks
-                                : space.reserved_blocks;
-        arguments[0] = space.block_size;
-        arguments[1] = space.blocks;
-        arguments[2] = space.free_blocks;
-        arguments[3] = space.free_blocks - reserved;
-        arguments[4] = space.inodes;
-        arguments[5] = space.free_inodes;
-        control->flags = posix_vfs_filesystem_type(canonical);
-        return AETHER_OK;
+        uint32_t type;
+        result = posix_vfs_space(canonical, &space, &type);
+        if (result == AETHER_OK)
+            statfs_reply(control, &space, type);
+        return result;
     }
     /* Making a name is a change to the directory that holds it and not to the
      * thing being named -- which does not exist yet and so has no mode to be
@@ -2264,7 +2483,9 @@ int posix_file_request(struct posix_process *process,
             if ((arguments[2] & AETHER_POSIX_OPEN_PATH) == 0) {
                 if ((arguments[0] & AETHER_POSIX_READ) != 0)
                     access |= POSIX_ACCESS_READ;
-                if ((arguments[0] & AETHER_POSIX_WRITE) != 0)
+                if ((arguments[0] & AETHER_POSIX_WRITE) != 0 ||
+                    (type == 0100000U &&
+                     (arguments[2] & AETHER_POSIX_OPEN_TRUNCATE) != 0))
                     access |= POSIX_ACCESS_WRITE;
             }
         } else if (control->operation == AETHER_POSIX_TRUNCATE) {
@@ -2423,20 +2644,20 @@ int posix_file_request(struct posix_process *process,
         return AETHER_POSIX_SYMLINK_LOOP;
     if ((arguments[2] & AETHER_POSIX_OPEN_DIRECTORY) != 0 && type != 0040000U)
         return AETHER_POSIX_NOT_DIRECTORY;
-    if (type != 0100000U && type != 0040000U && type != 0020000U &&
-        type != 0060000U && !(type == 0120000U && naming))
-        return AETHER_NOT_SUPPORTED;
-    if (type == 0040000U && (arguments[0] & AETHER_POSIX_WRITE) != 0)
-        return AETHER_POSIX_IS_DIRECTORY;
     if (reopened != NULL) {
-        if ((arguments[2] & AETHER_POSIX_OPEN_TRUNCATE) != 0) {
+        bool memfd = reopened->kind == POSIX_DESCRIPTION_MEMFD;
+        if (memfd && (arguments[2] & AETHER_POSIX_OPEN_TRUNCATE) != 0) {
             if ((arguments[0] & AETHER_POSIX_WRITE) == 0)
                 return AETHER_POSIX_ACCESS;
             result = posix_memfd_truncate(reopened, 0);
             if (result != AETHER_OK)
                 return result;
         }
-        result = posix_reopen_memfd(process, reopened, (uint32_t)arguments[0],
+        result =
+            memfd
+                ? posix_reopen_memfd(process, reopened, (uint32_t)arguments[0],
+                                     (uint32_t)arguments[1])
+                : posix_reopen_pipe(process, reopened, (uint32_t)arguments[0],
                                     (uint32_t)arguments[1]);
         if (result < 0)
             return result;
@@ -2444,6 +2665,12 @@ int posix_file_request(struct posix_process *process,
                   process->descriptors[result].description);
         return AETHER_OK;
     }
+    bool socket_path = type == 0140000U && naming;
+    if (type != 0100000U && type != 0040000U && type != 0020000U &&
+        type != 0060000U && !(type == 0120000U && naming) && !socket_path)
+        return AETHER_NOT_SUPPORTED;
+    if (type == 0040000U && (arguments[0] & AETHER_POSIX_WRITE) != 0)
+        return AETHER_POSIX_IS_DIRECTORY;
     void *owner_context;
     const struct posix_filesystem *owner =
         posix_vfs_driver(canonical, &owner_context);
@@ -2456,7 +2683,8 @@ int posix_file_request(struct posix_process *process,
         (owner == NULL || owner->read_only || owner->write == NULL ||
          posix_vfs_read_only(canonical)))
         return AETHER_POSIX_READ_ONLY;
-    if ((arguments[2] & AETHER_POSIX_OPEN_TRUNCATE) != 0 && type == 0100000U) {
+    if (!naming && type == 0100000U &&
+        (arguments[2] & AETHER_POSIX_OPEN_TRUNCATE) != 0) {
         if (owner == NULL || owner->truncate == NULL ||
             posix_vfs_read_only(canonical))
             return AETHER_POSIX_READ_ONLY;
@@ -2478,7 +2706,8 @@ int posix_file_request(struct posix_process *process,
         result = posix_install_device(process, &entry, (uint32_t)arguments[0],
                                       (uint32_t)arguments[1]);
     } else if (type == 0020000U) {
-        int index = terminal_index(process, entry.device);
+        struct posix_terminal *controlling = process->terminal;
+        int index = terminal_index(controlling, entry.device);
         if (index < 0) {
             /* A card is opened the way a disk is, and the reason is the same
              * one read backwards: there is nothing for the descriptor to hold.
@@ -2513,6 +2742,15 @@ int posix_file_request(struct posix_process *process,
                                               (uint32_t)arguments[1]);
             }
         } else {
+            struct posix_terminal *backend = &terminal_devices[index].terminal;
+            struct posix_terminal *terminal = backend;
+            if (AETHER_DEVICE_MAJOR(entry.device) == AETHER_MAJOR_VT) {
+                terminal = posix_vt_terminal(AETHER_DEVICE_MINOR(entry.device));
+                if (terminal == NULL)
+                    return AETHER_POSIX_NO_DEVICE;
+            } else if (entry.device == AETHER_DEVICE_TTY) {
+                terminal = controlling;
+            }
             aether_handle_t *endpoint = &terminal_devices[index].endpoint;
             if (*endpoint != 0 &&
                 aether_channel_status(*endpoint) != AETHER_OK) {
@@ -2527,8 +2765,7 @@ int posix_file_request(struct posix_process *process,
                     return (int)resolved;
                 *endpoint = (uint64_t)resolved;
             }
-            struct posix_terminal *terminal = &terminal_devices[index].terminal;
-            result = posix_terminal_connect(terminal,
+            result = posix_terminal_connect(backend,
                                             terminal_devices[index].service);
             if (result != AETHER_OK)
                 return result;
@@ -2539,13 +2776,18 @@ int posix_file_request(struct posix_process *process,
                 process->descriptors[result].description->kind =
                     POSIX_DESCRIPTION_TERMINAL;
                 process->descriptors[result].description->terminal = terminal;
-                posix_terminal_open(process, terminal,
-                                    (arguments[2] & AETHER_POSIX_OPEN_NOCTTY) !=
-                                        0);
+                /* Console aliases do not become controlling terminals on
+                 * open. A session can acquire one explicitly with TIOCSCTTY. */
+                bool noctty = (arguments[2] & AETHER_POSIX_OPEN_NOCTTY) != 0 ||
+                              entry.device == AETHER_DEVICE_CONSOLE ||
+                              entry.device == AETHER_DEVICE_VT(0);
+                posix_terminal_open(process, terminal, noctty);
             }
         }
     } else {
-        result = posix_install_file(process, &entry, (uint32_t)arguments[0],
+        uint32_t status =
+            socket_path ? AETHER_POSIX_PATH : (uint32_t)arguments[0];
+        result = posix_install_file(process, &entry, status,
                                     (uint32_t)arguments[1], canonical);
     }
     if (result >= 0) {

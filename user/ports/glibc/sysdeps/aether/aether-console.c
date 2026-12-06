@@ -380,14 +380,9 @@ static int console_ask_connect(uint32_t access) {
 /* A connection with at least these rights, made if there is none and made
    again if the one in hand cannot be given them.
 
-   The two rights are not the same right: the driver grants control for having
-   any descriptor at all on the terminal, and reading only for having a
-   readable one -- so a program whose standard input is `/dev/null`, which is
-   what a shell gives a job it starts in the background, is refused a
-   connection that asks to read and is left with one that only asks the
-   terminal's own questions. That is why the first question asks for both and
-   settles for control: a program that never reads is not made to pay for the
-   read's round trip twice, and one that does read has the right already. */
+   Ask for the rights commonly used together, then retry with the right the
+   operation needs. A program with a writable console descriptor can still
+   write while another session has control of the terminal. */
 static int console_ensure(uint32_t want) {
     if (console.session != 0 && (console.access & want) == want)
         return 0;
@@ -414,8 +409,8 @@ static int console_ensure(uint32_t want) {
                        ? AETHER_CONSOLE_CONTROLLABLE | AETHER_CONSOLE_READABLE
                        : want | AETHER_CONSOLE_CONTROLLABLE;
     error = console_ask_connect(ask);
-    if (error == EACCES && ask != AETHER_CONSOLE_CONTROLLABLE)
-        error = console_ask_connect(AETHER_CONSOLE_CONTROLLABLE);
+    if (error == EACCES && ask != want)
+        error = console_ask_connect(want);
     if (error != 0) {
         console_close();
         return error;

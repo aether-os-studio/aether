@@ -177,8 +177,9 @@ static bool proc_is_fd(uint64_t identifier, uint32_t *pid,
            proc_process_live(*pid);
 }
 
-int posix_procfs_memfd(const struct posix_process *requester,
-                       uint64_t identifier, struct posix_description **file) {
+int posix_procfs_reopen(const struct posix_process *requester,
+                        uint64_t identifier, bool socket,
+                        struct posix_description **file) {
     *file = NULL;
     uint32_t pid, descriptor;
     if (!proc_is_fd(identifier, &pid, &descriptor) || pid != requester->pid)
@@ -190,7 +191,12 @@ int posix_procfs_memfd(const struct posix_process *requester,
         requester->descriptors[descriptor].description;
     if (description == NULL)
         return AETHER_NOT_FOUND;
-    if (description->kind != POSIX_DESCRIPTION_MEMFD)
+    bool eligible = socket
+                        ? (description->status & AETHER_POSIX_PATH) != 0 &&
+                              (description->entry.mode & 0170000U) == 0140000U
+                        : description->kind == POSIX_DESCRIPTION_MEMFD ||
+                              description->kind == POSIX_DESCRIPTION_PIPE;
+    if (!eligible)
         return AETHER_OK;
     *file = description;
     return AETHER_OK;
@@ -562,6 +568,10 @@ static size_t proc_fdinfo_text(char *bytes, size_t capacity, size_t offset,
         flags |= 00002000U;
     if ((description->status & AETHER_POSIX_NONBLOCK) != 0)
         flags |= 00004000U;
+    if ((description->status & AETHER_POSIX_SYNC) != 0)
+        flags |= 04010000U;
+    else if ((description->status & AETHER_POSIX_DSYNC) != 0)
+        flags |= 00010000U;
     if ((description->status & AETHER_POSIX_FD_CLOEXEC) != 0)
         flags |= 02000000U;
     proc_put(bytes, capacity, offset, &total, "flags:\t0");
@@ -1317,9 +1327,11 @@ static int proc_read(void *context, uint64_t identifier, uint64_t offset,
     return result;
 }
 
-static int proc_write(void *context, uint64_t identifier, uint64_t offset,
+static int proc_write(void *context, const struct posix_process *process,
+                      uint64_t identifier, uint64_t offset,
                       aether_handle_t memory, uint64_t memory_offset,
                       size_t length, size_t *actual) {
+    (void)process;
     uint8_t *bytes = umalloc(length == 0 ? 1 : length);
     if (bytes == NULL)
         return AETHER_NO_MEMORY;
@@ -1372,6 +1384,12 @@ static int proc_detach(void *context, const char *path) {
                                  path);
 }
 
+static struct posix_file_events *proc_events(void *context,
+                                             uint64_t identifier) {
+    (void)context;
+    return posix_procfs_mount_table(identifier) ? &posix_mount_events : NULL;
+}
+
 /* Not a read-only filesystem, though very nearly one. */
 static const struct posix_filesystem procfs_filesystem = {
     .name = "proc",
@@ -1385,6 +1403,7 @@ static const struct posix_filesystem procfs_filesystem = {
     .stats = proc_stats,
     .path = proc_path,
     .link_target = proc_link_target,
+    .events = proc_events,
     .attach = proc_attach,
     .detach = proc_detach};
 

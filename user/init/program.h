@@ -13,7 +13,7 @@ uint64_t init_program_bootstrap_status(void);
 int init_standard_streams(const struct aether_bootstrap *bootstrap,
                           aether_handle_t bus, const char *path, size_t page);
 int init_program_environment(const char *assignment);
-int init_program_start(const char *command, bool session);
+int init_program_start(const char *command, uint32_t flags);
 /* Reaps finished POSIX programs. */
 int init_program_poll(bool *failed, bool *session_failed, uint32_t *reaped);
 bool init_programs_pending(void);

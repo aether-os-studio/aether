@@ -8,6 +8,7 @@
 #define _AETHER_LIBC_H 1
 
 #include <errno.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include <aether/posix.h>
@@ -26,6 +27,8 @@
    is a protocol the port does not know, and a program that read it as a
    positive value would take a failure for a success. */
 int __aether_errno(int result);
+
+int __aether_lock_range(const void *address, size_t length) attribute_hidden;
 
 /* What a thread is told about itself when it is made, because nothing else
    can tell it afterwards.

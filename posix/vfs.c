@@ -81,9 +81,17 @@ static void publish_mount(struct posix_mount *mount,
 }
 
 /* How many times the table has been changed. */
-static uint64_t mount_generation = 1;
+static _Atomic uint64_t mount_generation = 1;
+struct posix_file_events posix_mount_events = {.consume_on_poll = true};
 
-uint64_t posix_vfs_mount_generation(void) { return mount_generation; }
+uint64_t posix_vfs_mount_generation(void) {
+    return atomic_load_explicit(&mount_generation, memory_order_acquire);
+}
+
+static void mounts_changed(void) {
+    atomic_fetch_add_explicit(&mount_generation, 1, memory_order_release);
+    posix_file_events_notify(&posix_mount_events);
+}
 
 /* Defined with the rest of the initramfs's interface at the end of the file,
  * and asked about here: whether the root is still the image the kernel gave the
@@ -230,7 +238,7 @@ bool posix_vfs_mounted(const char *path) {
 /* The longest mount whose root contains `path`: mounting /dev over the
  * initramfs has to hide the initramfs's own /dev, and mounting something at
  * /dev/pts on top of that has to win for paths under it. */
-static const struct posix_mount *mount_for(const char *path) {
+static struct posix_mount *mount_for(const char *path) {
     const struct posix_mount *selected = NULL;
     ulock_lock(&mount_pool.lock);
     for (struct session_link *link = mount_pool.live; link != NULL;
@@ -244,18 +252,21 @@ static const struct posix_mount *mount_for(const char *path) {
     /* A mount can be taken out of the table while its holder is using it, and
      * release stops the memory from being reused but does not stop the lookup
      * that found it. */
-    session_pool_hold_locked(&mount_pool, selected);
+    struct posix_mount *held = session_pool_hold_locked(&mount_pool, selected);
     ulock_unlock(&mount_pool.lock);
-    return selected;
+    return held;
 }
 
 uint32_t posix_vfs_mount_flags(const char *path) {
     const struct posix_mount *mount = mount_for(path);
-    if (mount == NULL)
-        return 0;
-    uint32_t flags = mount->flags;
+    uint32_t flags = posix_vfs_held_mount_flags(mount);
     session_pool_put(&mount_pool, mount);
     return flags;
+}
+
+uint32_t posix_vfs_held_mount_flags(const void *hold) {
+    const struct posix_mount *mount = hold;
+    return mount != NULL ? mount->flags : 0;
 }
 
 bool posix_vfs_read_only(const char *path) {
@@ -285,20 +296,13 @@ static const struct {
     {"ext2", 0x0000ef53U},      /* EXT2_SUPER_MAGIC */
 };
 
-uint32_t posix_vfs_filesystem_type(const char *path) {
-    const struct posix_mount *mount = mount_for(path);
-    if (mount == NULL)
-        return 0;
-    uint32_t type = 0;
+static uint32_t filesystem_type(const char *name) {
     for (size_t index = 0;
          index < sizeof(filesystem_types) / sizeof(filesystem_types[0]);
          ++index)
-        if (same_text(mount->type, filesystem_types[index].name)) {
-            type = filesystem_types[index].type;
-            break;
-        }
-    session_pool_put(&mount_pool, mount);
-    return type;
+        if (same_text(name, filesystem_types[index].name))
+            return filesystem_types[index].type;
+    return 0;
 }
 
 /* Whether a mount appears as an entry of the directory being listed: its root
@@ -373,15 +377,24 @@ void posix_vfs_release_volume(const struct posix_volume *volume) {
 /* Which filesystem a path is in is the mount table's to say, and it says it the
  * same way for every operation that has to reach past the entry a path resolved
  * to: the longest mount whose name covers the path is the one that answers. */
-int posix_vfs_space(const char *path, struct posix_filesystem_space *space) {
-    void *context;
-    const struct posix_filesystem *filesystem =
-        posix_vfs_driver(path, &context);
-    if (filesystem == NULL)
-        return AETHER_NOT_FOUND;
-    if (filesystem->stats == NULL)
+int posix_vfs_mount_space(const void *hold,
+                          struct posix_filesystem_space *space,
+                          uint32_t *type) {
+    const struct posix_mount *mount = hold;
+    if (mount->filesystem->stats == NULL)
         return AETHER_NOT_SUPPORTED;
-    return filesystem->stats(context, space);
+    *type = filesystem_type(mount->type);
+    return mount->filesystem->stats(mount->context, space);
+}
+
+int posix_vfs_space(const char *path, struct posix_filesystem_space *space,
+                    uint32_t *type) {
+    const struct posix_mount *mount = mount_for(path);
+    if (mount == NULL)
+        return AETHER_NOT_FOUND;
+    int result = posix_vfs_mount_space(mount, space, type);
+    session_pool_put(&mount_pool, mount);
+    return result;
 }
 
 void posix_vfs_forget_volume(aether_handle_t memory) {
@@ -465,7 +478,7 @@ bool posix_vfs_image_is_root(void) {
  * has to be told that it is nowhere. */
 static void take_out(struct posix_mount *mount) {
     session_pool_release(&mount_pool, mount);
-    ++mount_generation;
+    mounts_changed();
 }
 
 /* The filesystem is told where it is going before the table is touched, so that
@@ -592,7 +605,6 @@ int posix_vfs_move_mount(const char *from, const char *to) {
         ulock_lock(&mount_pool.lock);
         publish_mount(there, &moved);
         session_pool_release_locked(&mount_pool, source);
-        ++mount_generation;
         ulock_unlock(&mount_pool.lock);
     } else {
         ulock_lock(&mount_pool.lock);
@@ -602,6 +614,7 @@ int posix_vfs_move_mount(const char *from, const char *to) {
     /* What was under it is under it still, which for a flat table means being
      * written down again. */
     repath_descendants(from, to);
+    mounts_changed();
     session_pool_put(&mount_pool, there);
     session_pool_put(&mount_pool, source);
     return AETHER_OK;
@@ -635,7 +648,7 @@ int posix_vfs_bind_mount(const char *from, const char *to) {
     int result = attach(source, to);
     if (result == AETHER_OK) {
         publish_mount(mount, &description);
-        ++mount_generation;
+        mounts_changed();
     } else {
         session_pool_release_locked(&mount_pool, mount);
     }
@@ -650,9 +663,12 @@ int posix_vfs_remount(const char *path, uint32_t flags) {
     struct posix_mount *mount = mount_at(path);
     if (mount == NULL)
         return AETHER_NOT_FOUND;
-    /* The hold keeps the mount's memory; it says nothing about whose turn it is
-     * to write a field of it. */
-    mount->flags = flags;
+    ulock_lock(&mount_pool.lock);
+    if (mount->flags != flags) {
+        mount->flags = flags;
+        mounts_changed();
+    }
+    ulock_unlock(&mount_pool.lock);
     session_pool_put(&mount_pool, mount);
     return AETHER_OK;
 }
@@ -673,6 +689,7 @@ int posix_vfs_mount(const char *path, const struct posix_filesystem *filesystem,
             (void)existing->filesystem->detach(existing->context,
                                                existing->path);
         publish_mount(existing, &description);
+        mounts_changed();
         ulock_unlock(&mount_pool.lock);
         return AETHER_OK;
     }
@@ -683,7 +700,7 @@ int posix_vfs_mount(const char *path, const struct posix_filesystem *filesystem,
         return AETHER_LIMIT;
     }
     publish_mount(mount, &description);
-    ++mount_generation;
+    mounts_changed();
     ulock_unlock(&mount_pool.lock);
     return AETHER_OK;
 }
@@ -1028,16 +1045,21 @@ int posix_vfs_next(const char *path, uint64_t *position,
 
 const struct posix_filesystem *posix_vfs_driver(const char *path,
                                                 void **context) {
-    const struct posix_mount *mount = mount_for(path);
+    return posix_vfs_driver_hold(path, context, NULL);
+}
+
+const struct posix_filesystem *
+posix_vfs_driver_hold(const char *path, void **context, void **hold) {
+    struct posix_mount *mount = mount_for(path);
+    if (hold != NULL)
+        *hold = mount;
     if (mount == NULL)
         return NULL;
     const struct posix_filesystem *filesystem = mount->filesystem;
     if (context != NULL)
         *context = mount->context;
-    /* The filesystem is a table and the context is what the caller passed when
-     * the mount was made -- neither lives in the mount's room, so both outlive
-     * the hold, and the hold is only for the length of reading them out. */
-    session_pool_put(&mount_pool, mount);
+    if (hold == NULL)
+        session_pool_put(&mount_pool, mount);
     return filesystem;
 }
 

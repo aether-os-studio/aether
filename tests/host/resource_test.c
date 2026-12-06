@@ -822,6 +822,40 @@ static void handles(void) {
     drain();
 }
 
+static void handle_growth(void) {
+    enum { count = 16384 + 64 };
+    struct handle_space *space = handle_space_create();
+    struct handle_space *copy = handle_space_create();
+    struct memory *memory = memory_create(PAGE_SIZE, AETHER_PROT_READ);
+    aether_handle_t *numbers = malloc(count * sizeof(*numbers));
+    assert(space != NULL && copy != NULL && memory != NULL && numbers != NULL);
+    for (size_t index = 0; index < count; ++index)
+        assert(handle_install(space, &memory->resource, AETHER_RIGHT_READ,
+                              &numbers[index]) == AETHER_OK);
+    assert(handle_close(space, numbers[count - 1]) == AETHER_OK);
+    struct resource_clone clone = {0};
+    assert(handle_space_clone(space, copy, &clone) == AETHER_OK);
+    resource_clone_dispose(&clone);
+    for (size_t index = 0; index < count - 1; ++index) {
+        struct resource *pin;
+        assert(handle_lookup(copy, numbers[index], AETHER_MEMORY,
+                             AETHER_RIGHT_READ, &pin) == AETHER_OK);
+        assert(pin == &memory->resource);
+        resource_put(pin);
+        assert(handle_close(space, numbers[index]) == AETHER_OK);
+    }
+    aether_handle_t reused;
+    assert(handle_install(copy, &memory->resource, AETHER_RIGHT_READ,
+                          &reused) == AETHER_OK);
+    assert(reused != numbers[count - 1]);
+    assert(handle_close(copy, numbers[count - 1]) == AETHER_BAD_HANDLE);
+    resource_put(&memory->resource);
+    resource_put(handle_space_resource(copy));
+    resource_put(handle_space_resource(space));
+    free(numbers);
+    drain();
+}
+
 struct close_race {
     struct handle_space *space;
     aether_handle_t handle;
@@ -1391,11 +1425,11 @@ static void cloning(void) {
 static void paged_clone(void) {
     struct queue *queue = queue_create(4);
     struct channel *pager = channel_create(queue);
-    struct memory *file = memory_create(3 * PAGE_SIZE, READ_WRITE);
+    struct memory *file = memory_create(3 * PAGE_SIZE, AETHER_PROT_READ);
     assert(queue != NULL && pager != NULL && file != NULL);
     assert(memory_set_pager(file, pager, 123) == AETHER_OK);
     struct memory *parent = memory_private(file);
-    assert(parent != NULL);
+    assert(parent != NULL && parent->protections == READ_WRITE);
     assert(memory_page(parent, 0) == NULL);
     memset(memory_page(file, 0), 41, PAGE_SIZE);
     memory_supply(file, 0, 1);
@@ -1870,6 +1904,64 @@ static void large_reservation_clone(void) {
     assert(page_available() == baseline);
 }
 
+static void large_paged_mapping(void) {
+    const size_t span = arch_pt_span(ARCH_PT_LEVELS - 2);
+    const size_t length = 32 * span;
+    const uint64_t address = ALIGN_UP(TEST_VA, span);
+    const size_t baseline = page_available();
+    struct address_space *space = address_space_create();
+    struct queue *queue = queue_create(4);
+    struct channel *pager = channel_create(queue);
+    struct memory *file = memory_create(length, READ_WRITE);
+    assert(space != NULL && queue != NULL && pager != NULL && file != NULL);
+    assert(memory_set_pager(file, pager, 123) == AETHER_OK);
+
+    const size_t before_map = page_available();
+    assert(address_space_map(space, address, file, 0, length, READ_WRITE) ==
+           AETHER_OK);
+    assert(before_map - page_available() < 32);
+    const size_t after_map = page_available();
+    assert(address_space_protect(space, address, length, AETHER_PROT_READ) ==
+           AETHER_OK);
+    assert(page_available() == after_map && file->writable_mappings == 0);
+    assert(address_space_protect(space, address + PAGE_SIZE, PAGE_SIZE,
+                                 AETHER_PROT_READ) == AETHER_OK);
+    assert(page_available() == after_map);
+
+    bool parked;
+    assert(address_space_demand(space, address, true, AETHER_PROT_WRITE,
+                                &parked) == AETHER_DENIED);
+    const size_t offset = length / 2;
+    *(unsigned char *)memory_page(file, offset / PAGE_SIZE) = 42;
+    memory_supply(file, offset / PAGE_SIZE, 1);
+    assert(address_space_demand(space, address + offset, true, AETHER_PROT_READ,
+                                &parked) == AETHER_OK &&
+           !parked);
+    unsigned char observed;
+    assert(address_space_read(space, &observed, address + offset, 1) ==
+               AETHER_OK &&
+           observed == 42);
+
+    assert(address_space_protect(space, address + span, PAGE_SIZE, 0) ==
+           AETHER_OK);
+    assert(address_space_read(space, &observed, address + span, 1) ==
+           AETHER_DENIED);
+    assert(address_space_replace(space, address + 2 * span, file, 2 * span,
+                                 span, READ_WRITE) == AETHER_OK);
+    assert(file->writable_mappings == span / PAGE_SIZE);
+    assert(address_space_remap(space, address + 2 * span, file, 2 * span, span,
+                               AETHER_PROT_READ) == AETHER_OK);
+    assert(file->writable_mappings == 0);
+    assert(address_space_unmap(space, address, length) == AETHER_OK);
+    assert(file->writable_mappings == 0);
+    resource_put(address_space_resource(space));
+    resource_put(&file->resource);
+    resource_put(channel_resource(pager));
+    resource_put(queue_resource(queue));
+    drain();
+    assert(page_available() == baseline);
+}
+
 static struct address_space *retiring_space;
 static struct memory *retiring_memory;
 static uint64_t retiring_address, retiring_sentinel;
@@ -1955,6 +2047,8 @@ int main(void) {
     assert(page_available() == baseline);
     handles();
     assert(page_available() == baseline);
+    handle_growth();
+    assert(page_available() == baseline);
     concurrent_close();
     assert(page_available() == baseline);
     mappings();
@@ -1979,6 +2073,7 @@ int main(void) {
     sparse_cow_aliases();
     sparse_records();
     large_reservation_clone();
+    large_paged_mapping();
     resident_views();
     assert(page_available() == baseline);
     exhausted_clone();

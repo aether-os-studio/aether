@@ -13,6 +13,7 @@ struct controller {
     struct usb_bus root;
     struct aether_device_info info;
     uint32_t index;
+    bool stopping;
     struct controller *next;
 };
 
@@ -121,7 +122,7 @@ static void discover(struct controller **controllers,
                 ufree(controller);
                 continue;
             }
-            controller->xhci.failed = true;
+            controller->stopping = true;
         } else {
             controller->root.ids = &device_ids;
             char text[48];
@@ -154,14 +155,25 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         }
         for (struct controller **link = &controllers; *link != NULL;) {
             struct controller *controller = *link;
-            result = controller->xhci.failed
-                         ? AETHER_CLOSED
-                         : usb_bus_poll(&controller->root, now);
-            if (result != AETHER_OK) {
-                if (!controller->xhci.failed &&
-                    first_report(&failed, controller->index))
-                    report(&controller->info, "controller stopped", result);
-                controller->xhci.failed = true;
+            if (!controller->stopping) {
+                result = controller->xhci.failure;
+                if (result == AETHER_OK)
+                    result = usb_bus_poll(&controller->root, now);
+                if (result != AETHER_OK) {
+                    const struct xhci *xhci = &controller->xhci;
+                    const char *step = xhci->failure != AETHER_OK
+                                           ? xhci->step
+                                           : "USB bus polling";
+                    char message[80];
+                    usnprintf(message, sizeof(message),
+                              "controller stopped at %s (last command code %u)",
+                              step, (unsigned int)xhci->command_code);
+                    report(&controller->info, message,
+                           xhci->failure != AETHER_OK ? xhci->failure : result);
+                    controller->stopping = true;
+                }
+            }
+            if (controller->stopping) {
                 if (usb_bus_stop(&controller->root) == AETHER_OK &&
                     xhci_stop(&controller->xhci) == AETHER_OK) {
                     *link = controller->next;

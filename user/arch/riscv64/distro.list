@@ -38,6 +38,7 @@ iputils
 iperf3
 curl
 shadow
+sudo
 kbd
 
 # The service manager and the bus. The released rootfs boots systemd, and the

@@ -151,7 +151,7 @@ int posix_inotify_create(struct posix_process *process, uint32_t status,
     size_t id = 0;
     struct posix_inotify *instance = session_pool_acquire(&instance_pool, &id);
     if (instance == NULL) {
-        posix_pipe_close(reader);
+        (void)posix_close_fd(process, number);
         posix_pipe_close(source);
         return AETHER_LIMIT;
     }

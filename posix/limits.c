@@ -89,3 +89,46 @@ int posix_rlimit_set(struct posix_process *process,
     posix_publish(process);
     return AETHER_OK;
 }
+
+static uint32_t priority_id(const struct posix_process *process,
+                            uint64_t which) {
+    if (which == AETHER_POSIX_PRIO_PROCESS)
+        return process->pid;
+    if (which == AETHER_POSIX_PRIO_PGRP)
+        return process->pgid;
+    return process->uid;
+}
+
+int posix_priority(struct posix_process *process,
+                   struct aether_posix_control *control) {
+    uint64_t which = control->arguments[0];
+    uint64_t who = control->arguments[1];
+    if (which > AETHER_POSIX_PRIO_USER || who > UINT32_MAX)
+        return AETHER_INVALID;
+    if (who == 0)
+        who = priority_id(process, which);
+    bool setting = control->operation == AETHER_POSIX_SETPRIORITY;
+    bool privileged =
+        setting && posix_capable(process, AETHER_POSIX_CAP_SYS_NICE);
+    bool found = false;
+    for (size_t index = 0; index < posix_process_scan_limit(); ++index) {
+        const struct posix_process *target = posix_processes[index];
+        if (target == NULL || target->pid == 0 || target->reap_pending ||
+            target->state == AETHER_POSIX_REAPED ||
+            priority_id(target, which) != who)
+            continue;
+        found = true;
+        if (!setting)
+            break;
+        if (!privileged && process->euid != target->uid &&
+            process->euid != target->euid)
+            return AETHER_POSIX_PERMISSION;
+    }
+    if (!found)
+        return AETHER_POSIX_NO_PROCESS;
+    /* The scheduler uses a single default nice value. */
+    if (setting && control->arguments[2] != 0)
+        return AETHER_POSIX_NOT_SUPPORTED;
+    control->arguments[0] = 0;
+    return AETHER_OK;
+}

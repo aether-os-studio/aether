@@ -5,6 +5,8 @@
 #include "inet.h"
 #include "sysfs.h"
 #include "socket.h"
+#include <aether/format.h>
+#include <aether/input.h>
 #include <aether/posix.h>
 #include <aether/string.h>
 #include <aether/umalloc.h>
@@ -77,24 +79,24 @@ static bool drm_subsystem(const char *subsystem) {
 /* One record, as the kernel writes it. */
 static size_t build(char *record, const struct posix_device *device,
                     const char *action, uint64_t sequence) {
-    const char *base = basename_of(device->name);
+    char path[UEVENT_PATH_MAX];
+    if (AETHER_DEVICE_MAJOR(device->device) == AETHER_MAJOR_INPUT)
+        posix_sysfs_input_path(AETHER_DEVICE_MINOR(device->device), true, path);
+    else
+        usnprintf(path, sizeof(path), "class/%s/%s", device->subsystem,
+                  basename_of(device->name));
     size_t used = 0;
     used = append(record, used, action);
-    record[used++] = '@';
-    used = append(record, used, "/class/");
-    used = append(record, used, device->subsystem);
-    record[used++] = '/';
-    used = append(record, used, base);
+    used = append(record, used, "@/");
+    used = append(record, used, path);
     record[used++] = 0;
 
     used = append(record, used, "ACTION=");
     used = append(record, used, action);
     record[used++] = 0;
 
-    used = append(record, used, "DEVPATH=/class/");
-    used = append(record, used, device->subsystem);
-    record[used++] = '/';
-    used = append(record, used, base);
+    used = append(record, used, "DEVPATH=/");
+    used = append(record, used, path);
     record[used++] = 0;
 
     used = append(record, used, "SUBSYSTEM=");
@@ -128,16 +130,27 @@ static size_t build(char *record, const struct posix_device *device,
     return used;
 }
 
-void posix_uevent_publish(const struct posix_device *device) {
+static void publish_device(const struct posix_device *device,
+                           struct posix_socket *socket) {
     /* A device nobody said the class of is one nothing that searches by class
      * can find, and a record for it would say `SUBSYSTEM=` with nothing after
      * it -- a program parsing that is being told a device exists and being
      * given no way to say what it is. */
     if (device->subsystem[0] == 0)
         return;
+    if (AETHER_DEVICE_MAJOR(device->device) == AETHER_MAJOR_INPUT) {
+        char parent[POSIX_SYSFS_INPUT_PATH_MAX];
+        posix_sysfs_input_path(AETHER_DEVICE_MINOR(device->device), false,
+                               parent);
+        (void)posix_uevent_bus("input", parent, "", UEVENT_ACTION_ADD, socket);
+    }
     char record[UEVENT_RECORD_MAX];
     size_t length = build(record, device, UEVENT_ACTION_ADD, ++uevent_sequence);
-    posix_netlink_uevent(record, length, NULL, NETLINK_GROUP_KERNEL);
+    posix_netlink_uevent(record, length, socket, NETLINK_GROUP_KERNEL);
+}
+
+void posix_uevent_publish(const struct posix_device *device) {
+    publish_device(device, NULL);
 }
 
 /* Replaying is announcing, one device at a time, to one socket instead of every
@@ -148,11 +161,7 @@ struct uevent_replay {
 
 static void replay_one(const struct posix_device *device, void *context) {
     const struct uevent_replay *replay = context;
-    if (device->subsystem[0] == 0)
-        return;
-    char record[UEVENT_RECORD_MAX];
-    size_t length = build(record, device, UEVENT_ACTION_ADD, ++uevent_sequence);
-    posix_netlink_uevent(record, length, replay->socket, NETLINK_GROUP_KERNEL);
+    publish_device(device, replay->socket);
 }
 
 void posix_uevent_replay(struct posix_socket *socket) {

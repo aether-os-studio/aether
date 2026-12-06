@@ -643,8 +643,7 @@ int __aether_socket_readiness(int descriptor, int writing, int *ready,
                               int *hangup, int *failed) {
     struct aether_posix_snapshot snapshot;
     if (__aether_posix_state((uint32_t)descriptor, &snapshot) != 0 ||
-        snapshot.object == 0 ||
-        (snapshot.status_flags & AETHER_POSIX_SHARED_POLL) == 0)
+        snapshot.object == 0)
         return -1;
     if ((snapshot.status_flags & AETHER_POSIX_DIRECT_POLL) != 0) {
         const struct aether_posix_view *view = __aether_view();
@@ -656,11 +655,14 @@ int __aether_socket_readiness(int descriptor, int writing, int *ready,
                                     : AETHER_POSIX_POLL_READABLE)) != 0;
         if (hangup != NULL)
             *hangup = events & (AETHER_POSIX_POLL_HANGUP |
-                                AETHER_POSIX_POLL_READ_HANGUP);
+                                AETHER_POSIX_POLL_READ_HANGUP |
+                                AETHER_POSIX_POLL_PRIORITY);
         if (failed != NULL)
             *failed = (events & AETHER_POSIX_POLL_ERROR) != 0;
         return 0;
     }
+    if ((snapshot.status_flags & AETHER_POSIX_SHARED_POLL) == 0)
+        return -1;
     struct stream_slot temporary;
     struct stream_slot *slot = acquire(snapshot.inode, snapshot.object,
                                        POLL_STATE_DIRECTION, &temporary);

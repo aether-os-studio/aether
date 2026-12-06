@@ -9,9 +9,8 @@
    The three entry points beside this one are the same call written three ways.
    The `64` pair asks the same question and gets the same answer in a structure
    of the same shape -- the two differ in name only on a system whose offsets
-   are already 64 bits -- and `fstatfs` asks about a descriptor by asking about
-   the path it was opened by, which is the only way the question can be put
-   when the filesystem is what is being asked. */
+   are already 64 bits. `fstatfs` gets the same fields from an open descriptor.
+ */
 
 #include <sys/statfs.h>
 

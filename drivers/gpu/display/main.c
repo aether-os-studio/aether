@@ -738,10 +738,20 @@ static int start_present(struct connection *connection, struct buffer *buffer,
 }
 
 /* Points the screen at a buffer, having first handed the device its pixels. */
-static int start_scanout(struct connection *connection, struct buffer *buffer) {
+static int start_scanout(struct connection *connection, struct buffer *buffer,
+                         uint64_t width, uint64_t height) {
     uint32_t resource = scanout_resource(buffer);
     struct display_rect rect = {0};
     frame_extent(buffer, &rect.width, &rect.height);
+    if (width != 0 || height != 0) {
+        if (width == 0 || height == 0 || width > rect.width ||
+            height > rect.height)
+            return AETHER_INVALID;
+        rect.width = (uint32_t)width;
+        rect.height = (uint32_t)height;
+    }
+    connection->width = rect.width;
+    connection->height = rect.height;
     connection->scanout = buffer;
     int result;
     if (buffer->resource3d != 0) {
@@ -750,8 +760,9 @@ static int start_scanout(struct connection *connection, struct buffer *buffer) {
             display_device_scanout(&display.device, display.output, resource,
                                    &rect, present_done, connection);
     } else {
-        result =
-            sync_pixels(buffer, 0, (size_t)buffer->stride * buffer->height);
+        size_t length = (size_t)(rect.height - 1U) * buffer->stride +
+                        (size_t)rect.width * 4U;
+        result = sync_pixels(buffer, 0, length);
         if (result == AETHER_OK) {
             connection->stage = STAGE_TRANSFER;
             result = display_device_upload(&display.device, resource, &rect, 0,
@@ -768,10 +779,10 @@ static int start_scanout(struct connection *connection, struct buffer *buffer) {
 /* The device has finished one half of a parked request. */
 static void present_done(void *context, int result) {
     struct connection *connection = context;
+    struct display_rect rect = {.width = connection->width,
+                                .height = connection->height};
     if (result == AETHER_OK && connection->stage == STAGE_SCANOUT) {
         const struct buffer *scanning = connection->scanout;
-        struct display_rect rect = {0};
-        frame_extent(scanning, &rect.width, &rect.height);
         display.scanout = scanout_resource(scanning);
         connection->stage = STAGE_FLUSH;
         result = display_device_flush(&display.device, display.scanout, &rect,
@@ -780,17 +791,13 @@ static void present_done(void *context, int result) {
             return;
     } else if (result == AETHER_OK && connection->stage == STAGE_TRANSFER) {
         if (connection->scanout != NULL) {
-            struct display_rect rect = {0};
-            frame_extent(connection->scanout, &rect.width, &rect.height);
             connection->stage = STAGE_SCANOUT;
             result = display_device_scanout(&display.device, display.output,
                                             connection->scanout->resource,
                                             &rect, present_done, connection);
         } else {
-            struct display_rect rect = {.x = connection->x,
-                                        .y = connection->y,
-                                        .width = connection->width,
-                                        .height = connection->height};
+            rect.x = connection->x;
+            rect.y = connection->y;
             connection->stage = STAGE_FLUSH;
             result = display_device_flush(&display.device, connection->buffer,
                                           &rect, present_done, connection);
@@ -1288,6 +1295,12 @@ static void serve(struct connection *connection,
         return;
     }
     case AETHER_DISPLAY_SCANOUT: {
+        if (control.arguments[0] > UINT32_MAX ||
+            (control.arguments[0] == 0 &&
+             (control.arguments[1] != 0 || control.arguments[2] != 0))) {
+            answer(connection, AETHER_INVALID, NULL);
+            return;
+        }
         struct buffer *buffer = find_buffer((uint32_t)control.arguments[0]);
         if (buffer == NULL && control.arguments[0] != 0) {
             answer(connection, AETHER_NOT_FOUND, NULL);
@@ -1300,11 +1313,11 @@ static void serve(struct connection *connection,
         /* Taking the screen is the same act as pointing it at something: a
          * client that sets a scanout is the one whose frames are the ones on
          * it. */
-        display.master = connection_number(connection);
         if (buffer == NULL) {
             /* Nothing to show, which needs no transfer and no second command:
              * one round trip to the device and the screen is dark. */
             int result = set_scanout(NULL);
+            display.master = connection_number(connection);
             display.scanout = 0;
             answer(connection, result, NULL);
             return;
@@ -1312,9 +1325,12 @@ static void serve(struct connection *connection,
         /* A buffer is one the device has to read the pixels out of first, so
          * this parks like a present does and is answered when the device has
          * taken both commands. */
-        int result = start_scanout(connection, buffer);
+        int result = start_scanout(connection, buffer, control.arguments[1],
+                                   control.arguments[2]);
         if (result != AETHER_OK)
             answer(connection, result, NULL);
+        else
+            display.master = connection_number(connection);
         return;
     }
     case AETHER_DISPLAY_PRESENT: {

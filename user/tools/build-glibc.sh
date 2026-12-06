@@ -179,6 +179,12 @@ make "$build_dir/libc-modules.h" CC="$build_cc"
 make -j"$AETHER_BUILD_JOBS" CC="$build_cc"
 make install DESTDIR="$DESTDIR" CC="$build_cc"
 
+# Compile locale data on the host for the little-endian guest architectures.
+locale_dir="$DESTDIR/usr/lib/locale/C.utf8"
+install -d "$locale_dir"
+I18NPATH="$AETHER_SOURCE/localedata" "${LOCALEDEF:-localedef}" \
+    --little-endian -i C -f UTF-8 "$locale_dir"
+
 # `libcap.pc`, which is the half of the libcap answer that is not a header.
 #
 install -d "$DESTDIR/usr/lib/pkgconfig"

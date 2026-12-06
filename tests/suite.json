@@ -1032,7 +1032,7 @@
       "mode": "smoke",
       "disk_required": true,
       "expect": "systemd: core services active; no failed units",
-      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'Startup finished in' --marker 'systemd: core services active; no failed units' --forbid 'Failed at step' --forbid 'Failed with result'",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'Startup finished in' --marker 'systemd: void permissions and sudo authentication passed' --marker 'systemd: core services active; no failed units' --forbid 'Failed at step' --forbid 'Failed with result'",
       "timeout": "120",
       "image_spec": {
         "files": [
@@ -1059,6 +1059,10 @@
             "source": "tests/fixtures/systemd.sh"
           },
           {
+            "destination": "/systemd-sudo.sh",
+            "source": "tests/fixtures/systemd-sudo.sh"
+          },
+          {
             "destination": "/etc/systemd/system/aether-boot-check.service",
             "source": "tests/fixtures/systemd-check.service",
             "mode": "0100644"
@@ -1067,13 +1071,16 @@
       }
     },
     "systemd-desktop": {
+      "architectures": [
+        "x86_64"
+      ],
       "mode": "smoke",
       "disk_required": true,
       "gl": "1",
       "large": "1",
       "network": "http",
       "expect": "systemd: desktop and network ready",
-      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'systemd: network queries responsive' --marker 'Startup finished in' --marker 'systemd: core services active; no failed units' --marker 'presented first frame' --marker 'systemd: desktop and network ready' --forbid 'Failed at step' --forbid 'Failed with result' --forbid 'fault: thread' --forbid 'Segmentation fault'",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'systemd: Plasma login Wayland socket ready' --marker 'systemd: network queries responsive' --marker 'Startup finished in' --marker 'systemd: core services active; no failed units' --marker 'systemd: desktop and network ready' --forbid 'Failed at step' --forbid 'Failed with result' --forbid 'fault: thread' --forbid 'Segmentation fault'",
       "timeout": "120",
       "image_spec": {
         "manifest": "user/images/initramfs.list",
@@ -1088,6 +1095,10 @@
           {
             "destination": "/systemd-check.sh",
             "source": "tests/fixtures/systemd.sh"
+          },
+          {
+            "destination": "/systemd-sudo.sh",
+            "source": "tests/fixtures/systemd-sudo.sh"
           },
           {
             "destination": "/systemd-desktop.sh",
@@ -1204,253 +1215,6 @@
           "file /etc/aether/boot.conf @generated/boot.conf"
         ],
         "boot": "scroll"
-      }
-    },
-    "weston": {
-      "mode": "smoke",
-      "expect": "weston: the compositor is up and has painted",
-      "verify": "tests/run.py verify weston",
-      "screendump": "$(BUILD)/$(CHECK).ppm",
-      "artifact": "$(check_weston_screendump)",
-      "timeout": "60",
-      "image_spec": {
-        "files": [
-          "tree / @repo/user/images/initramfs-root 0755",
-          "file /sbin/init.elf @sysroot/sbin/init.elf",
-          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
-          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
-          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
-          "file /drivers/console.elf @sysroot/drivers/console.elf",
-          "file /drivers/display.elf @sysroot/drivers/display.elf",
-          "file /etc/aether/boot.conf @generated/boot.conf",
-          "file /weston.sh @repo/tests/fixtures/weston.sh",
-          "file /weston.ini @repo/tests/fixtures/weston.ini",
-          "@shell",
-          "file /bin/cat @sysroot/usr/bin/cat",
-          "file /bin/chmod @sysroot/usr/bin/chmod",
-          "file /bin/mkdir @sysroot/usr/bin/mkdir",
-          "file /bin/rm @sysroot/usr/bin/rm",
-          "file /bin/sleep @sysroot/usr/bin/sleep",
-          "file /bin/readlink @sysroot/usr/bin/readlink",
-          "file /tests/card.elf @build/tests/card.elf",
-          "@wayland",
-          "file /usr/bin/weston @sysroot/usr/bin/weston",
-          "file /usr/bin/weston-terminal @sysroot/usr/bin/weston-terminal",
-          "@weston",
-          "dir /tmp 1777",
-          "@loader",
-          "tree /usr/lib/gbm @sysroot/usr/lib/gbm 0755",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
-        ],
-        "boot": "weston"
-      }
-    },
-    "weston-gpu": {
-      "mode": "smoke",
-      "gl": "1",
-      "expect": "weston: the compositor is up and has painted",
-      "timeout": "90",
-      "image_spec": {
-        "files": [
-          "tree / @repo/user/images/initramfs-root 0755",
-          "file /sbin/init.elf @sysroot/sbin/init.elf",
-          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
-          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
-          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
-          "file /drivers/console.elf @sysroot/drivers/console.elf",
-          "file /drivers/display.elf @sysroot/drivers/display.elf",
-          "file /etc/aether/boot.conf @generated/boot.conf",
-          "file /weston.sh @repo/tests/fixtures/weston.sh",
-          "file /weston.ini @repo/tests/fixtures/weston.ini",
-          "@shell",
-          "file /bin/cat @sysroot/usr/bin/cat",
-          "file /bin/chmod @sysroot/usr/bin/chmod",
-          "file /bin/mkdir @sysroot/usr/bin/mkdir",
-          "file /bin/rm @sysroot/usr/bin/rm",
-          "file /bin/sleep @sysroot/usr/bin/sleep",
-          "file /bin/readlink @sysroot/usr/bin/readlink",
-          "@wayland",
-          "file /usr/bin/weston @sysroot/usr/bin/weston",
-          "file /usr/bin/weston-terminal @sysroot/usr/bin/weston-terminal",
-          "@weston",
-          "dir /tmp 1777",
-          "@loader",
-          "file /tests/card.elf @build/tests/card.elf",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib",
-          "tree /usr/lib/gbm @sysroot/usr/lib/gbm 0755",
-          "tree /usr/share/glvnd @sysroot/usr/share/glvnd 0755",
-          "file /usr/lib/libEGL_mesa.so.0 @sysroot/usr/lib/libEGL_mesa.so.0 0755"
-        ],
-        "boot": "weston-gpu"
-      }
-    },
-    "weston-desktop": {
-      "mode": "smoke",
-      "expect": "weston: the compositor is up and has painted",
-      "verify": "tests/run.py verify weston-desktop",
-      "screendump": "$(BUILD)/$(CHECK).ppm",
-      "artifact": "$(check_weston-desktop_screendump)",
-      "timeout": "90",
-      "image_spec": {
-        "files": [
-          "tree / @repo/user/images/initramfs-root 0755",
-          "file /sbin/init.elf @sysroot/sbin/init.elf",
-          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
-          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
-          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
-          "file /drivers/console.elf @sysroot/drivers/console.elf",
-          "file /drivers/display.elf @sysroot/drivers/display.elf",
-          "file /etc/aether/boot.conf @generated/boot.conf",
-          "file /weston.sh @repo/tests/fixtures/weston.sh",
-          "file /weston.ini @repo/tests/fixtures/weston.ini",
-          "@shell",
-          "file /bin/cat @sysroot/usr/bin/cat",
-          "file /bin/chmod @sysroot/usr/bin/chmod",
-          "file /bin/mkdir @sysroot/usr/bin/mkdir",
-          "file /bin/rm @sysroot/usr/bin/rm",
-          "file /bin/sleep @sysroot/usr/bin/sleep",
-          "file /bin/readlink @sysroot/usr/bin/readlink",
-          "tree /usr/share/X11/xkb @sysroot/usr/share/X11/xkb 0755",
-          "tree /usr/share/weston @sysroot/usr/share/weston 0755",
-          "tree /usr/share/libinput @sysroot/usr/share/libinput 0755",
-          "file /usr/bin/weston @sysroot/usr/bin/weston",
-          "file /usr/bin/weston-terminal @sysroot/usr/bin/weston-terminal",
-          "@weston",
-          "tree /usr/libexec @sysroot/usr/libexec 0755",
-          "dir /tmp 1777",
-          "@loader",
-          "tree /usr/lib/gbm @sysroot/usr/lib/gbm 0755",
-          "file /tests/card.elf @build/tests/card.elf",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
-        ],
-        "boot": "weston-desktop"
-      }
-    },
-    "weston-input": {
-      "mode": "smoke",
-      "expect": "state: released",
-      "sendkey": "a",
-      "sendkey_hold": "1500",
-      "sendkey_after": "weston-input: the compositor is up and a client has the keyboard",
-      "verify": "tests/run.py verify weston-input",
-      "artifact": "$(BUILD)/$(CHECK).log",
-      "timeout": "180",
-      "image_spec": {
-        "files": [
-          "tree / @repo/user/images/initramfs-root 0755",
-          "file /sbin/init.elf @sysroot/sbin/init.elf",
-          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
-          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
-          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
-          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
-          "file /drivers/console.elf @sysroot/drivers/console.elf",
-          "file /drivers/display.elf @sysroot/drivers/display.elf",
-          "file /etc/aether/boot.conf @generated/boot.conf",
-          "file /weston-input.sh @repo/tests/fixtures/weston-input.sh",
-          "file /termshell.sh @repo/tests/fixtures/termshell.sh 0755",
-          "file /weston.ini @repo/tests/fixtures/weston.ini",
-          "@shell",
-          "file /bin/cat @sysroot/usr/bin/cat",
-          "file /bin/chmod @sysroot/usr/bin/chmod",
-          "file /bin/mkdir @sysroot/usr/bin/mkdir",
-          "file /bin/rm @sysroot/usr/bin/rm",
-          "file /bin/sleep @sysroot/usr/bin/sleep",
-          "file /bin/mount @sysroot/usr/bin/mount",
-          "file /bin/readlink @sysroot/usr/bin/readlink",
-          "file /usr/lib/systemd/systemd-udevd @sysroot/usr/lib/systemd/systemd-udevd",
-          "file /usr/bin/udevadm @sysroot/usr/bin/udevadm",
-          "tree /usr/lib/udev @sysroot/usr/lib/udev 0755",
-          "@wayland",
-          "file /usr/bin/weston @sysroot/usr/bin/weston",
-          "@weston",
-          "tree /usr/share/weston @sysroot/usr/share/weston 0755",
-          "file /usr/bin/weston-eventdemo @sysroot/usr/bin/weston-eventdemo",
-          "file /usr/bin/weston-terminal @sysroot/usr/bin/weston-terminal",
-          "dir /tmp 1777",
-          "dir /run 0755",
-          "@loader",
-          "tree /usr/lib/gbm @sysroot/usr/lib/gbm 0755",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib",
-          "libs /usr/lib/systemd @sysroot/usr/lib/systemd"
-        ],
-        "boot": "weston-input"
-      }
-    },
-    "frames": {
-      "mode": "smoke",
-      "expect": "frames: the compositor drew every frame the client asked for",
-      "timeout": "90",
-      "large": "1",
-      "image_spec": {
-        "files": [
-          "tree / @repo/user/images/initramfs-root 0755",
-          "file /sbin/init.elf @sysroot/sbin/init.elf",
-          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
-          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
-          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
-          "file /drivers/console.elf @sysroot/drivers/console.elf",
-          "file /drivers/display.elf @sysroot/drivers/display.elf",
-          "file /etc/aether/boot.conf @generated/boot.conf",
-          "file /tests/frames.elf @build/tests/frames.elf",
-          "file /frames.sh @repo/tests/fixtures/frames.sh",
-          "file /weston.ini @repo/tests/fixtures/weston.ini",
-          "@shell",
-          "file /bin/chmod @sysroot/usr/bin/chmod",
-          "file /bin/mkdir @sysroot/usr/bin/mkdir",
-          "file /bin/rm @sysroot/usr/bin/rm",
-          "file /bin/sleep @sysroot/usr/bin/sleep",
-          "tree /usr/share/X11/xkb @sysroot/usr/share/X11/xkb 0755",
-          "file /usr/bin/weston @sysroot/usr/bin/weston",
-          "@weston",
-          "dir /tmp 1777",
-          "@loader",
-          "tree /usr/lib/gbm @sysroot/usr/lib/gbm 0755",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
-        ],
-        "boot": "frames"
-      }
-    },
-    "frames-gpu": {
-      "mode": "smoke",
-      "gl": "1",
-      "expect": "frames: the compositor drew every frame the client asked for",
-      "timeout": "90",
-      "large": "1",
-      "image_spec": {
-        "files": [
-          "tree / @repo/user/images/initramfs-root 0755",
-          "file /sbin/init.elf @sysroot/sbin/init.elf",
-          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
-          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
-          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
-          "file /drivers/console.elf @sysroot/drivers/console.elf",
-          "file /drivers/display.elf @sysroot/drivers/display.elf",
-          "file /etc/aether/boot.conf @generated/boot.conf",
-          "file /tests/frames.elf @build/tests/frames.elf",
-          "file /frames.sh @repo/tests/fixtures/frames.sh",
-          "file /weston.ini @repo/tests/fixtures/weston.ini",
-          "@shell",
-          "file /bin/chmod @sysroot/usr/bin/chmod",
-          "file /bin/mkdir @sysroot/usr/bin/mkdir",
-          "file /bin/rm @sysroot/usr/bin/rm",
-          "file /bin/sleep @sysroot/usr/bin/sleep",
-          "tree /usr/share/X11/xkb @sysroot/usr/share/X11/xkb 0755",
-          "file /usr/bin/weston @sysroot/usr/bin/weston",
-          "@weston",
-          "dir /tmp 1777",
-          "@loader",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib",
-          "tree /usr/lib/gbm @sysroot/usr/lib/gbm 0755",
-          "tree /usr/share/glvnd @sysroot/usr/share/glvnd 0755",
-          "file /usr/lib/libEGL_mesa.so.0 @sysroot/usr/lib/libEGL_mesa.so.0 0755"
-        ],
-        "boot": "frames-gpu"
       }
     },
     "virgl": {
@@ -1594,287 +1358,6 @@
           "libs /usr/lib/systemd @sysroot/usr/lib/systemd"
         ],
         "boot": "libinput"
-      }
-    },
-    "weston-terminal": {
-      "mode": "poweroff",
-      "expect": "weston-input: the key went up and the characters stopped",
-      "sendkey": "a",
-      "sendkey_hold": "1500",
-      "sendkey_after": "weston-input: the compositor is up and a client has the keyboard",
-      "verify": "tests/run.py verify weston-terminal",
-      "artifact": "$(BUILD)/$(CHECK).log",
-      "timeout": "180",
-      "image_spec": {
-        "files": [
-          "tree / @repo/user/images/initramfs-root 0755",
-          "file /sbin/init.elf @sysroot/sbin/init.elf",
-          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
-          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
-          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
-          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
-          "file /drivers/console.elf @sysroot/drivers/console.elf",
-          "file /drivers/display.elf @sysroot/drivers/display.elf",
-          "file /etc/aether/boot.conf @generated/boot.conf",
-          "file /weston-input.sh @repo/tests/fixtures/weston-input.sh",
-          "file /termshell.sh @repo/tests/fixtures/termshell.sh 0755",
-          "file /weston.ini @repo/tests/fixtures/weston.ini",
-          "@shell",
-          "file /bin/cat @sysroot/usr/bin/cat",
-          "file /bin/chmod @sysroot/usr/bin/chmod",
-          "file /bin/mkdir @sysroot/usr/bin/mkdir",
-          "file /bin/rm @sysroot/usr/bin/rm",
-          "file /bin/sleep @sysroot/usr/bin/sleep",
-          "file /bin/mount @sysroot/usr/bin/mount",
-          "file /bin/readlink @sysroot/usr/bin/readlink",
-          "file /usr/lib/systemd/systemd-udevd @sysroot/usr/lib/systemd/systemd-udevd",
-          "file /usr/bin/udevadm @sysroot/usr/bin/udevadm",
-          "tree /usr/lib/udev @sysroot/usr/lib/udev 0755",
-          "@wayland",
-          "file /usr/bin/weston @sysroot/usr/bin/weston",
-          "@weston",
-          "tree /usr/share/weston @sysroot/usr/share/weston 0755",
-          "file /usr/bin/weston-terminal @sysroot/usr/bin/weston-terminal",
-          "file /usr/bin/weston-eventdemo @sysroot/usr/bin/weston-eventdemo",
-          "dir /tmp 1777",
-          "dir /run 0755",
-          "@loader",
-          "tree /usr/lib/gbm @sysroot/usr/lib/gbm 0755",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib",
-          "libs /usr/lib/systemd @sysroot/usr/lib/systemd"
-        ],
-        "boot": "weston-terminal"
-      }
-    },
-    "mesa-demos": {
-      "mode": "smoke",
-      "gl": "1",
-      "expect": "mesa-demos: the compositor is up and the GL client has drawn",
-      "timeout": "120",
-      "verify": "tests/run.py verify mesa-demos",
-      "artifact": "$(BUILD)/$(CHECK).log",
-      "image_spec": {
-        "files": [
-          "tree / @repo/user/images/initramfs-root 0755",
-          "file /sbin/init.elf @sysroot/sbin/init.elf",
-          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
-          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
-          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
-          "file /drivers/console.elf @sysroot/drivers/console.elf",
-          "file /drivers/display.elf @sysroot/drivers/display.elf",
-          "file /etc/aether/boot.conf @generated/boot.conf",
-          "file /mesa-demos.sh @repo/tests/fixtures/mesa-demos.sh",
-          "file /weston.ini @repo/tests/fixtures/weston.ini",
-          "@shell",
-          "file /bin/cat @sysroot/usr/bin/cat",
-          "file /bin/chmod @sysroot/usr/bin/chmod",
-          "file /bin/mkdir @sysroot/usr/bin/mkdir",
-          "file /bin/rm @sysroot/usr/bin/rm",
-          "file /bin/sleep @sysroot/usr/bin/sleep",
-          "file /bin/readlink @sysroot/usr/bin/readlink",
-          "@wayland",
-          "file /usr/bin/weston @sysroot/usr/bin/weston",
-          "file /usr/bin/weston-terminal @sysroot/usr/bin/weston-terminal",
-          "@weston",
-          "dir /tmp 1777",
-          "@loader",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib",
-          "tree /usr/lib/gbm @sysroot/usr/lib/gbm 0755",
-          "tree /usr/share/glvnd @sysroot/usr/share/glvnd 0755",
-          "file /usr/lib/libEGL_mesa.so.0 @sysroot/usr/lib/libEGL_mesa.so.0 0755",
-          "tree /usr/lib/libdecor @sysroot/usr/lib/libdecor 0755",
-          "tree /usr/share/fonts @sysroot/usr/share/fonts 0755",
-          "tree /etc/fonts @sysroot/etc/fonts 0755",
-          "file /usr/bin/es2gears_wayland @sysroot/usr/bin/es2gears_wayland",
-          "file /usr/bin/eglinfo @sysroot/usr/bin/eglinfo"
-        ],
-        "boot": "mesa-demos"
-      }
-    },
-    "session-clients": {
-      "mode": "smoke",
-      "disk_required": true,
-      "expect": "session-check: terminal and GL client survived 60 seconds",
-      "gl": "1",
-      "timeout": "180",
-      "verify": "tests/run.py verify session-clients",
-      "artifact": "$(BUILD)/$(CHECK).log",
-      "image_spec": {
-        "files": [
-          "tree / @repo/user/images/initramfs-root 0755",
-          "file /sbin/init.elf @sysroot/sbin/init.elf",
-          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
-          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
-          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
-          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
-          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
-          "file /drivers/display.elf @sysroot/drivers/display.elf",
-          "file /drivers/console.elf @sysroot/drivers/console.elf",
-          "file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf",
-          "file /etc/aether/boot.conf @generated/boot.conf",
-          "@shell",
-          "file /bin/mount @sysroot/usr/bin/mount",
-          "file /bin/switch_root @sysroot/usr/bin/switch_root",
-          "file /bin/cat @sysroot/usr/bin/cat",
-          "@loader",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
-        ],
-        "boot": "session-clients"
-      },
-      "disk_spec": {
-        "copy": "{rootfs}",
-        "inject": [
-          {
-            "destination": "/session-clients.sh",
-            "source": "tests/fixtures/session-clients.sh"
-          },
-          {
-            "destination": "/usr/lib/libaether-test-stdio.so",
-            "source": "{sysroot}/usr/lib/coreutils/libstdbuf.so",
-            "mode": "0100644"
-          },
-          {
-            "destination": "/usr/bin/aether-frame-check",
-            "source": "{output}/frames.elf"
-          }
-        ]
-      }
-    },
-    "umbriel-clients": {
-      "mode": "smoke",
-      "disk_required": true,
-      "expect": "session-check: terminal and GL client survived 60 seconds",
-      "gl": "1",
-      "timeout": "180",
-      "verify": "tests/run.py verify session-clients",
-      "artifact": "$(BUILD)/$(CHECK).log",
-      "image_spec": {
-        "files": [
-          "tree / @repo/user/images/initramfs-root 0755",
-          "file /sbin/init.elf @sysroot/sbin/init.elf",
-          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
-          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
-          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
-          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
-          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
-          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf",
-          "file /drivers/display.elf @sysroot/drivers/display.elf",
-          "file /drivers/console.elf @sysroot/drivers/console.elf",
-          "file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf",
-          "file /etc/aether/boot.conf @generated/boot.conf",
-          "@shell",
-          "file /bin/mount @sysroot/usr/bin/mount",
-          "file /bin/switch_root @sysroot/usr/bin/switch_root",
-          "file /bin/cat @sysroot/usr/bin/cat",
-          "@loader",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
-        ],
-        "boot": "umbriel-clients"
-      },
-      "disk_spec": {
-        "copy": "{rootfs}",
-        "inject": [
-          {
-            "destination": "/session-clients.sh",
-            "source": "tests/fixtures/session-clients.sh"
-          },
-          {
-            "destination": "/usr/lib/libaether-test-stdio.so",
-            "source": "{sysroot}/usr/lib/coreutils/libstdbuf.so",
-            "mode": "0100644"
-          },
-          {
-            "destination": "/usr/bin/aether-frame-check",
-            "source": "{output}/frames.elf"
-          }
-        ]
-      }
-    },
-    "netsurf": {
-      "mode": "poweroff",
-      "disk_required": true,
-      "timeout": "240",
-      "expect": "netsurf: the SVG loader and the browser ran",
-      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'netsurf: the SVG loader ran' --marker 'netsurf: the browser is up' --marker 'netsurf: the SVG loader and the browser ran'",
-      "artifact": "$(BUILD)/$(CHECK).log",
-      "image_spec": {
-        "files": [
-          "@native",
-          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
-          "@console",
-          "file /etc/aether/boot.conf @generated/boot.conf",
-          "@shell",
-          "file /bin/mount @sysroot/usr/bin/mount",
-          "file /bin/switch_root @sysroot/usr/bin/switch_root",
-          "file /bin/cat @sysroot/usr/bin/cat",
-          "@loader",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
-        ],
-        "boot": "netsurf"
-      },
-      "disk_spec": {
-        "copy": "{rootfs}",
-        "inject": [
-          {
-            "destination": "/netsurf.sh",
-            "source": "tests/fixtures/netsurf.sh"
-          }
-        ]
-      }
-    },
-    "greeter-clients": {
-      "mode": "smoke",
-      "disk_required": true,
-      "expect": "greeter-check: login cycle finished",
-      "gl": "1",
-      "timeout": "240",
-      "verify": "tests/run.py verify greeter-clients",
-      "artifact": "$(BUILD)/$(CHECK).log",
-      "image_spec": {
-        "files": [
-          "tree / @repo/user/images/initramfs-root 0755",
-          "file /sbin/init.elf @sysroot/sbin/init.elf",
-          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
-          "file /sbin/posix.elf @sysroot/sbin/posix.elf",
-          "file /drivers/dtb.elf @sysroot/drivers/dtb.elf",
-          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
-          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
-          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf",
-          "file /drivers/display.elf @sysroot/drivers/display.elf",
-          "file /drivers/console.elf @sysroot/drivers/console.elf",
-          "file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf",
-          "file /etc/aether/boot.conf @generated/boot.conf",
-          "@shell",
-          "file /bin/mount @sysroot/usr/bin/mount",
-          "file /bin/switch_root @sysroot/usr/bin/switch_root",
-          "file /bin/cat @sysroot/usr/bin/cat",
-          "@loader",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
-        ],
-        "boot": "greeter-clients"
-      },
-      "disk_spec": {
-        "copy": "{rootfs}",
-        "inject": [
-          {
-            "destination": "/greeter-clients.sh",
-            "source": "tests/fixtures/greeter-clients.sh"
-          },
-          {
-            "destination": "/greeter-desktop.sh",
-            "source": "tests/fixtures/greeter-desktop.sh"
-          },
-          {
-            "destination": "/usr/bin/aether-greetd-check",
-            "source": "{output}/greetd.elf"
-          }
-        ]
       }
     },
     "distro": {
@@ -2575,10 +2058,6 @@
         "tree /usr/share/X11/xkb @sysroot/usr/share/X11/xkb 0755",
         "tree /usr/share/libinput @sysroot/usr/share/libinput 0755"
       ],
-      "weston": [
-        "tree /usr/lib/weston @sysroot/usr/lib/weston 0755",
-        "tree /usr/lib/libweston-15 @sysroot/usr/lib/libweston-15 0755"
-      ],
       "usb-udev": [
         "@native",
         "@console",
@@ -2747,20 +2226,6 @@
       "service /drivers/fbcon.elf",
       "service /tests/scroll.elf"
     ],
-    "weston": [
-      "@native",
-      "driver /drivers/display.elf",
-      "@console",
-      "@desktop-env",
-      "session /bin/bash /weston.sh"
-    ],
-    "frames": [
-      "@native",
-      "driver /drivers/display.elf",
-      "@console",
-      "@desktop-env",
-      "session /bin/bash /frames.sh"
-    ],
     "virgl": [
       "@native",
       "driver /drivers/blockserver.elf",
@@ -2787,60 +2252,12 @@
       "@desktop-env",
       "session /bin/bash /input-udev.sh"
     ],
-    "weston-desktop": [
-      "@native",
-      "driver /drivers/display.elf",
-      "@console",
-      "@desktop-env",
-      "env WESTON_SHELL=desktop",
-      "session /bin/bash /weston.sh"
-    ],
     "libinput": [
       "@native",
       "driver /drivers/ps2.elf",
       "@console",
       "@desktop-env",
       "session /bin/bash /libinput.sh"
-    ],
-    "weston-input": [
-      "@native",
-      "driver /drivers/ps2.elf",
-      "driver /drivers/display.elf",
-      "@console",
-      "@desktop-env",
-      "session /bin/bash /weston-input.sh"
-    ],
-    "weston-terminal": [
-      "@native",
-      "driver /drivers/ps2.elf",
-      "driver /drivers/display.elf",
-      "@console",
-      "@desktop-env",
-      "env WESTON_CLIENT=terminal",
-      "session /bin/bash /weston-input.sh"
-    ],
-    "mesa-demos": [
-      "@native",
-      "driver /drivers/display.elf",
-      "@console",
-      "@desktop-env",
-      "session /bin/bash /mesa-demos.sh"
-    ],
-    "weston-gpu": [
-      "@native",
-      "driver /drivers/display.elf",
-      "@console",
-      "@desktop-env",
-      "env WESTON_RENDERER=gl",
-      "session /bin/bash /weston.sh"
-    ],
-    "frames-gpu": [
-      "@native",
-      "driver /drivers/display.elf",
-      "@console",
-      "@desktop-env",
-      "env WESTON_RENDERER=gl",
-      "session /bin/bash /frames.sh"
     ],
     "bench": [
       "@native",
@@ -2896,23 +2313,6 @@
       "@console",
       "session /tests/libc.elf stages-check"
     ],
-    "session-clients": [
-      "@native",
-      "driver /drivers/ps2.elf",
-      "driver /drivers/blockserver.elf",
-      "await fs/0",
-      "driver /drivers/display.elf",
-      "admin driver /drivers/console.elf",
-      "await console/0",
-      "service /drivers/fbcon.elf",
-      "admin service /sbin/posix.elf",
-      "await system/posix",
-      "stdio /dev/console",
-      "@desktop-env",
-      "env AETHER_CLIENT=/bin/bash /session-clients.sh",
-      "env AETHER_COMPOSITOR=weston",
-      "session /bin/bash /init /usr/sbin/aether-session"
-    ],
     "network": [
       "@network",
       "session /bin/bash /network.sh"
@@ -2957,53 +2357,6 @@
       "env HOME=/root",
       "env TMPDIR=/tmp",
       "session /bin/bash /networkmanager-hotplug.sh"
-    ],
-    "umbriel-clients": [
-      "@native",
-      "driver /drivers/ps2.elf",
-      "driver /drivers/blockserver.elf",
-      "await fs/0",
-      "driver /drivers/netserver.elf",
-      "await net/0",
-      "driver /drivers/display.elf",
-      "admin driver /drivers/console.elf",
-      "await console/0",
-      "service /drivers/fbcon.elf",
-      "admin service /sbin/posix.elf",
-      "await system/posix",
-      "stdio /dev/console",
-      "@desktop-env",
-      "env AETHER_CLIENT=/bin/bash /session-clients.sh",
-      "env AETHER_COMPOSITOR=umbriel",
-      "session /bin/bash /init /usr/sbin/aether-session"
-    ],
-    "netsurf": [
-      "@native",
-      "driver /drivers/blockserver.elf",
-      "await fs/0",
-      "@console",
-      "env PATH=/bin:/usr/bin",
-      "session /bin/bash /init /bin/bash /netsurf.sh"
-    ],
-    "greeter-clients": [
-      "@native",
-      "driver /drivers/ps2.elf",
-      "driver /drivers/blockserver.elf",
-      "await fs/0",
-      "driver /drivers/netserver.elf",
-      "await net/0",
-      "driver /drivers/display.elf",
-      "admin driver /drivers/console.elf",
-      "await console/0",
-      "service /drivers/fbcon.elf",
-      "admin service /sbin/posix.elf",
-      "await system/posix",
-      "stdio /dev/console",
-      "@desktop-env",
-      "env AETHER_COMPOSITOR=greeter",
-      "env AETHER_CLIENT=/bin/bash /greeter-clients.sh",
-      "env WLR_LOG=info",
-      "session /bin/bash /init /usr/sbin/aether-session"
     ],
     "entropy": [
       "bus /sbin/ambus.elf",
@@ -3372,12 +2725,6 @@
         "tests/user/network.c"
       ]
     },
-    "greetd": {
-      "profile": "shared",
-      "sources": [
-        "tests/user/greetd.c"
-      ]
-    },
     "curlwait": {
       "profile": "shared",
       "sources": [
@@ -3406,35 +2753,6 @@
       "libraries": [
         "drm",
         "udev"
-      ]
-    },
-    "frames": {
-      "profile": "shared",
-      "sources": [
-        "tests/user/frames.c",
-        "{output}/xdg-shell-client-protocol.c"
-      ],
-      "generate": [
-        {
-          "tool": "{host_tools}/bin/wayland-scanner",
-          "args": [
-            "client-header",
-            "{sysroot}/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml",
-            "{output}/xdg-shell-client-protocol.h"
-          ]
-        },
-        {
-          "tool": "{host_tools}/bin/wayland-scanner",
-          "args": [
-            "private-code",
-            "{sysroot}/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml",
-            "{output}/xdg-shell-client-protocol.c"
-          ]
-        }
-      ],
-      "libraries": [
-        "wayland-client",
-        "ffi"
       ]
     },
     "main": {

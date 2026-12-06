@@ -8,6 +8,7 @@ static struct xhci *running;
 static int64_t now;
 static int completed_status, sync_status;
 static unsigned int completions;
+static struct xhci_trb stop_event;
 
 void *ucalloc(size_t count, size_t size) { return calloc(count, size); }
 void ufree(void *pointer) { free(pointer); }
@@ -19,10 +20,22 @@ int64_t aether_clock(enum aether_clock clock) {
 int aether_yield(void) {
     assert(running->command_pending);
     struct xhci_trb *events = (void *)(running->core.mapping + 8192);
-    events[running->event_index] =
-        (struct xhci_trb){.parameter = running->command_pointer,
-                          .status = 1U << 24,
-                          .control = 33U << 10 | running->event_cycle};
+    size_t index = running->event_index;
+    uint8_t cycle = running->event_cycle;
+    uint32_t code = 1;
+    if (stop_event.control != 0) {
+        events[index] = stop_event;
+        events[index].control |= cycle;
+        if (++index == XHCI_RING_TRBS) {
+            index = 0;
+            cycle ^= 1;
+        }
+        stop_event = (struct xhci_trb){0};
+        code = 19;
+    }
+    events[index] = (struct xhci_trb){.parameter = running->command_pointer,
+                                      .status = code << 24,
+                                      .control = 33U << 10 | cycle};
     return AETHER_OK;
 }
 int aether_unmap(aether_handle_t space, uint64_t address, size_t length) {
@@ -190,14 +203,33 @@ int main(void) {
     ++now;
     assert(poll(&xhci.host) == AETHER_OK && xhci.pending == 0);
     assert(completed_status == AETHER_TIMED_OUT);
+    /* The transfer stalls after we begin stopping it, so the controller
+     * rejects Stop Endpoint on the now Halted endpoint. */
+    assert(submit(&xhci.host, 1, &transfer) == AETHER_OK);
+    stop_event = (struct xhci_trb){.parameter = endpoint.ring.address +
+                                                (uint64_t)endpoint.last * 16U,
+                                   .status = 6U << 24,
+                                   .control = 1U << 24 | 3U << 16 | 32U << 10};
+    unsigned int before = completions;
+    now = xhci.deadline;
+    assert(poll(&xhci.host) == AETHER_OK);
+    assert(completions == before + 1 && completed_status == USB_STALL &&
+           xhci.pending == 0 && endpoint.halted);
+    assert(clear_halt(&xhci.host, 1, 0x81) == AETHER_OK);
+    assert(submit(&xhci.host, 1, &transfer) == AETHER_OK);
+    assert(cancel(&xhci.host, 1, &transfer) == AETHER_OK);
     sync_status = AETHER_FAULT;
     assert(submit(&xhci.host, 1, &transfer) == AETHER_FAULT);
     assert(xhci.pending == 0 && endpoint.ring.used == 0);
     sync_status = AETHER_OK;
+    assert(submit(&xhci.host, 1, &transfer) == AETHER_OK);
     registers[OP_STATUS / 4] = 1U | 1U << 2;
     assert(poll(&xhci.host) == AETHER_OK);
     now = xhci.health_at;
-    assert(poll(&xhci.host) == AETHER_FAULT && xhci.failed);
+    assert(poll(&xhci.host) == AETHER_FAULT && xhci.failure == AETHER_FAULT);
+    assert(xhci.halted && xhci.pending == 1);
+    assert(cancel(&xhci.host, 1, &transfer) == AETHER_OK);
+    assert(xhci.pending == 0 && completed_status == AETHER_CLOSED);
     usb_dma_destroy(&endpoint.dma);
     usb_dma_destroy(&device.contexts);
     usb_dma_destroy(&ep0.dma);

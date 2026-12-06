@@ -50,34 +50,21 @@
  * be waiting about different descriptors at the same time. */
 static AETHER_THREAD_LOCAL struct aether_poll_watch *poll_watch;
 
-/* The answer of the server, put back where the question was asked. */
-static void poll_apply(const struct aether_posix_poll_ready *ready,
-                       uint32_t count, struct pollfd *fds, nfds_t nfds) {
-    for (uint32_t index = 0; index < count; ++index) {
-        if (ready[index].index >= nfds)
-            continue;
-        struct pollfd *slot = &fds[ready[index].index];
-        uint32_t revents = ready[index].events;
-        if ((revents & AETHER_POSIX_POLL_READABLE) != 0)
-            slot->revents |= slot->events & (POLLIN | POLLRDNORM | POLLRDBAND);
-        if ((revents & AETHER_POSIX_POLL_WRITABLE) != 0)
-            slot->revents |= POLLOUT;
-        if ((revents & AETHER_POSIX_POLL_ERROR) != 0)
-            slot->revents |= POLLERR;
-        /* A descriptor at the end of what it will ever have is reported as hung
-           up whatever was asked of it: a caller waiting for something that can
-           no longer happen has to be woken, whether or not it knew the name of
-           what it was waiting for. */
-        if ((revents & AETHER_POSIX_POLL_HANGUP) != 0)
-            slot->revents |= POLLHUP;
-        if ((revents & AETHER_POSIX_POLL_READ_HANGUP) != 0)
-            slot->revents |= slot->events & POLLRDHUP;
-        /* A descriptor the server does not hold is not a failed call: POSIX
-           gives it a place of its own in the answer, and the rest of the array
-           is still polled. */
-        if ((revents & AETHER_POSIX_POLL_INVALID) != 0)
-            slot->revents |= POLLNVAL;
-    }
+static void poll_apply(struct pollfd *slot, uint32_t events) {
+    if ((events & AETHER_POSIX_POLL_READABLE) != 0)
+        slot->revents |= slot->events & (POLLIN | POLLRDNORM | POLLRDBAND);
+    if ((events & AETHER_POSIX_POLL_WRITABLE) != 0)
+        slot->revents |= slot->events & (POLLOUT | POLLWRNORM);
+    if ((events & AETHER_POSIX_POLL_PRIORITY) != 0)
+        slot->revents |= slot->events & POLLPRI;
+    if ((events & AETHER_POSIX_POLL_ERROR) != 0)
+        slot->revents |= POLLERR;
+    if ((events & AETHER_POSIX_POLL_HANGUP) != 0)
+        slot->revents |= POLLHUP;
+    if ((events & AETHER_POSIX_POLL_READ_HANGUP) != 0)
+        slot->revents |= slot->events & POLLRDHUP;
+    if ((events & AETHER_POSIX_POLL_INVALID) != 0)
+        slot->revents |= POLLNVAL;
 }
 
 /* What a slot asks about, in the terms the server uses. */
@@ -87,11 +74,8 @@ static uint32_t poll_wanted(const struct pollfd *fds) {
         wanted |= AETHER_POSIX_POLL_READABLE;
     if ((fds->events & (POLLOUT | POLLWRNORM)) != 0)
         wanted |= AETHER_POSIX_POLL_WRITABLE;
-    /* A slot that asks for nothing is still a question about the end of what
-       the descriptor will ever have, which is reported whether or not it was
-       asked for. */
-    if (wanted == 0)
-        wanted |= AETHER_POSIX_POLL_READABLE;
+    if ((fds->events & POLLPRI) != 0)
+        wanted |= AETHER_POSIX_POLL_PRIORITY;
     return wanted;
 }
 
@@ -102,6 +86,11 @@ static uint32_t poll_wanted(const struct pollfd *fds) {
  * word for. */
 static int poll_probe(int descriptor, uint32_t wanted, struct pollfd *fds,
                       nfds_t index) {
+    uint32_t events;
+    if (__aether_poll_file(descriptor, true, &events)) {
+        poll_apply(&fds[index], events);
+        return 0;
+    }
     int hungup = 0, failed = 0;
     bool probed = false;
     int error = 0;
@@ -148,6 +137,8 @@ static int poll_probe(int descriptor, uint32_t wanted, struct pollfd *fds,
         fds[index].revents |= POLLHUP;
     if ((hungup & AETHER_POSIX_POLL_READ_HANGUP) != 0)
         fds[index].revents |= fds[index].events & POLLRDHUP;
+    if ((hungup & AETHER_POSIX_POLL_PRIORITY) != 0)
+        fds[index].revents |= fds[index].events & POLLPRI;
     return 0;
 }
 
@@ -272,7 +263,8 @@ int __poll(struct pollfd *fds, nfds_t nfds, int timeout) {
                 __aether_poll_end(&wait);
                 break;
             }
-            if (watch->stale) {
+            __aether_poll_word(&watch->area->sequence);
+            if (__atomic_load_n(&watch->area->stale, __ATOMIC_ACQUIRE) != 0) {
                 /* The server cannot watch one of the members, so it is asked
                    about here instead: there is nothing to be told about that
                    one when it changes. */
@@ -291,11 +283,12 @@ int __poll(struct pollfd *fds, nfds_t nfds, int timeout) {
                     break;
                 }
             } else {
-                /* The word the server moves when the answer changes. */
-                __aether_poll_word(&watch->area->sequence);
                 uint32_t count = __aether_poll_watch_ready(watch, watch->ready,
                                                            watch->capacity);
-                poll_apply(watch->ready, count, fds, nfds);
+                for (uint32_t index = 0; index < count; ++index)
+                    if (watch->ready[index].index < nfds)
+                        poll_apply(&fds[watch->ready[index].index],
+                                   watch->ready[index].events);
             }
         }
         for (nfds_t index = 0; index < nfds; ++index)

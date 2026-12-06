@@ -16,13 +16,15 @@
 #include "aether-window.h"
 
 int __mprotect(void *addr, size_t len, int prot) {
-    if (addr == NULL || len == 0)
-        return __aether_finish(EINVAL);
-    if (((uintptr_t)addr & (AETHER_PAGE_SIZE - 1)) != 0 ||
-        (len & (AETHER_PAGE_SIZE - 1)) != 0)
+    if (((uintptr_t)addr & (AETHER_PAGE_SIZE - 1)) != 0)
         return __aether_finish(EINVAL);
     if ((prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0)
         return __aether_finish(EINVAL);
+    if (len == 0)
+        return 0;
+    if (len > SIZE_MAX - (AETHER_PAGE_SIZE - 1))
+        return __aether_finish(ENOMEM);
+    len = (len + AETHER_PAGE_SIZE - 1) & ~(size_t)(AETHER_PAGE_SIZE - 1);
     uint32_t access =
         prot == PROT_NONE
             ? 0

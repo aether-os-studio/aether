@@ -152,6 +152,8 @@ struct aether_input_control {
 /* The version evdev's own protocol is at, which is what `EVIOCGVERSION`
  * answers. */
 #define AETHER_INPUT_IOCTL_EVDEV_VERSION 0x010001
+/* EVIOCREVOKE takes a zero by value even though it uses _IOW. */
+#define AETHER_INPUT_IOCTL_REVOKE 0x40044591U
 
 int aether_input_request(aether_handle_t endpoint, aether_handle_t reply,
                          uint32_t operation, uint32_t device, uint64_t length,

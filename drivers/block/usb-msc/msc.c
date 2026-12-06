@@ -14,6 +14,7 @@
  * a device that hangs on an optional query is not waited on for long. */
 #define PROBE_TIMEOUT_MS 5000U
 #define IO_TIMEOUT_MS 30000U
+#define RESET_RETRY_NS INT64_C(100000000)
 /* Becoming ready after a reset takes some drives several seconds. */
 #define READY_RETRIES 100U
 
@@ -58,6 +59,7 @@ struct msc {
     uint8_t vendor[24], usb_vendor[4];
     uint32_t transferred;
     bool incoming, done, ready, command, sense, csw_retry, io_retried;
+    bool reset_retried;
     int result, failure, recovery_error;
     int64_t retry_at, busy_deadline, next_reset_log;
 };
@@ -419,6 +421,7 @@ static int recover(struct msc *msc, int result) {
         msc->next_reset_log = now + INT64_C(5000000000);
     }
     msc->recovery_error = result;
+    msc->reset_retried = false;
     return transfer(msc, RESET);
 }
 
@@ -548,16 +551,30 @@ static int poll(void *state) {
         }
         msc->busy_deadline = 0;
         result = advance(msc);
-        if (result != AETHER_OK) {
-            finish(msc, result);
-            return result;
-        }
-    }
-    if (msc->retry_at != 0 &&
-        aether_clock(AETHER_CLOCK_MONOTONIC) >= msc->retry_at) {
+        /* A synchronous submission failure after the CBW may also leave
+         * the device expecting data or status for the current command. */
+        if (result != AETHER_OK && msc->ready && msc->phase < RESET)
+            result = recover(msc, result);
+    } else if (msc->retry_at != 0 &&
+               aether_clock(AETHER_CLOCK_MONOTONIC) >= msc->retry_at) {
         msc->retry_at = 0;
-        result = probe(msc);
+        result = msc->ready ? transfer(msc, RESET) : probe(msc);
     }
+    if (result == AETHER_OK)
+        return AETHER_OK;
+    if (msc->ready && result != AETHER_CLOSED && msc->phase >= RESET &&
+        msc->phase <= RESET_OUT_HOST) {
+        if (!msc->reset_retried) {
+            report(msc, AETHER_LOG_WARN, "retrying bulk transport reset",
+                   result);
+            msc->reset_retried = true;
+            msc->retry_at =
+                aether_clock(AETHER_CLOCK_MONOTONIC) + RESET_RETRY_NS;
+            return AETHER_OK;
+        }
+        report(msc, AETHER_LOG_ERROR, "bulk transport reset failed", result);
+    }
+    finish(msc, result);
     return result;
 }
 

@@ -791,6 +791,14 @@ bool posix_fsclient_poll(void) {
     return work;
 }
 
+bool posix_fsclient_data_generation(uint64_t *generation) {
+    ulock_lock(&lock);
+    bool stable = mounted && mutations == 0;
+    *generation = cache_generation;
+    ulock_unlock(&lock);
+    return stable;
+}
+
 static struct fsclient *find_client(uint64_t cookie) {
     for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index)
         if (clients[index].holding && clients[index].active_cookie == cookie)
@@ -1530,17 +1538,46 @@ static int fsclient_create(void *context, const char *path, uint32_t mode,
     int result = split(client, path, &parent, name, sizeof(name));
     if (result != AETHER_OK)
         return result;
-    /* Which of the two calls this is comes from the mode, because the mode is
-     * what the caller had: a program that opens a name with a mode says whether
-     * it meant a file or a directory with the type bits, and those bits are
-     * dropped here rather than travelling. */
-    uint32_t operation =
-        (mode & 0170000U) == 0040000U ? AETHER_FS_MKDIR : AETHER_FS_CREATE;
+    uint32_t type = mode & 0170000U;
+    uint32_t operation = type == 0040000U ? AETHER_FS_MKDIR : AETHER_FS_CREATE;
     const struct fsclient_fields fields = {
-        .mode = mode & 07777U, .uid = owner.uid, .gid = owner.gid};
+        .mode = (mode & 07777U) | (type == 0140000U ? type : 0),
+        .uid = owner.uid,
+        .gid = owner.gid};
     const struct fsclient_answer *answer;
     result = submit(client, operation, parent, 0, name,
                     (uint32_t)sizeof(struct aether_fs_stat), &fields, &answer);
+    if (result != AETHER_OK)
+        return result;
+    return describe(&answer->reply.stat, entry);
+}
+
+static int fsclient_symlink(void *context, const char *path, const char *target,
+                            struct posix_owner owner,
+                            struct aether_archive_entry *entry) {
+    (void)context;
+    struct fsclient *client = current_client();
+    if (client == NULL || client->scratch == NULL)
+        return AETHER_BUSY;
+    size_t target_length = strnlen(target, FSCLIENT_LINK_MAX + 1);
+    if (target_length > FSCLIENT_LINK_MAX)
+        return AETHER_POSIX_NAME_TOO_LONG;
+
+    char name[AETHER_POSIX_NAME_MAX];
+    uint64_t parent;
+    int result = split(client, path, &parent, name, sizeof(name));
+    if (result != AETHER_OK)
+        return result;
+    size_t name_size = strlen(name) + 1;
+    size_t size = name_size + target_length + 1;
+    if (size < sizeof(struct aether_fs_stat))
+        size = sizeof(struct aether_fs_stat);
+    memcpy(client->scratch + name_size, target, target_length + 1);
+    const struct fsclient_fields fields = {
+        .mode = 0120777U, .uid = owner.uid, .gid = owner.gid};
+    const struct fsclient_answer *answer;
+    result = submit(client, AETHER_FS_CREATE, parent, 0, name, (uint32_t)size,
+                    &fields, &answer);
     if (result != AETHER_OK)
         return result;
     return describe(&answer->reply.stat, entry);
@@ -1656,13 +1693,15 @@ static int fsclient_read(void *context, uint64_t identifier, uint64_t offset,
     return AETHER_OK;
 }
 
-static int fsclient_write(void *context, uint64_t identifier, uint64_t offset,
+static int fsclient_write(void *context, const struct posix_process *process,
+                          uint64_t identifier, uint64_t offset,
                           aether_handle_t memory, uint64_t memory_offset,
                           size_t length, size_t *actual) {
     struct fsclient *client = current_client();
     if (client == NULL || client->scratch == NULL)
         return AETHER_BUSY;
     (void)context;
+    (void)process;
     if (length == 0)
         return AETHER_INVALID;
     if (length > client->scratch_size)
@@ -1861,6 +1900,7 @@ const struct posix_filesystem posix_fsclient_filesystem = {
     .lookup = fsclient_lookup,
     .next = fsclient_next,
     .create = fsclient_create,
+    .symlink = fsclient_symlink,
     .chown = fsclient_chown,
     .unlink = fsclient_unlink,
     .owns = fsclient_owns,

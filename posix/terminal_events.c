@@ -1,6 +1,8 @@
 #include "terminal.h"
+#include "credential.h"
 #include "group.h"
 #include "signal.h"
+#include "vt.h"
 #include <aether/console.h>
 #include <aether/ambus.h>
 #include <aether/string.h>
@@ -73,19 +75,36 @@ int posix_terminal_init(uint32_t page, aether_handle_t management) {
     return AETHER_OK;
 }
 
+static struct posix_terminal *active_terminal(struct posix_terminal *backend) {
+    struct posix_terminal *active = posix_vt_terminal(0);
+    return active != NULL && active->backend == backend ? active : backend;
+}
+
+static struct posix_terminal *input_terminal(struct posix_terminal *backend,
+                                             struct posix_terminal *active) {
+    return active->session != 0 ? active : backend;
+}
+
 /* Publish the rows whose bits `changed` has set, or every row when `changed` is
  * null -- which is what a terminal that has just been made needs, since nothing
  * has been published to it at all. */
-static void publish_rows(struct posix_terminal *terminal,
+static void publish_rows(struct posix_terminal *backend,
                          const uint64_t *changed) {
-    struct aether_terminal_route *view = terminal->view;
+    struct aether_terminal_route *view = backend->view;
     if (view == NULL)
         return;
+    struct posix_terminal *active = active_terminal(backend);
+    struct posix_terminal *terminal = input_terminal(backend, active);
+    uint32_t session = terminal->session;
     atomic_fetch_add_explicit(&view->sequence, 1, memory_order_acq_rel);
     atomic_thread_fence(memory_order_release);
-    atomic_store_explicit(&view->epoch, terminal->epoch, memory_order_relaxed);
-    atomic_store_explicit(&view->session, terminal->session,
-                          memory_order_relaxed);
+    if (backend->routed != terminal ||
+        atomic_load_explicit(&view->session, memory_order_relaxed) != session) {
+        backend->routed = terminal;
+        atomic_fetch_add_explicit(&view->epoch, 1, memory_order_relaxed);
+        changed = NULL;
+    }
+    atomic_store_explicit(&view->session, session, memory_order_relaxed);
     atomic_store_explicit(&view->foreground, terminal->foreground,
                           memory_order_relaxed);
     struct aether_terminal_process *entries =
@@ -103,17 +122,29 @@ static void publish_rows(struct posix_terminal *terminal,
                     process->state == AETHER_POSIX_RUNNING;
         uint32_t access = 0;
         if (live) {
+            bool configure =
+                posix_capable(process, AETHER_POSIX_CAP_SYS_TTY_CONFIG);
             for (size_t descriptor = 0; descriptor < AETHER_POSIX_FD_LIMIT;
                  ++descriptor) {
                 struct posix_description *description =
                     process->descriptors[descriptor].description;
                 if (description == NULL ||
                     description->kind != POSIX_DESCRIPTION_TERMINAL ||
-                    description->terminal != terminal)
+                    description->terminal == NULL ||
+                    posix_terminal_backend(description->terminal) != backend)
                     continue;
-                access |= AETHER_TERMINAL_ACCESS_CONTROL;
-                if ((description->status & AETHER_POSIX_READ) != 0)
+                if (configure)
+                    access |= AETHER_TERMINAL_ACCESS_CONTROL;
+                if (description->terminal != backend &&
+                    description->terminal != active)
+                    continue;
+                bool session_access = session == 0 || process->sid == session;
+                if (description->terminal == terminal && session_access &&
+                    (description->status & AETHER_POSIX_READ) != 0)
                     access |= AETHER_TERMINAL_ACCESS_READ;
+                if (session == 0 || (description->terminal == terminal &&
+                                     (terminal == backend || session_access)))
+                    access |= AETHER_TERMINAL_ACCESS_CONTROL;
                 if ((description->status & AETHER_POSIX_WRITE) != 0)
                     access |= AETHER_TERMINAL_ACCESS_WRITE;
             }
@@ -129,7 +160,7 @@ static void publish_rows(struct posix_terminal *terminal,
         atomic_store_explicit(&entry->access, access, memory_order_relaxed);
         atomic_store_explicit(&entry->flags,
                               live && process->terminal == terminal &&
-                                      process->sid == terminal->session
+                                      process->sid == session
                                   ? AETHER_TERMINAL_CONTROLLED
                                   : 0,
                               memory_order_relaxed);
@@ -139,7 +170,7 @@ static void publish_rows(struct posix_terminal *terminal,
 
 void posix_terminal_publish(struct posix_terminal *terminal) {
     ulock_lock(&terminal_pool.lock);
-    publish_rows(terminal, NULL);
+    publish_rows(posix_terminal_backend(terminal), NULL);
     ulock_unlock(&terminal_pool.lock);
 }
 
@@ -255,11 +286,15 @@ void posix_terminal_observe(struct aether_queue_wait *wait) {
     *wait = (struct aether_queue_wait){queue, aether_queue_sequence(header)};
 }
 
-static void receive_event(struct posix_terminal *terminal,
+static void receive_event(struct posix_terminal *backend,
                           const struct aether_completion *completion) {
     struct aether_terminal_event event;
     memcpy(&event, completion->control, sizeof(event));
-    if (completion->cookie != 0 || event.epoch != terminal->epoch ||
+    const struct posix_terminal *terminal =
+        input_terminal(backend, active_terminal(backend));
+    if (completion->cookie != 0 ||
+        event.epoch !=
+            atomic_load_explicit(&backend->view->epoch, memory_order_acquire) ||
         event.session == 0 || event.session != terminal->session ||
         event.group == 0 || event.kind < AETHER_TERMINAL_INTERRUPT ||
         event.kind > AETHER_TERMINAL_WINDOW)
@@ -274,12 +309,15 @@ static void receive_event(struct posix_terminal *terminal,
     posix_signal_group(event.group, signals[event.kind]);
 }
 
-static int background_access(struct posix_terminal *terminal,
+static int background_access(struct posix_terminal *backend,
                              const struct aether_terminal_event *event) {
     struct posix_process *process = posix_find_sender(event->program);
     if (process == NULL)
         return AETHER_DENIED;
-    if (event->epoch != terminal->epoch ||
+    const struct posix_terminal *terminal =
+        input_terminal(backend, active_terminal(backend));
+    if (event->epoch !=
+            atomic_load_explicit(&backend->view->epoch, memory_order_acquire) ||
         event->session != terminal->session || process->terminal != terminal ||
         process->sid != event->session || process->pgid != event->group ||
         process->pgid == terminal->foreground)

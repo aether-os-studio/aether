@@ -23,6 +23,13 @@ INTERPRETERS = {
     "riscv64": "ld-linux-riscv64-lp64d.so.1",
 }
 
+TARGETS = {
+    "x86_64": (64, 62),
+    "aarch64": (64, 183),
+    "riscv32": (32, 243),
+    "riscv64": (64, 243),
+}
+
 
 def elf_class(data):
     """The class of a little-endian ELF object, or None if it is not one."""
@@ -31,17 +38,23 @@ def elf_class(data):
     return {1: 32, 2: 64}.get(data[4])
 
 
-def needed(path):
-    """The `DT_NEEDED` names of one ELF object, or an empty list."""
+def needed(path, architecture=None):
+    """Read `DT_NEEDED` for an ELF object matching the requested target."""
     try:
         with open(path, "rb") as handle:
+            header = handle.read(20)
+            width = elf_class(header)
+            if width is None or len(header) < 20:
+                return []
+            if architecture is not None:
+                machine, = struct.unpack_from("<H", header, 18)
+                if (width, machine) != TARGETS[architecture]:
+                    return []
+            handle.seek(0)
             data = handle.read()
     except OSError:
         return []
-    # A 32-bit target writes a 32-bit object, so what a header and a section
-    # entry are read as is the object's own class, not the reader's.
-    width = elf_class(data)
-    if width is None or len(data) < (64 if width == 64 else 52):
+    if len(data) < (64 if width == 64 else 52):
         return []
     if width == 64:
         section, dynamic_entry = "<IIQQQQIIQQ", "<QQ"

@@ -688,6 +688,22 @@ void posix_signal_group(uint32_t group, unsigned int number) {
     }
 }
 
+int posix_signal_process(uint32_t pid, unsigned int number) {
+    if (pid == 0 || number > AETHER_SIGNAL_LIMIT)
+        return AETHER_INVALID;
+    for (size_t index = 0; index < posix_process_capacity; ++index) {
+        struct posix_process *process = signal_process(index);
+        bool found = process != NULL && process->pid == pid;
+        int result = found && number != 0 ? generate(process, number, NULL, 0,
+                                                     AETHER_SIGNAL_FROM_KERNEL)
+                                          : AETHER_OK;
+        session_pool_put(&posix_process_pool, process);
+        if (found)
+            return result;
+    }
+    return AETHER_NOT_FOUND;
+}
+
 void posix_signal_parent_died(struct posix_process *child) {
     if (child == NULL || child->death_signal == 0)
         return;

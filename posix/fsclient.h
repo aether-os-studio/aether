@@ -35,6 +35,8 @@ bool posix_fsclient_ready(void);
 /* Whether a request that reaches the filesystem is frozen: one was mounted and
  * nothing serves it now. */
 bool posix_fsclient_frozen(void);
+/* Read-only pagers may share backing for the same file at this generation. */
+bool posix_fsclient_data_generation(uint64_t *generation);
 
 /* One ordered request sequence per session, with bounded cross-process
  * concurrency. */

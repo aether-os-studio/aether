@@ -1,9 +1,4 @@
-/* `access`, which is the same question `faccessat` answers, asked about the
-   working directory and with nothing asked about identity.
-
-   The two flags are clear, which is what says so: no descriptor to resolve
-   against and no effective identity to ask about -- there is only one identity
-   here, and `faccessat.c` says what the question comes to without it.
+/* Check a path relative to the working directory using the real IDs.
 
    Copyright (C) 1991-2026 Free Software Foundation, Inc.
    This file is part of the GNU C Library.

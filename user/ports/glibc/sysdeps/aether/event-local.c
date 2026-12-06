@@ -65,15 +65,14 @@ static void eventfd_notify(struct aether_cdev_eventfd *state) {
 static uint64_t eventfd_count(struct aether_cdev_eventfd *state) {
     if (ATOMIC_LLONG_LOCK_FREE != 2)
         __aether_signal_hold();
-    uint64_t count =
-        atomic_load_explicit(&state->count, memory_order_acquire);
+    uint64_t count = atomic_load_explicit(&state->count, memory_order_acquire);
     if (ATOMIC_LLONG_LOCK_FREE != 2)
         __aether_signal_release();
     return count;
 }
 
-static bool eventfd_update(struct aether_cdev_eventfd *state, uint64_t *expected,
-                           uint64_t value) {
+static bool eventfd_update(struct aether_cdev_eventfd *state,
+                           uint64_t *expected, uint64_t value) {
     if (ATOMIC_LLONG_LOCK_FREE != 2)
         __aether_signal_hold();
     bool updated = atomic_compare_exchange_weak_explicit(
@@ -182,7 +181,8 @@ int __aether_eventfd_memory(int descriptor, aether_handle_t *memory) {
     int64_t copy = aether_duplicate_handle(
         counter->memory, 0,
         AETHER_RIGHT_READ | AETHER_RIGHT_WRITE | AETHER_RIGHT_MAP |
-            AETHER_RIGHT_INSPECT | AETHER_RIGHT_TRANSFER | AETHER_RIGHT_DUPLICATE);
+            AETHER_RIGHT_INSPECT | AETHER_RIGHT_TRANSFER |
+            AETHER_RIGHT_DUPLICATE);
     eventfd_put(counter);
     if (copy < 0)
         return (int)copy;
@@ -244,8 +244,15 @@ int __aether_eventfd_create(unsigned int count, int flags) {
     int64_t memory = aether_memory_create(AETHER_PAGE_SIZE, protections);
     if (memory < 0)
         return __aether_finish(__aether_errno((int)memory));
-    int64_t address = aether_map_any(0, (aether_handle_t)memory, 0,
-                                     AETHER_PAGE_SIZE, protections);
+    /* An inherited descriptor refers to the same counter in both processes. */
+    const struct aether_map_options mapping = {
+        .version = AETHER_MAP_OPTIONS_VERSION,
+        .flags = AETHER_MAP_SHARED,
+        .memory = (aether_handle_t)memory,
+        .length = AETHER_PAGE_SIZE,
+        .protections = protections,
+    };
+    int64_t address = aether_map(&mapping);
     if (address < 0) {
         (void)aether_destroy_handle((aether_handle_t)memory);
         return __aether_finish(__aether_errno((int)address));
@@ -624,10 +631,11 @@ int __aether_local_read(int descriptor, void *buffer, size_t size,
                     return 1;
                 }
                 __aether_signal_hold();
-                int waited = __aether_signal_notified() != notified
-                    ? AETHER_INTERRUPTED
-                    : aether_futex_wait((const uint32_t *)&state->sequence,
-                                         sequence, UINT64_MAX);
+                int waited =
+                    __aether_signal_notified() != notified
+                        ? AETHER_INTERRUPTED
+                        : aether_futex_wait((const uint32_t *)&state->sequence,
+                                            sequence, UINT64_MAX);
                 __aether_signal_release();
                 if (__aether_signal_notified() != notified)
                     waited = AETHER_INTERRUPTED;

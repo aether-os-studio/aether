@@ -396,8 +396,8 @@ static void cached_reads_during_write(void) {
     uint8_t data[4] = {1, 2, 3, 4};
     memcpy(memory_destinations[0], data, sizeof(data));
     size_t actual;
-    assert(fsclient_write(NULL, FSCLIENT_TAG | 99, 0, 1000, 0, 4, &actual) ==
-           AETHER_BUSY);
+    assert(fsclient_write(NULL, NULL, FSCLIENT_TAG | 99, 0, 1000, 0, 4,
+                          &actual) == AETHER_BUSY);
     size_t writer = client_index(10);
     assert(posix_fsclient_begin(11) == AETHER_OK);
     const struct fsclient_answer *answer;
@@ -431,8 +431,8 @@ static void metadata_and_disconnect(void) {
     uint8_t bytes[4] = {1, 2, 3, 4};
     memcpy(memory_destinations[0], bytes, sizeof(bytes));
     size_t actual;
-    assert(fsclient_write(NULL, FSCLIENT_TAG | 99, 0, 1000, 0, 4, &actual) ==
-           AETHER_BUSY);
+    assert(fsclient_write(NULL, NULL, FSCLIENT_TAG | 99, 0, 1000, 0, 4,
+                          &actual) == AETHER_BUSY);
     respond(client_index(2), AETHER_OK, NULL, 4);
     respond(reader, AETHER_OK, &old, sizeof(old));
     int status;
@@ -494,8 +494,8 @@ static void metadata_and_disconnect(void) {
     posix_fsclient_release(5);
     // An abandoned mutation must release cache accounting as well.
     assert(posix_fsclient_begin(4) == AETHER_OK);
-    assert(fsclient_write(NULL, FSCLIENT_TAG | 100, 0, 1000, 0, 4, &actual) ==
-           AETHER_BUSY);
+    assert(fsclient_write(NULL, NULL, FSCLIENT_TAG | 100, 0, 1000, 0, 4,
+                          &actual) == AETHER_BUSY);
     size_t write_index = client_index(4);
     assert(requests[write_index].memory == 1000 &&
            requests[write_index].offset == 0);

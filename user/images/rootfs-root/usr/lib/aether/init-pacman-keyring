@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+keyring=$(pacman-conf GPGDir)
+marker="$keyring/.aether-initialized"
+if [ -e "$marker" ] && [ -s "$keyring/pubring.gpg" ] &&
+    [ -s "$keyring/trustdb.gpg" ]; then
+    exit 0
+fi
+
+rm -f -- "$marker"
+trap 'gpgconf --homedir "$keyring" --kill gpg-agent' EXIT
+pacman-key --init
+pacman-key --populate archlinux
+: > "$marker"

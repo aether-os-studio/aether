@@ -25,6 +25,8 @@ enum aether_display_operation {
     AETHER_DISPLAY_INFO,
     AETHER_DISPLAY_CREATE,
     AETHER_DISPLAY_DESTROY,
+    /* Resource ID followed by visible width and height. Zero dimensions
+     * select the full resource, and zero ID turns the scanout off. */
     AETHER_DISPLAY_SCANOUT,
     AETHER_DISPLAY_PRESENT,
     AETHER_DISPLAY_CLOSE,

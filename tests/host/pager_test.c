@@ -12,8 +12,16 @@ static size_t parallel_allocated;
 static bool asynchronous, provider_frozen;
 static bool memory_busy;
 static size_t description_holds, description_puts;
+static uint64_t file_generation;
+static bool creating_file_mapping;
+static bool writable_mapping;
+static size_t file_mappings;
 const struct posix_filesystem posix_fsclient_filesystem = {0};
 bool posix_fsclient_frozen(void) { return provider_frozen; }
+bool posix_fsclient_data_generation(uint64_t *generation) {
+    *generation = file_generation;
+    return !provider_frozen;
+}
 static size_t selected_slot;
 static size_t releases;
 static struct {
@@ -47,6 +55,13 @@ void *urealloc(void *ptr, size_t size) { return realloc(ptr, size); }
 void ufree(void *ptr) { free(ptr); }
 void ulock_lock(struct ulock *lock) { (void)lock; }
 void ulock_unlock(struct ulock *lock) { (void)lock; }
+int usnprintf(char *buffer, size_t size, const char *format, ...) {
+    va_list arguments;
+    va_start(arguments, format);
+    int result = vsnprintf(buffer, size, format, arguments);
+    va_end(arguments);
+    return result;
+}
 int64_t aether_get_kernel_info(uint64_t selector, uint64_t offset, void *data,
                                size_t size) {
     (void)offset;
@@ -130,6 +145,11 @@ int64_t aether_channel_create(aether_handle_t object) {
 }
 int64_t aether_memory_create(size_t size, uint32_t protections) {
     (void)protections;
+    if (creating_file_mapping) {
+        assert(size == AETHER_PAGE_SIZE);
+        ++file_mappings;
+        return 2;
+    }
     assert(size == PAGER_CHUNK);
     if (parallel_allocation)
         return (int64_t)(10 + parallel_allocated++);
@@ -159,8 +179,11 @@ int aether_memory_busy(aether_handle_t memory) {
 int64_t aether_duplicate_handle(aether_handle_t memory,
                                 aether_handle_t destination, uint32_t rights) {
     assert(memory == 2 && destination == 0);
-    assert(rights ==
-           (AETHER_RIGHT_MAP | AETHER_RIGHT_READ | AETHER_RIGHT_TRANSFER));
+    uint32_t expected =
+        AETHER_RIGHT_MAP | AETHER_RIGHT_READ | AETHER_RIGHT_TRANSFER;
+    if (writable_mapping)
+        expected |= AETHER_RIGHT_WRITE;
+    assert(rights == expected);
     memory_busy = true;
     return 5;
 }
@@ -198,6 +221,10 @@ int posix_fsclient_begin(uint64_t cookie) {
     assert(selected_slot <= PAGER_READS);
     return AETHER_OK;
 }
+int posix_fsclient_begin_file(uint64_t cookie, uint64_t order, bool serial) {
+    assert(!serial && (order == 0 || order == 2));
+    return posix_fsclient_begin(cookie);
+}
 void posix_fsclient_release(uint64_t cookie) {
     assert((size_t)(UINT64_MAX - cookie) <= PAGER_READS);
     ++releases;
@@ -220,10 +247,12 @@ int64_t posix_vfs_image_view(const void *data, size_t file_size, size_t total,
     return AETHER_NOT_SUPPORTED;
 }
 
-static int write_pages(void *context, uint64_t identifier, uint64_t offset,
+static int write_pages(void *context, const struct posix_process *process,
+                       uint64_t identifier, uint64_t offset,
                        aether_handle_t memory, uint64_t memory_offset,
                        size_t length, size_t *actual) {
     (void)context;
+    (void)process;
     (void)identifier;
     /* Complete an unrelated read while writeback is using its buffer. */
     memset(buffer, 0xee, sizeof(buffer));
@@ -409,6 +438,55 @@ int main(void) {
     unsigned int previous_closes = closes;
     posix_pager_collect(PAGER_COLLECT_INTERVAL);
     assert(entries.live == NULL && closes == previous_closes + 1);
+
+    struct aether_posix_control mapping = {
+        .arguments = {0, 0, AETHER_PAGE_SIZE, AETHER_PROT_READ}};
+    struct posix_description another = description;
+    another.entry.identifier = description.entry.identifier = 2;
+    provider_frozen = false;
+    creating_file_mapping = true;
+    process->descriptors[0].description = &description;
+    assert(posix_map_file(process, &mapping) == AETHER_OK);
+    process->descriptors[0].description = &another;
+    assert(posix_map_file(process, &mapping) == AETHER_OK &&
+           file_mappings == 1);
+    ++file_generation;
+    assert(posix_map_file(process, &mapping) == AETHER_OK &&
+           file_mappings == 2);
+    provider_frozen = true;
+    assert(posix_map_file(process, &mapping) == AETHER_OK &&
+           file_mappings == 3);
+    memory_busy = false;
+    posix_pager_collect(2 * PAGER_COLLECT_INTERVAL);
+    assert(entries.live == NULL);
+
+    description.status = another.status =
+        AETHER_POSIX_READ | AETHER_POSIX_WRITE;
+    description.entry.mode = another.entry.mode = 0100600;
+    description.entry.size = another.entry.size = page / 2;
+    mapping.arguments[AETHER_POSIX_MAP_FILE_PROTECTIONS] =
+        AETHER_PROT_READ | AETHER_PROT_WRITE;
+    mapping.arguments[AETHER_POSIX_MAP_FILE_FLAGS] =
+        AETHER_POSIX_MAP_FILE_SHARED;
+    writable_mapping = true;
+    process->descriptors[0].description = &description;
+    assert(posix_map_file(process, &mapping) == AETHER_OK &&
+           file_mappings == 4);
+    process->descriptors[0].description = &another;
+    ++file_generation;
+    assert(posix_map_file(process, &mapping) == AETHER_OK &&
+           file_mappings == 4);
+    struct pager_entry *shared = (void *)entries.live;
+    assert(shared->shared_file && shared->length == page / 2);
+    buffer[0] = 0x6b;
+    assert(posix_pager_written(2, page / 2, 1, 1) == AETHER_OK);
+    assert(!page_filled(shared, 0) && shared->length == page / 2 + 1);
+    shared->filled[0] = 1;
+    assert(posix_pager_written(2, page / 2, 1, 1) == AETHER_OK);
+    assert(supplied[page / 2] == 0x6b);
+    memory_busy = false;
+    posix_pager_collect(3 * PAGER_COLLECT_INTERVAL);
+    assert(entries.live == NULL);
     free(process);
     puts("pager: advisory reads return before I/O, preserve offsets, bound "
          "backlog and release offline holds");

@@ -292,8 +292,11 @@ int usb_bus_poll(struct usb_bus *bus, int64_t now) {
                 return result;
             if (!status.connected || (status.changed && state->connected) ||
                 (state->state == PORT_ACTIVE && !status.enabled)) {
-                if (state->state == PORT_ACTIVE && status.connected &&
-                    !status.changed && !status.enabled)
+                if (!status.connected && state->connected)
+                    report(bus, port, "port disconnected", 0);
+                else if (status.changed && state->connected)
+                    report(bus, port, "port connection changed", 0);
+                else if (state->state == PORT_ACTIVE && !status.enabled)
                     report(bus, port, "port disabled, enumerating again", 0);
                 result = remove_port(bus, port);
                 if (result != AETHER_OK)

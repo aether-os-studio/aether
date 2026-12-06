@@ -220,8 +220,10 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             starts_with(configuration.data + start, end - start, "stdio ");
         bool is_session =
             starts_with(configuration.data + start, end - start, "session ");
-        bool is_program = is_session || starts_with(configuration.data + start,
-                                                    end - start, "program ");
+        bool is_init = is_session || starts_with(configuration.data + start,
+                                                 end - start, "init ");
+        bool is_program = is_init || starts_with(configuration.data + start,
+                                                 end - start, "program ");
         bool is_environment =
             starts_with(configuration.data + start, end - start, "env ");
         if (optional && is_bus)
@@ -243,7 +245,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         else if (is_stdio)
             start += 6;
         else if (is_program)
-            start += 8;
+            start += is_init && !is_session ? 5 : 8;
         else if (is_environment)
             start += 4;
         else if (starts_with(configuration.data + start, end - start,
@@ -314,10 +316,14 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             continue;
         }
         if (is_stdio || is_program || is_environment) {
+            uint32_t flags =
+                is_init ? AETHER_POSIX_SPAWN_INIT | AETHER_POSIX_SPAWN_SETSID : 0;
+            if (is_session)
+                flags |= AETHER_POSIX_SPAWN_CTTY;
             result = is_environment ? init_program_environment(path)
                      : is_stdio ? init_standard_streams(bootstrap, bus_channel,
                                                         path, info.page_size)
-                                : init_program_start(path, is_session);
+                                : init_program_start(path, flags);
             if (result != AETHER_OK) {
                 if (!optional) {
                     report_error("init: cannot configure or start POSIX program", result);
@@ -327,8 +333,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                 warn_error("init: optional POSIX entry unavailable", result);
                 warn(path);
             }
-            /* The session is the POSIX init -- the program the boot is handed to, and the one that decides what the root is. */
-            if (is_session && !handed_over) {
+            if (is_init && result == AETHER_OK && !handed_over) {
                 (void)aether_unmap(0, (uint64_t)image, length);
                 (void)aether_destroy_handle(bootstrap->initramfs);
                 handed_over = true;

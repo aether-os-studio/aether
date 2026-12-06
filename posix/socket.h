@@ -7,7 +7,14 @@
 
 /* The process a socket's peer is, for the credentials it is described by. */
 struct posix_process;
+struct posix_request;
+struct posix_description;
 struct posix_socket;
+struct posix_peer_credentials {
+    int32_t pid;
+    uint32_t uid;
+    uint32_t gid;
+};
 /* Linux sockaddr_un wire representation. Abstract names may contain NULs. */
 struct posix_unix_address {
     uint16_t family;
@@ -40,8 +47,10 @@ struct posix_socket_ops {
     int (*bind_address)(struct posix_socket *socket,
                         struct posix_process *process, const void *address,
                         size_t length);
-    int (*listen)(struct posix_socket *socket, uint32_t backlog);
+    int (*listen)(struct posix_socket *socket, uint32_t backlog,
+                  const struct posix_process *process);
     int (*connect)(struct posix_socket *socket, const char *path,
+                   const struct posix_description *target,
                    struct posix_process *process, uint32_t descriptor);
     /* And the same thing for reaching one. */
     int (*connect_address)(struct posix_socket *socket, const void *address,
@@ -89,10 +98,7 @@ struct posix_socket {
     struct ubpf_instruction *filter;
     size_t filter_count;
     /* Who is on the other end. */
-    uint32_t peer_pid;
-    uint32_t peer_uid;
-    uint32_t peer_gid;
-    bool peer_known;
+    struct posix_peer_credentials peer;
     /* The name this socket has been given, if it has one. */
     struct unix_listener *listener;
     /* Where the messages addressed to this socket are put, for a socket that
@@ -117,9 +123,6 @@ void posix_socket_free(struct posix_socket *socket);
 void posix_socket_close(struct posix_socket *socket);
 int posix_socket_setsockopt(struct posix_socket *socket, uint32_t level,
                             uint32_t option, const void *value, size_t length);
-int posix_socket_getsockopt(struct posix_socket *socket, uint32_t level,
-                            uint32_t option, void *value, size_t capacity,
-                            size_t *length);
 
 /* A setsockopt or a getsockopt, as it arrives: the descriptor's socket answers
  * it and the value moves in or out through the request's memory. */
@@ -145,7 +148,10 @@ int posix_socket_bind_address(struct posix_process *process,
                               const struct aether_completion *completion,
                               uint32_t page);
 int posix_socket_connect(struct posix_process *process, uint64_t descriptor,
-                         const char *path);
+                         const char *path,
+                         const struct posix_description *target);
+struct unix_listener *posix_socket_path_hold(uint64_t node);
+void posix_socket_path_put(struct unix_listener *listener);
 /* And the other door into a connect: an address that is bytes rather than a
  * name, arriving the way a bind's does and for the same reason. */
 int posix_socket_connect_address(struct posix_process *process,
@@ -169,6 +175,8 @@ int posix_socket_accept(struct posix_process *process, uint64_t descriptor,
  * requests comes round. */
 bool posix_socket_accept_ready(struct posix_process *process,
                                uint64_t descriptor);
+bool posix_socket_connect_ready(const struct posix_request *request);
+void posix_socket_connect_release(struct posix_request *request);
 int posix_socket_address(struct posix_process *process,
                          struct aether_posix_control *control,
                          aether_handle_t memory,
@@ -177,7 +185,6 @@ int posix_socket_address(struct posix_process *process,
 
 /* Where a message sent to a name goes: the ring of the socket bound to that
  * path. */
-int posix_socket_inbox(const char *path, struct posix_pipe **ring);
 /* The same for a name this family keeps rather than one a directory holds. */
 int posix_socket_inbox_held(const char *name, size_t length,
                             struct posix_pipe **ring);
@@ -192,6 +199,8 @@ int posix_socket_addressed_destination(struct posix_process *process,
  */
 int posix_socket_destination(const struct posix_process *process,
                              uint64_t descriptor, struct posix_pipe **ring);
+bool posix_socket_send_resolves_name(const struct posix_process *process,
+                                     uint64_t descriptor, bool addressed);
 /* Whether the socket a descriptor names answered the readiness question itself.
  */
 bool posix_socket_poll(const struct posix_process *process, uint32_t descriptor,

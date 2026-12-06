@@ -61,7 +61,7 @@ fi
 echo "udev: the daemon is up"
 
 # Driver discovery is asynchronous. Wait for the DRM sysfs entry before
-# coldplug so this check also exercises the device Weston enumerates.
+# coldplug so this check also exercises the device compositors enumerate.
 waited=0
 while [ ! -e /sys/class/drm/card0/uevent ] && [ "$waited" -lt "$bound" ]; do
     sleep 0.1
@@ -108,6 +108,12 @@ for index in 0 1; do
         failed=yes
         ;;
     esac
+    parent="/sys/class/input/input$index"
+    if [ "$(cd -P "$node/device" && pwd -P)" != "$(cd -P "$parent" && pwd -P)" ] ||
+       [ ! -r "$parent/capabilities/ev" ]; then
+        echo "udev: $node is missing its input parent or capabilities"
+        failed=yes
+    fi
 done
 
 answer="$(ask /sys/class/drm/card0)"

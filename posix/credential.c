@@ -1,4 +1,5 @@
 #include "credential.h"
+#include "nodes.h"
 #include <aether/posix.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
@@ -113,15 +114,43 @@ void posix_credential_setid(struct posix_process *process,
     ulock_unlock(&process->capability_lock);
 }
 
-bool posix_credential_group(const struct posix_process *process,
-                            uint32_t group) {
-    if (group == process->gid || group == process->egid ||
-        group == process->sgid)
+static bool group_member(uint32_t primary, const uint32_t *groups,
+                         uint32_t count, uint32_t group) {
+    if (group == primary)
         return true;
-    for (uint32_t index = 0; index < process->group_count; ++index)
-        if (process->groups[index] == group)
+    for (uint32_t index = 0; index < count; ++index)
+        if (groups[index] == group)
             return true;
     return false;
+}
+
+bool posix_credential_group(const struct posix_process *process,
+                            uint32_t group) {
+    return group_member(process->egid, process->groups, process->group_count,
+                        group);
+}
+
+struct posix_file_identity
+posix_credential_file_identity(const struct posix_process *process,
+                               bool effective) {
+    struct posix_file_identity identity = {
+        .uid = effective ? process->euid : process->uid,
+        .gid = effective ? process->egid : process->gid,
+        .groups = process->groups,
+        .group_count = process->group_count,
+    };
+    if (effective)
+        identity.capabilities =
+            __atomic_load_n(&process->capabilities.effective, __ATOMIC_ACQUIRE);
+    else if (identity.uid == 0)
+        identity.capabilities = process->capabilities.permitted;
+    return identity;
+}
+
+bool posix_file_identity_group(const struct posix_file_identity *identity,
+                               uint32_t group) {
+    return group_member(identity->gid, identity->groups, identity->group_count,
+                        group);
 }
 
 struct posix_owner posix_credential_owner(const struct posix_process *process) {
@@ -129,29 +158,43 @@ struct posix_owner posix_credential_owner(const struct posix_process *process) {
 }
 
 /* The bit of a mode the three classes start at. */
-static uint32_t class_shift(const struct posix_process *process,
+static uint32_t class_shift(const struct posix_file_identity *identity,
                             const struct aether_archive_entry *entry) {
-    if (process->euid == entry->uid)
+    if (identity->uid == entry->uid)
         return 6;
-    if (posix_credential_group(process, entry->gid))
+    if (posix_file_identity_group(identity, entry->gid))
         return 3;
     return 0;
+}
+
+bool posix_file_identity_access(const struct posix_file_identity *identity,
+                                const struct aether_archive_entry *entry,
+                                uint32_t access) {
+    bool allowed;
+    if (!posix_nodes_access(identity, entry->identifier, access, &allowed)) {
+        uint32_t wanted = access << class_shift(identity, entry);
+        allowed = (entry->mode & wanted) == wanted;
+    }
+    if (allowed)
+        return true;
+    bool directory = (entry->mode & 0170000U) == 0040000U;
+    if ((identity->capabilities &
+         (UINT64_C(1) << AETHER_POSIX_CAP_DAC_OVERRIDE)) != 0 &&
+        ((access & POSIX_ACCESS_EXECUTE) == 0 || directory ||
+         (entry->mode & 0111U) != 0))
+        return true;
+    return (identity->capabilities &
+            (UINT64_C(1) << AETHER_POSIX_CAP_DAC_READ_SEARCH)) != 0 &&
+           (access & POSIX_ACCESS_WRITE) == 0 &&
+           ((access & POSIX_ACCESS_EXECUTE) == 0 || directory);
 }
 
 bool posix_credential_access(const struct posix_process *process,
                              const struct aether_archive_entry *entry,
                              uint32_t access) {
-    uint32_t wanted = access << class_shift(process, entry);
-    if ((entry->mode & wanted) == wanted)
-        return true;
-    bool directory = (entry->mode & 0170000U) == 0040000U;
-    if (posix_capable(process, AETHER_POSIX_CAP_DAC_OVERRIDE) &&
-        ((access & POSIX_ACCESS_EXECUTE) == 0 || directory ||
-         (entry->mode & 0111U) != 0))
-        return true;
-    return posix_capable(process, AETHER_POSIX_CAP_DAC_READ_SEARCH) &&
-           (access & POSIX_ACCESS_WRITE) == 0 &&
-           ((access & POSIX_ACCESS_EXECUTE) == 0 || directory);
+    struct posix_file_identity identity =
+        posix_credential_file_identity(process, true);
+    return posix_file_identity_access(&identity, entry, access);
 }
 
 bool posix_credential_owns(const struct posix_process *process,
@@ -180,7 +223,7 @@ static bool user_permitted(const struct posix_process *process, uint32_t id) {
  * that is one of those people may become one of them. */
 static bool group_permitted(const struct posix_process *process, uint32_t id) {
     return posix_capable(process, AETHER_POSIX_CAP_SETGID) ||
-           posix_credential_group(process, id);
+           id == process->gid || id == process->egid || id == process->sgid;
 }
 
 /* Read three identities out of the request's slots, refusing a request that

@@ -86,18 +86,6 @@ packages:
           AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "init"]
-  - name: aether-session
-    architecture: "@OPTION:arch@"
-    from_source: user
-    pkgs_required: ["glibc", "aether-libsys"]
-    build:
-      - containerless: true
-        environ:
-          AETHER_ARCH: "@OPTION:arch@"
-          AETHER_BUILD: "@THIS_BUILD_DIR@"
-          AETHER_SYSROOT: "@SYSROOT_DIR@"
-          DESTDIR: "@THIS_COLLECT_DIR@"
-        args: ["@SOURCE_ROOT@/tools/build-session.sh"]
   - name: aether-liblcompat
     labels: [config-LINUX_DRIVERS]
     architecture: "@OPTION:arch@"

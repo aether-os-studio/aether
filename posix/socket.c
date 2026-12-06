@@ -54,6 +54,7 @@
 #define SO_ACCEPTCONN 30U
 #define SO_PROTOCOL 38U
 #define SO_DOMAIN 39U
+#define SO_COOKIE 57U
 #define SO_ATTACH_FILTER 26U
 #define SO_DETACH_FILTER 27U
 
@@ -70,7 +71,7 @@
  * the process that connected. */
 struct unix_pending {
     struct posix_pipe_end *end;
-    uint32_t peer;
+    struct posix_peer_credentials peer;
 };
 
 /* How much room the name has, and where in the address it starts. */
@@ -101,11 +102,7 @@ struct unix_listener {
     bool held;
     size_t name_length;
     char bound_name[UNIX_PATH_MAX];
-    /* The process that bound the socket, which is who a program that connects
-     * is told it is talking to: the accepting process is not known until it
-     * accepts, and the credentials of a connection are asked of the side that
-     * was there first. */
-    uint32_t owner;
+    struct posix_peer_credentials credentials;
     uint32_t backlog;
     uint32_t options;
     bool listening;
@@ -155,6 +152,14 @@ static struct unix_listener *listener_find(uint64_t node) {
     return found;
 }
 
+struct unix_listener *posix_socket_path_hold(uint64_t node) {
+    return listener_find(node);
+}
+
+void posix_socket_path_put(struct unix_listener *listener) {
+    session_pool_put(&listener_pool, listener);
+}
+
 /* The socket answering to a name the family keeps. */
 static struct unix_listener *listener_find_held(const char *name,
                                                 size_t length) {
@@ -192,6 +197,9 @@ static void listener_release(struct unix_listener *listener) {
     struct posix_pipe_end *waiting[UNIX_BACKLOG_LIMIT];
     unsigned int count = 0;
     ulock_lock(&listener_pool.lock);
+    listener->listening = false;
+    listener->node = 0;
+    listener->held = false;
     for (unsigned int index = 0; index < listener->count; ++index) {
         unsigned int slot = (listener->head + index) % UNIX_BACKLOG_LIMIT;
         waiting[count++] = listener->waiting[slot].end;
@@ -243,10 +251,15 @@ static int unix_dgram_bind(struct posix_socket *socket,
 static int unix_dgram_bind_address(struct posix_socket *socket,
                                    struct posix_process *process,
                                    const void *address, size_t length);
-static int unix_listen(struct posix_socket *socket, uint32_t backlog);
+static int unix_listen(struct posix_socket *socket, uint32_t backlog,
+                       const struct posix_process *process);
+static int unix_inbox(const struct posix_process *process, const char *path,
+                      struct posix_pipe **ring);
 static int unix_connect(struct posix_socket *socket, const char *path,
+                        const struct posix_description *target,
                         struct posix_process *process, uint32_t descriptor);
 static int unix_dgram_connect(struct posix_socket *socket, const char *path,
+                              const struct posix_description *target,
                               struct posix_process *process,
                               uint32_t descriptor);
 static int unix_accept(struct posix_socket *socket,
@@ -255,7 +268,7 @@ static int unix_accept(struct posix_socket *socket,
 /* Named here because a connect arrives through two doors -- one for a name in
  * the filesystem and one for a name the family keeps -- and both of them end in
  * this, which is defined beside the one that comes first. */
-static int unix_pair(struct unix_listener *listener,
+static int unix_pair(struct unix_listener *listener, uint64_t node,
                      struct posix_process *process, uint32_t descriptor);
 static int unix_address(const struct posix_socket *socket, bool peer,
                         void *address, size_t capacity, size_t *length,
@@ -711,6 +724,13 @@ posix_socket_ops_for(uint32_t domain, uint32_t type, uint32_t protocol) {
     return NULL;
 }
 
+static struct posix_peer_credentials
+peer_credentials(const struct posix_process *process) {
+    struct posix_owner owner = posix_credential_owner(process);
+    return (struct posix_peer_credentials){
+        .pid = (int32_t)process->pid, .uid = owner.uid, .gid = owner.gid};
+}
+
 int posix_socket_init(struct posix_socket *socket, uint32_t domain,
                       uint32_t type, uint32_t protocol,
                       const struct posix_process *peer) {
@@ -724,13 +744,8 @@ int posix_socket_init(struct posix_socket *socket, uint32_t domain,
                                     .protocol = protocol,
                                     .send_buffer = SOCKET_BUFFER,
                                     .receive_buffer = SOCKET_BUFFER};
-    /* The pid is taken and the two ids are left at zero, which is what they are
-     * for every process here: this system has one user, and the C library
-     * answers getuid and getgid with zero without asking anyone. */
-    if (peer != NULL) {
-        socket->peer_pid = peer->pid;
-        socket->peer_known = true;
-    }
+    if (peer != NULL)
+        socket->peer = peer_credentials(peer);
     return AETHER_OK;
 }
 
@@ -759,9 +774,19 @@ int posix_socket_setsockopt(struct posix_socket *socket, uint32_t level,
     return socket->ops->setsockopt(socket, level, option, value, length);
 }
 
-int posix_socket_getsockopt(struct posix_socket *socket, uint32_t level,
-                            uint32_t option, void *value, size_t capacity,
-                            size_t *length) {
+static int description_getsockopt(const struct posix_description *description,
+                                  uint32_t level, uint32_t option, void *value,
+                                  size_t capacity, size_t *length) {
+    if (level == SOL_SOCKET && option == SO_COOKIE) {
+        /* Aliases share the description, and each socket has its own. */
+        if (capacity < sizeof(description->identifier))
+            return AETHER_INVALID;
+        memcpy(value, &description->identifier,
+               sizeof(description->identifier));
+        *length = sizeof(description->identifier);
+        return AETHER_OK;
+    }
+    struct posix_socket *socket = description->socket;
     if (socket->ops == NULL || socket->ops->getsockopt == NULL)
         return AETHER_NOT_SUPPORTED;
     return socket->ops->getsockopt(socket, level, option, value, capacity,
@@ -914,20 +939,12 @@ static int socket_getsockopt(struct posix_socket *socket, uint32_t level,
         return AETHER_OK;
     }
     case SO_PEERCRED: {
-        /* Three numbers, pid first, which is the shape the Linux structure has.
-         */
-        if (!socket->peer_known)
+        if (socket->peer.pid == 0)
             return AETHER_POSIX_NOT_CONNECTED;
-        struct {
-            int32_t pid;
-            uint32_t uid;
-            uint32_t gid;
-        } credentials = {(int32_t)socket->peer_pid, socket->peer_uid,
-                         socket->peer_gid};
-        if (capacity < sizeof(credentials))
+        if (capacity < sizeof(socket->peer))
             return AETHER_INVALID;
-        memcpy(value, &credentials, sizeof(credentials));
-        *length = sizeof(credentials);
+        memcpy(value, &socket->peer, sizeof(socket->peer));
+        *length = sizeof(socket->peer);
         return AETHER_OK;
     }
     default:
@@ -991,7 +1008,6 @@ static int unix_bind(struct posix_socket *socket, struct posix_process *process,
         return result;
     }
     listener->node = entry.identifier;
-    listener->owner = process->pid;
     socket->listener = listener;
     return AETHER_OK;
 }
@@ -1063,7 +1079,6 @@ static int unix_bind_address(struct posix_socket *socket,
     listener->held = true;
     listener->name_length = name_length;
     memcpy(listener->bound_name, name, name_length);
-    listener->owner = process->pid;
     socket->listener = listener;
     return AETHER_OK;
 }
@@ -1101,11 +1116,9 @@ static int unix_connect_address(struct posix_socket *socket,
         return AETHER_POSIX_CONNECTION_REFUSED;
     struct unix_listener *listener =
         listener_find_held(named.path + 1, name_length);
-    if (listener == NULL || !listener->listening) {
-        session_pool_put(&listener_pool, listener);
+    if (listener == NULL)
         return AETHER_POSIX_CONNECTION_REFUSED;
-    }
-    int result = unix_pair(listener, process, descriptor);
+    int result = unix_pair(listener, 0, process, descriptor);
     session_pool_put(&listener_pool, listener);
     return result;
 }
@@ -1116,14 +1129,12 @@ static int unix_connect_address(struct posix_socket *socket,
  * name, because the name is what a sender resolves and this is the end it puts
  * a message through. */
 static int unix_dgram_receive(struct posix_socket *socket,
-                              struct posix_process *process,
                               struct unix_listener *listener) {
     struct posix_pipe_end *reading = NULL;
     struct posix_pipe_end *writing = NULL;
     int result = posix_pipe_simplex_pair(&reading, &writing);
     if (result != AETHER_OK)
         return result;
-    listener->owner = process->pid;
     listener->inbox = writing;
     socket->listener = listener;
     socket->inbox = reading->reads;
@@ -1166,7 +1177,7 @@ static int unix_dgram_bind(struct posix_socket *socket,
     struct unix_listener *listener = listener_claim();
     if (listener == NULL)
         return AETHER_LIMIT;
-    result = unix_dgram_receive(socket, process, listener);
+    result = unix_dgram_receive(socket, listener);
     if (result != AETHER_OK) {
         session_pool_release(&listener_pool, listener);
         return result;
@@ -1216,11 +1227,12 @@ static int unix_dgram_bind_address(struct posix_socket *socket,
     listener->held = true;
     listener->name_length = name_length;
     memcpy(listener->bound_name, name, name_length);
-    return unix_dgram_receive(socket, process, listener);
+    return unix_dgram_receive(socket, listener);
 }
 
 /* A datagram socket that has been given somewhere to send. */
 static int unix_dgram_connect(struct posix_socket *socket, const char *path,
+                              const struct posix_description *target,
                               struct posix_process *process,
                               uint32_t descriptor) {
     struct posix_description *description =
@@ -1232,11 +1244,13 @@ static int unix_dgram_connect(struct posix_socket *socket, const char *path,
      * made once, and asking again would be asking for one to be replaced. */
     if (description->pipe != NULL || socket->destination != NULL)
         return AETHER_POSIX_ALREADY_CONNECTED;
+    if (target != NULL)
+        return AETHER_NOT_SUPPORTED;
     size_t length = strlen(path);
     if (length == 0 || length >= UNIX_PATH_MAX)
         return AETHER_POSIX_NAME_TOO_LONG;
     struct posix_pipe *ring = NULL;
-    int result = posix_socket_inbox(path, &ring);
+    int result = unix_inbox(process, path, &ring);
     if (result != AETHER_OK)
         return result == AETHER_NOT_FOUND ? AETHER_POSIX_CONNECTION_REFUSED
                                           : result;
@@ -1248,7 +1262,8 @@ static int unix_dgram_connect(struct posix_socket *socket, const char *path,
     return AETHER_OK;
 }
 
-static int unix_listen(struct posix_socket *socket, uint32_t backlog) {
+static int unix_listen(struct posix_socket *socket, uint32_t backlog,
+                       const struct posix_process *process) {
     /* A socket with no name has nothing to listen on. */
     if (socket->listener == NULL)
         return AETHER_INVALID;
@@ -1257,6 +1272,8 @@ static int unix_listen(struct posix_socket *socket, uint32_t backlog) {
     if (backlog > UNIX_BACKLOG_LIMIT)
         backlog = UNIX_BACKLOG_LIMIT;
     ulock_lock(&listener_pool.lock);
+    if (!socket->listener->listening)
+        socket->listener->credentials = peer_credentials(process);
     socket->listener->listening = true;
     socket->listener->backlog = backlog;
     socket->listener->options = socket->options;
@@ -1264,64 +1281,81 @@ static int unix_listen(struct posix_socket *socket, uint32_t backlog) {
     return AETHER_OK;
 }
 
+bool posix_socket_connect_ready(const struct posix_request *request) {
+    struct unix_listener *listener = request->connect_listener;
+    ulock_lock(&listener_pool.lock);
+    bool ready = !listener->listening ||
+                 (request->connect_node != 0 &&
+                  request->connect_node != listener->node) ||
+                 listener->count < listener->backlog;
+    ulock_unlock(&listener_pool.lock);
+    return ready;
+}
+
+void posix_socket_connect_release(struct posix_request *request) {
+    if (request->connect_listener == NULL)
+        return;
+    session_pool_put(&listener_pool, request->connect_listener);
+    request->connect_listener = NULL;
+    request->connect_node = 0;
+}
+
+/* Called with the listener lock, both before allocation and before enqueue. */
+static int unix_connect_room(struct unix_listener *listener, uint64_t node,
+                             struct posix_process *process,
+                             uint32_t descriptor) {
+    if (!listener->listening || (node != 0 && node != listener->node))
+        return AETHER_POSIX_CONNECTION_REFUSED;
+    if (listener->count < listener->backlog)
+        return AETHER_OK;
+    if ((process->descriptors[descriptor].description->status &
+         AETHER_POSIX_NONBLOCK) != 0 ||
+        process->request == NULL)
+        return AETHER_POSIX_WOULD_BLOCK;
+    session_pool_hold_locked(&listener_pool, listener);
+    process->request->connect_listener = listener;
+    process->request->connect_node = node;
+    return AETHER_BUSY;
+}
+
 /* The two ends of one connection, made and handed over. */
-static int unix_pair(struct unix_listener *listener,
+static int unix_pair(struct unix_listener *listener, uint64_t node,
                      struct posix_process *process, uint32_t descriptor) {
-    /* The cheap answer, asked before the pair is made so that a listener with a
-     * full backlog costs nothing. */
-    if (listener->count >= listener->backlog)
-        return AETHER_BUSY;
-    struct posix_pipe_end *near = NULL;
-    struct posix_pipe_end *far = NULL;
-    int result = posix_pipe_pair(&near, &far);
+    ulock_lock(&listener_pool.lock);
+    int result = unix_connect_room(listener, node, process, descriptor);
+    ulock_unlock(&listener_pool.lock);
     if (result != AETHER_OK)
         return result;
-    /* Where in the backlog the connection goes, the putting of it there and the
-     * count of what is there are one step. */
+    struct posix_pipe_end *near = NULL;
+    struct posix_pipe_end *far = NULL;
+    result = posix_pipe_pair(&near, &far);
+    if (result != AETHER_OK)
+        return result;
+    /* Publish the pending connection only after both endpoints are ready. */
     ulock_lock(&listener_pool.lock);
-    bool room = listener->count < listener->backlog;
-    unsigned int slot = 0;
-    if (room) {
+    result = unix_connect_room(listener, node, process, descriptor);
+    if (result == AETHER_OK)
+        result = posix_connect_description(process, descriptor, near,
+                                           listener->credentials);
+    if (result == AETHER_OK) {
         posix_pipe_socket_options(far, listener->options);
-        slot = (listener->head + listener->count) % UNIX_BACKLOG_LIMIT;
-        listener->waiting[slot] =
-            (struct unix_pending){.end = far, .peer = process->pid};
+        unsigned int slot =
+            (listener->head + listener->count) % UNIX_BACKLOG_LIMIT;
+        listener->waiting[slot] = (struct unix_pending){
+            .end = far, .peer = peer_credentials(process)};
         ++listener->count;
         posix_poll_publish(&listener->poll, AETHER_POSIX_POLL_READABLE);
     }
     ulock_unlock(&listener_pool.lock);
-    if (!room) {
+    if (result != AETHER_OK) {
         posix_pipe_close(near);
         posix_pipe_close(far);
-        return AETHER_BUSY;
     }
-    result =
-        posix_connect_description(process, descriptor, near, listener->owner);
-    if (result != AETHER_OK) {
-        /* The connection did not become a descriptor on the program that asked
-         * for it, so what was put in the backlog goes back -- unless an accept
-         * has taken it in the meantime, which it can have: the entry is in the
-         * list from the moment it is put there, and accepting it is the whole
-         * point of the list. */
-        ulock_lock(&listener_pool.lock);
-        bool ours = listener->waiting[slot].end == far;
-        if (ours) {
-            listener->waiting[slot] = (struct unix_pending){0};
-            --listener->count;
-            posix_poll_publish(&listener->poll, listener->count
-                                                    ? AETHER_POSIX_POLL_READABLE
-                                                    : 0);
-        }
-        ulock_unlock(&listener_pool.lock);
-        posix_pipe_close(near);
-        if (ours)
-            posix_pipe_close(far);
-        return result;
-    }
-    return AETHER_OK;
+    return result;
 }
 
 static int unix_connect(struct posix_socket *socket, const char *path,
+                        const struct posix_description *target,
                         struct posix_process *process, uint32_t descriptor) {
     struct posix_description *description =
         socket_description(process, descriptor);
@@ -1331,21 +1365,30 @@ static int unix_connect(struct posix_socket *socket, const char *path,
         (socket->listener != NULL && socket->listener->listening))
         return AETHER_POSIX_ALREADY_CONNECTED;
     struct aether_archive_entry entry;
-    int result = posix_vfs_lookup(path, &entry);
-    if (result != AETHER_OK)
-        return result == AETHER_NOT_FOUND ? AETHER_POSIX_CONNECTION_REFUSED
-                                          : result;
+    if (target != NULL) {
+        entry = target->entry;
+        (void)posix_nodes_refresh(entry.identifier, &entry);
+    } else {
+        int result = posix_vfs_lookup(path, &entry);
+        if (result != AETHER_OK)
+            return result == AETHER_NOT_FOUND ? AETHER_POSIX_CONNECTION_REFUSED
+                                              : result;
+    }
     /* A name that is there and is not a socket, or is a socket nobody is
      * listening on, is a name nothing answers to. */
-    struct unix_listener *listener = (entry.mode & 0170000U) == 0140000U
-                                         ? listener_find(entry.identifier)
-                                         : NULL;
-    if (listener == NULL || !listener->listening) {
-        session_pool_put(&listener_pool, listener);
+    if ((entry.mode & 0170000U) != 0140000U)
         return AETHER_POSIX_CONNECTION_REFUSED;
-    }
-    result = unix_pair(listener, process, descriptor);
-    session_pool_put(&listener_pool, listener);
+    if (!posix_credential_access(process, &entry, POSIX_ACCESS_WRITE))
+        return AETHER_POSIX_ACCESS;
+    struct unix_listener *listener =
+        target != NULL ? target->socket_path : listener_find(entry.identifier);
+    if (listener == NULL)
+        return AETHER_POSIX_CONNECTION_REFUSED;
+    /* A procfs descriptor keeps the original socket reachable after unlink. */
+    int result = unix_pair(listener, target == NULL ? entry.identifier : 0,
+                           process, descriptor);
+    if (target == NULL)
+        session_pool_put(&listener_pool, listener);
     return result;
 }
 
@@ -1380,10 +1423,7 @@ static int unix_accept(struct posix_socket *socket,
      * as its peer. */
     struct posix_socket shape = *socket;
     shape.listener = NULL;
-    shape.peer_pid = pending.peer;
-    shape.peer_uid = 0;
-    shape.peer_gid = 0;
-    shape.peer_known = pending.peer != 0;
+    shape.peer = pending.peer;
     int result = posix_install_pipe(
         process, pending.end, posix_pipe_inode(pending.end), 0140600U,
         status | AETHER_POSIX_READ | AETHER_POSIX_WRITE, flags, &shape);
@@ -1392,7 +1432,7 @@ static int unix_accept(struct posix_socket *socket,
         return result;
     }
     *descriptor = (uint32_t)result;
-    *peer = pending.peer;
+    *peer = (uint32_t)pending.peer.pid;
     return AETHER_OK;
 }
 
@@ -1616,15 +1656,16 @@ int posix_socket_connect_address(struct posix_process *process,
 }
 
 int posix_socket_connect(struct posix_process *process, uint64_t descriptor,
-                         const char *path) {
+                         const char *path,
+                         const struct posix_description *target) {
     struct posix_description *description =
         socket_description(process, descriptor);
     if (description == NULL)
         return AETHER_BAD_HANDLE;
     if (description->socket->ops->connect == NULL)
         return AETHER_NOT_SUPPORTED;
-    return description->socket->ops->connect(description->socket, path, process,
-                                             (uint32_t)descriptor);
+    return description->socket->ops->connect(description->socket, path, target,
+                                             process, (uint32_t)descriptor);
 }
 
 int posix_socket_shutdown(struct posix_process *process, uint64_t descriptor,
@@ -1652,7 +1693,8 @@ int posix_socket_listen(struct posix_process *process, uint64_t descriptor,
         return AETHER_BAD_HANDLE;
     if (description->socket->ops->listen == NULL)
         return AETHER_NOT_SUPPORTED;
-    return description->socket->ops->listen(description->socket, backlog);
+    return description->socket->ops->listen(description->socket, backlog,
+                                            process);
 }
 
 bool posix_socket_accept_ready(struct posix_process *process,
@@ -1850,12 +1892,15 @@ int posix_socket_inbox_held(const char *name, size_t length,
     return result;
 }
 
-static int inbox_for_entry(const struct aether_archive_entry *entry,
+static int inbox_for_entry(const struct posix_process *process,
+                           const struct aether_archive_entry *entry,
                            struct posix_pipe **ring) {
     /* A name that is not a socket, or is one nobody bound to receive messages,
      * is a name nothing takes messages. */
     if ((entry->mode & 0170000U) != 0140000U)
         return AETHER_POSIX_CONNECTION_REFUSED;
+    if (!posix_credential_access(process, entry, POSIX_ACCESS_WRITE))
+        return AETHER_POSIX_ACCESS;
     struct unix_listener *listener = listener_find(entry->identifier);
     if (listener == NULL)
         return AETHER_POSIX_CONNECTION_REFUSED;
@@ -1907,7 +1952,8 @@ int posix_socket_addressed_destination(struct posix_process *process,
         char canonical[AETHER_POSIX_PATH_MAX];
         struct aether_archive_entry entry;
         int result = posix_resolve(process, named, true, &entry, canonical);
-        return result == AETHER_OK ? inbox_for_entry(&entry, ring) : result;
+        return result == AETHER_OK ? inbox_for_entry(process, &entry, ring)
+                                   : result;
     }
     if (family == AF_NETLINK) {
         if (length < sizeof(struct posix_netlink_address))
@@ -1922,10 +1968,24 @@ int posix_socket_addressed_destination(struct posix_process *process,
     return AETHER_POSIX_NOT_SUPPORTED;
 }
 
-int posix_socket_inbox(const char *path, struct posix_pipe **ring) {
+static int unix_inbox(const struct posix_process *process, const char *path,
+                      struct posix_pipe **ring) {
     struct aether_archive_entry entry;
     int result = posix_vfs_lookup(path, &entry);
-    return result == AETHER_OK ? inbox_for_entry(&entry, ring) : result;
+    return result == AETHER_OK ? inbox_for_entry(process, &entry, ring)
+                               : result;
+}
+
+bool posix_socket_send_resolves_name(const struct posix_process *process,
+                                     uint64_t descriptor, bool addressed) {
+    if (descriptor >= AETHER_POSIX_FD_LIMIT)
+        return false;
+    const struct posix_description *description =
+        process->descriptors[descriptor].description;
+    const struct posix_socket *socket =
+        description != NULL ? description->socket : NULL;
+    return socket != NULL && socket->domain == AF_UNIX &&
+           (addressed || socket->destination != NULL);
 }
 
 int posix_socket_destination(const struct posix_process *process,
@@ -1942,7 +2002,7 @@ int posix_socket_destination(const struct posix_process *process,
      * sending from an unconnected socket has always been given. */
     if (description->socket->destination == NULL)
         return AETHER_POSIX_NOT_CONNECTED;
-    return posix_socket_inbox(description->socket->destination, ring);
+    return unix_inbox(process, description->socket->destination, ring);
 }
 
 void posix_socket_unbind(uint64_t node) {
@@ -1996,9 +2056,8 @@ int posix_socket_request(struct posix_process *process,
                                       description->socket->options);
     } else {
         size_t used = 0;
-        result =
-            posix_socket_getsockopt(description->socket, level, option, region,
-                                    (size_t)completion->length, &used);
+        result = description_getsockopt(description, level, option, region,
+                                        (size_t)completion->length, &used);
         /* What came back is shorter than the room whenever the option is
          * smaller than what the caller allowed for, which is the ordinary case:
          * a caller passes a size it cannot know in advance, and the answer says

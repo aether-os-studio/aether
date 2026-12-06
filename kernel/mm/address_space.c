@@ -37,9 +37,8 @@ struct page_table_node {
     unsigned int level;
     uint64_t memories[4];
     uint64_t page_groups[4];
-    /* A full leaf of inaccessible pages needs only one mapping record.
-     * Such a leaf has no hardware table until an operation splits or opens it.
-     */
+    /* A full leaf with no installed translations needs one mapping record.
+     * Allocate its table when a fault installs a page or a range is split. */
     struct mapping_owner reservation;
 };
 
@@ -567,12 +566,17 @@ struct resource *address_space_resource(struct address_space *space) {
     return &space->resource;
 }
 
+static bool mapping_can_defer(const struct memory *memory,
+                              uint32_t protections) {
+    return protections == 0 || memory->pager != NULL;
+}
+
 /* Record at most one leaf, or one page at the edge of a reservation. */
 static int store_mapping(struct page_cursor *cursor, uint64_t address,
                          struct mapping_owner owner, size_t pages) {
     size_t index = arch_pt_index(address, ARCH_PT_LEVELS - 1);
-    bool reserve =
-        owner.protections == 0 && index == 0 && pages >= ARCH_PT_ENTRIES;
+    bool reserve = index == 0 && pages >= ARCH_PT_ENTRIES &&
+                   mapping_can_defer(owner.memory, owner.protections);
     struct page_table_node *node =
         cursor_seek(cursor, address, reserve ? CURSOR_RESERVE : CURSOR_CREATE);
     if (node == NULL)
@@ -1110,15 +1114,16 @@ int address_space_demand(struct address_space *space, uint64_t address,
     flags = spin_lock_irqsave(&space->tree_lock);
     node = cursor_seek(&cursor, address, CURSOR_LOOKUP);
     index = arch_pt_index(address, ARCH_PT_LEVELS - 1);
-    /* Another fault on the same page -- this thread's or another's -- may have
-     * installed the entry while the page was being made. */
-    if (node != NULL && node->table != NULL &&
-        node->owners[index].memory == owner.memory &&
-        node->owners[index].offset == owner.offset)
-        node_store_page(node, index, owner.memory,
-                        memory_entry(space, owner.memory,
-                                     (size_t)(owner.offset / PAGE_SIZE),
-                                     owner.protections));
+    /* The range cursor still holds the mapping while its page is installed. */
+    if (!node_expand(node)) {
+        spin_unlock_irqrestore(&space->tree_lock, flags);
+        page_cursor_close(&cursor);
+        return AETHER_NO_MEMORY;
+    }
+    node_store_page(node, index, owner.memory,
+                    memory_entry(space, owner.memory,
+                                 (size_t)(owner.offset / PAGE_SIZE),
+                                 owner.protections));
     spin_unlock_irqrestore(&space->tree_lock, flags);
     /* COW replacement already revoked old aliases. Other CPUs can resolve a
      * stale missing/read-only translation through their own local fault. */
@@ -1155,7 +1160,8 @@ static int check_range(struct page_cursor *cursor, uint32_t protections) {
     return AETHER_OK;
 }
 
-static int expand_reservations(struct page_cursor *cursor, bool partial_only) {
+static int expand_reservations(struct page_cursor *cursor, bool partial_only,
+                               const uint32_t *protections) {
     const uint64_t span = arch_pt_span(ARCH_PT_LEVELS - 2);
     struct address_space *space = cursor->space;
     for (uint64_t address = cursor->start; address < cursor->end;) {
@@ -1164,7 +1170,10 @@ static int expand_reservations(struct page_cursor *cursor, bool partial_only) {
             uint64_t flags = spin_lock_irqsave(&space->tree_lock);
             struct page_table_node *node =
                 cursor_seek(cursor, address, CURSOR_LOOKUP);
-            bool ready = node != NULL && node_expand(node);
+            bool unchanged = node != NULL && node->table == NULL &&
+                             protections != NULL &&
+                             node->reservation.protections == *protections;
+            bool ready = node != NULL && (unchanged || node_expand(node));
             spin_unlock_irqrestore(&space->tree_lock, flags);
             if (!ready)
                 return AETHER_NO_MEMORY;
@@ -1190,10 +1199,11 @@ static int replace_mapping(struct address_space *space, uint64_t address,
     size_t retained = 0;
     const uint64_t leaf_span = arch_pt_span(ARCH_PT_LEVELS - 2);
     const uint64_t first_leaf = ALIGN_DOWN(address, leaf_span);
+    bool defer = mapping_can_defer(memory, protections);
     if (existing) {
         result = check_range(&cursor, 0);
         if (result == AETHER_OK)
-            result = expand_reservations(&cursor, false);
+            result = expand_reservations(&cursor, defer, NULL);
     } else {
         /* Allocate every required leaf before changing an owner. Holding the
          * range cursor throughout prevents an allocator or a fault from
@@ -1206,8 +1216,7 @@ static int replace_mapping(struct address_space *space, uint64_t address,
         for (size_t i = 0; result == AETHER_OK && i < count; ++i) {
             uint64_t position = i == 0 ? address : first_leaf + i * leaf_span;
             uint64_t flags = spin_lock_irqsave(&space->tree_lock);
-            bool reserve = protections == 0 &&
-                           position == first_leaf + i * leaf_span &&
+            bool reserve = defer && position == first_leaf + i * leaf_span &&
                            address + length - position >= leaf_span;
             struct page_table_node *node = cursor_seek(
                 &cursor, position, reserve ? CURSOR_RESERVE : CURSOR_CREATE);
@@ -1250,14 +1259,15 @@ static int replace_mapping(struct address_space *space, uint64_t address,
         if (leaf->table == NULL) {
             struct mapping_owner owner = leaf->reservation;
             leaf->reservation = (struct mapping_owner){
-                memory, offset + replaced, 0,
+                memory, offset + replaced, protections,
                 memory->private_anonymous
                     ? AETHER_PROT_READ | AETHER_PROT_WRITE | AETHER_PROT_EXECUTE
-                    : 0};
+                    : protections};
             leaf->populated = ARCH_PT_ENTRIES;
             spin_unlock_irqrestore(&space->tree_lock, leaf_flags);
             if (owner.memory != NULL)
-                memory_mapping_release(owner.memory, ARCH_PT_ENTRIES, 0);
+                memory_mapping_release(owner.memory, ARCH_PT_ENTRIES,
+                                       owner.protections);
             replaced += ARCH_PT_ENTRIES * PAGE_SIZE;
             continue;
         }
@@ -1370,14 +1380,15 @@ int address_space_protect(struct address_space *space, uint64_t address,
         }
     }
 
-    if (result == AETHER_OK && protections != 0)
-        result = expand_reservations(&cursor, false);
+    if (result == AETHER_OK)
+        result = expand_reservations(&cursor, true, &protections);
     uint64_t acquired = address;
     for (; result == AETHER_OK && acquired < cursor.end; acquired = next) {
         struct mapping_owner owner = protect_owner(&cursor, acquired, &next);
         if (owner.protections == protections)
             continue;
-        result = memory_mapping_acquire(owner.memory, 1, protections);
+        unsigned int pages = (unsigned int)((next - acquired) / PAGE_SIZE);
+        result = memory_mapping_acquire(owner.memory, pages, protections);
         if (result != AETHER_OK)
             break;
     }
@@ -1386,8 +1397,11 @@ int address_space_protect(struct address_space *space, uint64_t address,
              position = next) {
             struct mapping_owner owner =
                 protect_owner(&cursor, position, &next);
-            if (owner.protections != protections)
-                memory_mapping_release(owner.memory, 1, protections);
+            if (owner.protections != protections) {
+                unsigned int pages =
+                    (unsigned int)((next - position) / PAGE_SIZE);
+                memory_mapping_release(owner.memory, pages, protections);
+            }
         }
         page_cursor_close(&cursor);
         return result;
@@ -1400,15 +1414,26 @@ int address_space_protect(struct address_space *space, uint64_t address,
             uint64_t flags = spin_lock_irqsave(&space->tree_lock);
             struct page_table_node *node =
                 cursor_seek(&cursor, address + offset, CURSOR_LOOKUP);
-            size_t index = arch_pt_index(address + offset, ARCH_PT_LEVELS - 1);
-            struct mapping_owner owner = mapping_at(node, index);
-            if (owner.protections == protections) {
-                offset =
-                    node->table == NULL
-                        ? (size_t)(MIN(leaf_end(address + offset), cursor.end) -
-                                   address)
-                        : offset + PAGE_SIZE;
+            if (node->table == NULL) {
+                if (count != 0) {
+                    spin_unlock_irqrestore(&space->tree_lock, flags);
+                    break;
+                }
+                struct mapping_owner owner = node->reservation;
+                node->reservation.protections = protections;
                 spin_unlock_irqrestore(&space->tree_lock, flags);
+                if (owner.protections != protections)
+                    memory_mapping_release(owner.memory, ARCH_PT_ENTRIES,
+                                           owner.protections);
+                offset = (size_t)(MIN(leaf_end(address + offset), cursor.end) -
+                                  address);
+                break;
+            }
+            size_t index = arch_pt_index(address + offset, ARCH_PT_LEVELS - 1);
+            struct mapping_owner owner = node->owners[index];
+            if (owner.protections == protections) {
+                spin_unlock_irqrestore(&space->tree_lock, flags);
+                offset += PAGE_SIZE;
                 continue;
             }
             struct mapping_owner updated = owner;
@@ -1443,7 +1468,7 @@ int address_space_unmap(struct address_space *space, uint64_t address,
         return result;
     result = check_range(&cursor, 0);
     if (result == AETHER_OK)
-        result = expand_reservations(&cursor, true);
+        result = expand_reservations(&cursor, true, NULL);
     if (result != AETHER_OK) {
         page_cursor_close(&cursor);
         return result;

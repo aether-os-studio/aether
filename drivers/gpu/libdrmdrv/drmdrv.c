@@ -24,15 +24,6 @@ static struct drmdrv_buffer *buffer_with_identifier(struct drmdrv *drm,
     return uhashmap_get(&drm->identifiers, identifier);
 }
 
-static struct drmdrv_buffer *framebuffer_of(struct drmdrv *drm,
-                                            uint32_t framebuffer) {
-    struct drmdrv_framebuffer *record =
-        uhashmap_get(&drm->framebuffers, framebuffer);
-    return record != NULL
-               ? record->buffer
-               : uhashmap_get(&drm->native_framebuffers, framebuffer);
-}
-
 static struct drmdrv_buffer *allocate_buffer(struct drmdrv *drm,
                                              uint64_t size) {
     size_t pages = (size_t)(size / AETHER_PAGE_SIZE);
@@ -849,9 +840,18 @@ int drmdrv_buffer_destroy(struct drmdrv *drm, uint32_t handle) {
 
 int drmdrv_framebuffer_add(struct drmdrv *drm, uint32_t handle,
                            uint32_t *framebuffer) {
+    return drmdrv_framebuffer_add_view(drm, handle, 0, 0, framebuffer);
+}
+
+int drmdrv_framebuffer_add_view(struct drmdrv *drm, uint32_t handle,
+                                uint32_t width, uint32_t height,
+                                uint32_t *framebuffer) {
     struct drmdrv_buffer *buffer = buffer_of(drm, handle);
     if (buffer == NULL || framebuffer == NULL)
         return AETHER_NOT_FOUND;
+    if ((width == 0) != (height == 0) || width > buffer->width ||
+        height > buffer->height)
+        return AETHER_INVALID;
     if (buffer->framebuffer_references == SIZE_MAX ||
         !uhashmap_reserve(&drm->framebuffers, drm->framebuffers.count + 1))
         return AETHER_NO_MEMORY;
@@ -860,6 +860,8 @@ int drmdrv_framebuffer_add(struct drmdrv *drm, uint32_t handle,
         return AETHER_NO_MEMORY;
     record->id = drm->next_framebuffer++;
     record->buffer = buffer;
+    record->width = width;
+    record->height = height;
     record->next = drm->registered_framebuffers;
     if (record->next != NULL)
         record->next->previous = record;
@@ -991,8 +993,27 @@ int drmdrv_execbuffer(struct drmdrv *drm, const void *command, size_t length) {
 
 /* --- Modesetting ---------------------------------------------------------- */
 
-static int set_scanout(struct drmdrv *drm, uint32_t identifier) {
-    uint64_t arguments[AETHER_DISPLAY_SLOTS] = {identifier, 0, 0, 0, 0, 0};
+static bool scanout_arguments(struct drmdrv *drm, uint32_t framebuffer,
+                              uint64_t arguments[AETHER_DISPLAY_SLOTS]) {
+    if (framebuffer == 0)
+        return true;
+    const struct drmdrv_framebuffer *record =
+        uhashmap_get(&drm->framebuffers, framebuffer);
+    const struct drmdrv_buffer *buffer =
+        record != NULL ? record->buffer
+                       : uhashmap_get(&drm->native_framebuffers, framebuffer);
+    if (buffer == NULL)
+        return false;
+    arguments[0] = buffer->identifier;
+    if (record != NULL) {
+        arguments[1] = record->width;
+        arguments[2] = record->height;
+    }
+    return true;
+}
+
+static int set_scanout(struct drmdrv *drm,
+                       const uint64_t arguments[AETHER_DISPLAY_SLOTS]) {
     struct aether_display_control control;
     aether_handle_t capability = 0;
     int result =
@@ -1009,22 +1030,19 @@ int drmdrv_set_dpms(struct drmdrv *drm, uint32_t value) {
         return AETHER_OK;
     if (drm->pending_flip != 0)
         return AETHER_BUSY;
-    uint32_t identifier = 0;
+    uint64_t arguments[AETHER_DISPLAY_SLOTS] = {0};
     if (value == DRM_MODE_DPMS_ON) {
         for (unsigned int index = 0; index < DRMDRV_CRTC_LIMIT; ++index) {
             const struct drmdrv_crtc *state = &drm->crtcs[index];
             if (!state->used || !state->active)
                 continue;
-            struct drmdrv_buffer *buffer =
-                framebuffer_of(drm, state->framebuffer);
-            if (buffer == NULL)
+            if (!scanout_arguments(drm, state->framebuffer, arguments))
                 return AETHER_NOT_FOUND;
-            identifier = buffer->identifier;
         }
     }
     /* Virtio scanout has on/off power states. Retain the configured CRTC
      * while blanked so ON restores its framebuffer without a new modeset. */
-    int result = set_scanout(drm, identifier);
+    int result = set_scanout(drm, arguments);
     if (result == AETHER_OK)
         drm->dpms = value;
     return result;
@@ -1045,18 +1063,15 @@ int drmdrv_set_crtc(struct drmdrv *drm, uint32_t crtc, uint32_t framebuffer) {
      * second is the only one that can be believed. */
     if (drm->pending_flip != 0)
         return AETHER_BUSY;
-    uint32_t identifier = 0;
-    if (framebuffer != 0) {
-        struct drmdrv_buffer *buffer = framebuffer_of(drm, framebuffer);
-        if (buffer == NULL)
-            return AETHER_NOT_FOUND;
-        identifier = buffer->identifier;
-    }
+    uint64_t arguments[AETHER_DISPLAY_SLOTS] = {0};
+    if (!scanout_arguments(drm, framebuffer, arguments))
+        return AETHER_NOT_FOUND;
+    if (drm->dpms != DRM_MODE_DPMS_ON)
+        memset(arguments, 0, sizeof(arguments));
     /* Zero is a real request here and means the screen goes dark, which is what
      * a compositor does when it is shutting down and what the protocol spells
      * as a scanout of nothing. */
-    int result =
-        set_scanout(drm, drm->dpms == DRM_MODE_DPMS_ON ? identifier : 0);
+    int result = set_scanout(drm, arguments);
     if (result != AETHER_OK)
         return result;
     state->framebuffer = framebuffer;
@@ -1084,13 +1099,9 @@ int drmdrv_page_flip(struct drmdrv *drm, uint32_t crtc, uint32_t framebuffer,
             state = &drm->crtcs[index];
     if (state == NULL)
         return AETHER_NOT_FOUND;
-    struct drmdrv_buffer *buffer = framebuffer_of(drm, framebuffer);
-    if (buffer == NULL)
+    uint64_t arguments[AETHER_DISPLAY_SLOTS] = {0};
+    if (framebuffer == 0 || !scanout_arguments(drm, framebuffer, arguments))
         return AETHER_NOT_FOUND;
-    /* A flip is a scanout and not a present: what changes is which buffer the
-     * screen reads from, not what is copied onto it. */
-    uint64_t arguments[AETHER_DISPLAY_SLOTS] = {
-        buffer->identifier, 0, 0, 0, 0, 0};
     int result = aether_display_request(drm->session, AETHER_DISPLAY_SCANOUT, 0,
                                         arguments);
     if (result != AETHER_OK)

@@ -739,15 +739,21 @@ void thread_fault_current(uint64_t syndrome, uint64_t address, uint64_t pc,
     spin_unlock_irqrestore(&cpu->run_queue.lock, flags);
     log_printf(LOG_INFO,
                "fault: thread %lu at %lx, pc %lx, syndrome %lx"
-               " status %d\n",
+               " status %d, program %lu\n",
                (unsigned long)thread->identifier, (unsigned long)address,
-               (unsigned long)pc, (unsigned long)syndrome, (int)status);
+               (unsigned long)pc, (unsigned long)syndrome, (int)status,
+               (unsigned long)thread_program_identifier(thread));
     if (status == AETHER_NO_MEMORY)
         log_printf(LOG_WARN,
                    "fault: thread %lu failed to allocate with %lu free pages\n",
                    (unsigned long)thread->identifier,
                    (unsigned long)page_available());
-    thread_stop(thread, AETHER_EXIT_FAULT, status);
+    /* Linux callers share process state and may hold locks on the faulting
+     * thread. End the process so its supervisor can reap and restart it. */
+    if (program_linux_gateway(thread) != 0)
+        program_exit_current(AETHER_EXIT_FAULT, status);
+    else
+        thread_stop(thread, AETHER_EXIT_FAULT, status);
 }
 
 /* Move one thread from where it is to another processor, if it is still there

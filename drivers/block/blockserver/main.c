@@ -74,8 +74,10 @@ static void close_connection(struct connection *connection) {
             (void *)connection->queue_mapping;
         (void)aether_unmap(0, connection->queue_mapping, header->mapping_size);
     }
-    if (connection->channel != 0)
+    if (connection->channel != 0) {
+        (void)aether_channel_close(connection->channel);
         (void)aether_destroy_handle(connection->channel);
+    }
     if (connection->queue != 0)
         (void)aether_destroy_handle(connection->queue);
     if (connection->reply != 0)

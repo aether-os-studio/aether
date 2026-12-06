@@ -104,11 +104,11 @@ int aether_fs_connect(aether_handle_t endpoint, aether_handle_t reply,
 int aether_fs_request(aether_handle_t session, uint32_t operation,
                       uint64_t inode, uint64_t offset, aether_handle_t memory,
                       uint64_t memory_offset, uint32_t length, uint64_t cookie);
-/* The request shape for the operations that say something about an inode's own
- * record rather than about its bytes: the two that make one, which say what it
- * is and who it belongs to, and the one that gives an existing inode away,
- * which says the second of those and nothing about the first -- `mode` is zero
- * for that call and for no other. */
+/* CREATE takes permissions and an optional regular-file, socket or symbolic
+ * link type. A symbolic link appends its NUL-terminated target after the
+ * NUL-terminated name in the request buffer. A zero type creates a regular
+ * file. MKDIR takes permissions, and CHOWN
+ * takes a zero mode. All three take the new inode's UID and GID. */
 int aether_fs_identity(aether_handle_t session, uint32_t operation,
                        uint64_t inode, aether_handle_t memory, uint32_t length,
                        uint64_t mode, uint64_t uid, uint64_t gid,

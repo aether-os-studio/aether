@@ -3,8 +3,8 @@
 
 #include <aether/ipc.h>
 
-/* Ancillary credentials are authenticated by the server. */
-#define AETHER_POSIX_VERSION 0x50580011U
+/* POSIX client/server wire protocol version. */
+#define AETHER_POSIX_VERSION 0x50580014U
 /* The largest single transfer a read or write against a server-served file
  * moves in one request. */
 #define AETHER_POSIX_TRANSFER_MAX 65536U
@@ -72,21 +72,44 @@
 #define AETHER_POSIX_VT_TEXT 0U
 #define AETHER_POSIX_VT_GRAPHICS 1U
 
-/* The operations on a virtual terminal. */
+/* VT requests carry operation, fd and value. Switch mode additionally
+ * carries waitv, release signal and acquire signal. Getters return the
+ * corresponding values starting in slot 0. */
 enum aether_posix_vt_operation {
     /* The lowest-numbered terminal nothing has taken. */
     AETHER_POSIX_VT_QUERY = 1,
     /* Which terminal is being looked at, how many there are, and which of
      * them are taken. */
     AETHER_POSIX_VT_GET_STATE,
-    /* Start looking at a terminal. This is a bookkeeping change and not a
-     * hardware one, so it is over when the request is answered. */
+    /* Request activation, subject to the current controller's approval. */
     AETHER_POSIX_VT_ACTIVATE,
     /* Answer once a terminal is the one being looked at. */
     AETHER_POSIX_VT_WAIT,
     /* Whether a terminal is in text or in graphics, and put it into one. */
     AETHER_POSIX_VT_GET_MODE,
-    AETHER_POSIX_VT_SET_MODE
+    AETHER_POSIX_VT_SET_MODE,
+    AETHER_POSIX_VT_GET_KEYBOARD,
+    AETHER_POSIX_VT_SET_KEYBOARD,
+    AETHER_POSIX_VT_GET_SWITCH,
+    AETHER_POSIX_VT_SET_SWITCH,
+    AETHER_POSIX_VT_RELEASE
+};
+
+enum aether_posix_vt_keyboard_mode {
+    AETHER_POSIX_VT_KEYBOARD_XLATE = 1,
+    AETHER_POSIX_VT_KEYBOARD_UNICODE = 3,
+    AETHER_POSIX_VT_KEYBOARD_OFF = 4
+};
+
+enum aether_posix_vt_switch_mode {
+    AETHER_POSIX_VT_AUTO,
+    AETHER_POSIX_VT_PROCESS
+};
+
+enum aether_posix_vt_release {
+    AETHER_POSIX_VT_REJECT,
+    AETHER_POSIX_VT_APPROVE,
+    AETHER_POSIX_VT_ACK
 };
 
 #define AETHER_POSIX_FD_LIMIT 1024U
@@ -106,6 +129,10 @@ enum aether_posix_vt_operation {
 #define AETHER_POSIX_SHARED_INBOX 256U
 #define AETHER_POSIX_ASYNC 512U
 #define AETHER_POSIX_DIRECT_POLL 1024U
+#define AETHER_POSIX_CONSUMABLE_POLL 2048U
+#define AETHER_POSIX_DSYNC 4096U
+#define AETHER_POSIX_SYNC 8192U
+#define AETHER_POSIX_PATH 16384U
 
 #define AETHER_POSIX_POLL_READABLE 1U
 #define AETHER_POSIX_POLL_WRITABLE 2U
@@ -115,6 +142,7 @@ enum aether_posix_vt_operation {
 /* The descriptor is not one the server holds. POSIX gives it a place of its
    own in the answer, and the rest of the set is still looked at. */
 #define AETHER_POSIX_POLL_INVALID 16U
+#define AETHER_POSIX_POLL_PRIORITY 32U
 #define AETHER_POSIX_POLL_EOF 1024U
 
 /* Capture sequence before events; wait only while sequence is unchanged. */
@@ -149,7 +177,8 @@ struct aether_posix_poll_ready {
     uint32_t read_edge;
     uint32_t write_edge;
     uint32_t index;
-    uint32_t reserved[3];
+    uint32_t priority_edge;
+    uint32_t reserved[2];
 };
 
 struct aether_posix_poll_area {
@@ -178,6 +207,20 @@ struct aether_posix_poll_area {
 #define AETHER_POSIX_REAPED 3U
 #define AETHER_POSIX_PATH_MAX 4096U
 #define AETHER_POSIX_NAME_MAX 256U
+
+/* PATH_ACCESS arguments are a mode mask (the low three permission bits),
+ * a directory descriptor plus one (zero for cwd), and these flags. */
+#define AETHER_POSIX_ACCESS_EFFECTIVE 1U
+#define AETHER_POSIX_ACCESS_NOFOLLOW 2U
+#define AETHER_POSIX_ACCESS_EMPTY_PATH 4U
+
+/* Linux extended attribute ABI. A selector of zero follows a path,
+ * NOFOLLOW acts on the last symlink, and a positive selector encodes fd + 1.
+ * Regions contain path, optional attribute name, and value or output space. */
+#define AETHER_POSIX_XATTR_NOFOLLOW UINT64_MAX
+#define AETHER_POSIX_XATTR_CREATE 1U
+#define AETHER_POSIX_XATTR_REPLACE 2U
+#define AETHER_POSIX_XATTR_SIZE_MAX 65536U
 #define AETHER_POSIX_OPEN_DIRECTORY 1U
 #define AETHER_POSIX_OPEN_NOFOLLOW 2U
 #define AETHER_POSIX_OPEN_CREATE 4U
@@ -238,7 +281,9 @@ enum aether_posix_error {
        call is one this system has, and the caller asked the wrong question. */
     AETHER_POSIX_NO_OPTION,
     /* A read of a mount context with no messages queued: ENODATA. */
-    AETHER_POSIX_NO_DATA
+    AETHER_POSIX_NO_DATA,
+    AETHER_POSIX_RANGE,
+    AETHER_POSIX_DEVICE_REVOKED
 };
 
 /* Which direction a connected socket is to stop using. */
@@ -246,126 +291,148 @@ enum aether_posix_error {
 #define AETHER_POSIX_SHUT_WRITE 1U
 #define AETHER_POSIX_SHUT_BOTH 2U
 
-/* The operation a process sends the server about itself: it carries a handle to
- * its own main thread, and the server records it. */
+/* Wire request numbers. Each group occupies one 0x100 range. Append new
+ * requests to their group to preserve the numbers of existing requests. */
 enum aether_posix_operation {
-    AETHER_POSIX_CONNECT = 1,
+    /* Client connection and protocol. */
+    AETHER_POSIX_CONNECT = 0x0100,
     AETHER_POSIX_BIND,
     AETHER_POSIX_VIEW,
-    AETHER_POSIX_SPAWN,
-    AETHER_POSIX_WAIT,
-    AETHER_POSIX_EXIT,
     AETHER_POSIX_PROBE,
-    AETHER_POSIX_EXEC,
+    AETHER_POSIX_CONTROL,
+    AETHER_POSIX_THREAD,
+
+    /* Processes, credentials, and limits. */
+    AETHER_POSIX_SPAWN = 0x0200,
     AETHER_POSIX_SPAWN_IMAGE,
+    AETHER_POSIX_EXEC,
     AETHER_POSIX_FORK,
     AETHER_POSIX_FORK_READY,
     AETHER_POSIX_CLONE_READY = AETHER_POSIX_FORK_READY,
-    AETHER_POSIX_PIPE,
-    AETHER_POSIX_CONTROL,
+    AETHER_POSIX_CLONE,
+    AETHER_POSIX_WAIT,
     AETHER_POSIX_CANCEL_WAIT,
-    AETHER_POSIX_THREAD,
-    AETHER_POSIX_FD_INSTALL = 16,
+    AETHER_POSIX_EXIT,
+    AETHER_POSIX_PIDFD_OPEN,
+    AETHER_POSIX_DEATH_SIGNAL,
+    AETHER_POSIX_SETPGID,
+    AETHER_POSIX_GETPGID,
+    AETHER_POSIX_SETSID,
+    AETHER_POSIX_GETSID,
+    AETHER_POSIX_UID,
+    AETHER_POSIX_GID,
+    AETHER_POSIX_GROUPS,
+    AETHER_POSIX_CAPABILITY,
+    AETHER_POSIX_GETRLIMIT,
+    AETHER_POSIX_SETRLIMIT,
+    AETHER_POSIX_PRCTL,
+    AETHER_POSIX_UNSHARE,
+    AETHER_POSIX_GETPRIORITY,
+    AETHER_POSIX_SETPRIORITY,
+
+    /* Descriptor table. */
+    AETHER_POSIX_FD_INSTALL = 0x0300,
     AETHER_POSIX_FD_GET,
     AETHER_POSIX_FD_CLOSE,
     AETHER_POSIX_FD_DUP,
     AETHER_POSIX_FD_SETFD,
     AETHER_POSIX_FD_SETFL,
-    AETHER_POSIX_FD_SEEK,
-    AETHER_POSIX_FD_PATH,
-    AETHER_POSIX_SETPGID = 32,
-    AETHER_POSIX_SETSID,
-    AETHER_POSIX_UMASK,
-    AETHER_POSIX_GETPGID,
-    AETHER_POSIX_GETSID,
-    AETHER_POSIX_UID,
-    AETHER_POSIX_GID,
-    AETHER_POSIX_GROUPS,
-    AETHER_POSIX_OPEN = 40,
-    AETHER_POSIX_PATH_STAT,
-    AETHER_POSIX_FD_DATA,
+
+    /* I/O and readiness. */
+    AETHER_POSIX_PIPE = 0x0400,
+    AETHER_POSIX_STREAM_RING,
     AETHER_POSIX_FD_READ,
-    AETHER_POSIX_CHDIR,
-    AETHER_POSIX_GETCWD,
-    AETHER_POSIX_TERMINAL = 48,
-    AETHER_POSIX_VT,
-    AETHER_POSIX_READ_DIRECTORY,
-    AETHER_POSIX_FCHDIR,
-    AETHER_POSIX_MKDIR = 64,
-    AETHER_POSIX_UNLINK,
     AETHER_POSIX_FD_READ_DATA,
     AETHER_POSIX_FD_WRITE_DATA,
-    AETHER_POSIX_MOUNT,
-    AETHER_POSIX_FD_IOCTL,
+    AETHER_POSIX_FD_SEEK,
     AETHER_POSIX_FD_READAHEAD,
-    AETHER_POSIX_PATH_STATFS = 80,
-    AETHER_POSIX_READLINK,
-    AETHER_POSIX_TRUNCATE = 82,
-    AETHER_POSIX_FTRUNCATE,
-    AETHER_POSIX_SOCKETPAIR,
-    AETHER_POSIX_SETSOCKOPT,
-    AETHER_POSIX_GETSOCKOPT,
-    AETHER_POSIX_SEND_MESSAGE = 96,
-    AETHER_POSIX_RECEIVE_MESSAGE,
-    AETHER_POSIX_POLL_FD,
+    AETHER_POSIX_FD_IOCTL,
+    AETHER_POSIX_SENDFILE,
     AETHER_POSIX_FD_STAMP,
-    AETHER_POSIX_SOCKET = 104,
-    AETHER_POSIX_SOCKET_BIND,
-    AETHER_POSIX_SOCKET_LISTEN,
-    AETHER_POSIX_SOCKET_ACCEPT,
-    AETHER_POSIX_SOCKET_CONNECT,
-    AETHER_POSIX_SOCKET_ADDRESS,
-    AETHER_POSIX_GETRLIMIT = 112,
-    AETHER_POSIX_SETRLIMIT,
-    AETHER_POSIX_CHMOD = 114,
+    AETHER_POSIX_POLL_FD,
+    AETHER_POSIX_POLL_STATE,
+    AETHER_POSIX_POLL_WATCH,
+    AETHER_POSIX_POLL_SET,
+    AETHER_POSIX_POLL_CONSUME,
+
+    /* Filesystem paths, metadata, mounts, and file locks. */
+    AETHER_POSIX_OPEN = 0x0500,
+    AETHER_POSIX_FD_PATH,
+    AETHER_POSIX_PATH_STAT,
+    AETHER_POSIX_FD_DATA,
+    AETHER_POSIX_PATH_STATFS,
+    AETHER_POSIX_FD_STATFS,
+    AETHER_POSIX_CHDIR,
+    AETHER_POSIX_FCHDIR,
+    AETHER_POSIX_GETCWD,
+    AETHER_POSIX_CHROOT,
+    AETHER_POSIX_READ_DIRECTORY,
+    AETHER_POSIX_MKDIR,
+    AETHER_POSIX_MKNOD,
+    AETHER_POSIX_LINK,
+    AETHER_POSIX_SYMLINK,
+    AETHER_POSIX_READLINK,
+    AETHER_POSIX_RENAME,
+    AETHER_POSIX_UNLINK,
+    AETHER_POSIX_TRUNCATE,
+    AETHER_POSIX_FTRUNCATE,
+    AETHER_POSIX_UMASK,
+    AETHER_POSIX_CHMOD,
     AETHER_POSIX_FCHMOD,
     AETHER_POSIX_CHOWN,
-    AETHER_POSIX_INOTIFY_CREATE = 120,
+    AETHER_POSIX_UTIMENSAT,
+    AETHER_POSIX_MOUNT,
+    AETHER_POSIX_FSYNC,
+    AETHER_POSIX_FLOCK,
+    AETHER_POSIX_RECORD_LOCK,
+    AETHER_POSIX_INOTIFY_CREATE,
     AETHER_POSIX_INOTIFY_ADD_WATCH,
     AETHER_POSIX_INOTIFY_RM_WATCH,
-    AETHER_POSIX_SYMLINK,
-    AETHER_POSIX_RENAME,
-    AETHER_POSIX_SHUTDOWN,
-    AETHER_POSIX_SOCKET_BIND_ADDRESS,
-    AETHER_POSIX_SOCKET_CONNECT_ADDRESS,
-    AETHER_POSIX_FLOCK,
     AETHER_POSIX_SETXATTR,
     AETHER_POSIX_GETXATTR,
     AETHER_POSIX_LISTXATTR,
     AETHER_POSIX_REMOVEXATTR,
     AETHER_POSIX_NAME_TO_HANDLE,
-    AETHER_POSIX_MEMFD_CREATE,
-    AETHER_POSIX_PIDFD_OPEN,
-    AETHER_POSIX_MEMFD,
-    AETHER_POSIX_FSYNC,
-    AETHER_POSIX_MKNOD,
-    AETHER_POSIX_UTIMENSAT,
-    AETHER_POSIX_GETITIMER,
+    AETHER_POSIX_PATH_ACCESS,
+
+    /* Sockets and network interfaces. */
+    AETHER_POSIX_SOCKET = 0x0600,
+    AETHER_POSIX_SOCKETPAIR,
+    AETHER_POSIX_SOCKET_BIND,
+    AETHER_POSIX_SOCKET_BIND_ADDRESS,
+    AETHER_POSIX_SOCKET_LISTEN,
+    AETHER_POSIX_SOCKET_ACCEPT,
+    AETHER_POSIX_SOCKET_CONNECT,
+    AETHER_POSIX_SOCKET_CONNECT_ADDRESS,
+    AETHER_POSIX_SOCKET_ADDRESS,
+    AETHER_POSIX_SETSOCKOPT,
+    AETHER_POSIX_GETSOCKOPT,
+    AETHER_POSIX_SEND_MESSAGE,
+    AETHER_POSIX_RECEIVE_MESSAGE,
+    AETHER_POSIX_SHUTDOWN,
+    AETHER_POSIX_NET_LINK_ENDPOINT,
+    AETHER_POSIX_WIFI_REGISTER,
+
+    /* Timers. */
+    AETHER_POSIX_GETITIMER = 0x0700,
     AETHER_POSIX_SETITIMER,
-    AETHER_POSIX_UNSHARE,
-    AETHER_POSIX_STREAM_RING,
-    AETHER_POSIX_TIMER_CREATE = 144,
+    AETHER_POSIX_TIMER_CREATE,
     AETHER_POSIX_TIMER_SETTIME,
     AETHER_POSIX_TIMER_GETTIME,
     AETHER_POSIX_TIMER_DELETE,
     AETHER_POSIX_TIMER_GETOVERRUN,
+
+    /* Memory objects and mappings. */
+    AETHER_POSIX_MEMFD_CREATE = 0x0800,
+    AETHER_POSIX_MEMFD,
     AETHER_POSIX_MEMFD_ADOPT,
-    AETHER_POSIX_LINK,
-    AETHER_POSIX_DEATH_SIGNAL,
-    AETHER_POSIX_CHROOT,
     AETHER_POSIX_MAP_FILE,
-    AETHER_POSIX_RECORD_LOCK,
-    AETHER_POSIX_POLL_STATE,
-    AETHER_POSIX_CLONE = 160,
-    AETHER_POSIX_CAPABILITY,
-    AETHER_POSIX_PRCTL,
     AETHER_POSIX_MAP_FILE_SYNC,
-    AETHER_POSIX_SENDFILE,
-    AETHER_POSIX_POLL_WATCH,
-    AETHER_POSIX_POLL_SET,
-    AETHER_POSIX_NET_LINK_ENDPOINT,
-    AETHER_POSIX_WIFI_REGISTER,
-    AETHER_POSIX_PCI_OPEN_BAR
+
+    /* Device interfaces. */
+    AETHER_POSIX_TERMINAL = 0x0900,
+    AETHER_POSIX_VT,
+    AETHER_POSIX_PCI_OPEN_BAR,
 };
 
 /* SENDFILE: input fd/object, output fd/object, count, offset or AT_DESCRIPTOR.
@@ -389,6 +456,7 @@ enum aether_posix_capability {
     AETHER_POSIX_CAP_DAC_OVERRIDE = 1,
     AETHER_POSIX_CAP_DAC_READ_SEARCH = 2,
     AETHER_POSIX_CAP_FOWNER = 3,
+    AETHER_POSIX_CAP_FSETID = 4,
     AETHER_POSIX_CAP_KILL = 5,
     AETHER_POSIX_CAP_SETGID = 6,
     AETHER_POSIX_CAP_SETUID = 7,
@@ -399,7 +467,9 @@ enum aether_posix_capability {
     AETHER_POSIX_CAP_SYS_RAWIO = 17,
     AETHER_POSIX_CAP_SYS_CHROOT = 18,
     AETHER_POSIX_CAP_SYS_ADMIN = 21,
+    AETHER_POSIX_CAP_SYS_NICE = 23,
     AETHER_POSIX_CAP_SYS_RESOURCE = 24,
+    AETHER_POSIX_CAP_SYS_TTY_CONFIG = 26,
     AETHER_POSIX_CAP_MKNOD = 27
 };
 
@@ -458,6 +528,8 @@ struct aether_posix_itimerspec {
 #define AETHER_POSIX_MAP_FILE_OFFSET 1U
 #define AETHER_POSIX_MAP_FILE_LENGTH 2U
 #define AETHER_POSIX_MAP_FILE_PROTECTIONS 3U
+#define AETHER_POSIX_MAP_FILE_FLAGS 4U
+#define AETHER_POSIX_MAP_FILE_SHARED 1U
 #define AETHER_POSIX_MAP_FILE_SYNC_DESCRIPTOR 0U
 #define AETHER_POSIX_MAP_FILE_SYNC_OFFSET 1U
 #define AETHER_POSIX_MAP_FILE_SYNC_LENGTH 2U
@@ -568,8 +640,15 @@ struct aether_posix_inotify_event {
  * answer it expects. */
 #define AETHER_POSIX_RLIMIT_INFINITY UINT64_MAX
 
+/* Priority requests take a selector and an ID, with zero selecting the caller's
+ * corresponding ID. SETPRIORITY also takes a signed nice value in slot 2. */
+#define AETHER_POSIX_PRIO_PROCESS 0U
+#define AETHER_POSIX_PRIO_PGRP 1U
+#define AETHER_POSIX_PRIO_USER 2U
+
 /* How much of a message is a message. */
-#define AETHER_POSIX_MESSAGE_FD_MAX 16U
+/* libwayland can send 28 descriptors in one SCM_RIGHTS message. */
+#define AETHER_POSIX_MESSAGE_FD_MAX 28U
 #define AETHER_POSIX_MESSAGE_CONTROL_MAX 128U
 /* How long the address a message is sent to may be, as the family writes it --
  * family and all, because what the address is is the family's to say: a path in
@@ -655,6 +734,8 @@ enum aether_posix_terminal_operation {
  * stack in arguments[0..1]. */
 #define AETHER_POSIX_CLONE_ARGS_MIN_SIZE 64U
 #define AETHER_POSIX_CLONE_ARGS_MAX_SIZE 4096U
+#define AETHER_POSIX_CLONE_PIDFD UINT64_C(0x00001000)
+#define AETHER_POSIX_CLONE_VFORK UINT64_C(0x00004000)
 #define AETHER_POSIX_CLONE_PARENT_SETTID UINT64_C(0x00100000)
 #define AETHER_POSIX_CLONE_CHILD_SETTID UINT64_C(0x01000000)
 #define AETHER_POSIX_CLONE_CLEAR_SIGHAND UINT64_C(0x100000000)
@@ -694,7 +775,8 @@ struct aether_posix_clone_args {
  * path as content UNLINK     in: 0 flags, 1 directory handle + 1, and the path
  * as content PATH_STATFS in: nothing, and the path as content out: 0 block
  * size, 1 blocks, 2 free blocks, 3 free blocks a caller may use, 4 inodes, 5
- * free inodes, and the kind of filesystem the path is in, in `flags` TRUNCATE
+ * free inodes, and the kind of filesystem in `flags`; FD_STATFS takes a file
+ * descriptor in slot 0 and returns the same fields. TRUNCATE
  * in: 0 length, 1 directory handle + 1 (0 = the cwd), and the path as content
  * FTRUNCATE  in: 0 descriptor, 1 length CHMOD      in: 0 mode, 1 directory
  * handle + 1 (0 = the cwd), and the path as content FCHMOD     in: 0

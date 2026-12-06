@@ -1,6 +1,7 @@
 #include "inet.h"
 #include "pipe.h"
 #include "files.h"
+#include "poll-state.h"
 #include "sessions.h"
 #include <aether/ambus.h>
 #include <aether/ring.h>
@@ -19,6 +20,8 @@
 /* How big a page is, as this service was told when it started. */
 static uint32_t ring_page;
 
+struct pipe_message;
+
 /* A stream: the ring the bytes sit in, and the two ends of it. */
 struct posix_pipe {
     /* The pool these live in links them through here, which is why it comes
@@ -36,7 +39,8 @@ struct posix_pipe {
     /* Requests in flight through this stream, a direction each. */
     unsigned int readers;
     unsigned int writers;
-    uint64_t next_message;
+    struct pipe_message *message_head;
+    struct pipe_message *message_tail;
     /* Whether this stream has been collected and given back. */
     bool collected;
 };
@@ -112,10 +116,10 @@ struct pipe_message {
     /* The pool these live in links them through here, which is why it comes
      * first: see `sessions.h`. */
     struct session_link link;
-    struct pipe_message *discard_next;
+    struct pipe_message *next;
+    struct pipe_message *previous;
     struct posix_pipe *ring;
     uint64_t start;
-    uint64_t order;
     size_t length;
     size_t control_length;
     unsigned int count;
@@ -133,7 +137,7 @@ struct pipe_message {
 };
 
 struct message_header {
-    uint64_t length;
+    size_t length;
     int32_t level;
     int32_t type;
 };
@@ -143,8 +147,14 @@ struct message_credentials {
     int32_t pid;
     uint32_t uid;
     uint32_t gid;
-    uint32_t padding;
 };
+
+#define MESSAGE_CREDENTIALS_LENGTH                                             \
+    (offsetof(struct message_credentials, gid) + sizeof(uint32_t))
+
+static size_t message_align(size_t length) {
+    return (length + sizeof(size_t) - 1) & ~(sizeof(size_t) - 1);
+}
 
 static int message_control_copy(const unsigned char *source, size_t length,
                                 unsigned char *target, size_t *used) {
@@ -156,7 +166,7 @@ static int message_control_copy(const unsigned char *source, size_t length,
         memcpy(&header, source + offset, sizeof(header));
         if (header.length < sizeof(header) || header.length > length - offset)
             return AETHER_INVALID;
-        size_t aligned = ((size_t)header.length + 7U) & ~(size_t)7U;
+        size_t aligned = message_align(header.length);
         /* Credentials are supplied from the authenticated process record. */
         if (header.level != 1 || header.type != 2) {
             if (aligned > AETHER_POSIX_MESSAGE_CONTROL_MAX - *used)
@@ -164,7 +174,7 @@ static int message_control_copy(const unsigned char *source, size_t length,
             memset(target + *used, 0, aligned);
             memcpy(target + *used, source + offset, (size_t)header.length);
             *used += aligned;
-        } else if (header.length != 28U) {
+        } else if (header.length != MESSAGE_CREDENTIALS_LENGTH) {
             return AETHER_INVALID;
         }
         if (aligned > length - offset)
@@ -211,10 +221,35 @@ static void message_drop_descriptors(struct pipe_message *message) {
         posix_description_put(message->descriptors[index]);
 }
 
+/* The caller holds the message pool and ring locks. */
+static void message_append_locked(struct posix_pipe *pipe,
+                                  struct pipe_message *message) {
+    message->ring = pipe;
+    message->start =
+        atomic_load_explicit(&pipe->header->written, memory_order_relaxed);
+    message->previous = pipe->message_tail;
+    message->next = NULL;
+    if (pipe->message_tail != NULL)
+        pipe->message_tail->next = message;
+    else
+        pipe->message_head = message;
+    pipe->message_tail = message;
+    /* Shared-ring readers must stop at messages that carry ancillary data. */
+    atomic_fetch_add_explicit(&pipe->header->messages, 1, memory_order_relaxed);
+}
+
 /* The caller keeps a reference to the message after removing it. */
 static void message_unlink_locked(struct pipe_message *message) {
-    atomic_fetch_sub_explicit(&message->ring->header->messages, 1,
-                              memory_order_relaxed);
+    struct posix_pipe *pipe = message->ring;
+    if (message->previous != NULL)
+        message->previous->next = message->next;
+    else
+        pipe->message_head = message->next;
+    if (message->next != NULL)
+        message->next->previous = message->previous;
+    else
+        pipe->message_tail = message->previous;
+    atomic_fetch_sub_explicit(&pipe->header->messages, 1, memory_order_relaxed);
     message->ring = NULL;
     session_pool_release_locked(&message_pool, message);
 }
@@ -223,23 +258,20 @@ static void messages_discard(struct posix_pipe *pipe, bool all,
                              uint64_t position) {
     struct pipe_message *discarded = NULL;
     ulock_lock(&message_pool.lock);
-    for (struct session_link *link = message_pool.live; link != NULL;) {
-        struct session_link *next = link->next;
-        struct pipe_message *message = (struct pipe_message *)link;
-        if (message->ring == pipe && (all || message->start < position)) {
-            session_pool_hold_locked(&message_pool, message);
-            message_unlink_locked(message);
-            message->discard_next = discarded;
-            discarded = message;
-        }
-        link = next;
+    struct pipe_message *message = pipe->message_head;
+    while (message != NULL && (all || message->start < position)) {
+        session_pool_hold_locked(&message_pool, message);
+        message_unlink_locked(message);
+        message->next = discarded;
+        discarded = message;
+        message = pipe->message_head;
     }
     ulock_unlock(&message_pool.lock);
 
     /* Dropping a descriptor can close another stream and discard its queue. */
     while (discarded != NULL) {
-        struct pipe_message *message = discarded;
-        discarded = message->discard_next;
+        message = discarded;
+        discarded = message->next;
         message_drop_descriptors(message);
         session_pool_put(&message_pool, message);
     }
@@ -263,20 +295,13 @@ static struct pipe_front message_front(struct posix_pipe *pipe) {
         .used = pipe->header->used,
         .plain = pipe->header->used};
     ring_unlock(pipe);
-    for (struct session_link *link = message_pool.live; link != NULL;
-         link = link->next) {
-        struct pipe_message *message = (struct pipe_message *)link;
-        if (message->ring != pipe || message->start < front.position)
-            continue;
+    struct pipe_message *message = pipe->message_head;
+    while (message != NULL && message->start < front.position)
+        message = message->next;
+    if (message != NULL) {
         uint64_t distance = message->start - front.position;
-        if (distance == 0) {
-            front.plain = 0;
-            /* Empty datagrams share an offset with the following message. */
-            if (front.used >= message->length &&
-                (front.message == NULL ||
-                 message->order < front.message->order))
-                front.message = message;
-        }
+        if (distance == 0 && front.used >= message->length)
+            front.message = message;
         if (distance < front.plain)
             front.plain = (size_t)distance;
     }
@@ -487,6 +512,7 @@ static int end_open(struct posix_pipe_end *end) {
         return (int)channel;
     }
     end->channel = (uint64_t)channel;
+    atomic_init(&end->references, 1);
     end->open = true;
     return AETHER_OK;
 }
@@ -573,8 +599,13 @@ static void release_session(struct pipe_session *session) {
     end_collect(end);
 }
 
+void posix_pipe_hold(struct posix_pipe_end *end) {
+    atomic_fetch_add_explicit(&end->references, 1, memory_order_relaxed);
+}
+
 void posix_pipe_close(struct posix_pipe_end *end) {
-    if (!end->open)
+    if (atomic_fetch_sub_explicit(&end->references, 1, memory_order_acq_rel) !=
+        1)
         return;
     end->open = false;
     /* An end that has closed is a session the walk has to see -- what it does
@@ -837,13 +868,6 @@ bool posix_pipe_inject_message(struct posix_pipe_end *end, const void *bytes,
         ulock_unlock(&message_pool.lock);
         return false;
     }
-    message->ring = pipe;
-    message->order = pipe->next_message++;
-    /* Where in the ring's history this message begins, which is what finds it
-     * again: a receiver asks for the message at the head, and the head is the
-     * position the ring has reached less what it still holds. */
-    message->start =
-        atomic_load_explicit(&pipe->header->written, memory_order_relaxed);
     message->length = length;
     message->control_length = 0;
     message->count = 0;
@@ -854,6 +878,7 @@ bool posix_pipe_inject_message(struct posix_pipe_end *end, const void *bytes,
     message->source_known = true;
     message->unix_source_length = 0;
     message->arrived = 0;
+    message_append_locked(pipe, message);
     size_t tail = ((size_t)pipe->header->begin + used) % PIPE_CAPACITY;
     size_t first = PIPE_CAPACITY - tail;
     if (first > length)
@@ -863,9 +888,6 @@ bool posix_pipe_inject_message(struct posix_pipe_end *end, const void *bytes,
     pipe->header->used = (uint32_t)(used + length);
     atomic_fetch_add_explicit(&pipe->header->written, length,
                               memory_order_relaxed);
-    /* The count the ends of the ring read: it is what stops a program that is
-     * moving bytes itself from walking over a message it cannot see. */
-    ++pipe->header->messages;
     ring_unlock(pipe);
     ulock_unlock(&message_pool.lock);
     /* A reader asleep on an empty ring is waiting for a message, and there is
@@ -1444,9 +1466,27 @@ bool posix_pipe_message_ready(struct posix_process *process,
 /* Whether a call on this stream would return now. */
 int posix_pipe_poll_fd(struct posix_process *process,
                        struct aether_posix_control *control) {
+    uint64_t fd = control->arguments[0];
     uint64_t direction = control->arguments[1];
     if (direction > 1)
         return AETHER_INVALID;
+    control->arguments[5] = 0;
+    const struct posix_description *description =
+        fd < AETHER_POSIX_FD_LIMIT ? process->descriptors[fd].description
+                                   : NULL;
+    if (description != NULL && description->file_watch != NULL) {
+        struct posix_poll_state *state =
+            posix_description_poll_source(description);
+        uint32_t events = __atomic_load_n(&state->events, __ATOMIC_RELAXED);
+        uint32_t wanted = direction == 0 ? AETHER_POSIX_POLL_READABLE
+                                         : AETHER_POSIX_POLL_WRITABLE;
+        control->arguments[0] = (events & wanted) != 0;
+        control->arguments[2] = 0;
+        control->arguments[3] = (events & AETHER_POSIX_POLL_ERROR) != 0;
+        control->arguments[4] = 0;
+        control->arguments[5] = (events & AETHER_POSIX_POLL_PRIORITY) != 0;
+        return AETHER_OK;
+    }
     int answered = 0;
     uint32_t net_events = 0;
     if (control->arguments[0] <= UINT32_MAX &&
@@ -1666,7 +1706,7 @@ int posix_pipe_send_message(struct posix_process *process,
              * something. */
             if (address_length != 0 ||
                 (flags & AETHER_POSIX_MESSAGE_NONBLOCK) != 0)
-                result = AETHER_BUSY;
+                result = AETHER_POSIX_WOULD_BLOCK;
             else {
                 process->request->room_waiting = true;
                 process->request->message_completion = *completion;
@@ -1721,14 +1761,10 @@ int posix_pipe_send_message(struct posix_process *process,
                     posix_description_put(message->descriptors[index]);
                 session_pool_release(&message_pool, message);
             }
-            result = AETHER_BUSY;
+            result = AETHER_POSIX_WOULD_BLOCK;
         } else {
-            if (!plain_stream) {
-                message->ring = ring;
-                message->order = ring->next_message++;
-                message->start = atomic_load_explicit(&ring->header->written,
-                                                      memory_order_relaxed);
-            }
+            if (message != NULL)
+                message_append_locked(ring, message);
             size_t tail = ((size_t)ring->header->begin + used) % PIPE_CAPACITY;
             size_t first = PIPE_CAPACITY - tail;
             if (first > payload)
@@ -1740,11 +1776,6 @@ int posix_pipe_send_message(struct posix_process *process,
             ring->header->used = (uint32_t)(used + payload);
             atomic_fetch_add_explicit(&ring->header->written, payload,
                                       memory_order_relaxed);
-            /* The count the ends of the ring read: it is what stops a program
-             * that is moving bytes itself from walking over a message it cannot
-             * see. */
-            if (!plain_stream)
-                ++ring->header->messages;
             control->arguments[0] = payload;
             ring_unlock(ring);
             if (message != NULL)
@@ -1847,8 +1878,8 @@ int posix_pipe_receive_message(struct posix_process *process,
         descriptor < AETHER_POSIX_FD_LIMIT
             ? process->descriptors[descriptor].description
             : NULL;
-    bool stream =
-        description != NULL && description->socket->type == POSIX_SOCKET_STREAM;
+    bool stream = description != NULL && description->socket != NULL &&
+                  description->socket->type == POSIX_SOCKET_STREAM;
     if (payload_room > AETHER_POSIX_TRANSFER_MAX ||
         control_room > AETHER_POSIX_MESSAGE_CONTROL_MAX ||
         descriptor_room > AETHER_POSIX_MESSAGE_FD_MAX ||
@@ -1974,9 +2005,11 @@ int posix_pipe_receive_message(struct posix_process *process,
         control->arguments[0] = message->length;
         (void)ring_peek(ring, region, amount);
     } else if (message != NULL) {
-        size_t rights_length = message->count == 0
-                                   ? 0
-                                   : (16 + message->count * 4 + 7) & ~(size_t)7;
+        size_t rights_length =
+            message->count == 0
+                ? 0
+                : message_align(sizeof(struct message_header) +
+                                message->count * sizeof(int32_t));
         /* Stream control data accompanies the first received bytes even when
          * the caller leaves the rest of the payload in the ring. */
         bool fits = (stream || message->length <= payload_room) &&
@@ -2058,15 +2091,17 @@ int posix_pipe_receive_message(struct posix_process *process,
                     if (sizeof(struct message_credentials) <=
                         control_room - carried_length - rights_length) {
                         const struct message_credentials credentials = {
-                            .header = {28, 1, 2},
+                            .header = {MESSAGE_CREDENTIALS_LENGTH, 1, 2},
                             .pid = (int32_t)message->sender,
                             .uid = message->uid,
                             .gid = message->gid};
-                        memcpy(region +
-                                   message_control_at(payload_room,
-                                                      descriptor_room) +
-                                   carried_length,
-                               &credentials, sizeof(credentials));
+                        unsigned char *position =
+                            region +
+                            message_control_at(payload_room, descriptor_room) +
+                            carried_length;
+                        memset(position, 0, sizeof(credentials));
+                        memcpy(position, &credentials,
+                               MESSAGE_CREDENTIALS_LENGTH);
                         control->arguments[1] += sizeof(credentials);
                     } else {
                         control->arguments[3] |= AETHER_POSIX_MESSAGE_TRUNCATED;

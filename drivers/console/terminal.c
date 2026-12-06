@@ -19,6 +19,7 @@ static struct aether_terminal settings;
 static uint16_t input[INPUT_CAPACITY];
 static size_t input_head;
 static size_t input_count;
+static uint64_t input_epoch;
 static unsigned char editing[INPUT_CAPACITY];
 static unsigned char edit_width[INPUT_CAPACITY];
 static size_t edit_count;
@@ -265,6 +266,27 @@ static void update_flow(void) {
     (void)write_output(&control, 1);
 }
 
+static void flush_input(struct serial_device *serial) {
+    input_count = 0;
+    edit_count = 0;
+    literal = false;
+    for (unsigned int index = 0; index < INPUT_CAPACITY; ++index) {
+        unsigned char discarded;
+        if (!serial_read(serial, &discarded))
+            break;
+    }
+    update_flow();
+}
+
+void terminal_input_route(struct serial_device *serial, uint64_t epoch) {
+    if (input_epoch == epoch)
+        return;
+    input_epoch = epoch;
+    discarding = false;
+    output_held = false;
+    flush_input(serial);
+}
+
 static void commit(bool end) {
     for (size_t index = 0; index < edit_count; ++index)
         append((uint16_t)(editing[index] |
@@ -478,12 +500,13 @@ void terminal_poll(struct serial_device *serial) {
     if (captured_count != 0)
         (void)aether_log_record(captured, captured_count);
     for (unsigned int budget = 0; budget < 256; ++budget) {
+        struct aether_terminal_event snapshot = {0};
+        if (!route_snapshot(&snapshot))
+            break;
+        terminal_input_route(serial, snapshot.epoch);
         if (INPUT_CAPACITY - input_count < edit_count + 1 ||
             OUTPUT_CAPACITY - output_count < 32 ||
             event_count == EVENT_CAPACITY)
-            break;
-        struct aether_terminal_event snapshot = {0};
-        if (!route_snapshot(&snapshot))
             break;
         unsigned char byte;
         if (!serial_read(serial, &byte))
@@ -528,15 +551,8 @@ int terminal_control(struct aether_terminal *request,
             return AETHER_BUSY;
     if (action == AETHER_TERMINAL_SET_FLUSH ||
         action == AETHER_TERMINAL_FLUSH_INPUT ||
-        action == AETHER_TERMINAL_FLUSH_BOTH) {
-        input_count = 0;
-        edit_count = 0;
-        for (unsigned int index = 0; index < INPUT_CAPACITY; ++index) {
-            unsigned char discarded;
-            if (!serial_read(serial, &discarded))
-                break;
-        }
-    }
+        action == AETHER_TERMINAL_FLUSH_BOTH)
+        flush_input(serial);
     if (action == AETHER_TERMINAL_FLUSH_OUTPUT ||
         action == AETHER_TERMINAL_FLUSH_BOTH)
         output_count = 0;

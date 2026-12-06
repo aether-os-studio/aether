@@ -1,7 +1,7 @@
 [Unit]
 Description=Aether Default Boot Validation
 Requires=multi-user.target
-After=multi-user.target aether-session.service
+After=multi-user.target display-manager.service
 
 [Service]
 Type=simple

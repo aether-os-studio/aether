@@ -12,6 +12,7 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "user/tools"))
@@ -126,7 +127,6 @@ class FrameworkTests(unittest.TestCase):
         for name in data["programs"]:
             self.assertIn(name, rules)
         self.assertIn("check_ipc-latency_programs := ipc-latency", rules)
-        self.assertIn("check_greeter-clients_programs := greetd", rules)
 
     def test_shared_disk_fixture_and_verifiers(self):
         import suite as disk
@@ -366,6 +366,103 @@ spec.loader.exec_module(fetch_distro)
 
 
 class PackageImages(unittest.TestCase):
+    def test_package_404_refreshes_databases_once_and_restarts_resolution(self):
+        def archive(files, mode):
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode=mode) as tar:
+                for name, contents in files.items():
+                    member = tarfile.TarInfo(name)
+                    member.size = len(contents)
+                    tar.addfile(member, io.BytesIO(contents))
+            return buffer.getvalue()
+
+        def database(packages):
+            return archive({
+                f'{name}-{version}/desc': (
+                    f'%NAME%\n{name}\n\n%VERSION%\n{version}\n\n'
+                    f'%FILENAME%\n{name}-{version}-1-x86_64.pkg.tar.zst\n\n'
+                    f'%PROVIDES%\n{provides}\n'
+                ).encode()
+                for name, version, provides in packages
+            }, 'w:gz')
+
+        for runtime_mode in (False, True):
+            for changed in (False, True):
+                with (self.subTest(runtime=runtime_mode, changed=changed),
+                      tempfile.TemporaryDirectory() as temporary):
+                    base = Path(temporary)
+                    cache, root, runtime = (base / name for name in ('cache', 'root', 'runtime'))
+                    cache.mkdir()
+                    core = database([('other', '1', '')])
+                    old_extra = database([('app', '1', ''), ('lib', '1', 'libfixture.so')])
+                    new_extra = database([('app', '2', ''), ('lib', '2', 'libfixture.so')])
+                    old_app = archive({'usr/bin/old-app': b'old app'}, 'w:zst')
+                    (cache / 'x86_64-core.db').write_bytes(core)
+                    (cache / 'x86_64-extra.db').write_bytes(old_extra)
+                    (cache / 'app-1-1-x86_64.pkg.tar.zst').write_bytes(old_app)
+                    (cache / 'x86_64-extra.files').touch()
+                    responses = {
+                        'https://mirror.invalid/core/os/x86_64/core.db': core,
+                        'https://mirror.invalid/extra/os/x86_64/extra.db': new_extra if changed else old_extra,
+                    }
+                    if changed:
+                        origin = 'https://mirror.invalid/extra/os/x86_64'
+                        responses[f'{origin}/app-2-1-x86_64.pkg.tar.zst'] = archive(
+                            {'usr/bin/app': b'new app'}, 'w:zst')
+                        archive_origin = 'https://archive.archlinux.org/packages/l/lib'
+                        responses[f'{archive_origin}/lib-2-1-x86_64.pkg.tar.zst'] = archive(
+                            {'usr/lib/libfixture.so.1': b'new library'}, 'w:zst')
+                    else:
+                        archive_origin = 'https://archive.archlinux.org/packages/l/lib'
+                        responses[f'{archive_origin}/lib-1-1-x86_64.pkg.tar.zst'] = archive(
+                            {'usr/lib/libfixture.so.1': b'old library'}, 'w:zst')
+                    requests = []
+
+                    def open_url(url, timeout):
+                        requests.append(url)
+                        if url not in responses:
+                            raise HTTPError(url, 404, 'Not Found', {}, None)
+                        return io.BytesIO(responses[url])
+
+                    def needed(path, architecture=None):
+                        return ['libfixture.so.1'] if path.name in ('old-app', 'app') else []
+
+                    args = ['fetch-distro', '--root', str(root), '--cache', str(cache),
+                            '--mirror', 'https://mirror.invalid']
+                    if runtime_mode:
+                        args += ['--runtime-root', str(runtime)]
+                    with (patch.object(sys, 'argv', args + ['app']),
+                          patch.object(fetch_distro, 'open_url', side_effect=open_url),
+                          patch.object(fetch_distro.elf, 'needed', side_effect=needed)):
+                        self.assertEqual(fetch_distro.main(), 0)
+                    for repo in ('core', 'extra'):
+                        self.assertEqual(requests.count(f'https://mirror.invalid/{repo}/os/x86_64/{repo}.db'), 1)
+                    self.assertEqual([url.rsplit('/', 1)[1] for url in requests
+                                      if url.startswith('https://archive.archlinux.org/')],
+                                     [f'lib-{2 if changed else 1}-1-x86_64.pkg.tar.zst'])
+                    self.assertEqual((cache / 'x86_64-extra.db').read_bytes(),
+                                     new_extra if changed else old_extra)
+                    self.assertEqual((cache / 'x86_64-extra.files').exists(), not changed)
+                    for tree in (root, runtime) if runtime_mode else (root,):
+                        self.assertEqual((tree / 'usr/bin/old-app').exists(), not changed)
+                        self.assertEqual((tree / 'usr/bin/app').exists(), changed)
+                        self.assertEqual((tree / 'usr/lib/libfixture.so.1').read_bytes(),
+                                         b'new library' if changed else b'old library')
+
+    def test_requested_virtual_provider_replaces_default(self):
+        entries = [
+            dict(name='app', depends=['message-bus'], provides=[]),
+            dict(name='message-bus', depends=['broker'], provides=[]),
+            dict(name='broker', depends=[], provides=['message-bus']),
+            dict(name='daemon', depends=[], provides=['message-bus']),
+        ]
+        wanted = ['app', 'daemon']
+        by_name, by_provide = fetch_distro.index(entries)
+        dependencies = fetch_distro.dependency_index(by_name, by_provide, wanted)
+        resolved, missing = fetch_distro.closure(wanted, by_name, dependencies)
+        self.assertEqual([entry['name'] for entry in resolved], ['daemon', 'app'])
+        self.assertEqual(missing, set())
+
     def test_incremental_packages_dependencies_upgrade_and_rollback(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
@@ -399,26 +496,47 @@ class PackageImages(unittest.TestCase):
                 ):
                     return fetch_distro.main()
 
-            package('base', {'lib': 'usr/lib', 'usr/lib/shared': b'base'})
+            package('base', {'lib': 'usr/lib', 'usr/lib/shared': b'base',
+                             'usr/lib/broker.service': b'broker unit'})
             package('helper', {'usr/lib/libhelper.so.1': b'helper'}, provides=['libhelper.so'])
-            package('app', {'usr/bin/app': b'app', 'lib/shared': b'app'}, depends=['base'])
+            package('app', {'usr/bin/app': b'app', 'lib/shared': b'app',
+                            'usr/lib/dbus.service': 'broker.service'}, depends=['base'])
             package('other', {'usr/bin/other': b'other'}, depends=['base'])
-            needed = lambda path: ['libhelper.so.1'] if path.name == 'app' else []
-            with patch.object(fetch_distro, 'elf_needed', side_effect=needed):
+            def needed(path, architecture=None):
+                return ['libhelper.so.1'] if path.name == 'app' else []
+
+            with patch.object(fetch_distro.elf, 'needed', side_effect=needed):
                 self.assertEqual(install('app'), 0)
             self.assertTrue((runtime / 'usr/lib/libhelper.so.1').exists())
             with (
                 patch.object(fetch_distro, 'unpack', side_effect=AssertionError('unchanged archive')),
-                patch.object(fetch_distro, 'elf_needed', side_effect=AssertionError('unchanged ELF')),
+                patch.object(fetch_distro.elf, 'needed', side_effect=AssertionError('unchanged ELF')),
             ):
                 self.assertEqual(install('app'), 0)
-            with patch.object(fetch_distro, 'elf_needed', side_effect=needed):
+            with patch.object(fetch_distro.elf, 'needed', side_effect=needed):
                 self.assertEqual(install('app', 'other'), 0)
-            package('app', {'usr/bin/new-app': b'upgraded', 'lib/shared': b'new'}, version='2', depends=['base'])
+            package('app', {'usr/bin/new-app': b'upgraded', 'lib/shared': b'new',
+                            'usr/lib/dbus.service': b'daemon unit'}, version='2', depends=['base'])
             self.assertEqual(install('app', 'other'), 0)
             self.assertFalse((runtime / 'usr/bin/app').exists())
             self.assertFalse((runtime / 'usr/lib/libhelper.so.1').exists())
             self.assertEqual((runtime / 'usr/bin/new-app').read_bytes(), b'upgraded')
+            for tree in (runtime, sdk):
+                self.assertFalse((tree / 'usr/lib/dbus.service').is_symlink())
+                self.assertEqual((tree / 'usr/lib/dbus.service').read_bytes(), b'daemon unit')
+                self.assertEqual((tree / 'usr/lib/broker.service').read_bytes(), b'broker unit')
+
+            # A legacy tree can record the new package while keeping the old link.
+            records = fetch_distro.read_package_files(runtime)
+            for record in records.values():
+                del record['unpack_version']
+            fetch_distro.write_package_files(runtime, records)
+            service = runtime / 'usr/lib/dbus.service'
+            service.unlink()
+            service.symlink_to('broker.service')
+            self.assertEqual(install('app', 'other'), 0)
+            self.assertFalse(service.is_symlink())
+            self.assertEqual(service.read_bytes(), b'daemon unit')
             self.assertEqual(install('other'), 0)
             self.assertEqual((runtime / 'usr/lib/shared').read_bytes(), b'base')
             before = (runtime / fetch_distro.FILES_FILE).read_bytes()
@@ -563,14 +681,17 @@ class PackageImages(unittest.TestCase):
             "liba": ["lib/libdemo.so.1", "usr/lib/private/libbundle.so"],
             "unknown": ["usr/lib/libmissing.so"],
         }
-        entries = {name: {"name": name} for name in packages if name != "unknown"}
+        entries = {name: {"name": name, "version": "1"}
+                   for name in packages if name != "unknown"}
         records = []
         for name, filenames in packages.items():
             records.extend([
                 (f"{name}-1/desc", f"%NAME%\n{name}\n\n%FILENAME%\n{name}.pkg.tar.zst\n"),
                 (f"{name}-1/files", "%FILES%\n" + "\n".join(filenames)),
             ])
-        records.extend([("orphan/files", "usr/lib/liborphan.so"),
+        records.extend([("bundle-0/desc", "%NAME%\nbundle\n\n%FILENAME%\nbundle.pkg.tar.zst\n"),
+                        ("bundle-0/files", "%FILES%\nusr/lib/libobsolete.so.1"),
+                        ("orphan/files", "usr/lib/liborphan.so"),
                         ("invalid/desc", "%VERSION%\n1\n"),
                         ("invalid/files", "usr/lib/libinvalid.so")])
         for order in (records, list(reversed(records)),
@@ -587,10 +708,10 @@ class PackageImages(unittest.TestCase):
                 self.assertEqual({entry["name"] for entry in descriptions}, set(packages))
                 self.assertTrue(all(entry["filename"] == entry["name"] + ".pkg.tar.zst"
                                     for entry in descriptions))
-                self.assertEqual(fetch_distro.file_providers(path, entries), {
+                self.assertEqual(fetch_distro.file_providers(path, entries), ({
                     "libdemo.so.1": entries["liba"],
                     "libbundle.so": entries["bundle"],
-                })
+                }, True))
 
     @unittest.skipUnless(shutil.which("llvm-ar"), "host archive tool is unavailable")
     def test_busybox_repository_package(self):
@@ -871,7 +992,12 @@ class PackageImages(unittest.TestCase):
                 "optional": {"usr/lib/liboptional.so": b"optional"},
             }
             entries = []
-            with tarfile.open(cache / "core.files", "w:gz") as database:
+            # The cached file index predates the packages selected in core.db.
+            (cache / "x86_64-core.db").touch()
+            with tarfile.open(cache / "x86_64-core.files", "w:gz"):
+                pass
+            current_files = base / "core.files"
+            with tarfile.open(current_files, "w:gz") as database:
                 for name, files in packages.items():
                     path = cache / (name + ".pkg.tar.zst")
                     with tarfile.open(path, "w:zst") as archive:
@@ -907,7 +1033,7 @@ class PackageImages(unittest.TestCase):
                         database.addfile(info, io.BytesIO(data))
 
             # liblate is resolved after libhelper introduces its package.
-            def needed(path):
+            def needed(path, architecture=None):
                 return (
                     ["libhelper.so", "liblate.so", "liboptional.so"]
                     if path.name == "app"
@@ -930,13 +1056,16 @@ class PackageImages(unittest.TestCase):
                 patch.object(sys, "argv", args),
                 patch.object(
                     fetch_distro,
-                    "fetch",
-                    side_effect=lambda url, cache, name, timeout: cache / name,
-                ),
+                    "open_url",
+                    side_effect=lambda url, timeout: current_files.open("rb"),
+                ) as download,
                 patch.object(fetch_distro, "read_repo", return_value=entries),
-                patch.object(fetch_distro, "elf_needed", side_effect=needed),
+                patch.object(fetch_distro.elf, "needed", side_effect=needed),
             ):
                 self.assertEqual(fetch_distro.main(), 0)
+            download.assert_called_once_with(fetch_distro.repository_url(
+                SimpleNamespace(arch="x86_64", mirror=None), "core", "core.files"), 60)
+            self.assertEqual((cache / "x86_64-core.files").read_bytes(), current_files.read_bytes())
             self.assertTrue((base / "runtime/usr/lib/liboptional.so").exists())
             self.assertTrue((base / "runtime/usr/lib/liblate.so").exists())
             self.assertFalse((base / "runtime/opt/bundled").exists())
@@ -952,7 +1081,7 @@ class PackageImages(unittest.TestCase):
                 "resources": {
                     "usr/share/terminfo/x/xterm": b"terminfo",
                     "usr/share/fixture/": b"",
-                    "usr/share/noctalia/wallpapers/sky.png": b"wallpaper",
+                    "usr/share/fixture-wallpapers/sky.png": b"wallpaper",
                 },
                 "one": {
                     "usr/bin/one": b"program",
@@ -1018,7 +1147,7 @@ class PackageImages(unittest.TestCase):
                 (runtime / "usr/share/terminfo/x/xterm").read_bytes(), b"terminfo"
             )
             self.assertEqual(
-                (runtime / "usr/share/noctalia/wallpapers/sky.png").read_bytes(),
+                (runtime / "usr/share/fixture-wallpapers/sky.png").read_bytes(),
                 b"wallpaper",
             )
             self.assertEqual((sdk / "usr/lib/libc.so.6").read_bytes(), b"Aether libc")

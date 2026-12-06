@@ -4,7 +4,6 @@
 #include <kernel/spinlock.h>
 
 #define HANDLE_CHUNK_SLOTS 64
-#define HANDLE_DIRECTORY_ENTRIES 256
 
 /* A handle places the slot index below the slot generation. A 32-bit register
  * splits the word there: 15 bits of index, the generation above it. */
@@ -17,6 +16,8 @@
 #define HANDLE_INDEX_MASK ((UINT32_C(1) << HANDLE_INDEX_BITS) - 1)
 #define HANDLE_MAX_GENERATION UINT32_C(0x1ffff)
 #endif
+
+#define HANDLE_MAX_CHUNKS ((HANDLE_INDEX_MASK - 1U) / HANDLE_CHUNK_SLOTS + 1U)
 
 struct handle_slot {
     struct resource *resource;
@@ -40,6 +41,7 @@ struct handle_space {
     struct handle_space *walk_next;
     struct handle_space *visited_next;
     uint32_t chunk_count;
+    uint32_t chunk_capacity;
     bool visited;
 };
 
@@ -121,18 +123,37 @@ struct handle_space *handle_space_create(void) {
     struct handle_space *space = heap_alloc(sizeof(*space));
     if (space == NULL)
         return NULL;
-    space->directory =
-        heap_alloc(HANDLE_DIRECTORY_ENTRIES * sizeof(*space->directory));
-    if (space->directory == NULL) {
-        (void)heap_free(space);
-        return NULL;
-    }
     resource_init(&space->resource, AETHER_HANDLE_SPACE, &space_ops);
     return space;
 }
 
 struct resource *handle_space_resource(struct handle_space *space) {
     return &space->resource;
+}
+
+/* Chunks stay in place because free slots and graph edges point into them. */
+static int reserve_chunks(struct handle_space *space, uint32_t count) {
+    if (count <= space->chunk_capacity)
+        return AETHER_OK;
+    if (count > HANDLE_MAX_CHUNKS)
+        return AETHER_LIMIT;
+    uint32_t capacity = space->chunk_capacity * 2;
+    if (capacity < count)
+        capacity = count;
+    if (capacity > HANDLE_MAX_CHUNKS)
+        capacity = HANDLE_MAX_CHUNKS;
+    struct handle_chunk **directory =
+        heap_alloc((size_t)capacity * sizeof(*directory));
+    if (directory == NULL)
+        return AETHER_NO_MEMORY;
+    if (space->directory != NULL) {
+        memcpy(directory, space->directory,
+               (size_t)space->chunk_count * sizeof(*directory));
+        (void)heap_free(space->directory);
+    }
+    space->directory = directory;
+    space->chunk_capacity = capacity;
+    return AETHER_OK;
 }
 
 int handle_space_clone(struct handle_space *source,
@@ -148,6 +169,7 @@ int handle_space_clone(struct handle_space *source,
     if (result != AETHER_OK)
         return result;
     uint64_t flags = spin_lock_irqsave(&source->lock);
+    result = reserve_chunks(destination, source->chunk_count);
     for (uint32_t chunk = 0; chunk < source->chunk_count && result == AETHER_OK;
          ++chunk) {
         struct handle_chunk *copy = heap_alloc(sizeof(*copy));
@@ -235,10 +257,9 @@ int handle_install(struct handle_space *space, struct resource *resource,
     }
     uint64_t flags = spin_lock_irqsave(&space->lock);
     if (space->free_head == NULL) {
-        if (space->chunk_count == HANDLE_DIRECTORY_ENTRIES) {
-            result = AETHER_LIMIT;
+        result = reserve_chunks(space, space->chunk_count + 1);
+        if (result != AETHER_OK)
             goto unlock;
-        }
         struct handle_chunk *chunk = heap_alloc(sizeof(*chunk));
         if (chunk == NULL) {
             result = AETHER_NO_MEMORY;
@@ -250,8 +271,10 @@ int handle_install(struct handle_space *space, struct resource *resource,
             slot->generation = 1;
             slot->index =
                 space->chunk_count * HANDLE_CHUNK_SLOTS + (uint32_t)index;
-            slot->free_next = space->free_head;
-            space->free_head = slot;
+            if (slot->index < HANDLE_INDEX_MASK) {
+                slot->free_next = space->free_head;
+                space->free_head = slot;
+            }
         }
         ++space->chunk_count;
     }

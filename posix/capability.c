@@ -1,4 +1,5 @@
 #include "credential.h"
+#include "terminal.h"
 
 bool posix_capable(const struct posix_process *process,
                    unsigned int capability) {
@@ -52,6 +53,7 @@ int posix_capability_request(struct posix_process *process,
     caps->ambient &= permitted & inheritable;
     __atomic_store_n(&caps->effective, effective, __ATOMIC_RELEASE);
     ulock_unlock(&process->capability_lock);
+    posix_terminal_changed(process);
     return AETHER_OK;
 }
 

@@ -93,6 +93,7 @@ struct posix_description {
     const struct posix_filesystem *filesystem;
     void *filesystem_context;
     void *filesystem_hold;
+    struct posix_file_watch *file_watch;
     /* Held while this description has its bytes in the initramfs image: the
      * image is given up when the root moves, and a file still being read out of
      * it is why that has to wait. */
@@ -123,12 +124,15 @@ struct posix_description {
         /* What `memfd_create` makes, and what a program maps so that another
          * program mapping it too is mapping the same memory. */
         struct posix_memfd *memfd;
+        /* The binding named by an O_PATH descriptor for a Unix socket. */
+        struct unix_listener *socket_path;
         /* The process a pidfd open made the descriptor watch. */
         uint32_t pidfd;
     };
     /* Where this descriptor is in an event device's stream, which is the one
      * kind of device whose read is a stream rather than a place in a file. */
     uint64_t input_position;
+    _Atomic bool input_revoked;
 };
 
 int posix_install_character(struct posix_process *process,
@@ -145,7 +149,7 @@ int posix_install_socket(struct posix_process *process, uint64_t inode,
  * there all along, and this is the moment it becomes a conversation. */
 int posix_connect_description(struct posix_process *process,
                               uint32_t descriptor, struct posix_pipe_end *end,
-                              uint32_t peer);
+                              struct posix_peer_credentials peer);
 /* `mode` is the file mode the descriptor reports, which is what a program tells
  * a pipe from a socket by -- they are served identically here, and the only
  * thing that differs is what a caller is told it is holding, and what the
@@ -154,6 +158,9 @@ int posix_install_pipe(struct posix_process *process,
                        struct posix_pipe_end *end, uint64_t inode,
                        uint32_t mode, uint32_t status, uint32_t flags,
                        const struct posix_socket *shape);
+int posix_reopen_pipe(struct posix_process *process,
+                      const struct posix_description *source, uint32_t status,
+                      uint32_t flags);
 /* A descriptor that stands for a memory object rather than for a file. */
 int posix_install_memfd(struct posix_process *process, aether_handle_t memory,
                         uint64_t capacity, uint64_t length, uint32_t status,
@@ -274,6 +281,9 @@ struct posix_request {
      * to send one into. */
     bool message_waiting;
     bool room_waiting;
+    struct unix_listener *connect_listener;
+    /* The bound node required by a pathname connect, if any. */
+    uint64_t connect_node;
     /* Waiting for a connection to arrive on a listener, which is the same kind
      * of wait again: a request parked on its own completion, run again from the
      * top when the thing it waits for has happened. */
@@ -318,6 +328,7 @@ struct posix_process {
     uint32_t pgid;
     uint32_t sid;
     uint32_t state;
+    _Atomic size_t cgroup;
     /* Who this process is. */
     uint32_t uid;
     uint32_t gid;
@@ -347,11 +358,11 @@ struct posix_process {
     _Atomic bool exit_pending;
     uint32_t exit_status;
     _Atomic uint64_t sender_program;
-    bool execed;
+    _Atomic bool execed;
     /* Whether this process is one the server started, as opposed to one that
      * connected to it. */
     bool connected;
-    struct posix_terminal *terminal;
+    _Atomic(struct posix_terminal *) terminal;
     /* The same thing for a pseudoterminal, and a second field rather than one
      * that can hold either because the two are different objects answering
      * different requests: a `posix_terminal` is a route to a driver, and a
@@ -400,7 +411,8 @@ struct posix_process {
      * program it is being replaced with, the child it is cloning itself into,
      * and the cancellation a signal asked for. */
     struct posix_execution replacement;
-    bool cloning;
+    _Atomic bool cloning;
+    _Atomic bool clone_ready;
     uint64_t clone_entry;
     uint64_t clone_stack;
     uint64_t clone_cookie;
@@ -409,6 +421,7 @@ struct posix_process {
     struct aether_posix_clone_args clone_args;
     uint32_t clone_child;
     uint32_t clone_origin;
+    int clone_pidfd;
     int clone_error;
     struct posix_timer timers[3];
     /* And the ones a program made for itself, which are not inherited: a
@@ -571,6 +584,11 @@ int posix_duplicate_fd(struct posix_process *process, uint32_t source,
 int posix_set_fd_flags(struct posix_process *process, uint32_t descriptor,
                        uint32_t flags);
 void posix_description_publish(struct posix_description *description);
+struct posix_poll_state *
+posix_description_poll_source(const struct posix_description *description);
+void posix_file_watch_acknowledge(struct posix_file_watch *watch);
+int posix_file_poll_consume(struct posix_process *process,
+                            struct aether_posix_control *control);
 int posix_async_owner(struct posix_process *process,
                       struct posix_description *description, bool setting,
                       int32_t *owner);

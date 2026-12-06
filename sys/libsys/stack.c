@@ -54,8 +54,10 @@ int aether_initial_stack(void *buffer, size_t capacity, uint64_t top,
     uint64_t base = top - capacity;
     uint64_t executable;
     int result = push_string(buffer, &cursor, path, base, &executable, &total);
-    for (uint32_t index = 0; result == AETHER_OK && index < argc + envc;
-         ++index) {
+    /* Push in reverse so the strings occupy increasing addresses in argv,
+     * followed immediately by the environment strings. */
+    for (uint32_t count = argc + envc; result == AETHER_OK && count != 0;) {
+        uint32_t index = --count;
         const char *string =
             index < argc
                 ? (options->argument_count != 0 ? options->argv[index] : path)
@@ -84,12 +86,12 @@ int aether_initial_stack(void *buffer, size_t capacity, uint64_t top,
         {6, info->page_size},
         {7, interpreter_base},
         {9, image->entry},
-        {11, 0},
-        {12, 0},
-        {13, 0},
-        {14, 0},
+        {11, options->uid},
+        {12, options->euid},
+        {13, options->gid},
+        {14, options->egid},
         {16, aether_native_hwcap()},
-        {23, 0},
+        {23, options->uid != options->euid || options->gid != options->egid},
         {25, random},
         {31, executable},
         {AETHER_AT_BOOTSTRAP, bootstrap},

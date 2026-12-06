@@ -1,17 +1,19 @@
 #!/bin/sh
 set -eu
 
-trap 'systemctl --failed --no-pager; cat /run/aether-greeter/session.log; journalctl -b -p warning --no-pager' EXIT
+trap 'systemctl --failed --no-pager; journalctl -b -u plasmalogin.service --no-pager; journalctl -b -p warning --no-pager' EXIT
 attempt=0
 while [ "$attempt" -lt 60 ]; do
-    if [ -S /run/aether-greeter/wayland-0 ] &&
-        grep -q 'presented first frame' /run/aether-greeter/session.log; then
+    runtime=$(loginctl show-user plasmalogin --property=RuntimePath --value 2>/dev/null) || runtime=
+    if [ -n "$runtime" ] &&
+        [ -n "$(find "$runtime" -maxdepth 1 -type s -name 'wayland-*' -print -quit)" ]; then
         break
     fi
     attempt=$((attempt + 1))
     sleep 1
 done
-grep -q 'presented first frame' /run/aether-greeter/session.log
+[ "$attempt" -lt 60 ]
+echo 'systemd: Plasma login Wayland socket ready'
 attempt=0
 while [ "$attempt" -lt 20 ]; do
     if curl --fail --silent --noproxy '*' --connect-timeout 1 --max-time 2 \
@@ -32,8 +34,7 @@ while [ "$attempt" -lt 5 ]; do
     sleep 0.1
 done
 echo 'systemd: network queries responsive'
-systemctl is-active --quiet aether-session.service
+systemctl is-active --quiet display-manager.service
 /bin/sh /systemd-check.sh
-cat /run/aether-greeter/session.log
 trap - EXIT
 echo 'systemd: desktop and network ready'

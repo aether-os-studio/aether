@@ -258,7 +258,8 @@ static int64_t mapping(uint64_t number, const uint64_t arguments[6]) {
                                    ? options.protections
                                    : (uint32_t)arguments[5];
         uint32_t rights = AETHER_RIGHT_MAP | AETHER_RIGHT_READ;
-        if ((protections & AETHER_PROT_WRITE) != 0)
+        if ((protections & AETHER_PROT_WRITE) != 0 &&
+            (options.flags & AETHER_MAP_PRIVATE) == 0)
             rights |= AETHER_RIGHT_WRITE;
         if ((protections & AETHER_PROT_EXECUTE) != 0)
             rights |= AETHER_RIGHT_EXECUTE;

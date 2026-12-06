@@ -134,6 +134,8 @@ static uint32_t epoll_events(const struct aether_epoll_watch *watch,
         ready |= EPOLLIN;
     if ((events & AETHER_POSIX_POLL_WRITABLE) != 0)
         ready |= EPOLLOUT;
+    if ((events & AETHER_POSIX_POLL_PRIORITY) != 0)
+        ready |= EPOLLPRI;
     if ((events & AETHER_POSIX_POLL_ERROR) != 0)
         ready |= EPOLLERR;
     if ((events & AETHER_POSIX_POLL_HANGUP) != 0)
@@ -166,6 +168,11 @@ static uint32_t epoll_report(struct aether_epoll_watch *watch,
         watch->write_edge = entry->write_edge;
         watch->reported &= ~EPOLLOUT;
     }
+    if (entry->priority_edge != watch->priority_edge) {
+        watch->priority_edge = entry->priority_edge;
+        /* A pollable sysfs attribute signals changes with both bits. */
+        watch->reported &= ~(EPOLLPRI | EPOLLERR);
+    }
     /* Rearm each event independently when its condition goes away. Keeping
        one boolean here loses read edges on a socket that remains writable. */
     watch->reported &= ready;
@@ -178,8 +185,8 @@ static uint32_t epoll_report(struct aether_epoll_watch *watch,
    what a set inside another set is asked -- must not use the answer up: the
    report belongs to whoever waits on the set, and that is not the set asking.
  */
-uint32_t __aether_epoll_current(struct aether_epoll_watch *watch,
-                                unsigned int depth) {
+static uint32_t epoll_current(struct aether_epoll_watch *watch,
+                              unsigned int depth, bool consume) {
     /* The walk down stops here rather than in the caller, and where it stops
        matters: past the limit the descriptor would be asked of the server,
        which is what the branch below does for everything that is not a set --
@@ -190,6 +197,16 @@ uint32_t __aether_epoll_current(struct aether_epoll_watch *watch,
         return 0;
 
     uint32_t ready = 0;
+    uint32_t file_events;
+    if (__aether_poll_file(watch->descriptor, consume, &file_events)) {
+        struct aether_posix_poll_ready entry = {.events = file_events};
+        ready = epoll_events(watch, &entry);
+        /* Each pending change is a new edge, even if the last poll also
+           consumed a change. The ordinary readability is level-triggered. */
+        return (watch->events & EPOLLET) == 0
+                   ? ready
+                   : ready & (~watch->reported | EPOLLPRI | EPOLLERR);
+    }
     struct aether_epoll_set *inner = __aether_epoll_for(watch->descriptor);
     if (inner != NULL) {
         /* A set watching a set: what such a watch is about is whether the one
@@ -237,6 +254,8 @@ uint32_t __aether_epoll_current(struct aether_epoll_watch *watch,
             ready |= EPOLLHUP;
         if ((hungup & AETHER_POSIX_POLL_READ_HANGUP) != 0)
             ready |= EPOLLRDHUP;
+        if ((hungup & AETHER_POSIX_POLL_PRIORITY) != 0)
+            ready |= EPOLLPRI;
     }
 
     ready &= watch->events | EPOLLHUP | EPOLLERR;
@@ -271,8 +290,13 @@ uint32_t __aether_epoll_current(struct aether_epoll_watch *watch,
     return ready & ~watch->reported;
 }
 
+uint32_t __aether_epoll_current(struct aether_epoll_watch *watch,
+                                unsigned int depth) {
+    return epoll_current(watch, depth, false);
+}
+
 uint32_t __aether_epoll_ready(struct aether_epoll_watch *watch) {
-    uint32_t ready = __aether_epoll_current(watch, 0);
+    uint32_t ready = epoll_current(watch, 0, true);
     if (ready != 0 && (watch->events & EPOLLET) != 0)
         watch->reported |= ready;
     return ready;
@@ -297,13 +321,18 @@ static int set_put(struct aether_epoll_set *set) {
         struct aether_epoll_watch *watch = &set->watches[index];
         if (!watch->watched)
             continue;
+        if (count == set->watch->capacity) {
+            watch->watched = false;
+            ++set->local_count;
+            continue;
+        }
         uint32_t events = 0;
         if ((watch->events & (EPOLLIN | EPOLLRDHUP)) != 0)
             events |= AETHER_POSIX_POLL_READABLE;
         if ((watch->events & EPOLLOUT) != 0)
             events |= AETHER_POSIX_POLL_WRITABLE;
-        if (events == 0)
-            events |= AETHER_POSIX_POLL_READABLE;
+        if ((watch->events & EPOLLPRI) != 0)
+            events |= AETHER_POSIX_POLL_PRIORITY;
         members[count++] = (struct aether_posix_poll_member){
             .descriptor = (uint32_t)watch->descriptor,
             .events = events,
@@ -391,10 +420,13 @@ static int scan_local(struct aether_epoll_set *set, struct epoll_event *events,
 int __aether_epoll_pending(struct aether_epoll_set *set, unsigned int depth) {
     if (depth > AETHER_EPOLL_DEPTH_LIMIT)
         return 0;
+    /* Polling the epoll descriptor can precede its first epoll_wait. */
+    __aether_poll_word(
+        (const uint32_t *)&set_sequence[set - aether_local_epoll_sets]);
+    bool submitted = set_put(set) == 0;
     /* The word the server moves when the set's answer changes. */
-    if (set->watch != NULL)
+    if (submitted && set->watch != NULL) {
         __aether_poll_word(&set->watch->area->sequence);
-    if (set->watch != NULL) {
         uint32_t count = __aether_poll_watch_ready(
             set->watch, set->watch->ready, set->watch->capacity);
         for (uint32_t index = 0; index < count; ++index) {
@@ -407,12 +439,12 @@ int __aether_epoll_pending(struct aether_epoll_set *set, unsigned int depth) {
         }
     }
     for (size_t index = 0; index < set->count; ++index)
-        if (!set->watches[index].watched &&
+        if ((!submitted || !set->watches[index].watched) &&
             __aether_epoll_current(&set->watches[index], depth) != 0)
             return 1;
     /* A set the server does not know about has nothing to be woken by, so it
        is asked about again a millisecond later. */
-    if (set->watch == NULL)
+    if (!submitted || set->watch == NULL)
         __aether_poll_fallback();
     return 0;
 }
@@ -494,14 +526,8 @@ int epoll_ctl(int epoll, int operation, int descriptor,
             set->watch != NULL && __aether_poll_watched(descriptor) != 0;
         if (!set->watches[set->count - 1].watched)
             ++set->local_count;
-        if (set->watch != NULL &&
-            set->watch->capacity < (uint32_t)set->count * 2U) {
-            uint32_t capacity =
-                set->watch->capacity == 0 ? 16 : set->watch->capacity;
-            while (capacity < (uint32_t)set->count * 2U)
-                capacity *= 2;
-            (void)set_watch(set, capacity);
-        }
+        if (set->watch != NULL && set->watch->capacity < set->count)
+            (void)set_watch(set, set->watch->capacity * 2U);
         set->dirty = true;
         set->resend = true;
         __aether_epoll_notify(set);

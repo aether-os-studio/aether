@@ -13,6 +13,8 @@
 /* Create the root of the hierarchy. Called once, before anything is mounted;
  * a second call changes nothing. */
 int posix_cgroupfs_init(void);
+void posix_cgroupfs_inherit(struct posix_process *process,
+                            const struct posix_process *parent);
 /* Where a process is in the hierarchy: `/` for one that was never put anywhere,
  * and `/<name>/<name>` for one that was. */
 int posix_cgroupfs_path(uint32_t pid, char *path, size_t capacity);

@@ -1,10 +1,35 @@
 #include "nodes.h"
+#include "credential.h"
 #include "files.h"
 #include "uevent.h"
 #include <aether/info.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
 #include <aether/umalloc.h>
+
+static const char acl_name[] = "system.posix_acl_access";
+
+/* Linux's version 2 access ACL xattr layout, in little-endian order on
+ * Aether's supported architectures. */
+enum acl_tag {
+    ACL_USER_OBJ = 0x01,
+    ACL_USER = 0x02,
+    ACL_GROUP_OBJ = 0x04,
+    ACL_GROUP = 0x08,
+    ACL_MASK = 0x10,
+    ACL_OTHER = 0x20,
+};
+
+struct acl_entry {
+    uint16_t tag;
+    uint16_t permissions;
+    uint32_t id;
+};
+
+struct posix_acl {
+    uint32_t version;
+    struct acl_entry entries[];
+};
 
 /* A node is one entry of an in-memory filesystem: a directory, a regular file
  * whose bytes are one block of the room files are kept in, or a device that
@@ -31,6 +56,8 @@ struct posix_node {
     _Atomic uint32_t names;
     /* The names inside it. */
     struct posix_name *entries;
+    struct posix_acl *acl;
+    size_t acl_size;
 };
 
 /* A name inside a directory: what it leads to, and the name. */
@@ -164,6 +191,7 @@ static void node_free(struct posix_node *node) {
     }
     if (node->memory != 0)
         block_release(node->memory, node->capacity);
+    ufree(node->acl);
     ufree(node);
 }
 
@@ -788,10 +816,12 @@ static int mount_read(void *context, uint64_t identifier, uint64_t offset,
     return AETHER_OK;
 }
 
-static int mount_write(void *context, uint64_t identifier, uint64_t offset,
+static int mount_write(void *context, const struct posix_process *process,
+                       uint64_t identifier, uint64_t offset,
                        aether_handle_t memory, uint64_t memory_offset,
                        size_t length, size_t *actual) {
     (void)context;
+    (void)process;
     struct posix_node *node = node_for(identifier);
     if (node == NULL)
         return AETHER_NOT_FOUND;
@@ -822,29 +852,212 @@ static int mount_write(void *context, uint64_t identifier, uint64_t offset,
     return AETHER_OK;
 }
 
-/* A node's mode is the one thing about it that a caller may change. */
+static size_t acl_count(size_t size) {
+    return (size - sizeof(struct posix_acl)) / sizeof(struct acl_entry);
+}
+
+static const struct acl_entry *acl_skip_ids(const struct acl_entry *entry,
+                                            const struct acl_entry *end,
+                                            uint16_t tag) {
+    uint32_t previous = 0;
+    for (bool first = true; entry != end && entry->tag == tag; ++entry) {
+        if (entry->id == UINT32_MAX || (!first && entry->id <= previous))
+            return NULL;
+        first = false;
+        previous = entry->id;
+    }
+    return entry;
+}
+
+static int acl_mode(const struct posix_acl *acl, size_t size, uint32_t *mode) {
+    const struct acl_entry *first = acl->entries;
+    const struct acl_entry *end = first + acl_count(size);
+    if (acl->version != 2 || first->tag != ACL_USER_OBJ ||
+        end[-1].tag != ACL_OTHER)
+        return AETHER_INVALID;
+    for (const struct acl_entry *entry = first; entry != end; ++entry)
+        if (entry->permissions > 7)
+            return AETHER_INVALID;
+    const struct acl_entry *group = acl_skip_ids(first + 1, end, ACL_USER);
+    if (group == NULL || group == end || group->tag != ACL_GROUP_OBJ)
+        return AETHER_INVALID;
+    const struct acl_entry *mask = acl_skip_ids(group + 1, end, ACL_GROUP);
+    if (mask == NULL)
+        return AETHER_INVALID;
+    if (mask == end - 2 && mask->tag == ACL_MASK)
+        group = mask;
+    else if (end - first != 3 || mask != end - 1)
+        return AETHER_INVALID;
+    *mode = ((uint32_t)first->permissions << 6) |
+            ((uint32_t)group->permissions << 3) | end[-1].permissions;
+    return AETHER_OK;
+}
+
+static bool acl_allowed(const struct posix_node *node,
+                        const struct posix_file_identity *identity,
+                        uint32_t access) {
+    if (identity->uid == node->uid)
+        return ((node->mode >> 6) & access) == access;
+    const struct acl_entry *end =
+        node->acl->entries + acl_count(node->acl_size);
+    bool group_matched = false, group_allowed = false;
+    uint32_t mask = (node->mode >> 3) & 7U;
+    for (const struct acl_entry *entry = node->acl->entries + 1; entry != end;
+         ++entry) {
+        if (entry->tag == ACL_USER && entry->id == identity->uid)
+            return (entry->permissions & mask & access) == access;
+        if ((entry->tag == ACL_GROUP_OBJ &&
+             posix_file_identity_group(identity, node->gid)) ||
+            (entry->tag == ACL_GROUP &&
+             posix_file_identity_group(identity, entry->id))) {
+            group_matched = true;
+            group_allowed |= (entry->permissions & mask & access) == access;
+        }
+    }
+    return group_matched ? group_allowed : (node->mode & access) == access;
+}
+
+bool posix_nodes_access(const struct posix_file_identity *identity,
+                        uint64_t identifier, uint32_t access, bool *allowed) {
+    if (!ours(identifier))
+        return false;
+    ulock_lock(&nodes_lock);
+    const struct posix_node *node = node_lookup(identifier);
+    *allowed = false;
+    if (node != NULL && node->acl != NULL)
+        *allowed = acl_allowed(node, identity, access);
+    else if (node != NULL) {
+        unsigned int shift = identity->uid == node->uid ? 6
+                             : posix_file_identity_group(identity, node->gid)
+                                 ? 3
+                                 : 0;
+        *allowed = ((node->mode >> shift) & access) == access;
+    }
+    ulock_unlock(&nodes_lock);
+    return true;
+}
+
+static int acl_output(const void *value, size_t length, aether_handle_t memory,
+                      size_t offset, size_t size, uint64_t *actual) {
+    if (size != 0 && size < length)
+        return AETHER_POSIX_RANGE;
+    *actual = length;
+    return size == 0 || length == 0
+               ? AETHER_OK
+               : aether_memory_write(memory, offset, value, length);
+}
+
+int posix_nodes_xattr(const struct posix_process *process, uint64_t identifier,
+                      uint32_t operation, const char *name, uint32_t flags,
+                      aether_handle_t memory, size_t offset, size_t size,
+                      uint64_t *actual) {
+    if (!ours(identifier) ||
+        (name != NULL && (strlen(name) != sizeof(acl_name) - 1U ||
+                          memcmp(name, acl_name, sizeof(acl_name)) != 0)))
+        return AETHER_POSIX_NOT_SUPPORTED;
+    struct posix_acl *replacement = NULL;
+    uint32_t permissions = 0;
+    if (operation == AETHER_POSIX_SETXATTR) {
+        if (size < sizeof(*replacement) + 3 * sizeof(struct acl_entry) ||
+            (size - sizeof(*replacement)) % sizeof(struct acl_entry) != 0)
+            return AETHER_INVALID;
+        replacement = umalloc(size);
+        if (replacement == NULL)
+            return AETHER_NO_MEMORY;
+        int result = aether_memory_read(memory, offset, replacement, size);
+        if (result == AETHER_OK)
+            result = acl_mode(replacement, size, &permissions);
+        if (result != AETHER_OK) {
+            ufree(replacement);
+            return result;
+        }
+        /* A base ACL is fully represented by the inode's mode. */
+        if (acl_count(size) == 3) {
+            ufree(replacement);
+            replacement = NULL;
+        }
+    }
+
+    uint64_t modified = now();
+    ulock_lock(&nodes_lock);
+    struct posix_node *node = node_lookup(identifier);
+    int result = AETHER_OK;
+    if (node == NULL)
+        result = AETHER_NOT_FOUND;
+    else if (operation == AETHER_POSIX_LISTXATTR)
+        result = acl_output(acl_name, node->acl == NULL ? 0 : sizeof(acl_name),
+                            memory, offset, size, actual);
+    else if ((node->mode & 0170000U) == 0120000U)
+        result = AETHER_POSIX_NOT_SUPPORTED;
+    else if (operation == AETHER_POSIX_GETXATTR)
+        result = node->acl == NULL ? AETHER_POSIX_NO_DATA
+                                   : acl_output(node->acl, node->acl_size,
+                                                memory, offset, size, actual);
+    else if (process->euid != node->uid &&
+             !posix_capable(process, AETHER_POSIX_CAP_FOWNER))
+        result = AETHER_POSIX_PERMISSION;
+    else if (node->acl == NULL && (operation == AETHER_POSIX_REMOVEXATTR ||
+                                   flags == AETHER_POSIX_XATTR_REPLACE))
+        result = AETHER_POSIX_NO_DATA;
+    else if (node->acl != NULL && flags == AETHER_POSIX_XATTR_CREATE)
+        result = AETHER_EXISTS;
+    else {
+        struct posix_acl *old = node->acl;
+        node->acl = replacement;
+        node->acl_size = replacement == NULL ? 0 : size;
+        replacement = old;
+        if (operation == AETHER_POSIX_SETXATTR) {
+            node->mode = (node->mode & ~0777U) | permissions;
+            if (!posix_credential_group(process, node->gid) &&
+                !posix_capable(process, AETHER_POSIX_CAP_FSETID))
+                node->mode &= ~02000U;
+        }
+        node->modified = modified;
+    }
+    ulock_unlock(&nodes_lock);
+    ufree(replacement);
+    return result;
+}
+
 static int mount_chmod(void *context, uint64_t identifier, uint32_t mode) {
     (void)context;
-    struct posix_node *node = node_for(identifier);
-    if (node == NULL)
+    uint64_t modified = now();
+    ulock_lock(&nodes_lock);
+    struct posix_node *node = node_lookup(identifier);
+    if (node == NULL) {
+        ulock_unlock(&nodes_lock);
         return AETHER_NOT_FOUND;
+    }
+    if (node->acl != NULL) {
+        struct acl_entry *entries = node->acl->entries;
+        size_t count = acl_count(node->acl_size);
+        entries[0].permissions = (mode >> 6) & 7U;
+        entries[count - 2].permissions = (mode >> 3) & 7U;
+        entries[count - 1].permissions = mode & 7U;
+    }
     node->mode = (node->mode & 0170000U) | (mode & 07777U);
-    node->modified = now();
+    node->modified = modified;
+    ulock_unlock(&nodes_lock);
     return AETHER_OK;
 }
 
 static int mount_chown(void *context, uint64_t identifier, uint32_t uid,
                        uint32_t gid) {
     (void)context;
-    struct posix_node *node = node_for(identifier);
-    if (node == NULL)
+    uint64_t modified = now();
+    ulock_lock(&nodes_lock);
+    struct posix_node *node = node_lookup(identifier);
+    if (node == NULL) {
+        ulock_unlock(&nodes_lock);
         return AETHER_NOT_FOUND;
+    }
     /* The owner and nothing else: the mode is not part of who a file belongs
      * to, and a chown that changed one would be a chmod wearing the wrong name.
      */
     node->uid = uid;
     node->gid = gid;
-    node->modified = now();
+    node->modified = modified;
+    ulock_unlock(&nodes_lock);
     return AETHER_OK;
 }
 
@@ -1009,8 +1222,9 @@ static struct posix_node_mount *mount_new(const char *path, uint32_t mode,
 
 /* The mount whose root is `path`, or an empty directory made to be one. */
 int posix_nodes_mount(const char *path, const struct posix_mount_origin *origin,
-                      struct posix_owner owner) {
-    struct posix_node_mount *mount = mount_new(path, 0041777, owner, false);
+                      uint32_t mode, struct posix_owner owner) {
+    struct posix_node_mount *mount =
+        mount_new(path, 0040000U | mode, owner, false);
     if (mount == NULL)
         return AETHER_LIMIT;
     int result =

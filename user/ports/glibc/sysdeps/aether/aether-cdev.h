@@ -20,8 +20,8 @@ bool __aether_cdev_known(int descriptor) attribute_hidden;
    driver's return value, or -errno. */
 bool __aether_cdev_ioctl(int descriptor, unsigned long request, void *argument,
                          int64_t *result) attribute_hidden;
-int64_t __aether_sync_file_ioctl(int fd, unsigned long request, void *argument)
-    attribute_hidden;
+int64_t __aether_sync_file_ioctl(int fd, unsigned long request,
+                                 void *argument) attribute_hidden;
 
 /* Attach a descriptor opened before this program was (exec) or before fork. */
 bool __aether_cdev_adopt(int descriptor) attribute_hidden;

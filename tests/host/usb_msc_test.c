@@ -12,16 +12,19 @@ static int status;
 static uint32_t returned;
 static int submission;
 static int64_t now;
-static unsigned int logged, reset_logs;
+static unsigned int logged, reset_logs, retry_logs;
 
 void *ucalloc(size_t count, size_t size) { return calloc(count, size); }
 void ufree(void *data) { free(data); }
 int aether_log_print(enum aether_log_level level, const char *message,
                      size_t length) {
     assert(message != NULL && length != 0 && message[length - 1] != '\n');
-    if (level == AETHER_LOG_WARN) {
-        assert(strstr(message, "resetting bulk transport") != NULL);
+    if (level == AETHER_LOG_WARN &&
+        strstr(message, "resetting bulk transport") != NULL) {
         ++reset_logs;
+    } else if (level == AETHER_LOG_WARN) {
+        assert(strstr(message, "retrying bulk transport reset") != NULL);
+        ++retry_logs;
     } else {
         assert(level == AETHER_LOG_ERROR);
         ++logged;
@@ -74,11 +77,14 @@ static void done(void *context, int result, void *data, uint32_t length) {
     status = result;
     returned = length;
 }
-static void event(struct msc *msc, int result, uint32_t actual) {
+static int poll_event(struct msc *msc, int result, uint32_t actual) {
     assert(msc->client.pending);
     msc->client.pending = false;
     callback(callback_context, result, actual);
-    assert(poll(msc) == AETHER_OK);
+    return poll(msc);
+}
+static void event(struct msc *msc, int result, uint32_t actual) {
+    assert(poll_event(msc, result, actual) == AETHER_OK);
 }
 static void csw(struct msc *msc, uint32_t tag, uint32_t residue,
                 uint8_t result) {
@@ -198,6 +204,29 @@ int main(void) {
     csw(&msc, msc.tag, 0, 0);
     event(&msc, AETHER_OK, 13);
     assert(calls == 6 && status == AETHER_OK);
+    start_read(&msc);
+    event(&msc, USB_TRANSACTION_ERROR, 0);
+    event(&msc, AETHER_OK, 0);
+    assert(msc.phase == RESET_IN);
+    event(&msc, AETHER_TIMED_OUT, 0);
+    assert(calls == 6 && retry_logs == 1 && busy(&msc) && !msc.client.pending &&
+           msc.retry_at > now);
+    now = msc.retry_at - 1;
+    assert(poll(&msc) == AETHER_OK && !msc.client.pending);
+    ++now;
+    assert(poll(&msc) == AETHER_OK && msc.phase == RESET);
+    for (unsigned int i = 0; i < 5; ++i)
+        event(&msc, AETHER_OK, 0);
+    assert(msc.phase == CBW);
+    event(&msc, AETHER_OK, 31);
+    event(&msc, AETHER_OK, 512);
+    csw(&msc, msc.tag, 0, 0);
+    event(&msc, AETHER_OK, 13);
+    assert(calls == 7 && status == AETHER_OK);
+    start_read(&msc);
+    event(&msc, USB_TRANSACTION_ERROR, 0);
+    assert(poll_event(&msc, AETHER_CLOSED, 0) == AETHER_CLOSED);
+    assert(calls == 8 && status == AETHER_CLOSED && !busy(&msc));
     assert(capacity(&msc, UINT64_MAX, 512) == AETHER_NOT_SUPPORTED);
     assert(capacity(&msc, 1, 513) == AETHER_NOT_SUPPORTED);
     assert(capacity(&msc, 1023, 4096) == AETHER_OK &&

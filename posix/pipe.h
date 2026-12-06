@@ -17,6 +17,7 @@ struct posix_pipe_end {
     /* How many streams list this end, which is how many are still to collect
      * it: one for a pipe end, two for a socket end. */
     unsigned int streams;
+    _Atomic size_t references;
     bool open;
     /* Which ways of this end have been shut down. */
     bool shut_reads;
@@ -24,6 +25,7 @@ struct posix_pipe_end {
 };
 
 int posix_pipe_init(uint32_t page);
+void posix_pipe_hold(struct posix_pipe_end *end);
 /* Stop one direction of an end: the way it reads, the way it writes, or both.
  */
 int posix_pipe_shutdown(struct posix_pipe_end *end, uint32_t how);

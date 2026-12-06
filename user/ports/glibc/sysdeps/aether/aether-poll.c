@@ -57,6 +57,13 @@ area_ready(struct aether_poll_watch *watch) {
                                sizeof(struct aether_posix_poll_member));
 }
 
+static void drop_watch(uint32_t id) {
+    struct aether_posix_control control = {.version = AETHER_POSIX_VERSION,
+                                           .operation = AETHER_POSIX_POLL_WATCH,
+                                           .arguments = {0, id}};
+    (void)__aether_posix_request(&control, 0, 0, NULL, NULL);
+}
+
 struct aether_poll_watch *__aether_poll_watch_new(uint32_t capacity) {
     if (capacity == 0 || capacity > AETHER_POSIX_FD_LIMIT)
         return NULL;
@@ -68,14 +75,17 @@ struct aether_poll_watch *__aether_poll_watch_new(uint32_t capacity) {
         memory == 0)
         return NULL;
     size_t size = (size_t)control.arguments[0];
+    uint32_t id = (uint32_t)control.arguments[1];
     if (size < sizeof(struct aether_posix_poll_area)) {
         (void)aether_destroy_handle(memory);
+        drop_watch(id);
         return NULL;
     }
     int64_t address = aether_map_any(0, memory, 0, size,
                                      AETHER_PROT_READ | AETHER_PROT_WRITE);
+    (void)aether_destroy_handle(memory);
     if (address < 0) {
-        (void)aether_destroy_handle(memory);
+        drop_watch(id);
         return NULL;
     }
     struct aether_poll_watch *watch = umalloc(sizeof(*watch));
@@ -90,12 +100,12 @@ struct aether_poll_watch *__aether_poll_watch_new(uint32_t capacity) {
         if (ready != NULL)
             ufree(ready);
         (void)aether_unmap(0, (uint64_t)address, size);
-        (void)aether_destroy_handle(memory);
+        drop_watch(id);
         return NULL;
     }
     *watch = (struct aether_poll_watch){
         .area = (struct aether_posix_poll_area *)(uintptr_t)address,
-        .id = (uint32_t)control.arguments[1],
+        .id = id,
         .capacity = capacity,
         .size = size,
         .members = members,
@@ -108,10 +118,7 @@ void __aether_poll_watch_free(struct aether_poll_watch *watch) {
         return;
     /* The server is told the watch is over, so that the area it is answered in
      * is let go of rather than held until the program ends. */
-    struct aether_posix_control control = {.version = AETHER_POSIX_VERSION,
-                                           .operation = AETHER_POSIX_POLL_WATCH,
-                                           .arguments = {0, watch->id}};
-    (void)__aether_posix_request(&control, 0, 0, NULL, NULL);
+    drop_watch(watch->id);
     (void)aether_unmap(0, (uint64_t)(uintptr_t)watch->area, watch->size);
     ufree(watch->members);
     ufree(watch->ready);
@@ -131,6 +138,8 @@ int __aether_poll_watch_put(struct aether_poll_watch *watch, uint32_t count) {
        set that has not changed is not put again: a wait that asks about the
        same descriptors again does not ask again. */
     if (watch->count == count &&
+        watch->stale ==
+            (__atomic_load_n(&watch->area->stale, __ATOMIC_ACQUIRE) != 0) &&
         memcmp(watch->members, members,
                count * sizeof(struct aether_posix_poll_member)) == 0)
         return 0;
@@ -147,7 +156,7 @@ int __aether_poll_watch_put(struct aether_poll_watch *watch, uint32_t count) {
     /* The server says whether it can watch every member: one it cannot is
        answered by the caller, because there is nothing to be told about it
        when it changes. */
-    watch->stale = watch->area->stale != 0;
+    watch->stale = __atomic_load_n(&watch->area->stale, __ATOMIC_ACQUIRE) != 0;
     return 0;
 }
 
@@ -170,11 +179,38 @@ uint32_t __aether_poll_watch_ready(struct aether_poll_watch *watch,
         const struct aether_posix_poll_ready *list = area_ready(watch);
         for (uint32_t index = 0; index < count; ++index)
             out[index] = list[index];
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (sequence ==
             __atomic_load_n(&watch->area->sequence, __ATOMIC_ACQUIRE))
             return count;
     }
     return 0;
+}
+
+bool __aether_poll_file(int descriptor, bool consume, uint32_t *events) {
+    if (descriptor < 0 || descriptor >= (int)AETHER_POSIX_FD_LIMIT)
+        return false;
+    struct aether_posix_snapshot snapshot;
+    if (__aether_posix_state((uint32_t)descriptor, &snapshot) != 0 ||
+        (snapshot.status_flags & AETHER_POSIX_CONSUMABLE_POLL) == 0)
+        return false;
+    const struct aether_posix_view *view = __aether_view();
+    const struct aether_posix_poll_state *state =
+        &view->descriptors[descriptor].poll;
+    __aether_poll_word(&state->sequence);
+    *events = __atomic_load_n(&state->events, __ATOMIC_ACQUIRE);
+    if (consume && (*events & AETHER_POSIX_POLL_ERROR) != 0) {
+        /* Consume the change on the open file, including across dup and fork.
+         */
+        struct aether_posix_control control = {
+            .version = AETHER_POSIX_VERSION,
+            .operation = AETHER_POSIX_POLL_CONSUME,
+            .arguments = {(uint32_t)descriptor, snapshot.object}};
+        *events = __aether_posix_request(&control, 0, 0, NULL, NULL) == 0
+                      ? (uint32_t)control.arguments[0]
+                      : 0;
+    }
+    return true;
 }
 
 int __aether_poll_watched(int descriptor) {
@@ -187,7 +223,8 @@ int __aether_poll_watched(int descriptor) {
     /* A shared stream is shared with the other end of it, which is another
        program: what that program does to it is not the server's to say, so the
        ring's own word is what says it has changed. */
-    if ((snapshot.status_flags & AETHER_POSIX_SHARED_RING) != 0)
+    if ((snapshot.status_flags &
+         (AETHER_POSIX_SHARED_RING | AETHER_POSIX_CONSUMABLE_POLL)) != 0)
         return 0;
     return (snapshot.status_flags & AETHER_POSIX_DIRECT_POLL) != 0;
 }

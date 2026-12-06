@@ -40,7 +40,6 @@ ifneq ($(.SHELLSTATUS),0)
 $(error tools/kconfig.py cannot read $(CONFIG))
 endif
 USER_BANNED_LABELS := $(subst $(space),$(comma),$(strip \
-	$(if $(filter-out x86_64 aarch64,$(ARCH)),desktop-only) \
 	$(if $(filter-out x86_64,$(ARCH)),x86_64-only) \
 	$(if $(wildcard user/arch/$(ARCH)/distro.list),no-distro-only) \
 	$(USER_CONFIG_LABELS)))
@@ -60,8 +59,6 @@ $(USER_SITE): FORCE $(USER_CONFIG)
 .PHONY: user user-packages images host-tools FORCE
 user: images
 
-# A host tool a build runs but does not install: `wayland-scanner`, which turns
-# a protocol's `.xml` into the C a client compiles against, for the one check
 host-tools:
 	user/tools/build-wayland-scanner.sh
 
@@ -91,8 +88,8 @@ endif
 $(DISTRO_SYSROOT_STAMP): FORCE user-packages
 	@mkdir -p $(USER_BUILD)
 	@$(KCONFIG) packages $(DISTRO_SYSROOT_LIST) > $@.list.tmp
-	@sha256sum $@.list.tmp user/tools/fetch-distro.py \
-		user/tools/package_tree.py $(USER_NATIVE_LIST) | sha256sum | cut -c1-32 > $@.tmp
+	@sha256sum $@.list.tmp user/tools/fetch-distro.py user/tools/elf.py \
+		user/tools/package_tree.py user/tools/pacman_db.py $(USER_NATIVE_LIST) | sha256sum | cut -c1-32 > $@.tmp
 	@if ! cmp -s $@.tmp $@ || test ! -d $(USER_RUNTIME_ROOT); then \
 		echo 'user: the distribution package list changed, unpacking it'; \
 		$(PYTHON) user/tools/fetch-distro.py --arch $(ARCH) --root $(USER_SYSROOT) \

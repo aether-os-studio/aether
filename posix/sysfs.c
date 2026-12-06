@@ -6,6 +6,7 @@
 #include "inet.h"
 #include "nodes.h"
 #include "uevent.h"
+#include "vt.h"
 
 #include <aether/display.h>
 #include <aether/format.h>
@@ -22,6 +23,8 @@ struct posix_sysfs_mount {
     struct session_link link;
     struct posix_mount_names names;
 };
+
+static struct posix_file_events active_vt_events;
 
 /* How many places this filesystem is mounted at once is what its programs mount
  * rather than a number in this file: a mount lives in a pool that grows as it
@@ -55,6 +58,7 @@ enum sysfs_static {
     SYSFS_BUS_PLATFORM_DEVICES,
     SYSFS_DEVICES,
     SYSFS_DEVICES_VIRTUAL,
+    SYSFS_DEVICES_VIRTUAL_INPUT,
     SYSFS_DEVICES_VIRTUAL_TTY,
     SYSFS_DEVICES_PLATFORM,
     SYSFS_CLASS,
@@ -83,6 +87,7 @@ static const char *const sysfs_static[SYSFS_STATIC_COUNT] = {
     "bus/platform/devices",
     "devices",
     "devices/virtual",
+    "devices/virtual/input",
     "devices/virtual/tty",
     "devices/platform",
     "class",
@@ -141,9 +146,6 @@ static const struct {
 
 #define SYSFS_NAME_MAX 128U
 
-/* How many devices of one class there is room to show. */
-#define SYSFS_DEVICE_LIMIT 16U
-
 /* The classes a device can be filed under, and what is different about them. */
 enum sysfs_class {
     SYSFS_CLASS_NONE = 0,
@@ -189,7 +191,9 @@ enum sysfs_kind {
     /* A text that says the same thing whoever reads it: what a bus device is,
        and where it sits. */
     SYSFS_ATTRIBUTE,
+    SYSFS_ACTIVE_VT,
     SYSFS_NET_UEVENT,
+    SYSFS_INPUT_UEVENT,
 };
 
 /* The room a device's uevent text takes. */
@@ -353,6 +357,17 @@ static const char *sysfs_subsystem_target(uint8_t owner);
  * texts. */
 static size_t sysfs_append(char *text, size_t used, const char *part);
 static size_t sysfs_append_number(char *text, size_t used, uint32_t value);
+
+void posix_sysfs_input_path(uint32_t minor, bool event,
+                            char path[POSIX_SYSFS_INPUT_PATH_MAX]) {
+    uint32_t index = minor - AETHER_DEVICE_MINOR(AETHER_DEVICE_INPUT_EVENT(0));
+    if (event)
+        usnprintf(path, POSIX_SYSFS_INPUT_PATH_MAX,
+                  "devices/virtual/input/input%u/event%u", index, index);
+    else
+        usnprintf(path, POSIX_SYSFS_INPUT_PATH_MAX,
+                  "devices/virtual/input/input%u", index);
+}
 
 /* Two pieces of a path joined into one, and whether there was room. */
 static bool sysfs_join(char *out, const char *head, const char *tail) {
@@ -544,8 +559,8 @@ static bool sysfs_bus_device_add(const struct aether_display_identity *identity,
 /* "class/drm/card0" and the names under it, one after the other, which is how a
  * device appears in the class tree: the device itself, what it is, and what it
  * belongs to -- and, for a card, the bus device behind it. */
-static void sysfs_device_add(uint8_t owner, uint32_t minor, const char *device,
-                             bool is_link) {
+static void sysfs_device_add(uint8_t owner, uint32_t minor,
+                             const char *device) {
     static const struct {
         const char *leaf;
         enum sysfs_kind kind;
@@ -559,10 +574,39 @@ static void sysfs_device_add(uint8_t owner, uint32_t minor, const char *device,
         /* What it belongs to. */
         {"/subsystem", SYSFS_SUBSYSTEM, 0120777U},
     };
-    if (!is_link) {
+    char node[SYSFS_NAME_MAX], input[POSIX_SYSFS_INPUT_PATH_MAX];
+    sysfs_device_path(owner, device, "", node);
+    if (owner == SYSFS_CLASS_EVENT) {
+        char path[SYSFS_NAME_MAX], target[SYSFS_NAME_MAX];
+        posix_sysfs_input_path(minor, false, input);
+        posix_sysfs_input_path(minor, true, node);
+        if (!sysfs_name_add_(SYSFS_DIRECTORY, input, 0040755U, owner, minor,
+                             NULL, NULL) ||
+            !sysfs_join(path, input, "/uevent") ||
+            !sysfs_name_add_(SYSFS_INPUT_UEVENT, path, 0100644U, owner, minor,
+                             NULL, NULL) ||
+            !sysfs_join(path, input, "/subsystem") ||
+            !sysfs_name_add_(SYSFS_SUBSYSTEM, path, 0120777U, owner, minor,
+                             NULL, sysfs_subsystem_target(owner)) ||
+            !sysfs_join(path, "class/input/", sysfs_basename(input)) ||
+            !sysfs_join(target, "../../", input) ||
+            !sysfs_name_add_(SYSFS_LINK, path, 0120777U, owner, minor, NULL,
+                             target))
+            return;
+        sysfs_device_path(owner, device, "", path);
+        if (!sysfs_join(target, "../../", node) ||
+            !sysfs_name_add_(SYSFS_LINK, path, 0120777U, owner, minor, NULL,
+                             target) ||
+            !sysfs_join(path, node, "/device") ||
+            !sysfs_name_add_(SYSFS_LINK, path, 0120777U, owner, minor, NULL,
+                             ".."))
+            return;
+    }
+    if (owner != SYSFS_CLASS_TTY) {
         for (size_t index = 0; index < SYSFS_DEVICE_NAMES; ++index) {
             char path[SYSFS_NAME_MAX];
-            sysfs_device_path(owner, device, parts[index].leaf, path);
+            if (!sysfs_join(path, node, parts[index].leaf))
+                return;
             const char *target = parts[index].kind == SYSFS_SUBSYSTEM
                                      ? sysfs_subsystem_target(owner)
                                      : NULL;
@@ -590,13 +634,12 @@ static void sysfs_device_add(uint8_t owner, uint32_t minor, const char *device,
         (void)sysfs_name_add_(SYSFS_LINK, class_path, 0120777U, owner, minor,
                               device, target);
 
-        /* For tty0, we should ensure the `active` file exists */
         if (sysfs_same_path(device, "tty0")) {
             char active_path[SYSFS_NAME_MAX];
             sysfs_virtual_device_directory(owner, device, "/active",
                                            active_path);
-            (void)sysfs_name_add_(SYSFS_ATTRIBUTE, active_path, 0100444U, owner,
-                                  0, device, "tty1");
+            (void)sysfs_name_add_(SYSFS_ACTIVE_VT, active_path, 0100444U, owner,
+                                  minor, NULL, NULL);
         }
     }
 
@@ -625,21 +668,13 @@ static void sysfs_device_add(uint8_t owner, uint32_t minor, const char *device,
     char path[SYSFS_NAME_MAX];
     if (!sysfs_devnumber_path(owner, minor, path))
         return;
-    char target[SYSFS_NAME_MAX];
-    sysfs_device_path(owner, device, "", target);
     char absolute[SYSFS_NAME_MAX];
-    static const char root[] = "/sys/";
-    size_t used = 0;
-    for (size_t index = 0; index < sizeof(root) - 1U; ++index)
-        absolute[used++] = root[index];
-    size_t n = strlen(target);
-    if (used + n >= sizeof(absolute))
+    if (!sysfs_join(absolute, "/sys/", node))
         return;
-    memcpy(absolute + used, target, n + 1);
     (void)sysfs_name_add_(SYSFS_DEVNUMBER, path, 0120777U, owner, minor, device,
                           absolute);
 
-    /* And, for an input device, what it can report. */
+    /* Capabilities belong to the input device, alongside its event node. */
     if (owner != SYSFS_CLASS_EVENT)
         return;
     size_t words = 0;
@@ -649,52 +684,45 @@ static void sysfs_device_add(uint8_t owner, uint32_t minor, const char *device,
     if (reported == NULL)
         return;
     char directory[SYSFS_NAME_MAX];
-    sysfs_device_path(owner, device, "/capabilities", directory);
-    if (!sysfs_name_add_(SYSFS_DIRECTORY, directory, 0040755U, owner, minor,
+    if (!sysfs_join(directory, input, "/capabilities") ||
+        !sysfs_name_add_(SYSFS_DIRECTORY, directory, 0040755U, owner, minor,
                          NULL, NULL))
         return;
     char whole[SYSFS_NAME_MAX];
-    sysfs_device_path(owner, device, "/capabilities/ev", whole);
-    if (!sysfs_capability_add(SYSFS_CAPABILITY, whole, 0100444U, owner, minor,
+    if (!sysfs_join(whole, directory, "/ev") ||
+        !sysfs_capability_add(SYSFS_CAPABILITY, whole, 0100444U, owner, minor,
                               AETHER_INPUT_EV_SYN))
         return;
     for (size_t index = 0; index < SYSFS_CAPABILITY_KINDS; ++index) {
         uint32_t type = sysfs_capability_kinds[index].type;
         if ((reported[type / 32U] & (1U << (type % 32U))) == 0)
             continue;
-        char suffix[SYSFS_NAME_MAX];
-        size_t written = 0;
-        static const char head[] = "/capabilities/";
-        for (size_t at = 0; at < sizeof(head) - 1U; ++at)
-            suffix[written++] = head[at];
-        const char *kind = sysfs_capability_kinds[index].name;
-        for (size_t at = 0; kind[at] != 0; ++at)
-            suffix[written++] = kind[at];
-        suffix[written] = 0;
         char full[SYSFS_NAME_MAX];
-        sysfs_device_path(owner, device, suffix, full);
-        if (!sysfs_capability_add(SYSFS_CAPABILITY, full, 0100444U, owner,
+        int length = usnprintf(full, sizeof(full), "%s/%s", directory,
+                               sysfs_capability_kinds[index].name);
+        if (length < 0 || (size_t)length >= sizeof(full) ||
+            !sysfs_capability_add(SYSFS_CAPABILITY, full, 0100444U, owner,
                                   minor, type))
             return;
     }
     /* INPUT_PROP_*, which udev reads to tell touchscreens from touchpads. */
     char properties[SYSFS_NAME_MAX];
-    sysfs_device_path(owner, device, "/properties", properties);
-    (void)sysfs_capability_add(SYSFS_CAPABILITY, properties, 0100444U, owner,
-                               minor, POSIX_INPUT_PROPERTIES);
+    if (sysfs_join(properties, input, "/properties"))
+        (void)sysfs_capability_add(SYSFS_CAPABILITY, properties, 0100444U,
+                                   owner, minor, POSIX_INPUT_PROPERTIES);
 }
 
 /* Work out the names again when the machine's devices have changed. */
 static void sysfs_network_build(void);
 
 static void sysfs_names_build(void) {
-    struct posix_device_identity devices[SYSFS_DEVICE_LIMIT];
     size_t shown[SYSFS_CLASS_COUNT];
+    size_t capacity = 0;
     for (uint8_t owner = SYSFS_CLASS_FIRST; owner < SYSFS_CLASS_COUNT;
          ++owner) {
-        size_t found = posix_nodes_devices(sysfs_classes[owner].major, devices,
-                                           SYSFS_DEVICE_LIMIT);
-        shown[owner] = found < SYSFS_DEVICE_LIMIT ? found : SYSFS_DEVICE_LIMIT;
+        shown[owner] = posix_nodes_devices(sysfs_classes[owner].major, NULL, 0);
+        if (shown[owner] > capacity)
+            capacity = shown[owner];
     }
     static bool initialized;
     bool same = initialized;
@@ -705,6 +733,14 @@ static void sysfs_names_build(void) {
         sysfs_network_build();
         return;
     }
+    struct posix_device_identity *devices = NULL;
+    if (capacity != 0) {
+        if (capacity > SIZE_MAX / sizeof(*devices))
+            return;
+        devices = umalloc(capacity * sizeof(*devices));
+        if (devices == NULL)
+            return;
+    }
     initialized = true;
     /* Entries are updated by path and new entries append. Inodes already
        held by open descriptors keep naming the same device. */
@@ -713,22 +749,19 @@ static void sysfs_names_build(void) {
                               SYSFS_CLASS_NONE, 0, NULL, NULL);
     for (uint8_t owner = SYSFS_CLASS_FIRST; owner < SYSFS_CLASS_COUNT;
          ++owner) {
-        size_t count = posix_nodes_devices(sysfs_classes[owner].major, devices,
-                                           SYSFS_DEVICE_LIMIT);
-        if (count > SYSFS_DEVICE_LIMIT)
-            count = SYSFS_DEVICE_LIMIT;
+        size_t count =
+            posix_nodes_devices(sysfs_classes[owner].major, devices, capacity);
+        if (count > capacity)
+            count = capacity;
         for (size_t index = 0; index < count; ++index)
-            sysfs_device_add(
-                owner, AETHER_DEVICE_MINOR(devices[index].device),
-                devices[index].name,
-                sysfs_classes[owner].major == AETHER_MAJOR_VT ? true : false);
-        sysfs_name_devices[owner] = shown[owner];
+            sysfs_device_add(owner, AETHER_DEVICE_MINOR(devices[index].device),
+                             devices[index].name);
+        sysfs_name_devices[owner] = count;
     }
     /* And the bus devices, after every class and every device in it. */
-    size_t cards =
-        posix_nodes_devices(AETHER_MAJOR_DRM, devices, SYSFS_DEVICE_LIMIT);
-    if (cards > SYSFS_DEVICE_LIMIT)
-        cards = SYSFS_DEVICE_LIMIT;
+    size_t cards = posix_nodes_devices(AETHER_MAJOR_DRM, devices, capacity);
+    if (cards > capacity)
+        cards = capacity;
     for (size_t index = 0; index < cards; ++index) {
         uint32_t minor = AETHER_DEVICE_MINOR(devices[index].device);
         int card = posix_drmclient_card(minor);
@@ -752,6 +785,7 @@ static void sysfs_names_build(void) {
                                       SYSFS_CLASS_CARD, minor, NULL, target);
         }
     }
+    ufree(devices);
     sysfs_network_build();
 }
 
@@ -1020,11 +1054,17 @@ static size_t sysfs_capability_text(char *text, const struct sysfs_name *name) {
 static size_t sysfs_text(char *text, size_t index) {
     if (sysfs_names[index].kind == SYSFS_CAPABILITY)
         return sysfs_capability_text(text, &sysfs_names[index]);
+    if (sysfs_names[index].kind == SYSFS_ACTIVE_VT) {
+        size_t used = sysfs_append(text, 0, "tty");
+        used = sysfs_append_number(text, used, posix_vt_active());
+        return sysfs_append(text, used, "\n");
+    }
     /* An attribute is its own text and there is nothing to make: it was said
      * when the name was added, because what it says is the device's and the
      * device has already been asked. */
     if (sysfs_names[index].kind == SYSFS_ATTRIBUTE ||
-        sysfs_names[index].kind == SYSFS_NET_UEVENT)
+        sysfs_names[index].kind == SYSFS_NET_UEVENT ||
+        sysfs_names[index].kind == SYSFS_INPUT_UEVENT)
         return sysfs_append(text, 0, sysfs_names[index].target);
     return sysfs_uevent(text, index);
 }
@@ -1270,12 +1310,30 @@ static int sysfs_read(void *context, uint64_t identifier, uint64_t offset,
     return AETHER_OK;
 }
 
+static struct posix_file_events *sysfs_events(void *context,
+                                              uint64_t identifier) {
+    (void)context;
+    if (identifier < POSIX_SYSFS_IDENTIFIER_BASE ||
+        identifier - POSIX_SYSFS_IDENTIFIER_BASE >= sysfs_name_count)
+        return NULL;
+    return sysfs_names[identifier - POSIX_SYSFS_IDENTIFIER_BASE].kind ==
+                   SYSFS_ACTIVE_VT
+               ? &active_vt_events
+               : NULL;
+}
+
+void posix_sysfs_active_vt_changed(void) {
+    posix_file_events_notify(&active_vt_events);
+}
+
 /* Writing to a device's uevent, which is how a program asks the machine to say
  * again what it said when the device appeared. */
-static int sysfs_write(void *context, uint64_t identifier, uint64_t offset,
+static int sysfs_write(void *context, const struct posix_process *process,
+                       uint64_t identifier, uint64_t offset,
                        aether_handle_t memory, uint64_t memory_offset,
                        size_t length, size_t *actual) {
     (void)context;
+    (void)process;
     *actual = 0;
     sysfs_names_build();
     const struct sysfs_name *name = NULL;
@@ -1284,7 +1342,8 @@ static int sysfs_write(void *context, uint64_t identifier, uint64_t offset,
             identifier - POSIX_SYSFS_IDENTIFIER_BASE >= sysfs_name_count)
             return AETHER_NOT_FOUND;
         name = &sysfs_names[(size_t)(identifier - POSIX_SYSFS_IDENTIFIER_BASE)];
-        if (name->kind != SYSFS_UEVENT && name->kind != SYSFS_NET_UEVENT)
+        if (name->kind != SYSFS_UEVENT && name->kind != SYSFS_NET_UEVENT &&
+            name->kind != SYSFS_INPUT_UEVENT)
             return AETHER_POSIX_READ_ONLY;
     }
     /* A uevent is written whole and at the beginning: what goes in it is one
@@ -1305,10 +1364,15 @@ static int sysfs_write(void *context, uint64_t identifier, uint64_t offset,
     /* The device is named by its number, which is what the uevent this write is
      * usually a reply to reported: a program keeps MAJOR and MINOR and hands
      * them back rather than remembering a path. */
+    char input[POSIX_SYSFS_INPUT_PATH_MAX];
+    if (name != NULL && name->kind == SYSFS_INPUT_UEVENT)
+        posix_sysfs_input_path(name->minor, false, input);
     int result =
         name == NULL ? posix_hotplug_trigger(identifier, text)
         : name->kind == SYSFS_NET_UEVENT
             ? posix_uevent_network(name->minor, text, NULL)
+        : name->kind == SYSFS_INPUT_UEVENT
+            ? posix_uevent_bus("input", input, name->target, text, NULL)
             : posix_uevent_action(
                   AETHER_DEVICE(sysfs_classes[name->owner].major, name->minor),
                   text);
@@ -1395,6 +1459,7 @@ static const struct posix_filesystem sysfs_filesystem = {.name = "sysfs",
                                                          .owns = sysfs_owns,
                                                          .stat = sysfs_stat,
                                                          .read = sysfs_read,
+                                                         .events = sysfs_events,
                                                          .write = sysfs_write,
                                                          .stats = sysfs_stats,
                                                          .path = sysfs_path,

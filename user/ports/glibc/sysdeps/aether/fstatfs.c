@@ -1,9 +1,4 @@
-/* `fstatfs`, which is `statfs` of the path a descriptor was opened by.
-
-   There is no way to ask the question of a descriptor, and there does not need
-   to be: the server remembers the name each descriptor was opened by and will
-   say what name it has, so the two requests together are the whole of the
-   call. */
+/* Get filesystem statistics for the open descriptor. */
 
 #include <sys/statfs.h>
 

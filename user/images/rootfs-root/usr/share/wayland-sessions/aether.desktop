@@ -1,6 +1,0 @@
-[Desktop Entry]
-Name=Aether (Umbriel + Noctalia)
-Comment=Aether graphical desktop
-Exec=/bin/sh /usr/lib/aether/start-desktop
-Type=Application
-DesktopNames=umbriel

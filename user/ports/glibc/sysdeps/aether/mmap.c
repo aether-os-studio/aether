@@ -281,7 +281,7 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
         /* An offset that is not on a page boundary names a page and a place
            inside it, and a mapping has no place inside a page. Linux refuses
            it and so does this. */
-        if ((offset & (off_t)(AETHER_PAGE_SIZE - 1)) != 0)
+        if (offset < 0 || (offset & (off_t)(AETHER_PAGE_SIZE - 1)) != 0)
             return failed(EINVAL);
     }
 
@@ -320,32 +320,65 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
        slower mapping rather than a failed one. */
     aether_handle_t memory = 0;
     bool paged = false;
+    const uint32_t read_write = AETHER_PROT_READ | AETHER_PROT_WRITE;
+    uint32_t copy_access = read_write;
     int error = 0;
     if (!anonymous && prot != PROT_NONE) {
         uint32_t ceiling = access_of(prot);
-        if ((flags & MAP_PRIVATE) != 0 && (prot & PROT_EXEC) == 0)
-            ceiling |= AETHER_PROT_WRITE;
+        if ((flags & MAP_PRIVATE) != 0)
+            ceiling &= ~(uint32_t)AETHER_PROT_WRITE;
         struct aether_posix_control control = {
             .version = AETHER_POSIX_VERSION,
             .operation = AETHER_POSIX_MAP_FILE,
-            .arguments = {(uint64_t)(uint32_t)fd, (uint64_t)offset,
-                          (uint64_t)len, ceiling}};
+            .arguments = {
+                (uint64_t)(uint32_t)fd, (uint64_t)offset, (uint64_t)len,
+                ceiling,
+                (flags & MAP_SHARED) != 0 ? AETHER_POSIX_MAP_FILE_SHARED : 0}};
         aether_handle_t object = 0;
         int asked = __aether_posix_request(&control, 0, 0, NULL, &object);
         if (asked == 0 && object != 0) {
             memory = object;
             paged = true;
         }
+        if (asked == EACCES)
+            return failed(asked);
     }
     if (!paged) {
         if (!anonymous && !copyable(flags, prot))
             return failed(ENOSYS);
-        int64_t object =
-            aether_memory_create(length, AETHER_PROT_READ | AETHER_PROT_WRITE);
-        if (object < 0)
+        aether_handle_t source = 0;
+        uint64_t used = 0;
+        if (!anonymous && (flags & MAP_PRIVATE) != 0) {
+            uint64_t capacity;
+            uint32_t source_access;
+            if (__aether_file_memory(fd, 0, &source, &used, &capacity,
+                                     &source_access) == 0) {
+                if ((source_access & AETHER_PROT_EXECUTE) != 0)
+                    copy_access |= AETHER_PROT_EXECUTE;
+                else {
+                    (void)aether_destroy_handle(source);
+                    source = 0;
+                }
+            }
+        }
+        int64_t object = aether_memory_create(length, copy_access);
+        if (object < 0) {
+            if (source != 0)
+                (void)aether_destroy_handle(source);
             return failed(__aether_errno((int)object));
+        }
         memory = (aether_handle_t)object;
-        if (!anonymous) {
+        if (source != 0) {
+            /* Copy from the same object that supplied the protection ceiling.
+               A private memfd view may change protections independently. */
+            uint64_t available =
+                (uint64_t)offset < used ? used - (uint64_t)offset : 0;
+            size_t bytes = available < length ? (size_t)available : length;
+            if (bytes != 0)
+                error = __aether_errno(aether_memory_copy(
+                    source, (uint64_t)offset, memory, 0, bytes));
+            (void)aether_destroy_handle(source);
+        } else if (!anonymous) {
             int64_t window =
                 aether_map_any(0, (uint64_t)memory, 0, length,
                                AETHER_PROT_READ | AETHER_PROT_WRITE);
@@ -358,7 +391,8 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
                     error = __aether_errno(released);
             }
         }
-        if (error == 0 && (prot & PROT_EXEC) != 0) {
+        if (error == 0 && (prot & PROT_EXEC) != 0 &&
+            (copy_access & AETHER_PROT_EXECUTE) == 0) {
             int sealed = aether_memory_seal(memory);
             if (sealed != AETHER_OK)
                 error = __aether_errno(sealed);
@@ -374,6 +408,8 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
     if (!anonymous && (flags & MAP_PRIVATE) != 0 && !closed &&
         (prot & PROT_EXEC) == 0)
         access |= AETHER_PROT_WRITE;
+    if ((copy_access & AETHER_PROT_EXECUTE) != 0)
+        access = copy_access;
 
     int64_t placed = (int64_t)(intptr_t)-1;
     if (error == 0) {
@@ -420,8 +456,10 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
     if (error == 0 && (closed || access != access_of(prot))) {
         int result =
             aether_protect(0, (uint64_t)placed, length, access_of(prot));
-        if (result != AETHER_OK)
+        if (result != AETHER_OK) {
+            (void)aether_unmap(0, (uint64_t)placed, length);
             error = __aether_errno(result);
+        }
     }
 
     /* What keeps the mapping alive is the mapping: the object is not needed

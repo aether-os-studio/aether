@@ -14,8 +14,7 @@ static struct aether_posix_client client;
 static aether_handle_t request_memory;
 static uintptr_t request_address;
 static uint32_t programs[PROGRAM_LIMIT];
-/* Whether programs[index] was started as a `session` rather than a `program`.
- */
+/* Whether programs[index] was started as the POSIX init. */
 static bool programs_session[PROGRAM_LIMIT];
 static size_t program_count;
 /* The first program the configuration started, or zero while there has been
@@ -176,7 +175,7 @@ int init_program_environment(const char *assignment) {
     return AETHER_OK;
 }
 
-int init_program_start(const char *command, bool session) {
+int init_program_start(const char *command, uint32_t flags) {
     if (client.session == 0)
         return AETHER_INVALID;
     if (program_count == PROGRAM_LIMIT)
@@ -217,21 +216,16 @@ int init_program_start(const char *command, bool session) {
         (void *)request_address, AETHER_EXEC_MAX_BYTES, arguments[0], &options);
     if (length < 0)
         return (int)length;
-    /* The `session` directive is the POSIX init: the program the boot is handed to, which decides what the root is and execs the machine's real init out of it. */
     struct aether_posix_control control = {
         .version = AETHER_POSIX_VERSION,
         .operation = AETHER_POSIX_SPAWN_IMAGE,
-        .arguments = {session ? AETHER_POSIX_SPAWN_SETSID |
-                                    AETHER_POSIX_SPAWN_CTTY |
-                                    AETHER_POSIX_SPAWN_INIT
-                              : 0,
-                      0}};
+        .arguments = {flags, 0}};
     int result = request(&control, (size_t)length, NULL);
     if (result != AETHER_OK)
         return result;
     if (control.arguments[0] == 0 || control.arguments[0] > UINT32_MAX)
         return AETHER_INVALID;
-    programs_session[program_count] = session;
+    programs_session[program_count] = (flags & AETHER_POSIX_SPAWN_INIT) != 0;
     programs[program_count++] = (uint32_t)control.arguments[0];
     if (bootstrap_pid == 0)
         bootstrap_pid = (uint32_t)control.arguments[0];
