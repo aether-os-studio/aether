@@ -87,6 +87,16 @@ static void free_rx(struct pbuf *buffer) {
     }
 }
 
+void net_interface_input(struct net_interface *iface, struct pbuf *packet) {
+    ++iface->rx_packets;
+    iface->rx_bytes += packet->tot_len;
+    net_packet_input(iface, packet);
+    if (ethernet_input(packet, &iface->netif) != ERR_OK) {
+        ++iface->rx_errors;
+        pbuf_free(packet);
+    }
+}
+
 static void input_frame(void *context, const void *bytes, uint32_t length,
                         uint16_t slot) {
     struct net_interface *iface = context;
@@ -118,13 +128,7 @@ static void input_frame(void *context, const void *bytes, uint32_t length,
         if (packet == NULL)
             goto rejected;
     }
-    ++iface->rx_packets;
-    iface->rx_bytes += length;
-    net_packet_input(iface, packet);
-    if (ethernet_input(packet, &iface->netif) != ERR_OK) {
-        ++iface->rx_errors;
-        pbuf_free(packet);
-    }
+    net_interface_input(iface, packet);
     return;
 rejected:
     ++iface->rx_errors;

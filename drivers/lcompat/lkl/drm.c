@@ -721,17 +721,16 @@ static int driver_mmap(void *private, struct cdev_file *client, uint64_t offset,
     return AETHER_OK;
 }
 
-static void ready(void *cookie) {
-    cdev_file_ready(cookie, AETHER_CDEV_READABLE, 0);
+static void update_readable(void *cookie, int readable) {
+    cdev_file_ready(cookie, readable ? AETHER_CDEV_READABLE : 0,
+                    readable ? 0 : AETHER_CDEV_READABLE);
 }
 
 static int64_t driver_read(void *private, struct cdev_file *client, void *data,
                            size_t size) {
+    (void)client;
     struct open_file *f = private;
-    long n = lkl_sys_read(f->fd, data, size);
-    cdev_file_ready(client, 0, AETHER_CDEV_READABLE);
-    if (gpu(LKL_GPU_READABLE, f->fd, 0, 0, NULL) > 0)
-        ready(client);
+    long n = gpu(LKL_GPU_READ_EVENTS, f->fd, (uintptr_t)data, size, &f->watch);
     return n == -LKL_EAGAIN ? 0 : n;
 }
 
@@ -767,7 +766,8 @@ static int driver_open(void *context, struct cdev_file *client, uint32_t minor,
     if (result < 0)
         goto fail;
     f->fd = (int)result;
-    f->watch = (struct lkl_gpu_watch){.wake = ready, .cookie = client};
+    f->watch =
+        (struct lkl_gpu_watch){.update = update_readable, .cookie = client};
     result = lkl_sys_setresuid(65534, 65534, 65534);
     if (!result)
         result = gpu(LKL_GPU_WATCH, f->fd, 0, 0, &f->watch);
@@ -837,7 +837,7 @@ static int nodes(void *ctx, struct aether_cdev_node **out, size_t *count) {
     return AETHER_OK;
 }
 
-static int discover(struct card *card) {
+static int discover(struct card *card, unsigned int *primary_minor) {
     int result;
     struct lkl_dir *dir = lkl_opendir("/dev/dri", &result);
     if (!dir)
@@ -862,6 +862,8 @@ static int discover(struct card *card) {
             result = *path ? -EEXIST : -ENOMEM;
             break;
         }
+        if (path == &card->primary)
+            *primary_minor = strtoul(name + prefix, NULL, 10);
     }
     if (!result)
         result = lkl_errdir(dir);
@@ -909,7 +911,8 @@ int lcompat_drm_serve(aether_handle_t bus, struct lcompat_pci *pci,
     struct card card = {
         .pci = pci, .page = page_size, .major = AETHER_MAJOR_DRM};
     const char *stage = "discover Linux DRM nodes";
-    int result = discover(&card);
+    unsigned int primary_minor = 0;
+    int result = discover(&card, &primary_minor);
     if (result)
         goto out;
     const struct aether_device_info *p = lcompat_pci_identity(pci);
@@ -947,6 +950,7 @@ int lcompat_drm_serve(aether_handle_t bus, struct lcompat_pci *pci,
         card.sync_ioctl_count = driver_sync_ioctl_count;
     }
     stage = "register Aether display";
+    lcompat_fbdev_set_drm_minor(primary_minor);
     if (drm_display_publish(bus, &identity, &display, &card.number) !=
         AETHER_OK) {
         result = -EIO;

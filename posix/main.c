@@ -2473,6 +2473,7 @@ static void service_main(void) {
         if (posix_inputclient_watching())
             posix_inputclient_observe(&observed[count++]);
         bool work = posix_pager_serve();
+        posix_pager_collect(now);
         work = posix_pipe_poll(now) || work;
         work = posix_terminal_poll() || work;
         work = posix_inet_poll() || work;

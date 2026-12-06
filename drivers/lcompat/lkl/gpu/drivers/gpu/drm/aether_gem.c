@@ -7,11 +7,14 @@
 #include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/sync_file.h>
+#include <linux/syscalls.h>
 #include <linux/vmalloc.h>
 #include <drm/drm_file.h>
 #include <drm/drm_ioctl.h>
 #include <drm/drm_gem.h>
 #include <asm/host_ops.h>
+
+#include "drm_internal.h"
 
 /* Keep the driver's vmap alive while clients hold its backing capability. */
 static long pin_object(struct drm_gem_object *obj, struct lkl_gpu_map *map) {
@@ -76,7 +79,7 @@ static int notify_event(wait_queue_entry_t *wait, unsigned int mode, int sync,
                         void *key) {
     struct event_queue *queue = container_of(wait, struct event_queue, wait);
     if (!key || (key_to_poll(key) & (EPOLLIN | EPOLLERR | EPOLLHUP)))
-        queue->host->wake(queue->host->cookie);
+        queue->host->update(queue->host->cookie, 1);
     return 0;
 }
 
@@ -100,8 +103,6 @@ static int watch_events(unsigned int op, struct file *file,
     struct event_watch *event = watch ? watch->registration : NULL;
     struct event_queue *q, *next;
     int ret = 0;
-    if (op == LKL_GPU_READABLE)
-        return !!(vfs_poll(file, NULL) & (EPOLLIN | EPOLLHUP | EPOLLERR));
     if (op == LKL_GPU_WATCH) {
         event = kzalloc(sizeof(*event), GFP_KERNEL);
         if (!event)
@@ -342,6 +343,34 @@ free:
     return ret;
 }
 
+static long fbdev_access(unsigned int minor_id, unsigned int fd,
+                         const struct lkl_gpu_fbdev *write) {
+    struct drm_minor *minor = drm_minor_acquire(&drm_minors_xa, minor_id);
+    if (IS_ERR(minor))
+        return PTR_ERR(minor);
+
+    long ret = -EBUSY;
+    if (!drm_master_internal_acquire(minor->dev))
+        goto put;
+
+    ret = 0;
+    if (write) {
+        for (unsigned long row = 0; row < write->rows; row++) {
+            ssize_t count = ksys_pwrite64(
+                fd, write->pixels + row * write->src_pitch, write->bytes,
+                write->offset + row * write->dst_pitch);
+            if (count != write->bytes) {
+                ret = count < 0 ? count : -EIO;
+                break;
+            }
+        }
+    }
+    drm_master_internal_release(minor->dev);
+put:
+    drm_minor_release(minor);
+    return ret;
+}
+
 asmlinkage long sys_lkl_gpu(unsigned int op, unsigned int fd, unsigned long id,
                             unsigned long length, struct lkl_gpu_map *map);
 asmlinkage long sys_lkl_gpu(unsigned int op, unsigned int fd, unsigned long id,
@@ -351,6 +380,22 @@ asmlinkage long sys_lkl_gpu(unsigned int op, unsigned int fd, unsigned long id,
     struct file *file;
     long ret;
 
+    if (op == LKL_GPU_FBDEV)
+        return fbdev_access(id, fd, (struct lkl_gpu_fbdev *)map);
+    if (op == LKL_GPU_READ_EVENTS) {
+        struct lkl_gpu_watch *watch = (struct lkl_gpu_watch *)map;
+
+        ret = ksys_read(fd, (char __user *)id, length);
+        watch->update(watch->cookie, 0);
+        /* Clear before sampling so a concurrent event cannot be lost. */
+        file = fget(fd);
+        if (file) {
+            if (vfs_poll(file, NULL) & (EPOLLIN | EPOLLHUP | EPOLLERR))
+                watch->update(watch->cookie, 1);
+            fput(file);
+        }
+        return ret;
+    }
     if (op == LKL_GPU_FILE_RETAIN || op == LKL_GPU_FILE_INSTALL ||
         op == LKL_GPU_FILE_RELEASE)
         return share_file(op, fd, (struct lkl_gpu_file *)map);
@@ -376,8 +421,7 @@ asmlinkage long sys_lkl_gpu(unsigned int op, unsigned int fd, unsigned long id,
     file = fget(fd);
     if (!file)
         return -EBADF;
-    if (op == LKL_GPU_WATCH || op == LKL_GPU_UNWATCH ||
-        op == LKL_GPU_READABLE) {
+    if (op == LKL_GPU_WATCH || op == LKL_GPU_UNWATCH) {
         ret = watch_events(op, file, (struct lkl_gpu_watch *)map);
         goto put;
     }

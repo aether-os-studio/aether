@@ -114,9 +114,11 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     const struct aether_queue_header *discovery =
         (const void *)service.discovery.mapping;
     for (;;) {
-        struct aether_queue_wait waits[2] = {
-            {service.queue, aether_queue_sequence(header)},
-            {service.discovery.queue, aether_queue_sequence(discovery)}};
+        struct aether_queue_wait waits[AETHER_WAIT_MAX_QUEUES];
+        waits[0] = (struct aether_queue_wait){service.queue,
+                                              aether_queue_sequence(header)};
+        waits[1] = (struct aether_queue_wait){service.discovery.queue,
+                                              aether_queue_sequence(discovery)};
         bool work = false;
         result = net_usb_poll(&service, aether_clock(AETHER_CLOCK_MONOTONIC));
         if (result != AETHER_OK)
@@ -162,10 +164,18 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         if (work)
             continue;
         uint32_t delay = sys_timeouts_sleeptime();
-        /* Device IRQ delivery is not exposed by the current native device API.
-         */
-        if ((service.interfaces != NULL || service.probing != NULL) &&
-            delay > 1)
+        size_t count = 2;
+        bool poll_devices = service.probing != NULL;
+        for (struct net_interface *iface = service.interfaces; iface != NULL;
+             iface = iface->next) {
+            aether_handle_t queue = net_link_queue(&iface->device);
+            if (queue && count < AETHER_WAIT_MAX_QUEUES)
+                waits[count++] =
+                    (struct aether_queue_wait){queue, AETHER_QUEUE_WAIT_NEXT};
+            else
+                poll_devices = true;
+        }
+        if (poll_devices && delay > 1)
             delay = 1;
         if (delay > 100)
             delay = 100; /* Peer death and a congested reply queue. */
@@ -181,7 +191,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         if (aether_queue_sequence(header) != waits[0].sequence)
             continue;
         (void)aether_wait_queues(
-            waits, 2,
+            waits, count,
             (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
                 (uint64_t)delay * UINT64_C(1000000));
     }

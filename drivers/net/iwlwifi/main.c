@@ -59,6 +59,9 @@ static int run(const char *slot, int signal_fd) {
     int result = lcompat_pci_host_open(slot, &ops, &pci);
     if (result)
         return result;
+    /* Legacy interrupts are polled. Shorten the wait for RX and TX completions.
+     */
+    lcompat_pci_host_set_irq_interval(pci, 250);
 
     char *binding = NULL, *remove = NULL;
     struct aether_kernel_info system;

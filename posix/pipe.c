@@ -112,6 +112,7 @@ struct pipe_message {
     /* The pool these live in links them through here, which is why it comes
      * first: see `sessions.h`. */
     struct session_link link;
+    struct pipe_message *discard_next;
     struct posix_pipe *ring;
     uint64_t start;
     uint64_t order;
@@ -205,70 +206,43 @@ static uint64_t tag_for(size_t id, bool session) {
 
 static size_t tag_id(uint64_t tag) { return (size_t)(tag & SESSION_ID_LIMIT); }
 
-/* Let go of a message: the descriptors it was holding are let go with it, in
- * the order they were sent. */
-static void message_release(struct pipe_message *message) {
-    if (message->ring == NULL)
-        return;
-    /* The count the ends of the ring read is told that one fewer message is
-     * queued before the message goes: it is what stops a program that is moving
-     * bytes itself from walking over a message it cannot see. */
-    aether_ring_lock(message->ring->header);
-    --message->ring->header->messages;
-    aether_ring_unlock(message->ring->header);
+static void message_drop_descriptors(struct pipe_message *message) {
     for (unsigned int index = 0; index < message->count; ++index)
         posix_description_put(message->descriptors[index]);
-    session_pool_release(&message_pool, message);
 }
 
-/* The same, for a caller already walking the pool: what a message was holding
- * is let go and its room goes back, with the pool's lock already held. */
-static void message_release_locked(struct pipe_message *message) {
-    if (message->ring == NULL) {
-        session_pool_release_locked(&message_pool, message);
-        return;
-    }
-    aether_ring_lock(message->ring->header);
-    --message->ring->header->messages;
-    aether_ring_unlock(message->ring->header);
-    for (unsigned int index = 0; index < message->count; ++index)
-        posix_description_put(message->descriptors[index]);
+/* The caller keeps a reference to the message after removing it. */
+static void message_unlink_locked(struct pipe_message *message) {
+    atomic_fetch_sub_explicit(&message->ring->header->messages, 1,
+                              memory_order_relaxed);
+    message->ring = NULL;
     session_pool_release_locked(&message_pool, message);
 }
 
-/* Every message on one ring whose bytes have been passed over. */
-static void messages_sweep(struct posix_pipe *pipe) {
-    /* Asked for and not waited for, like the byte movement this follows: the
-     * caller has just given the ring's lock back, and asking for it again could
-     * wait on a program that will never give it up. */
-    if (!aether_ring_try_lock(pipe->header))
-        return;
-    uint64_t position =
-        atomic_load_explicit(&pipe->header->written, memory_order_relaxed) -
-        pipe->header->used;
-    aether_ring_unlock(pipe->header);
+static void messages_discard(struct posix_pipe *pipe, bool all,
+                             uint64_t position) {
+    struct pipe_message *discarded = NULL;
     ulock_lock(&message_pool.lock);
     for (struct session_link *link = message_pool.live; link != NULL;) {
         struct session_link *next = link->next;
         struct pipe_message *message = (struct pipe_message *)link;
-        if (message->ring == pipe && message->start < position)
-            message_release_locked(message);
+        if (message->ring == pipe && (all || message->start < position)) {
+            session_pool_hold_locked(&message_pool, message);
+            message_unlink_locked(message);
+            message->discard_next = discarded;
+            discarded = message;
+        }
         link = next;
     }
     ulock_unlock(&message_pool.lock);
-}
 
-/* The messages queued on a ring that is going away. */
-static void messages_forget(struct posix_pipe *pipe) {
-    ulock_lock(&message_pool.lock);
-    for (struct session_link *link = message_pool.live; link != NULL;) {
-        struct session_link *next = link->next;
-        struct pipe_message *message = (struct pipe_message *)link;
-        if (message->ring == pipe)
-            message_release_locked(message);
-        link = next;
+    /* Dropping a descriptor can close another stream and discard its queue. */
+    while (discarded != NULL) {
+        struct pipe_message *message = discarded;
+        discarded = message->discard_next;
+        message_drop_descriptors(message);
+        session_pool_put(&message_pool, message);
     }
-    ulock_unlock(&message_pool.lock);
 }
 
 struct pipe_front {
@@ -329,7 +303,7 @@ static void ring_dispose(struct posix_pipe *pipe) {
      * claimed, and a claim that failed before `ring_open` is a claim that would
      * otherwise hold its slot for the life of the machine. */
     if (pipe->memory != 0) {
-        messages_forget(pipe);
+        messages_discard(pipe, true, 0);
         (void)aether_unmap(0, (uintptr_t)pipe->header, pipe->size);
         (void)aether_destroy_handle(pipe->memory);
         pipe->header = NULL;
@@ -1250,11 +1224,17 @@ static bool progress(struct pipe_session *session, uint64_t now) {
         }
         header->begin = (uint32_t)((head + amount) % PIPE_CAPACITY);
         header->used = (uint32_t)(used - amount);
+        bool discard =
+            atomic_load_explicit(&header->messages, memory_order_relaxed) != 0;
+        uint64_t position =
+            atomic_load_explicit(&header->written, memory_order_relaxed) -
+            (used - amount);
         ring_unlock(pipe);
         /* A read is a read of bytes and has nowhere to put what came with a
          * message, so a message it reads into is one that is no longer a
          * message. */
-        messages_sweep(pipe);
+        if (discard)
+            messages_discard(pipe, false, position);
         /* The bytes left, which is what a writer asleep on a full ring is
          * waiting for. */
         ring_moved(pipe, false);
@@ -2014,48 +1994,41 @@ int posix_pipe_receive_message(struct posix_process *process,
         }
         size_t amount =
             message->length < payload_room ? message->length : payload_room;
-        size_t taken = ring_take_at(ring, region, amount, message->start);
-        control->arguments[0] = taken;
-        /* The message was at the head when it was looked for and is not there
-         * now: another reader on this ring took it. */
-        if (taken == 0 && amount != 0) {
+        size_t taken = 0;
+        bool consumed = false;
+        ulock_lock(&message_pool.lock);
+        if (message->ring == ring) {
+            taken = ring_take_at(ring, region, amount, message->start);
+            consumed = taken != 0 || amount == 0;
+            if (consumed)
+                message_unlink_locked(message);
+        }
+        ulock_unlock(&message_pool.lock);
+        if (!consumed) {
             session_pool_put(&message_pool, message);
             (void)aether_unmap(0, (uint64_t)window, size);
             return receive_without_a_message(process, ring, flags, completion);
         }
+        control->arguments[0] = taken;
         if (!fits) {
             /* The bytes were taken and what came with them was not. */
             bool truncated = !stream && message->length > payload_room;
-            message_release(message);
+            message_drop_descriptors(message);
             control->arguments[3] =
                 AETHER_POSIX_MESSAGE_TRUNCATED |
                 (truncated ? AETHER_POSIX_MESSAGE_PAYLOAD_TRUNCATED : 0U);
         } else {
-            struct posix_description *carried[AETHER_POSIX_MESSAGE_FD_MAX];
-            unsigned char carried_control[AETHER_POSIX_MESSAGE_CONTROL_MAX];
             unsigned int carried_count = message->count;
             size_t carried_length = message->control_length;
-            uint32_t carried_sender = message->sender;
-            uint32_t carried_uid = message->uid;
-            uint32_t carried_gid = message->gid;
-            uint64_t carried_arrival = message->arrived;
-            for (unsigned int index = 0; index < carried_count; ++index)
-                carried[index] = message->descriptors[index];
-            if (carried_length != 0)
-                memcpy(carried_control, message->control, carried_length);
-            /* What the message was carrying is taken out of it before it is let
-             * go, and the descriptors are taken out by the count going to zero:
-             * what has been handed over belongs to the receiver now, and
-             * letting the message go must not let go of that. */
-            message->count = 0;
-            message_release(message);
+            /* The detached message owns these references until they are
+             * installed or dropped below. */
             for (unsigned int index = 0; index < carried_count; ++index) {
                 int installed = posix_attach_description(
-                    process, 0, carried[index], attached);
+                    process, 0, message->descriptors[index], attached);
                 if (installed < 0) {
                     for (unsigned int rest = index; rest < carried_count;
                          ++rest)
-                        posix_description_put(carried[rest]);
+                        posix_description_put(message->descriptors[rest]);
                     result = installed;
                     break;
                 }
@@ -2066,12 +2039,12 @@ int posix_pipe_receive_message(struct posix_process *process,
                  * and that is the whole of how it changes hands: what keeps a
                  * description alive after this is the descriptor, and a
                  * descriptor is what the alias list counts. */
-                posix_description_put(carried[index]);
+                posix_description_put(message->descriptors[index]);
             }
             if (result == AETHER_OK && carried_length != 0)
                 memcpy(region +
                            message_control_at(payload_room, descriptor_room),
-                       carried_control, carried_length);
+                       message->control, carried_length);
             if (result == AETHER_OK) {
                 control->arguments[1] = carried_length;
                 control->arguments[2] = carried_count;
@@ -2081,14 +2054,14 @@ int posix_pipe_receive_message(struct posix_process *process,
                  * is a sender at all. */
                 if (told_who) {
                     control->arguments[3] |= AETHER_POSIX_MESSAGE_SENDER;
-                    control->arguments[4] = carried_sender;
+                    control->arguments[4] = message->sender;
                     if (sizeof(struct message_credentials) <=
                         control_room - carried_length - rights_length) {
                         const struct message_credentials credentials = {
                             .header = {28, 1, 2},
-                            .pid = (int32_t)carried_sender,
-                            .uid = carried_uid,
-                            .gid = carried_gid};
+                            .pid = (int32_t)message->sender,
+                            .uid = message->uid,
+                            .gid = message->gid};
                         memcpy(region +
                                    message_control_at(payload_room,
                                                       descriptor_room) +
@@ -2100,7 +2073,7 @@ int posix_pipe_receive_message(struct posix_process *process,
                     }
                 }
                 if (told_when)
-                    control->arguments[5] = carried_arrival;
+                    control->arguments[5] = message->arrived;
             }
         }
     } else {

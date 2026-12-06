@@ -20,14 +20,10 @@
 /* How many demands one turn answers, so that a machine loading a library does
  * not keep the server from answering the program that is loading it. */
 #define PAGER_TURN 32U
+#define PAGER_COLLECT_INTERVAL UINT64_C(1000000000)
 #define PREFETCH_QUEUE 8U
 #define PREFETCH_LIMIT (256U * 1024U * 1024U)
 #define PREFETCH_COOKIE PAGER_COOKIE(PAGER_READS)
-
-struct pager_owner {
-    struct pager_owner *next;
-    struct posix_process *process;
-};
 
 struct pager_entry {
     struct session_link link;
@@ -38,7 +34,6 @@ struct pager_entry {
     size_t read_ahead;
     uint64_t pending_page;
     size_t pending_pages;
-    struct pager_owner *owners;
     struct posix_description *description;
     uint64_t base;
     uint64_t length;
@@ -68,6 +63,7 @@ static struct session_pool entries = {
     .chunk = SESSION_CHUNK,
 };
 static uint32_t generation;
+static uint64_t next_collection;
 static struct pager_demand waiting[PAGER_QUEUE];
 static size_t waiting_count;
 static aether_handle_t queue;
@@ -238,11 +234,11 @@ static int fill_chunk(struct pager_entry *entry, uint64_t index,
            pages * page - actual);
     int result = aether_memory_copy(buffer->memory, 0, entry->memory, within,
                                     pages * page);
+    entry->pending_pages = 0;
     if (result != AETHER_OK)
         return result;
     for (size_t at = 0; at < pages; ++at)
         entry->filled[(index + at) / 8] |= (uint8_t)(1U << ((index + at) % 8));
-    entry->pending_pages = 0;
     entry->read_ahead = pages;
     entry->next_page = index + pages;
     return aether_memory_ready(entry->memory, index, pages);
@@ -541,17 +537,52 @@ bool posix_pager_serve(void) {
     return prefetch_serve() || work;
 }
 
-static void map_response(struct posix_process *process,
-                         const struct pager_entry *entry) {
-    process->request->response.memory = entry->memory;
+void posix_pager_collect(uint64_t now) {
+    if (now < next_collection)
+        return;
+    next_collection = now + PAGER_COLLECT_INTERVAL;
+    ulock_lock(&entries.lock);
+    struct session_link *link = entries.live;
+    while (link != NULL) {
+        struct pager_entry *entry = (void *)link;
+        link = link->next;
+        if (aether_memory_busy(entry->memory) != 0)
+            continue;
+        (void)aether_destroy_handle(entry->memory);
+        posix_description_put(entry->description);
+        ufree(entry->filled);
+        session_pool_release_locked(&entries, entry);
+    }
+    ulock_unlock(&entries.lock);
+}
+
+static void map_response(struct posix_process *process, aether_handle_t memory,
+                         size_t size, uint32_t rights) {
+    process->request->response.memory = memory;
     process->request->response.offset = 0;
-    process->request->response.length = entry->size;
-    process->request->response.rights =
-        AETHER_RIGHT_MAP | AETHER_RIGHT_READ |
-        ((entry->protections & AETHER_PROT_WRITE) != 0 ? AETHER_RIGHT_WRITE
-                                                       : 0) |
-        ((entry->protections & AETHER_PROT_EXECUTE) != 0 ? AETHER_RIGHT_EXECUTE
-                                                         : 0);
+    process->request->response.length = size;
+    process->request->response.rights = rights;
+    process->request->response_owned = memory;
+}
+
+static uint32_t map_rights(uint32_t protections) {
+    return AETHER_RIGHT_MAP | AETHER_RIGHT_READ |
+           ((protections & AETHER_PROT_WRITE) != 0 ? AETHER_RIGHT_WRITE : 0) |
+           ((protections & AETHER_PROT_EXECUTE) != 0 ? AETHER_RIGHT_EXECUTE
+                                                     : 0);
+}
+
+/* Keep a reference in the pending reply until its transfer completes. The
+ * collector holds this same lock while testing whether an object is unused. */
+static int reply_with_pager(struct posix_process *process,
+                            const struct pager_entry *entry) {
+    uint32_t rights = map_rights(entry->protections);
+    int64_t handle = aether_duplicate_handle(entry->memory, 0,
+                                             rights | AETHER_RIGHT_TRANSFER);
+    if (handle < 0)
+        return (int)handle;
+    map_response(process, (aether_handle_t)handle, entry->size, rights);
+    return AETHER_OK;
 }
 
 int posix_map_file(struct posix_process *process,
@@ -592,11 +623,8 @@ int posix_map_file(struct posix_process *process,
         int64_t view = posix_vfs_image_view(description->entry.data + offset,
                                             bytes, size, 0, protections);
         if (view >= 0) {
-            struct pager_entry resident = {.memory = (aether_handle_t)view,
-                                           .size = size,
-                                           .protections = protections};
-            map_response(process, &resident);
-            process->request->response_owned = (aether_handle_t)view;
+            map_response(process, (aether_handle_t)view, size,
+                         map_rights(protections));
             return AETHER_OK;
         }
         if (view != AETHER_NOT_SUPPORTED)
@@ -613,21 +641,9 @@ int posix_map_file(struct posix_process *process,
                 entry->base != offset || entry->size != size ||
                 entry->protections != protections)
                 continue;
-            struct pager_owner *owner = entry->owners;
-            while (owner != NULL && owner->process != process)
-                owner = owner->next;
-            if (owner == NULL) {
-                owner = umalloc(sizeof(*owner));
-                if (owner == NULL) {
-                    ulock_unlock(&entries.lock);
-                    return AETHER_NO_MEMORY;
-                }
-                *owner = (struct pager_owner){entry->owners, process};
-                entry->owners = owner;
-            }
-            map_response(process, entry);
+            int result = reply_with_pager(process, entry);
             ulock_unlock(&entries.lock);
-            return AETHER_OK;
+            return result;
         }
         ulock_unlock(&entries.lock);
     }
@@ -643,13 +659,10 @@ int posix_map_file(struct posix_process *process,
     }
     size_t pages = size / page;
     uint8_t *filled = ucalloc((pages + 7) / 8, 1);
-    struct pager_owner *owner = umalloc(sizeof(*owner));
-    if (filled == NULL || owner == NULL) {
+    if (filled == NULL) {
         map_note("posix map_file: pager allocation failed\n");
-        ufree(filled);
-        ufree(owner);
         (void)aether_destroy_handle((aether_handle_t)object);
-        return AETHER_NOT_SUPPORTED;
+        return AETHER_NO_MEMORY;
     }
     ulock_lock(&entries.lock);
     size_t slot;
@@ -658,90 +671,31 @@ int posix_map_file(struct posix_process *process,
         map_note("posix map_file: pager entry unavailable\n");
         ulock_unlock(&entries.lock);
         ufree(filled);
-        ufree(owner);
         (void)aether_destroy_handle((aether_handle_t)object);
         return AETHER_NOT_SUPPORTED;
     }
     if (++generation == 0)
         ++generation;
     uint64_t cookie = ((uint64_t)generation << 32) | (slot + 1);
-    *owner = (struct pager_owner){.process = process};
     *entry = (struct pager_entry){.link = entry->link,
                                   .used = true,
                                   .cookie = cookie,
                                   .filled = filled,
-                                  .owners = owner,
                                   .description = description,
                                   .base = offset,
                                   .length = description->entry.size,
                                   .size = size,
                                   .protections = protections,
                                   .memory = (aether_handle_t)object};
-    posix_description_hold(description);
     int result = aether_memory_pager((aether_handle_t)object, channel, cookie);
+    if (result == AETHER_OK)
+        result = reply_with_pager(process, entry);
     if (result != AETHER_OK) {
-        map_note("posix map_file: memory_pager failed\n");
-        posix_description_put(description);
         ufree(filled);
-        ufree(owner);
         session_pool_release_locked(&entries, entry);
-        ulock_unlock(&entries.lock);
         (void)aether_destroy_handle((aether_handle_t)object);
-        return result;
-    }
+    } else
+        posix_description_hold(description);
     ulock_unlock(&entries.lock);
-    map_response(process, entry);
-    return AETHER_OK;
-}
-
-int posix_pager_inherit(struct posix_process *child,
-                        struct posix_process *parent) {
-    int result = AETHER_OK;
-    ulock_lock(&entries.lock);
-    for (struct session_link *link = entries.live; link != NULL;
-         link = link->next) {
-        struct pager_entry *entry = (void *)link;
-        struct pager_owner *owner = entry->owners;
-        while (owner != NULL && owner->process != parent)
-            owner = owner->next;
-        if (owner == NULL)
-            continue;
-        owner = umalloc(sizeof(*owner));
-        if (owner == NULL) {
-            result = AETHER_NO_MEMORY;
-            break;
-        }
-        *owner = (struct pager_owner){entry->owners, child};
-        entry->owners = owner;
-    }
-    ulock_unlock(&entries.lock);
-    if (result != AETHER_OK)
-        posix_pager_release(child);
     return result;
-}
-
-void posix_pager_release(struct posix_process *process) {
-    ulock_lock(&entries.lock);
-    struct session_link *link = entries.live;
-    while (link != NULL) {
-        struct pager_entry *entry = (void *)link;
-        link = link->next;
-        if (!entry->used)
-            continue;
-        struct pager_owner **owner = &entry->owners;
-        while (*owner != NULL && (*owner)->process != process)
-            owner = &(*owner)->next;
-        if (*owner == NULL)
-            continue;
-        struct pager_owner *retired = *owner;
-        *owner = retired->next;
-        ufree(retired);
-        if (entry->owners != NULL)
-            continue;
-        (void)aether_destroy_handle(entry->memory);
-        posix_description_put(entry->description);
-        ufree(entry->filled);
-        session_pool_release_locked(&entries, entry);
-    }
-    ulock_unlock(&entries.lock);
 }

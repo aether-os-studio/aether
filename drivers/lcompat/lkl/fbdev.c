@@ -3,11 +3,9 @@
 #include <aether/syscall.h>
 #include <linux/fb.h>
 #include <lkl.h>
+#include <lkl_host.h>
 #include <unistd.h>
 
-/* Each LKL instance serves one GPU. Linux's fbdev client handles modeset
- * ownership across compositor opens and lastclose. Only its own framebuffer
- * receives console writes, including while a compositor owns the scanout. */
 struct surface {
     aether_handle_t memory;
     const char *pixels;
@@ -21,6 +19,19 @@ static struct surface buffers[2];
 static aether_handle_t owner;
 static unsigned int active;
 static int fb = -1;
+static unsigned int drm_minor;
+
+void lcompat_fbdev_set_drm_minor(unsigned int minor) { drm_minor = minor; }
+
+static int fbdev_access(const struct lkl_gpu_fbdev *write) {
+    long args[6] = {LKL_GPU_FBDEV, fb, drm_minor, 0, (long)write, 0};
+    long result = lkl_syscall(__lkl__NR_lkl_gpu, args);
+    if (result == -LKL_EBUSY)
+        return AETHER_DENIED;
+    if (result == -LKL_ENODEV)
+        return AETHER_NOT_FOUND;
+    return result == 0 ? AETHER_OK : AETHER_FAULT;
+}
 
 static void drop(unsigned int id) {
     struct surface *s = &buffers[id - 1];
@@ -54,8 +65,11 @@ static int geometry(struct fb_var_screeninfo *var,
         var->green.length != 8 || var->blue.length != 8 || var->red.msb_right ||
         var->green.msb_right || var->blue.msb_right ||
         ((uint64_t)var->xoffset + var->xres) * 4 > fix->line_length ||
-        (uint64_t)var->yoffset + var->yres > fix->smem_len / fix->line_length)
+        (uint64_t)var->yoffset + var->yres > fix->smem_len / fix->line_length) {
+        lkl_sys_close(fb);
+        fb = -1;
         return AETHER_NOT_SUPPORTED;
+    }
     return AETHER_OK;
 }
 
@@ -105,21 +119,19 @@ static int present(const struct surface *s, const uint64_t *args,
         width > s->width - x || height > s->height - y ||
         x + width > var->xres || y + height > var->yres)
         return AETHER_INVALID;
-    size_t bytes = width * 4;
     size_t src = y * s->pitch + x * 4;
     uint64_t dst = (y + var->yoffset) * pitch + (x + var->xoffset) * 4;
-    if (s->pitch == pitch && bytes == pitch) {
-        bytes *= height;
-        height = 1;
+    struct lkl_gpu_fbdev write = {.pixels = s->pixels + src,
+                                  .bytes = width * 4,
+                                  .rows = height,
+                                  .src_pitch = s->pitch,
+                                  .dst_pitch = pitch,
+                                  .offset = dst};
+    if (s->pitch == pitch && write.bytes == pitch) {
+        write.bytes *= height;
+        write.rows = 1;
     }
-    for (size_t row = 0; row < height; ++row) {
-        long count = lkl_sys_pwrite64(fb, s->pixels + src, bytes, dst);
-        if (count != (long)bytes)
-            return AETHER_FAULT;
-        src += s->pitch;
-        dst += pitch;
-    }
-    return AETHER_OK;
+    return fbdev_access(&write);
 }
 
 int lcompat_fbdev_console(aether_handle_t session, uint32_t op,
@@ -142,6 +154,17 @@ int lcompat_fbdev_console(aether_handle_t session, uint32_t op,
             return AETHER_OK;
         }
     }
+    /* Establish that fbdev is usable before asking fbcon to yield its
+     * firmware framebuffer to a DRM master. */
+    if (op != AETHER_DISPLAY_INFO || fb >= 0) {
+        int ret = fbdev_access(NULL);
+        if (ret != AETHER_OK)
+            return ret;
+    }
+    if (op == AETHER_DISPLAY_SCANOUT) {
+        active = args[0];
+        return AETHER_OK;
+    }
     struct fb_var_screeninfo var;
     struct fb_fix_screeninfo fix;
     int ret = geometry(&var, &fix);
@@ -156,9 +179,6 @@ int lcompat_fbdev_console(aether_handle_t session, uint32_t op,
         return AETHER_OK;
     case AETHER_DISPLAY_CREATE:
         return create(session, args, out, memory, &var, fix.line_length);
-    case AETHER_DISPLAY_SCANOUT:
-        active = args[0];
-        return AETHER_OK;
     case AETHER_DISPLAY_PRESENT:
         if (active != args[0])
             return AETHER_DENIED;

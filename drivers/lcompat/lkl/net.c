@@ -18,6 +18,9 @@
 #include <unistd.h>
 #include <lkl.h>
 
+#define RETRY_NS UINT64_C(1000000)
+#define SCAN_NS UINT64_C(250000000)
+
 struct interface {
     struct interface *next;
     struct aether_link_message identity;
@@ -25,25 +28,104 @@ struct interface {
     const struct aether_queue_header *mapping;
     int packet;
     bool seen, carrier, mapped;
-    bool publish, ready;
+    bool publish, ready, rx_ready;
     char host_name[sizeof(((struct aether_link_message *)0)->name)];
     uint32_t host_index;
-    size_t capacity;
+    size_t capacity, rx_capacity, header_size;
+    uint8_t *rx;
     uint32_t rx_size, tx_size;
     uint64_t tx_cookie;
     int tx_status;
     bool tx_ack;
-    uint8_t frames[]; /* one frame per direction during backpressure */
+    uint8_t tx[];
 };
 
 struct lcompat_net {
-    pthread_t thread;
+    pthread_t thread, packet_thread;
     int control;
-    atomic_bool stopping;
+    int packet_poll, packet_stop;
+    aether_handle_t packet_queue, packet_notify;
+    const struct aether_queue_header *packet_events;
+    bool packet_running;
+    atomic_bool stopping, packet_failed;
     bool wireless_only;
     struct wifi_relay *relay;
     struct interface *interfaces;
 };
+
+static void notify_packets(struct lcompat_net *net) {
+    /* A full queue already guarantees another pass over the sockets. */
+    const struct aether_message ready = {0};
+    (void)aether_channel_send(net->packet_notify, &ready);
+}
+
+static void *watch_packets(void *arg) {
+    struct lcompat_net *net = arg;
+    for (;;) {
+        struct lkl_epoll_event event;
+        int n = (int)lkl_sys_epoll_wait(net->packet_poll, &event, 1, -1);
+        if (n == -LKL_EINTR)
+            continue;
+        if (n <= 0) {
+            atomic_store(&net->packet_failed, true);
+            notify_packets(net);
+            return NULL;
+        }
+        if (!event.data)
+            return NULL;
+        notify_packets(net);
+    }
+}
+
+static void close_packet_events(struct lcompat_net *net) {
+    if (net->packet_running) {
+        const uint64_t stop = 1;
+        (void)lkl_sys_write(net->packet_stop, (const char *)&stop,
+                            sizeof(stop));
+        pthread_join(net->packet_thread, NULL);
+    }
+    if (net->packet_stop >= 0)
+        lkl_sys_close((unsigned int)net->packet_stop);
+    if (net->packet_poll >= 0)
+        lkl_sys_close((unsigned int)net->packet_poll);
+    if (net->packet_notify)
+        (void)aether_destroy_handle(net->packet_notify);
+    if (net->packet_events)
+        (void)aether_unmap(0, (uintptr_t)net->packet_events,
+                           net->packet_events->mapping_size);
+    if (net->packet_queue)
+        (void)aether_destroy_handle(net->packet_queue);
+}
+
+static int open_packet_events(struct lcompat_net *net) {
+    net->packet_poll = (int)lkl_sys_epoll_create1(0);
+    if (net->packet_poll < 0)
+        return net->packet_poll;
+    net->packet_stop = (int)lkl_sys_eventfd2(0, 0);
+    if (net->packet_stop < 0)
+        return net->packet_stop;
+    struct lkl_epoll_event stop = {.events = LKL_EPOLLIN};
+    int r = (int)lkl_sys_epoll_ctl(net->packet_poll, LKL_EPOLL_CTL_ADD,
+                                   net->packet_stop, &stop);
+    if (r)
+        return r;
+    /* One pending notification is enough to make the worker drain packets. */
+    int64_t h = aether_queue_create(2);
+    if (h < 0)
+        return -ENOMEM;
+    net->packet_queue = (aether_handle_t)h;
+    h = aether_queue_map(net->packet_queue, 0, 0);
+    if (h < 0)
+        return -ENOMEM;
+    net->packet_events = (const void *)(uintptr_t)h;
+    h = aether_channel_create(net->packet_queue);
+    if (h < 0)
+        return -ENOMEM;
+    net->packet_notify = (aether_handle_t)h;
+    r = pthread_create(&net->packet_thread, NULL, watch_packets, net);
+    net->packet_running = !r;
+    return -r;
+}
 
 static int inspect(int fd, const char *name, struct aether_link_message *id,
                    short *flags) {
@@ -103,6 +185,7 @@ static void close_link(struct interface *i) {
         (void)aether_destroy_handle(i->session);
     if (i->packet >= 0)
         lkl_sys_close((unsigned int)i->packet);
+    free(i->rx);
     free(i);
 }
 
@@ -142,7 +225,20 @@ static int connect_link(struct interface *i, aether_handle_t factory) {
     memcpy(i->host_name, ack.name, sizeof(i->host_name));
     if (i->host_name[sizeof(i->host_name) - 1])
         return -EPROTO;
-    return 0;
+    i->rx_capacity = i->capacity;
+    if (ack.flags & AETHER_LINK_VNET) {
+        i->header_size = sizeof(struct aether_link_vnet_header);
+        i->rx_capacity = (size_t)ack.receive_pages * AETHER_PAGE_SIZE;
+        if (i->rx_capacity < i->capacity + i->header_size)
+            return -EPROTO;
+        int on = 1;
+        r = (int)lkl_sys_setsockopt(i->packet, SOL_PACKET, PACKET_VNET_HDR,
+                                    (char *)&on, sizeof(on));
+        if (r < 0)
+            return r;
+    }
+    i->rx = malloc(i->rx_capacity);
+    return i->rx ? 0 : -ENOMEM;
 }
 
 static int open_link(struct lcompat_net *net,
@@ -151,13 +247,15 @@ static int open_link(struct lcompat_net *net,
     if (factory <= 0)
         return factory < 0 ? (int)factory : -ENOTCONN;
     size_t capacity = id->mtu + ETH_HLEN + 4;
-    struct interface *i = calloc(1, sizeof(*i) + 2 * capacity);
+    struct interface *i = calloc(1, sizeof(*i) + capacity +
+                                        sizeof(struct aether_link_vnet_header));
     int r = -ENOMEM;
     if (!i)
         goto out;
     i->identity = *id;
     i->seen = true;
     i->carrier = (id->flags & AETHER_LINK_CARRIER) != 0;
+    i->rx_ready = true;
     i->capacity = capacity;
     i->packet = (int)lkl_sys_socket(AF_PACKET, SOCK_RAW | SOCK_NONBLOCK, 0);
     r = i->packet;
@@ -173,6 +271,12 @@ static int open_link(struct lcompat_net *net,
                                .sll_ifindex = (int)id->index};
     r = (int)lkl_sys_bind(i->packet, (struct lkl_sockaddr *)&addr,
                           sizeof(addr));
+    if (r < 0)
+        goto out;
+    struct lkl_epoll_event packet = {.events = LKL_EPOLLIN | LKL_EPOLLET,
+                                     .data = 1};
+    r = (int)lkl_sys_epoll_ctl(net->packet_poll, LKL_EPOLL_CTL_ADD, i->packet,
+                               &packet);
     if (r < 0)
         goto out;
     r = connect_link(i, (aether_handle_t)factory);
@@ -246,7 +350,8 @@ static int discover(struct lcompat_net *net, int fd) {
         if (i) {
             /* A changed MAC/MTU requires a new stack interface and buffers. */
             i->seen = i->identity.mtu == id.mtu &&
-                      !memcmp(i->identity.mac, id.mac, ETH_ALEN);
+                      !memcmp(i->identity.mac, id.mac, ETH_ALEN) &&
+                      !aether_channel_status(i->session);
             i->identity.flags = id.flags;
         } else {
             r = wireless ? 0 : bring_up(fd, entry->d_name, flags);
@@ -285,7 +390,7 @@ static int pull_tx(struct interface *i) {
     if (r || aether_link_decode(&c, &msg) || msg.operation != AETHER_LINK_TX ||
         msg.status || c.flags != AETHER_COMPLETION_MEMORY || !memory ||
         c.offset || c.length < ETH_HLEN || c.length > i->capacity ||
-        aether_memory_read(memory, 0, i->frames + i->capacity,
+        aether_memory_read(memory, 0, i->tx + i->header_size,
                            (size_t)c.length)) {
         r = -EPROTO;
     } else {
@@ -309,8 +414,6 @@ static int forward(struct interface *i) {
         i->publish = false;
         i->ready = true;
     }
-    if (aether_channel_status(i->session))
-        return -ENOTCONN;
     bool carrier = (i->identity.flags & AETHER_LINK_CARRIER) != 0;
     if (i->carrier != carrier) {
         struct aether_link_message state = {.operation = AETHER_LINK_STATE,
@@ -328,10 +431,10 @@ static int forward(struct interface *i) {
             return work;
     }
     if (i->tx_size) {
-        long n = lkl_sys_send(i->packet, i->frames + i->capacity, i->tx_size,
-                              MSG_DONTWAIT);
+        size_t length = i->tx_size + i->header_size;
+        long n = lkl_sys_send(i->packet, i->tx, length, MSG_DONTWAIT);
         if (n != -LKL_EAGAIN && n != -LKL_EINTR && n != -LKL_ENOBUFS) {
-            i->tx_status = n == i->tx_size ? AETHER_OK : AETHER_FAULT;
+            i->tx_status = n == (long)length ? AETHER_OK : AETHER_FAULT;
             i->tx_size = 0;
             i->tx_ack = true;
         }
@@ -346,19 +449,36 @@ static int forward(struct interface *i) {
         } else if (r != AETHER_BUSY)
             return -ENOTCONN;
     }
-    if (!i->rx_size) {
-        long n = lkl_sys_recv(i->packet, i->frames, i->capacity,
+    if (!i->rx_size && i->rx_ready) {
+        long n = lkl_sys_recv(i->packet, (char *)i->rx, i->rx_capacity,
                               MSG_DONTWAIT | MSG_TRUNC);
-        if (n == -LKL_EAGAIN || n == -LKL_EINTR || n == -LKL_ENETDOWN)
+        if (n == -LKL_EAGAIN || n == -LKL_ENETDOWN) {
+            i->rx_ready = false;
             return work;
+        }
+        /* AF_PACKET consumes frames whose offload cannot be encoded. */
+        if (n == -LKL_EINTR || (n == -LKL_EINVAL && i->header_size))
+            return 1;
         if (n < 0)
             return (int)n;
-        if (n < ETH_HLEN || (size_t)n > i->capacity)
+        if ((size_t)n < ETH_HLEN + i->header_size || (size_t)n > i->rx_capacity)
             return 1;
         i->rx_size = (uint32_t)n;
     }
-    int r = aether_link_send_frame(i->session, AETHER_LINK_RX, 0, i->frames,
-                                   i->rx_size);
+    if (!i->rx_size)
+        return work;
+    const struct aether_link_vnet_header *header = (const void *)i->rx;
+    bool offload =
+        i->header_size &&
+        (header->type || (header->flags & AETHER_LINK_VNET_NEEDS_CSUM));
+    size_t skip = offload ? 0 : i->header_size;
+    if (!offload && i->rx_size - skip > i->capacity) {
+        i->rx_size = 0;
+        return 1;
+    }
+    int r = aether_link_send_frame(
+        i->session, offload ? AETHER_LINK_RX_VNET : AETHER_LINK_RX, 0,
+        i->rx + skip, (uint32_t)(i->rx_size - skip));
     if (r)
         return r == AETHER_BUSY ? work : -EIO;
     i->rx_size = 0;
@@ -368,8 +488,16 @@ static int forward(struct interface *i) {
 static void *run(void *arg) {
     struct lcompat_net *net = arg;
     int last_error = 0;
-    uint64_t next_scan = 0;
+    uint64_t next_scan = 0, next_radio = 0;
     while (!atomic_load(&net->stopping)) {
+        bool poll_packets = atomic_load(&net->packet_failed);
+        bool packets_ready = false;
+        if (aether_queue_pending(net->packet_events)) {
+            struct aether_completion notice;
+            aether_handle_t unused;
+            packets_ready = !aether_queue_receive(
+                net->packet_queue, net->packet_events, &notice, &unused);
+        }
         uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
         if (now >= next_scan) {
             int r = discover(net, net->control);
@@ -377,10 +505,11 @@ static void *run(void *arg) {
                 fprintf(stderr, "lcompat: network interface discovery: %s\n",
                         strerror(-r));
             last_error = r;
-            next_scan = now + UINT64_C(250000000);
+            next_scan = now + SCAN_NS;
         }
         bool work = false;
-        if (net->relay) {
+        /* Idle nl80211 sockets need only the control loop's polling cadence. */
+        if (net->relay && now >= next_radio) {
             uint32_t mapped_host = 0;
             int r = wifi_relay_poll(net->relay, &mapped_host);
             if (mapped_host)
@@ -391,9 +520,11 @@ static void *run(void *arg) {
                 reset_radio(net);
             else
                 work = r > 0;
+            next_radio = work ? now : now + RETRY_NS;
         }
         for (struct interface **slot = &net->interfaces; *slot;) {
             struct interface *i = *slot;
+            i->rx_ready |= packets_ready || poll_packets;
             int r = i->seen ? forward(i) : -ENODEV;
             if (r < 0) {
                 *slot = i->next;
@@ -406,9 +537,28 @@ static void *run(void *arg) {
                 slot = &i->next;
             }
         }
-        if (!work)
-            (void)aether_wait_queues(
-                NULL, 0, net->interfaces ? now + UINT64_C(1000000) : next_scan);
+        if (!work) {
+            struct aether_queue_wait waits[AETHER_WAIT_MAX_QUEUES] = {
+                {net->packet_queue, AETHER_QUEUE_WAIT_NEXT}};
+            size_t count = 1;
+            uint64_t deadline = next_scan;
+            if (net->relay && next_radio < deadline)
+                deadline = next_radio;
+            bool retry = poll_packets && net->interfaces;
+            for (struct interface *i = net->interfaces; i; i = i->next) {
+                /* Writable sockets and remote queue space have no wake here. */
+                if (!i->tx_size && !i->tx_ack && count < AETHER_WAIT_MAX_QUEUES)
+                    waits[count++] = (struct aether_queue_wait){
+                        i->queue, AETHER_QUEUE_WAIT_NEXT};
+                else
+                    retry = true;
+                bool carrier = (i->identity.flags & AETHER_LINK_CARRIER) != 0;
+                retry |= i->rx_size || i->publish || i->carrier != carrier;
+            }
+            if (retry && now + RETRY_NS < deadline)
+                deadline = now + RETRY_NS;
+            (void)aether_wait_queues(waits, count, deadline);
+        }
     }
     wifi_relay_free(net->relay);
     while (net->interfaces) {
@@ -425,18 +575,24 @@ int lcompat_net_start(bool wireless_only, struct lcompat_net **out) {
     if (!net)
         return -ENOMEM;
     atomic_init(&net->stopping, false);
+    atomic_init(&net->packet_failed, false);
     net->wireless_only = wireless_only;
+    net->packet_poll = -1;
+    net->packet_stop = -1;
     net->control = (int)lkl_sys_socket(AF_INET, SOCK_DGRAM, 0);
     if (net->control < 0) {
         int error = net->control;
         free(net);
         return error;
     }
-    int r = pthread_create(&net->thread, NULL, run, net);
+    int r = open_packet_events(net);
+    if (!r)
+        r = -pthread_create(&net->thread, NULL, run, net);
     if (r) {
+        close_packet_events(net);
         lkl_sys_close((unsigned int)net->control);
         free(net);
-        return -r;
+        return r;
     }
     *out = net;
     return 0;
@@ -445,7 +601,9 @@ int lcompat_net_start(bool wireless_only, struct lcompat_net **out) {
 void lcompat_net_stop(struct lcompat_net *net) {
     if (net) {
         atomic_store(&net->stopping, true);
+        notify_packets(net);
         pthread_join(net->thread, NULL);
+        close_packet_events(net);
         free(net);
     }
 }

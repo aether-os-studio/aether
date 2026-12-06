@@ -10,6 +10,7 @@ static bool sync_allocation, parallel_allocation;
 static unsigned char parallel_buffers[PAGER_READS][PAGER_CHUNK];
 static size_t parallel_allocated;
 static bool asynchronous, provider_frozen;
+static bool memory_busy;
 static size_t description_holds, description_puts;
 const struct posix_filesystem posix_fsclient_filesystem = {0};
 bool posix_fsclient_frozen(void) { return provider_frozen; }
@@ -150,6 +151,18 @@ int aether_destroy_handle(aether_handle_t handle) {
     assert(handle);
     ++closes;
     return AETHER_OK;
+}
+int aether_memory_busy(aether_handle_t memory) {
+    assert(memory == 2);
+    return memory_busy;
+}
+int64_t aether_duplicate_handle(aether_handle_t memory,
+                                aether_handle_t destination, uint32_t rights) {
+    assert(memory == 2 && destination == 0);
+    assert(rights ==
+           (AETHER_RIGHT_MAP | AETHER_RIGHT_READ | AETHER_RIGHT_TRANSFER));
+    memory_busy = true;
+    return 5;
 }
 int aether_unmap(aether_handle_t space, uint64_t address, size_t size) {
     (void)space;
@@ -375,6 +388,28 @@ int main(void) {
     while (prefetch_count != 0)
         assert(prefetch_serve());
     assert(description_puts == description_holds);
+    size_t index;
+    struct pager_entry *unused = session_pool_acquire_locked(&entries, &index);
+    assert(unused != NULL);
+    unused->memory = 2;
+    unused->size = page;
+    unused->protections = AETHER_PROT_READ;
+    unused->description = &description;
+    unused->filled = calloc(1, 1);
+    assert(unused->filled != NULL);
+    struct posix_request reply = {0};
+    process = calloc(1, sizeof(*process));
+    assert(process != NULL);
+    process->request = &reply;
+    assert(reply_with_pager(process, unused) == AETHER_OK);
+    assert(reply.response.memory == 5 && reply.response_owned == 5);
+    posix_pager_collect(0);
+    assert(entries.live == &unused->link);
+    memory_busy = false;
+    unsigned int previous_closes = closes;
+    posix_pager_collect(PAGER_COLLECT_INTERVAL);
+    assert(entries.live == NULL && closes == previous_closes + 1);
+    free(process);
     puts("pager: advisory reads return before I/O, preserve offsets, bound "
          "backlog and release offline holds");
     puts("pager: independent demand completes before stalled read; same "

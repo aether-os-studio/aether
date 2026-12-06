@@ -24,6 +24,8 @@ struct external_link {
     net_device_rx_callback received;
     void *context;
     struct tx *pending;
+    uint8_t *rx;
+    size_t rx_capacity;
     uint8_t bytes[];
 };
 
@@ -68,6 +70,30 @@ static int receive(struct external_link *link,
         if (!r && link->received)
             link->received(link->context, link->bytes, n, 0);
         return r;
+    }
+    if (msg.operation == AETHER_LINK_RX_VNET) {
+        if (c->flags != AETHER_COMPLETION_MEMORY || !mem || msg.status)
+            return AETHER_INVALID;
+        if (c->length < sizeof(struct aether_link_vnet_header) ||
+            c->length > NET_RECEIVE_BUDGET) {
+            ++link->iface->rx_errors;
+            return AETHER_OK;
+        }
+        if (c->length > link->rx_capacity) {
+            void *buffer = urealloc(link->rx, (size_t)c->length);
+            if (!buffer) {
+                ++link->iface->rx_errors;
+                return AETHER_OK;
+            }
+            link->rx = buffer;
+            link->rx_capacity = (size_t)c->length;
+        }
+        int result = aether_memory_read(mem, 0, link->rx, (size_t)c->length);
+        if (!result &&
+            !net_link_receive_vnet(link->iface, link->rx, (size_t)c->length,
+                                   link->info.max_frame))
+            ++link->iface->rx_errors;
+        return result;
     }
     if (mem || c->flags || c->length)
         return AETHER_INVALID;
@@ -147,6 +173,7 @@ static void stop(void *context) {
         (void)aether_destroy_handle(link->queue);
     if (link->provider)
         (void)aether_destroy_handle(link->provider);
+    ufree(link->rx);
     while (link->pending) {
         struct tx *tx = link->pending;
         link->pending = tx->next;
@@ -163,6 +190,13 @@ static const struct net_device_ops external_ops = {.transmit_fill = transmit,
                                                    .release_rx = release_rx,
                                                    .stop = stop,
                                                    .destroy = ufree};
+
+aether_handle_t net_link_queue(const struct net_device *device) {
+    if (device->ops != &external_ops || device->failed)
+        return 0;
+    const struct external_link *link = device->context;
+    return link->queue;
+}
 
 static int create(struct net_service *s, struct net_interface *iface,
                   const struct aether_link_message *msg, uint64_t owner) {
@@ -226,6 +260,8 @@ void net_link_attach(struct net_service *s, const struct aether_completion *c,
     if (!r) {
         msg.index = netif_get_index(&iface->netif);
         net_netif_name(&iface->netif, msg.name);
+        msg.flags |= AETHER_LINK_VNET;
+        msg.receive_pages = NET_RECEIVE_BUDGET / AETHER_PAGE_SIZE;
     }
     int sent = aether_link_send(provider, msg, c->cookie, r ? 0 : link->session,
                                 r ? 0 : AETHER_RIGHT_WRITE, 0);

@@ -9,6 +9,6 @@ frontends=$(awk '$1 == "config" { symbol = $2 }
                  $1 == "select" && $2 == "RTW88_CORE" { print symbol }' "$kconfig")
 test -n "$frontends"
 sh "$(dirname "$0")/../../lcompat/lkl/minconfig.sh" "$linux" "$out" \
-    NET INET UNIX PACKET NETDEVICES WLAN WLAN_VENDOR_REALTEK WIRELESS \
+    NET INET UNIX PACKET EPOLL EVENTFD NETDEVICES WLAN WLAN_VENDOR_REALTEK WIRELESS \
     CFG80211 MAC80211 MAC80211_RC_MINSTREL PCI MMC USB USB_SUPPORT USBIP_CORE USBIP_VHCI_HCD \
     FW_LOADER RTW88 $frontends

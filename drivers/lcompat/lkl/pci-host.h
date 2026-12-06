@@ -9,6 +9,9 @@ struct lcompat_pci;
 int lcompat_pci_host_open(const char *slot,
                           struct lkl_host_operations *operations,
                           struct lcompat_pci **out);
+/* Configure before starting LKL. */
+void lcompat_pci_host_set_irq_interval(struct lcompat_pci *pci,
+                                       unsigned int microseconds);
 int lcompat_pci_host_reserve_ram(struct lcompat_pci *pci, size_t bytes);
 void lcompat_pci_host_close(struct lcompat_pci *pci);
 const struct aether_device_info *

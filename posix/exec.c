@@ -1,7 +1,6 @@
 #include "exec.h"
 #include "files.h"
 #include "loader.h"
-#include "pager.h"
 #include "control.h"
 #include "signal.h"
 #include "group.h"
@@ -497,8 +496,6 @@ void posix_exec_progress(struct posix_process *process) {
      * is going to hear the answer to. */
     posix_request_abandon(process);
     discard(&previous);
-    /* No mappings from the previous address space survive a successful exec. */
-    posix_pager_release(process);
     if (reply != 0)
         (void)aether_destroy_handle(reply);
 }
@@ -721,8 +718,6 @@ void posix_clone_progress(struct posix_process *process) {
                                     clone.thread, process->clone_entry,
                                     process->clone_stack, (uint64_t)endpoint);
     }
-    if (result == AETHER_OK)
-        result = posix_pager_inherit(child, process);
     if (clone.address_space != 0)
         (void)aether_destroy_handle(clone.address_space);
     if (clone.handle_space != 0)

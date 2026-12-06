@@ -15,7 +15,6 @@
 #include "vt.h"
 #include "files.h"
 #include "nodes.h"
-#include "pager.h"
 #include "poll-state.h"
 #include "pollwatch.h"
 #include "vfs.h"
@@ -784,7 +783,6 @@ static bool reap_owned(struct posix_process *process) {
     posix_control_close(process);
     posix_clone_discard(process);
     posix_exec_discard(process);
-    posix_pager_release(process);
     posix_poll_watch_close(process);
     process->state = AETHER_POSIX_REAPED;
     pidfd_publish(process->pid,
@@ -837,10 +835,6 @@ static bool exit_owned(struct posix_process *process, uint32_t status,
      * going to ask about them, and the memory they are answered in would be
      * held for nothing. */
     posix_poll_watch_close(process);
-    /* The pages this process had paged are let go of here for the reason the
-     * descriptors are: a pager that went on holding them would go on holding
-     * the files open and the objects alive for a program that is gone. */
-    posix_pager_release(process);
     process->state = AETHER_POSIX_ZOMBIE;
     pidfd_publish(process->pid, AETHER_POSIX_POLL_READABLE);
     process->wait_status = status;

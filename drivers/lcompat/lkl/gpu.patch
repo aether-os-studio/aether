@@ -250,14 +250,21 @@
  	LKL_PROT_EXEC = 4,
  };
  
-@@ -142,6 +144,46 @@
+@@ -142,6 +144,53 @@
   *
   * @pci_ops - pointer to PCI host operations
   */
 +enum lkl_gpu_op {
 +	LKL_GPU_PIN_OFFSET, LKL_GPU_PIN_HANDLE, LKL_GPU_IMPORT, LKL_GPU_UNPIN,
-+	LKL_GPU_WATCH, LKL_GPU_UNWATCH, LKL_GPU_READABLE,
-+	LKL_GPU_FILE_RETAIN, LKL_GPU_FILE_INSTALL, LKL_GPU_FILE_RELEASE, LKL_GPU_MAP_FILE
++	LKL_GPU_WATCH, LKL_GPU_UNWATCH, LKL_GPU_READ_EVENTS,
++	LKL_GPU_FILE_RETAIN, LKL_GPU_FILE_INSTALL, LKL_GPU_FILE_RELEASE, LKL_GPU_MAP_FILE,
++	LKL_GPU_FBDEV
++};
++struct lkl_gpu_fbdev {
++	const char *pixels;
++	unsigned long bytes, rows;
++	unsigned long src_pitch, dst_pitch;
++	unsigned long offset;
 +};
 +struct lkl_gpu_file {
 +	void *registration, *cookie;
@@ -278,7 +285,7 @@
 +	void (*cancel_output)(void *slot);
 +};
 +struct lkl_gpu_watch {
-+	void (*wake)(void *);
++	void (*update)(void *cookie, int readable);
 +	void *cookie, *registration;
 +};
 +struct lkl_gpu_map {
@@ -297,7 +304,7 @@
  struct lkl_host_operations {
  	const char *virtio_devices;
  
-@@ -182,7 +223,7 @@
+@@ -182,7 +230,7 @@
  	int (*timer_set_oneshot)(void *timer, unsigned long delta);
  	void (*timer_free)(void *timer);
  
@@ -306,7 +313,7 @@
  	int (*iomem_access)(const volatile void *addr, void *val, int size,
  			    int write);
  
-@@ -197,10 +238,17 @@
+@@ -197,10 +245,17 @@
  	int (*munmap)(void *addr, unsigned long size);
  
  	void (*shmem_init)(unsigned long size);
@@ -540,6 +547,134 @@
  		if (fence_state[i].sync_file)
  			fput(fence_state[i].sync_file->file);
  		if (fence_state[i].fd >= 0)
+@@ -1616,7 +1639,12 @@
+ 	uint32_t __user *count_props_ptr = (uint32_t __user *)(unsigned long)(arg->count_props_ptr);
+ 	uint32_t __user *props_ptr = (uint32_t __user *)(unsigned long)(arg->props_ptr);
+ 	uint64_t __user *prop_values_ptr = (uint64_t __user *)(unsigned long)(arg->prop_values_ptr);
+-	unsigned int copied_objs, copied_props;
++	/* LKL's user copies are IPC calls when the DRM file is remote. */
++	enum { ATOMIC_COPY_BATCH = 32 };
++	u32 objs[ATOMIC_COPY_BATCH], counts[ATOMIC_COPY_BATCH];
++	u32 props[ATOMIC_COPY_BATCH];
++	u64 values[ATOMIC_COPY_BATCH];
++	size_t copied_props;
+ 	struct drm_atomic_commit *state;
+ 	struct drm_modeset_acquire_ctx ctx;
+ 	struct drm_out_fence_state *fence_state;
+@@ -1676,20 +1704,28 @@
+ 	state->plane_color_pipeline = file_priv->plane_color_pipeline;
+ 
+ retry:
+-	copied_objs = 0;
+ 	copied_props = 0;
+ 	fence_state = NULL;
+ 	num_fences = 0;
+ 
+ 	for (i = 0; i < arg->count_objs; i++) {
++		unsigned int index = i % ATOMIC_COPY_BATCH;
+ 		uint32_t obj_id, count_props;
+ 		struct drm_mode_object *obj;
+ 
+-		if (get_user(obj_id, objs_ptr + copied_objs)) {
+-			ret = -EFAULT;
+-			goto out;
++		if (!index) {
++			size_t count = min(arg->count_objs - i, ATOMIC_COPY_BATCH);
++			size_t bytes = count * sizeof(*objs);
++
++			if (copy_from_user(objs, objs_ptr + i, bytes) ||
++			    copy_from_user(counts, count_props_ptr + i, bytes)) {
++				ret = -EFAULT;
++				goto out;
++			}
+ 		}
+ 
++		obj_id = objs[index];
++		count_props = counts[index];
+ 		obj = drm_mode_object_find(dev, file_priv, obj_id, DRM_MODE_OBJECT_ANY);
+ 		if (!obj) {
+ 			drm_dbg_atomic(dev, "cannot find object ID %d", obj_id);
+@@ -1699,59 +1735,47 @@
+ 
+ 		if (!obj->properties) {
+ 			drm_dbg_atomic(dev, "[OBJECT:%d] has no properties", obj_id);
+-			drm_mode_object_put(obj);
+ 			ret = -ENOENT;
+-			goto out;
++			goto put_object;
+ 		}
+ 
+-		if (get_user(count_props, count_props_ptr + copied_objs)) {
+-			drm_mode_object_put(obj);
+-			ret = -EFAULT;
+-			goto out;
+-		}
+-
+-		copied_objs++;
+-
+ 		for (j = 0; j < count_props; j++) {
+-			uint32_t prop_id;
+-			uint64_t prop_value;
++			unsigned int slot = j % ATOMIC_COPY_BATCH;
+ 			struct drm_property *prop;
+ 
+-			if (get_user(prop_id, props_ptr + copied_props)) {
+-				drm_mode_object_put(obj);
+-				ret = -EFAULT;
+-				goto out;
++			if (!slot) {
++				size_t count = min(count_props - j, ATOMIC_COPY_BATCH);
++
++				if (copy_from_user(props, props_ptr + copied_props,
++						   count * sizeof(*props)) ||
++				    copy_from_user(values, prop_values_ptr + copied_props,
++						   count * sizeof(*values))) {
++					ret = -EFAULT;
++					goto put_object;
++				}
+ 			}
+ 
+-			prop = drm_mode_obj_find_prop_id(obj, prop_id);
++			prop = drm_mode_obj_find_prop_id(obj, props[slot]);
+ 			if (!prop) {
+ 				drm_dbg_atomic(dev,
+ 					       "[OBJECT:%d] cannot find property ID %d",
+-					       obj_id, prop_id);
+-				drm_mode_object_put(obj);
++					       obj_id, props[slot]);
+ 				ret = -ENOENT;
+-				goto out;
+-			}
+-
+-			if (copy_from_user(&prop_value,
+-					   prop_values_ptr + copied_props,
+-					   sizeof(prop_value))) {
+-				drm_mode_object_put(obj);
+-				ret = -EFAULT;
+-				goto out;
++				goto put_object;
+ 			}
+ 
+ 			ret = drm_atomic_set_property(state, file_priv, obj,
+-						      prop, prop_value, async_flip);
+-			if (ret) {
+-				drm_mode_object_put(obj);
+-				goto out;
+-			}
++						      prop, values[slot], async_flip);
++			if (ret)
++				goto put_object;
+ 
+ 			copied_props++;
+ 		}
+ 
++put_object:
+ 		drm_mode_object_put(obj);
++		if (ret)
++			goto out;
+ 	}
+ 
+ 	ret = prepare_signaling(dev, state, arg, file_priv, &fence_state,
 --- a/drivers/gpu/drm/drm_gem.c
 +++ b/drivers/gpu/drm/drm_gem.c
 @@ -1269,7 +1269,7 @@

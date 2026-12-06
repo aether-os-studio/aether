@@ -3671,6 +3671,33 @@ static struct cmsghdr *message_rights(union message_control *control,
     return cmsg;
 }
 
+static int check_discarded_rights(bool read_payload) {
+    int pair[2], carried[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0 ||
+        socketpair(AF_UNIX, SOCK_STREAM, 0, carried) != 0)
+        return 1112;
+    char byte = 'x';
+    struct iovec vector = {.iov_base = &byte, .iov_len = 1};
+    union message_control control;
+    message_rights(&control, carried, 1);
+    struct msghdr message = {.msg_iov = &vector,
+                             .msg_iovlen = 1,
+                             .msg_control = control.space,
+                             .msg_controllen = CMSG_SPACE(sizeof(int))};
+    if (sendmsg(pair[0], &message, 0) != 1 || close(carried[0]) != 0 ||
+        close(carried[1]) != 0)
+        return 1113;
+
+    /* Discarding the queued descriptor closes the last end of another
+     * socket, whose queue must also be collected. */
+    byte = 0;
+    if (read_payload && (read(pair[1], &byte, 1) != 1 || byte != 'x'))
+        return 1114;
+    if (close(pair[0]) != 0 || close(pair[1]) != 0)
+        return 1115;
+    return 0;
+}
+
 /* SCM_RIGHTS shares the sender's open file description. Stream payloads may
  * arrive in parts, but the descriptors accompany the first received bytes. */
 static int check_messages(void) {
@@ -5684,6 +5711,10 @@ static int stage_unix_messages(void) {
     int error = check_async_io();
     if (error == 0)
         error = check_messages();
+    if (error == 0)
+        error = check_discarded_rights(false);
+    if (error == 0)
+        error = check_discarded_rights(true);
     if (error == 0)
         error = check_memfd_namespace();
     if (error != 0) {

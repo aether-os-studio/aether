@@ -11,6 +11,7 @@ int posix_pager_init(uint32_t page);
 /* Take every demand that has arrived, and go on with what could not be answered
  * last turn. */
 bool posix_pager_serve(void);
+void posix_pager_collect(uint64_t now);
 
 /* Name the demand queue in the wait the server sleeps on, so that a fault is
  * served when it happens and not at the next turn of the clock. */
@@ -28,12 +29,5 @@ int posix_pager_readahead(struct posix_description *description,
 /* Write a shared file mapping back to its filesystem. */
 int posix_pager_sync(struct posix_process *process, uint32_t descriptor,
                      uint64_t offset, uint64_t length);
-
-/* Keep inherited file pages available after the parent exits or execs. */
-int posix_pager_inherit(struct posix_process *child,
-                        struct posix_process *parent);
-
-/* Let go of this process's file pagers on exit or successful exec. */
-void posix_pager_release(struct posix_process *process);
 
 #endif

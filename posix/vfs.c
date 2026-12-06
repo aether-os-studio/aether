@@ -40,12 +40,8 @@ describe_mount(struct posix_mount *mount, const char *path,
     size_t length = strlen(path);
     if (length == 0 || length >= sizeof(mount->path) || path[0] != '/')
         return NULL;
-    /* A mount in a pool begins with the pool's link, which this copy must not
-     * write: it is put back over the rest, the way `posix_create` does. */
-    struct session_link link = mount->link;
     *mount = (struct posix_mount){
         .length = length, .filesystem = filesystem, .context = context};
-    mount->link = link;
     memcpy(mount->path, path, length + 1);
     /* What the caller named, or the filesystem's own name for whichever of
      * the two it left out. */
@@ -74,6 +70,15 @@ static struct session_pool mount_pool = {.live = NULL,
                                              sizeof(struct posix_mount),
                                          .chunk = MOUNT_CHUNK,
                                          .live_count = 0};
+
+/* Publish the complete description without overwriting the pool's links or
+ * reference count. The caller holds the table lock. */
+static void publish_mount(struct posix_mount *mount,
+                          const struct posix_mount *description) {
+    memcpy((char *)mount + sizeof(mount->link),
+           (const char *)description + sizeof(description->link),
+           sizeof(*mount) - sizeof(mount->link));
+}
 
 /* How many times the table has been changed. */
 static uint64_t mount_generation = 1;
@@ -572,7 +577,7 @@ int posix_vfs_move_mount(const char *from, const char *to) {
      * answering under a name that is not there any more. */
     if (source->filesystem->detach != NULL)
         (void)source->filesystem->detach(source->context, from);
-    struct posix_mount moved = *source;
+    struct posix_mount moved;
     struct posix_mount_origin origin = origin_of(source);
     if (describe_mount(&moved, to, source->filesystem, source->context,
                        &origin) == NULL) {
@@ -584,17 +589,15 @@ int posix_vfs_move_mount(const char *from, const char *to) {
         /* The room at the destination becomes the moved mount, and the room at
          * the source goes back to the pool -- the two are different rooms,
          * because a mount is not moved onto the name it is already at. */
-        struct session_link link = there->link;
-        *there = moved;
-        there->link = link;
-        take_out(source);
+        ulock_lock(&mount_pool.lock);
+        publish_mount(there, &moved);
+        session_pool_release_locked(&mount_pool, source);
+        ++mount_generation;
+        ulock_unlock(&mount_pool.lock);
     } else {
-        /* The mount keeps its room and is described again under the new name,
-         * which is the same thing as being moved: the pool's link is its own
-         * and is put back over the copy. */
-        struct session_link link = source->link;
-        *source = moved;
-        source->link = link;
+        ulock_lock(&mount_pool.lock);
+        publish_mount(source, &moved);
+        ulock_unlock(&mount_pool.lock);
     }
     /* What was under it is under it still, which for a flat table means being
      * written down again. */
@@ -615,28 +618,30 @@ int posix_vfs_bind_mount(const char *from, const char *to) {
         return AETHER_EXISTS;
     }
     struct posix_mount_origin origin = origin_of(source);
-    /* The room is taken before the filesystem is told where it is going, and
-     * given back if either the telling or the description fails -- a bind that
-     * could not be finished holds nothing, and one that could not start has not
-     * told the filesystem a name it will not answer under. */
+    struct posix_mount description;
+    if (describe_mount(&description, to, source->filesystem, source->context,
+                       &origin) == NULL) {
+        session_pool_put(&mount_pool, source);
+        return AETHER_INVALID;
+    }
+    ulock_lock(&mount_pool.lock);
     size_t id = 0;
-    struct posix_mount *mount = session_pool_acquire(&mount_pool, &id);
+    struct posix_mount *mount = session_pool_acquire_locked(&mount_pool, &id);
     if (mount == NULL) {
+        ulock_unlock(&mount_pool.lock);
         session_pool_put(&mount_pool, source);
         return AETHER_LIMIT;
     }
     int result = attach(source, to);
-    if (result == AETHER_OK && describe_mount(mount, to, source->filesystem,
-                                              source->context, &origin) == NULL)
-        result = AETHER_INVALID;
-    if (result != AETHER_OK) {
-        session_pool_release(&mount_pool, mount);
-        session_pool_put(&mount_pool, source);
-        return result;
+    if (result == AETHER_OK) {
+        publish_mount(mount, &description);
+        ++mount_generation;
+    } else {
+        session_pool_release_locked(&mount_pool, mount);
     }
-    ++mount_generation;
+    ulock_unlock(&mount_pool.lock);
     session_pool_put(&mount_pool, source);
-    return AETHER_OK;
+    return result;
 }
 
 int posix_vfs_remount(const char *path, uint32_t flags) {
@@ -656,30 +661,30 @@ int posix_vfs_mount(const char *path, const struct posix_filesystem *filesystem,
                     void *context, const struct posix_mount_origin *origin) {
     if (path == NULL || filesystem == NULL)
         return AETHER_LIMIT;
+    struct posix_mount description;
+    if (describe_mount(&description, path, filesystem, context, origin) == NULL)
+        return AETHER_INVALID;
     /* A name that something is already mounted at takes the new mount rather
      * than refusing it. */
-    struct posix_mount *existing = mount_at(path);
+    ulock_lock(&mount_pool.lock);
+    struct posix_mount *existing = mount_at_locked(path);
     if (existing != NULL) {
-        (void)existing->filesystem->detach(existing->context, existing->path);
-        if (describe_mount(existing, path, filesystem, context, origin) ==
-            NULL) {
-            session_pool_put(&mount_pool, existing);
-            return AETHER_INVALID;
-        }
-        session_pool_put(&mount_pool, existing);
+        if (existing->filesystem->detach != NULL)
+            (void)existing->filesystem->detach(existing->context,
+                                               existing->path);
+        publish_mount(existing, &description);
+        ulock_unlock(&mount_pool.lock);
         return AETHER_OK;
     }
-    /* The room is taken last, and given back if the description does not fit
-     * into it, so a mount that was never made holds nothing. */
     size_t id = 0;
-    struct posix_mount *mount = session_pool_acquire(&mount_pool, &id);
-    if (mount == NULL)
+    struct posix_mount *mount = session_pool_acquire_locked(&mount_pool, &id);
+    if (mount == NULL) {
+        ulock_unlock(&mount_pool.lock);
         return AETHER_LIMIT;
-    if (describe_mount(mount, path, filesystem, context, origin) == NULL) {
-        session_pool_release(&mount_pool, mount);
-        return AETHER_INVALID;
     }
+    publish_mount(mount, &description);
     ++mount_generation;
+    ulock_unlock(&mount_pool.lock);
     return AETHER_OK;
 }
 

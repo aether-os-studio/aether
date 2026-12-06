@@ -1823,17 +1823,20 @@ static void sparse_records(void) {
 static void large_reservation_clone(void) {
     const size_t length = 64 * 1024 * 1024;
     const size_t baseline = page_available();
+    const size_t pages = length / PAGE_SIZE;
     struct address_space *parent = address_space_create();
     assert(parent != NULL);
     uint64_t address;
     assert(address_space_map_anonymous(parent, TEST_VA, length, 0, true, false,
                                        &address) == AETHER_OK);
     assert(address == TEST_VA && page_available() < baseline);
+    assert(baseline - page_available() < pages / 512);
 
     struct resource_clone clone = {0};
     int error;
     struct address_space *child = address_space_clone(parent, &clone, &error);
     assert(child != NULL && error == AETHER_OK);
+    assert(baseline - page_available() < pages / 256);
     resource_clone_dispose(&clone);
     assert(address_space_protect(child, address + length / 2, PAGE_SIZE,
                                  READ_WRITE) == AETHER_OK);
@@ -1846,6 +1849,19 @@ static void large_reservation_clone(void) {
            observed == value);
     assert(address_space_read(parent, &observed, address + length / 2, 1) ==
            AETHER_DENIED);
+    uint64_t hole = address + length / 4 + PAGE_SIZE;
+    assert(address_space_unmap(child, hole, PAGE_SIZE) == AETHER_OK);
+    assert(address_space_read(child, &observed, hole, 1) == AETHER_NOT_FOUND);
+    uint64_t replaced;
+    assert(address_space_map_anonymous(child, hole, PAGE_SIZE, READ_WRITE, true,
+                                       true, &replaced) == AETHER_OK);
+    assert(replaced == hole);
+    uint64_t span = arch_pt_span(ARCH_PT_LEVELS - 2);
+    uint64_t leaf = ALIGN_UP(address + length / 2 + span, span);
+    assert(address_space_map_anonymous(child, leaf, (size_t)span, 0, true, true,
+                                       &replaced) == AETHER_OK);
+    assert(replaced == leaf &&
+           address_space_read(child, &observed, leaf, 1) == AETHER_DENIED);
     assert(address_space_unmap(parent, address, length) == AETHER_OK);
     assert(address_space_unmap(child, address, length) == AETHER_OK);
     resource_put(address_space_resource(child));

@@ -40,6 +40,7 @@ struct lcompat_pci {
     size_t size, page_size;
     uint8_t *page_cache;
     pthread_t poller;
+    struct timespec poll_interval;
     atomic_int irq;
     bool polling;
     struct lkl_host_operations original;
@@ -53,6 +54,13 @@ static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
 const struct aether_device_info *
 lcompat_pci_identity(const struct lcompat_pci *pci) {
     return &pci->control->info;
+}
+
+void lcompat_pci_host_set_irq_interval(struct lcompat_pci *pci,
+                                       unsigned int microseconds) {
+    pci->poll_interval =
+        (struct timespec){.tv_sec = microseconds / 1000000,
+                          .tv_nsec = (microseconds % 1000000) * 1000};
 }
 
 static struct bar *find_region(uint64_t physical, size_t length) {
@@ -462,8 +470,7 @@ static void *poll_interrupt(void *arg) {
     int irq;
     while ((irq = atomic_load(&pci->irq)) > 0) {
         (void)lkl_trigger_irq(irq);
-        struct timespec delay = {.tv_nsec = 1000000};
-        nanosleep(&delay, NULL);
+        nanosleep(&pci->poll_interval, NULL);
     }
     return NULL;
 }
@@ -631,6 +638,7 @@ int lcompat_pci_host_open(const char *slot, struct lkl_host_operations *ops,
     struct lcompat_pci *pci = calloc(1, sizeof(*pci));
     if (!pci)
         return -ENOMEM;
+    lcompat_pci_host_set_irq_interval(pci, 1000);
     int result = 0;
     struct aether_device_info info;
     for (uint64_t offset = 0;; offset += sizeof(info)) {

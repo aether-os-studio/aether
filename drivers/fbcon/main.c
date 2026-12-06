@@ -559,7 +559,12 @@ static int paint(void) {
     console.painted = console.lines;
     uint32_t top = moved ? 0 : first;
     uint32_t height = (console.rows - top) * FONT_HEIGHT;
-    return height ? show(top * FONT_HEIGHT, height) : AETHER_OK;
+    int result = height ? show(top * FONT_HEIGHT, height) : AETHER_OK;
+    if (result == AETHER_DENIED) {
+        console.owned = false;
+        console.repaint = true;
+    }
+    return result;
 }
 
 /* --- The text ------------------------------------------------------------- */
@@ -706,7 +711,7 @@ static void follow_screen(void) {
     uint32_t height = 0;
     if (screen_size(&width, &height) != AETHER_OK)
         return;
-    if (geometry_matches(width, height))
+    if (console.identifier != 0 && geometry_matches(width, height))
         return;
     if (resize(width, height) != AETHER_OK)
         return;
@@ -737,6 +742,10 @@ static int switch_display(aether_handle_t endpoint, bool simple) {
         result = resize(width, height);
     if (result == AETHER_OK)
         result = paint();
+    /* A compositor may own the GPU before the console connects. Release the
+     * firmware framebuffer and wait on the GPU for ownership in that case. */
+    if (result == AETHER_DENIED && !simple && console.session != 0)
+        result = AETHER_OK;
     if (result != AETHER_OK) {
         disconnect_display(&console, false);
         console = *previous;
@@ -748,8 +757,10 @@ static int switch_display(aether_handle_t endpoint, bool simple) {
                 "fbcon: switched from simple to GPU\n";
             log_text(AETHER_LOG_INFO, switched, sizeof(switched) - 1);
         }
-        static const char ready[] = "fbcon: the log is on the screen\n";
-        log_text(AETHER_LOG_INFO, ready, sizeof(ready) - 1);
+        if (console.owned) {
+            static const char ready[] = "fbcon: the log is on the screen\n";
+            log_text(AETHER_LOG_INFO, ready, sizeof(ready) - 1);
+        }
     }
     ufree(previous);
     return result;
@@ -798,7 +809,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             bus.next_scan = 0;
             continue;
         }
-        if (!drain_log())
+        if (!drain_log() || console.identifier == 0)
             follow_screen();
         if (!bus.registered && !bus.registering &&
             ambus_register(bus.endpoint, bus.channel, "console/framebuffer",
@@ -806,11 +817,12 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             bus.registering = true;
         /* A console that does not own the screen asks for it back while there
          * is nothing else to do. */
-        if (!console.owned && claim_screen() == AETHER_OK) {
+        if (!console.owned && console.identifier != 0 &&
+            claim_screen() == AETHER_OK) {
             console.owned = true;
             /* Nothing drawn while the screen was somebody else's is on it, so
              * the whole of it is drawn again rather than the last row. */
-            console.painted = 0;
+            console.repaint = true;
             paint();
         }
         sleep_briefly();

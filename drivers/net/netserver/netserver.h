@@ -219,6 +219,10 @@ int net_usb_start(struct net_service *service);
 void net_link_attach(struct net_service *service,
                      const struct aether_completion *c,
                      aether_handle_t provider);
+aether_handle_t net_link_queue(const struct net_device *device);
+bool net_link_receive_vnet(struct net_interface *iface, uint8_t *packet,
+                           size_t length, uint32_t max_frame);
+void net_interface_input(struct net_interface *iface, struct pbuf *packet);
 int net_usb_poll(struct net_service *service, int64_t now);
 void net_netif_name(const struct netif *netif, char name[6]);
 /* What an unsolicited link message reports: a new link, a carrier change, or

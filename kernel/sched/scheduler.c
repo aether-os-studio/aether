@@ -4,6 +4,7 @@
 #include <arch/thread.h>
 #include <kernel/wait.h>
 #include <kernel/log.h>
+#include <kernel/page.h>
 
 #define BLOCK_TIMEOUT_NS UINT64_C(1000000000)
 
@@ -741,6 +742,11 @@ void thread_fault_current(uint64_t syndrome, uint64_t address, uint64_t pc,
                " status %d\n",
                (unsigned long)thread->identifier, (unsigned long)address,
                (unsigned long)pc, (unsigned long)syndrome, (int)status);
+    if (status == AETHER_NO_MEMORY)
+        log_printf(LOG_WARN,
+                   "fault: thread %lu failed to allocate with %lu free pages\n",
+                   (unsigned long)thread->identifier,
+                   (unsigned long)page_available());
     thread_stop(thread, AETHER_EXIT_FAULT, status);
 }
 
