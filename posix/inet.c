@@ -3,11 +3,12 @@
 #include "poll-state.h"
 #include "sysfs.h"
 #include "uevent.h"
-#include "wifi.h"
+#include "hotplug.h"
 #include <aether/wireless.h>
 #include <aether/ambus.h>
 #include <aether/cpu.h>
 #include <aether/hashmap.h>
+#include <aether/format.h>
 #include <aether/ipc.h>
 #include <aether/lock.h>
 #include <aether/string.h>
@@ -79,7 +80,13 @@ struct posix_inet_socket {
 static struct ulock lock;
 static struct posix_inet_socket *route_sockets;
 static struct uhashmap sockets;
-static aether_handle_t bus, queue, reply, session;
+static aether_handle_t bus, management, queue, reply, session;
+static bool managed_session;
+struct radio_link {
+    struct hotplug_device *node;
+    uint32_t phy;
+};
+static struct radio_link radio_links[UINT8_MAX + 1U];
 static uintptr_t mapping;
 static uint32_t page_size;
 static uint64_t next_cookie = 1, next_wifi_token = 1;
@@ -106,8 +113,10 @@ struct net_call {
 };
 static struct net_call *calls;
 
-void posix_inet_init(aether_handle_t endpoint, uint32_t page) {
+void posix_inet_init(aether_handle_t endpoint, aether_handle_t admin,
+                     uint32_t page) {
     bus = endpoint;
+    management = admin;
     page_size = page;
 }
 static void event(const struct aether_net_control *control) {
@@ -121,7 +130,46 @@ static void event(const struct aether_net_control *control) {
         posix_poll_publish(&socket->poll, socket->ready);
     }
 }
+static void radio_remove(size_t index) {
+    struct radio_link old = radio_links[index];
+    if (!old.node)
+        return;
+    radio_links[index] = (struct radio_link){0};
+    for (size_t i = 1; i < sizeof(radio_links) / sizeof(*radio_links); ++i)
+        if (radio_links[i].node == old.node)
+            return;
+    posix_hotplug_remove(old.node);
+}
+
+static void radio_event(const struct aether_net_control *control) {
+    if (!control->socket || control->socket > UINT8_MAX)
+        return;
+    uint32_t index = (uint32_t)control->socket, phy = control->value;
+    struct radio_link *link = &radio_links[index];
+    if (control->flags && link->node && link->phy == phy)
+        return;
+    if (link->node && (control->flags || link->phy == phy))
+        radio_remove(index);
+    if (!control->flags)
+        return;
+    for (size_t i = 1; i < sizeof(radio_links) / sizeof(*radio_links); ++i)
+        if (radio_links[i].node && radio_links[i].phy == phy) {
+            *link = radio_links[i];
+            return;
+        }
+    char label[sizeof("phy4294967295")], text[sizeof("4294967295")];
+    usnprintf(label, sizeof(label), "phy%u", phy);
+    usnprintf(text, sizeof(text), "%u", phy);
+    const struct hotplug_attribute attrs[] = {{"index", text}, {"name", label}};
+    link->node = posix_hotplug_class("ieee80211", label, attrs,
+                                     sizeof(attrs) / sizeof(*attrs));
+    link->phy = phy;
+}
+
 static void disconnect(void) {
+    managed_session = false;
+    for (size_t i = 1; i < sizeof(radio_links) / sizeof(*radio_links); ++i)
+        radio_remove(i);
     for (struct net_call *call = calls; call != NULL; call = call->next) {
         if (call->created != NULL) {
             (void)uhashmap_remove(&sockets, call->created->id);
@@ -213,6 +261,23 @@ reply_state(const struct aether_net_control *control) {
 static void link_event(const struct aether_net_control *control,
                        const struct aether_completion *completion,
                        aether_handle_t memory);
+static int wifi_deliver(uint64_t token, uint32_t group, const void *bytes,
+                        size_t length);
+
+static void wifi_event(const struct aether_net_control *control,
+                       const struct aether_completion *completion,
+                       aether_handle_t memory) {
+    size_t length = control->length;
+    if (!memory || completion->flags != AETHER_COMPLETION_MEMORY ||
+        completion->offset || length != completion->length || length < 16 ||
+        length > AETHER_NET_TRANSFER_MAX)
+        return;
+    void *bytes = umalloc(length);
+    if (bytes && !aether_memory_read(memory, 0, bytes, length))
+        (void)wifi_deliver(control->socket, control->value, bytes, length);
+    ufree(bytes);
+}
+
 static int receive_reply(void) {
     struct aether_completion completion;
     aether_handle_t capability = 0;
@@ -230,6 +295,12 @@ static int receive_reply(void) {
             else if (completion.cookie == 0 &&
                      response.operation == AETHER_NET_EVENT)
                 event(&response);
+            else if (!completion.cookie &&
+                     response.operation == AETHER_NET_WIFI_EVENT)
+                wifi_event(&response, &completion, capability);
+            else if (!completion.cookie && !capability &&
+                     response.operation == AETHER_NET_WIFI_LINK)
+                radio_event(&response);
             else
                 for (struct net_call *call = calls; call != NULL;
                      call = call->next)
@@ -330,7 +401,14 @@ static int transact(aether_handle_t channel, struct aether_net_control *control,
 static int connect_service_timeout(uint64_t timeout) {
     if (session != 0)
         return AETHER_OK;
-    int64_t endpoint = ambus_resolve(bus, "net/0", timeout);
+    int64_t endpoint = AETHER_NOT_FOUND;
+    if (management)
+        endpoint = ambus_resolve(
+            management, AETHER_NET_POSIX_SERVICE,
+            timeout < UINT64_C(20000000) ? timeout : UINT64_C(20000000));
+    bool managed = endpoint >= 0;
+    if (!managed)
+        endpoint = ambus_resolve(bus, "net/0", timeout);
     if (endpoint < 0)
         return (int)endpoint;
     int result;
@@ -358,8 +436,10 @@ static int connect_service_timeout(uint64_t timeout) {
                       AMBUS_CHANNEL_RIGHTS, &session);
     if (result == AETHER_OK && session == 0)
         result = AETHER_INVALID;
-    if (result == AETHER_OK)
+    if (result == AETHER_OK) {
+        managed_session = managed;
         goto done;
+    }
 fail:
     disconnect();
 done:
@@ -883,12 +963,17 @@ void posix_inet_close(struct posix_socket *socket) {
     ulock_lock(&lock);
     struct aether_net_control control = {.operation = AETHER_NET_CLOSE};
     if (socket->inet->route) {
-        posix_wifi_close(socket->inet->wifi_token);
         struct posix_inet_socket **link = &route_sockets;
         while (*link != NULL && *link != socket->inet)
             link = &(*link)->route_next;
         if (*link != NULL)
             *link = socket->inet->route_next;
+        if (managed_session && socket->inet->wifi_token) {
+            struct aether_net_control wifi = {
+                .operation = AETHER_NET_WIFI_CLOSE,
+                .socket = socket->inet->wifi_token};
+            (void)request(NULL, &wifi, 0, 0, 0);
+        }
     }
     if (socket->inet->id != 0) {
         (void)request(socket->inet, &control, 0, 0, 0);
@@ -965,26 +1050,35 @@ void posix_inet_observe(struct aether_queue_wait *wait) {
 }
 int64_t posix_inet_wifi_register(uint64_t owner, aether_handle_t requests) {
     ulock_lock(&lock);
-    int64_t result = posix_wifi_register(owner, requests);
+    int result = connect_service();
+    aether_handle_t channel = 0;
+    if (!result && !managed_session)
+        result = AETHER_NOT_SUPPORTED;
+    if (!result) {
+        struct aether_net_control control = {.version = AETHER_NET_VERSION,
+                                             .operation =
+                                                 AETHER_NET_WIFI_REGISTER,
+                                             .socket = owner};
+        result = transact(session, &control, requests, 0, 0, AETHER_RIGHT_WRITE,
+                          &channel);
+    }
     ulock_unlock(&lock);
-    return result;
+    return result ? result : channel ? (int64_t)channel : AETHER_INVALID;
 }
 bool posix_inet_wifi_phy(uint32_t index, uint32_t *phy) {
+    if (!index || index > UINT8_MAX)
+        return false;
     ulock_lock(&lock);
-    bool found = posix_wifi_phy(index, phy);
+    bool found = radio_links[index].node != NULL;
+    if (found)
+        *phy = radio_links[index].phy;
     ulock_unlock(&lock);
     return found;
-}
-bool posix_inet_wifi_observe(struct aether_queue_wait *w) {
-    ulock_lock(&lock);
-    bool active = posix_wifi_observe(w);
-    ulock_unlock(&lock);
-    return active;
 }
 bool posix_inet_poll(void) {
     if (!ulock_try(&lock))
         return false;
-    bool work = posix_wifi_poll();
+    bool work = false;
     if (mapping != 0) {
         if (aether_channel_status(session) != AETHER_OK) {
             disconnect();
@@ -1037,8 +1131,8 @@ static int route_enqueue(struct posix_inet_socket *socket, const void *bytes,
     return AETHER_OK;
 }
 
-int posix_inet_wifi_deliver(uint64_t token, uint32_t group, const void *bytes,
-                            size_t length) {
+static int wifi_deliver(uint64_t token, uint32_t group, const void *bytes,
+                        size_t length) {
     if (group > 32)
         return AETHER_INVALID;
     uint32_t mask = group ? 1U << (group - 1) : 0;
@@ -1216,19 +1310,6 @@ static int route_message(struct posix_inet_socket *socket,
             return AETHER_INVALID;
         if (socket->queued > 256U * 1024U - AETHER_NET_TRANSFER_MAX)
             return AETHER_BUSY;
-        if (socket->wifi_token) {
-            bool handled;
-            uint32_t caps = (admin ? AETHER_WIFI_SEND_ADMIN : 0U) |
-                            (socket->open_admin ? AETHER_WIFI_OPEN_ADMIN : 0U);
-            int ret =
-                posix_wifi_request(socket->wifi_token, socket->port, caps,
-                                   (const void *)window, payload, &handled);
-            if (ret || handled) {
-                if (!ret)
-                    control->arguments[0] = payload;
-                return ret;
-            }
-        }
         int result = connect_service();
         if (result != AETHER_OK)
             return result;
@@ -1258,10 +1339,14 @@ static int route_message(struct posix_inet_socket *socket,
             offset += (length + 3U) & ~(size_t)3U;
         }
         memcpy((void *)(uintptr_t)mapped, (void *)window, payload);
-        struct aether_net_control net = {.operation = AETHER_NET_ROUTING,
-                                         .flags = socket->protocol,
-                                         .value = (uint32_t)payload,
-                                         .reserved = socket->port};
+        uint32_t caps = (admin ? AETHER_WIFI_SEND_ADMIN : 0U) |
+                        (socket->open_admin ? AETHER_WIFI_OPEN_ADMIN : 0U);
+        struct aether_net_control net = {
+            .operation = AETHER_NET_ROUTING,
+            .socket = socket->wifi_token,
+            .flags = socket->protocol | (socket->wifi_token ? caps << 8 : 0),
+            .value = (uint32_t)payload,
+            .reserved = socket->port};
         result = request(
             NULL, &net, (aether_handle_t)memory, AETHER_NET_TRANSFER_MAX,
             AETHER_RIGHT_READ | AETHER_RIGHT_WRITE | AETHER_RIGHT_MAP);

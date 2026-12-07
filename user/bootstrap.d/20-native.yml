@@ -234,7 +234,7 @@ packages:
     labels: [config-NETSERVER]
     architecture: "@OPTION:arch@"
     from_source: drivers
-    pkgs_required: ["aether-libdriver", "aether-libnative", "aether-virtio-net", "aether-lwip", "aether-libusb"]
+    pkgs_required: ["aether-libdriver", "aether-libnative", "aether-virtio-net", "aether-lwip", "aether-libusb", "linux-headers"]
     build:
       - containerless: true
         environ:

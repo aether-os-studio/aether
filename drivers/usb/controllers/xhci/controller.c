@@ -357,6 +357,13 @@ static int hub_configure(struct usb_host *host, uint8_t slot, uint8_t ports,
     return context_command(xhci, device, slot, 13);
 }
 
+static bool needs_warm_reset(const struct xhci *xhci, uint8_t port,
+                             uint32_t value) {
+    return xhci->port_major[port] >= 3 &&
+           ((value & (1U << 24)) != 0 /* Cold Attach Status */ ||
+            usb_link_needs_warm_reset(value));
+}
+
 static int port_status(struct usb_host *host, uint8_t port,
                        struct usb_port_status *status) {
     struct xhci *xhci = host->state;
@@ -379,7 +386,8 @@ static int port_status(struct usb_host *host, uint8_t port,
         .connected = (value & 1U) != 0,
         .enabled = (value & 2U) != 0,
         .changed = (value & (1U << 17)) != 0,
-        .speed = raw < sizeof(speeds) ? speeds[raw] : 0};
+        .speed = raw < sizeof(speeds) ? speeds[raw] : 0,
+        .needs_warm_reset = needs_warm_reset(xhci, port, value)};
     if ((value & PORT_CHANGES) != 0)
         xhci_write(xhci, offset, (value & PORT_RW) | (value & PORT_CHANGES));
     return AETHER_OK;
@@ -392,9 +400,12 @@ static int port_reset(struct usb_host *host, uint8_t port) {
     uint32_t offset =
         xhci->operational + OP_PORTS + (uint32_t)(port - 1U) * 16U;
     uint32_t value = xhci_read(xhci, offset);
-    if ((value & 1U) == 0)
+    if (value == UINT32_MAX)
         return AETHER_CLOSED;
-    if (xhci->port_major[port] >= 3 && (value & 2U) != 0)
+    bool warm = needs_warm_reset(xhci, port, value);
+    if (!warm && (value & 1U) == 0)
+        return AETHER_CLOSED;
+    if (!warm && xhci->port_major[port] >= 3 && (value & 2U) != 0)
         return AETHER_OK;
     xhci_write(xhci, offset,
                (value & PORT_RW) |

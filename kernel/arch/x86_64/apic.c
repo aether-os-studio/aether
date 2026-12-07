@@ -71,6 +71,9 @@ static void apic_command_write(uint64_t value) {
         apic_registers[APIC_ICR / 4] = (uint32_t)value;
         return;
     }
+    /* An x2APIC WRMSR is non-serializing. Publish the interrupt's payload
+     * before the destination can run its handler. */
+    __asm__ volatile("mfence\n\tlfence" ::: "memory");
     msr_write(X2APIC_MSR(APIC_ICR), value);
 }
 

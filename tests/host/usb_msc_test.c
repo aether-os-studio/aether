@@ -109,6 +109,30 @@ static void start_read(struct msc *msc) {
     assert(msc->phase == DATA && issued.endpoint == 0x81 &&
            issued.length == 512);
 }
+static void check_condition(struct msc *msc, uint8_t format, uint8_t asc) {
+    event(msc, AETHER_OK, 31);
+    event(msc, AETHER_OK, msc->request_length);
+    csw(msc, msc->tag, 0, 1);
+    event(msc, AETHER_OK, 13);
+    assert(msc->sense && issued.offset == SENSE_CBW_OFFSET);
+    event(msc, AETHER_OK, 31);
+    assert(issued.offset == SENSE_DATA_OFFSET && issued.length == 18);
+    uint8_t *sense = (void *)(msc->client.buffer.mapping + issued.offset);
+    memset(sense, 0, 18);
+    sense[0] = format;
+    if (format == 0x72) {
+        sense[1] = 6;
+        sense[2] = asc;
+    } else {
+        sense[2] = 6;
+        sense[7] = 10;
+        sense[12] = asc;
+    }
+    event(msc, AETHER_OK, 18);
+    csw(msc, msc->tag, 0, 0);
+    event(msc, AETHER_OK, 13);
+}
+
 int main(void) {
     uint8_t *buffer = calloc(1, USB_MAX_TRANSFER);
     assert(buffer != NULL);
@@ -235,7 +259,8 @@ int main(void) {
     msc.probe = MODE_SENSE;
     msc.sense = true;
     msc.actual = 18;
-    buffer[DATA_OFFSET + 2] = 5;
+    buffer[SENSE_DATA_OFFSET] = 0x70;
+    buffer[SENSE_DATA_OFFSET + 2] = 5;
     assert(command_done(&msc, AETHER_OK) == AETHER_OK && msc.ready);
     msc.physical_block = 512;
     assert(DATA_OFFSET + MSC_TRANSFER <= msc.client.buffer.size);
@@ -264,6 +289,35 @@ int main(void) {
     csw(&msc, msc.tag, 77, 0);
     event(&msc, AETHER_OK, 13);
     assert(status == AETHER_OK && returned == 512 && msc.phase == CSW);
+    /* A reset unit attention is retried once with the same write payload.
+     * Medium changes and deferred sense cannot authorize a write retry. */
+    for (unsigned int attempt = 0; attempt < 4; ++attempt) {
+        assert(submit(&msc, BLOCK_DEVICE_WRITE, 16, payload, sizeof(payload),
+                      NULL, done) == AETHER_OK);
+        unsigned int before = calls;
+        uint32_t tag = msc.tag;
+        check_condition(&msc,
+                        attempt == 1   ? 0x72
+                        : attempt == 3 ? 0x71
+                                       : 0x70,
+                        attempt == 2 ? 0x28 : 0x29);
+        if (attempt < 2) {
+            assert(calls == before && msc.phase == CBW && !msc.sense &&
+                   msc.tag != tag && buffer[15] == 0x2a &&
+                   be32(buffer + 17) == 16 &&
+                   memcmp(buffer + DATA_OFFSET, payload, sizeof(payload)) == 0);
+            if (attempt == 0) {
+                event(&msc, AETHER_OK, 31);
+                event(&msc, AETHER_OK, sizeof(payload));
+                csw(&msc, msc.tag, 0, 0);
+                event(&msc, AETHER_OK, 13);
+            } else {
+                check_condition(&msc, 0x70, 0x29);
+            }
+        }
+        assert(calls == before + 1 && !busy(&msc) &&
+               status == (attempt == 0 ? AETHER_OK : AETHER_FAULT));
+    }
     /* An optional probe step that times out is skipped, not fatal. */
     msc.ready = false;
     msc.probe = MODE_SENSE;

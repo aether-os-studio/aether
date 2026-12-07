@@ -19,7 +19,8 @@ enum port_state {
     PORT_RESET,
     PORT_SETTLE,
     PORT_ACTIVE,
-    PORT_RETRY
+    PORT_RETRY,
+    PORT_LINK_RECOVERY
 };
 
 static void report(const struct usb_bus *bus, unsigned int port,
@@ -290,6 +291,33 @@ int usb_bus_poll(struct usb_bus *bus, int64_t now) {
             result = bus->host->ops->port_status(bus->host, port, &status);
             if (result != AETHER_OK)
                 return result;
+            if (status.needs_warm_reset) {
+                if (state->state != PORT_LINK_RECOVERY) {
+                    if (state->device != NULL)
+                        report(bus, port,
+                               "SuperSpeed link inactive or requires reset", 0);
+                    result = remove_port(bus, port);
+                    if (result != AETHER_OK)
+                        return result;
+                    /* Unplug can briefly enter SS.Inactive on its way to
+                     * RxDetect. Only reset a persistent link fault. */
+                    *state =
+                        (struct usb_bus_port){.state = PORT_LINK_RECOVERY,
+                                              .deadline = now + DEBOUNCE_NS};
+                } else if (now >= state->deadline) {
+                    if (!state->reported)
+                        report(bus, port, "SuperSpeed link needs warm reset",
+                               0);
+                    result = bus->host->ops->port_reset(bus->host, port);
+                    if (result != AETHER_OK)
+                        report_failure(bus, port, "warm reset failed", result);
+                    state->reported = true;
+                    state->deadline = now + RESET_NS;
+                }
+                continue;
+            }
+            if (state->state == PORT_LINK_RECOVERY)
+                *state = (struct usb_bus_port){0};
             if (!status.connected || (status.changed && state->connected) ||
                 (state->state == PORT_ACTIVE && !status.enabled)) {
                 if (!status.connected && state->connected)
@@ -333,7 +361,8 @@ int usb_bus_poll(struct usb_bus *bus, int64_t now) {
             continue;
         struct usb_port_status status;
         result = bus->host->ops->port_status(bus->host, (uint8_t)i, &status);
-        if (result != AETHER_OK || !status.connected || !status.enabled) {
+        if (result != AETHER_OK || !status.connected || !status.enabled ||
+            status.needs_warm_reset) {
             if (state->state == PORT_SETTLE) {
                 state->state = PORT_RETRY;
                 state->deadline = now + RESET_NS;

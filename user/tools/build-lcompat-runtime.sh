@@ -69,20 +69,45 @@ include=$sdk/include
         -j"$AETHER_BUILD_JOBS" "$include"
 )
 cp "$tree/tools/lkl/include/lkl.h" "$tree/tools/lkl/include/lkl_host.h" "$include/"
+# The SDK uses the sysroot's struct iovec declaration. Host operations below
+# are implemented by Aether and do not link the upstream POSIX backend.
 printf '%s\n' '#define LKL_HOST_CONFIG_POSIX 1' > "$include/lkl_autoconf.h"
+mkdir -p "$include/lcompat"
+install -m644 "$backend/native.h" "$include/lcompat/native.h"
+install -m644 "$backend/host-thread.h" "$include/lcompat/host-thread.h"
 
-# Keep only callbacks reached by the POSIX backend. This SDK needs neither the
-# optional virtio disk utilities nor their application-side link dependencies.
+native_flags="$AETHER_SYSTEM_CFLAGS -O2 -ffreestanding -fno-builtin -fno-stack-protector -fPIC -ffunction-sections -fdata-sections"
+native_headers="-I$repo/sys/include -I$repo/sys/libnative/include -I$repo/sys/libdriver/include -I$repo/drivers/usb/include"
+host_flags=
+if [ "$bus" = pci ]; then
+    host_flags=-DLCOMPAT_HOST_MMU_EXTENSIONS
+fi
+host_arch=$AETHER_ARCH
+case "$host_arch" in
+    riscv32 | riscv64) host_arch=riscv ;;
+esac
 host_objects=
-for part in posix-host jmp_buf iomem utils fs; do
+for part in host host-sync host-thread "arch/$host_arch/jump"; do
+    source=$backend/$part.c
+    if [ ! -f "$source" ]; then
+        source=$backend/$part.S
+    fi
+    object=$out/${part##*/}.host.o
+    "$AETHER_CC" --target="$AETHER_TRIPLE" --sysroot="$AETHER_SYSROOT" \
+        $native_flags $native_headers $host_flags -Wall -Wextra -Werror -isystem "$include" \
+        -c "$source" -o "$object"
+    host_objects="$host_objects $object"
+done
+for part in iomem fs; do
     object=$out/$part.host.o
     "$AETHER_CC" --target="$AETHER_TRIPLE" --sysroot="$AETHER_SYSROOT" \
-        $AETHER_SYSTEM_CFLAGS -O2 -fPIC -ffunction-sections -fdata-sections \
-        -D_GNU_SOURCE -include stdint.h -include stddef.h -I"$include" \
+        $native_flags -include stdint.h -include stddef.h -isystem "$include" \
         -c "$tree/tools/lkl/lib/$part.c" -o "$object"
     host_objects="$host_objects $object"
 done
 "$AETHER_LD" -r --gc-sections -u lkl_host_ops -u lkl_printf -u lkl_bug \
+    -u aether_lkl_thread_init -u aether_lkl_thread_context \
+    -u aether_lkl_thread_set_context \
     -u lkl_opendir -u lkl_readdir -u lkl_errdir -u lkl_closedir \
     -o "$out/lkl-host.o" $host_objects
 adapters=
@@ -100,11 +125,15 @@ while IFS= read -r part; do
         fi
     fi
     "$AETHER_CC" --target="$AETHER_TRIPLE" --sysroot="$AETHER_SYSROOT" \
-        $AETHER_SYSTEM_CFLAGS -O2 -Wall -Wextra -Werror -fPIC -I"$repo/drivers/libcdev/include" -isystem "$include" \
+        $native_flags $native_headers -Wall -Wextra -Werror -I"$repo/drivers/libcdev/include" -isystem "$include" \
         "$@" -I"$sdk/include" -c "$src/$part.c" -o "$object"
     install -Dm644 "$src/$part.h" "$include/lcompat/$part.h"
     adapters="$adapters $object"
-done < "$port/adapters.list"
+done <<ADAPTERS
+native
+$(cat "$port/adapters.list")
+ADAPTERS
+rm -f "$DESTDIR/usr/lib/liblcompat-$family.a"
 "$AETHER_AR" rcs "$DESTDIR/usr/lib/liblcompat-$family.a" "$out/lkl.o" "$out/lkl-host.o" $adapters
 if [ "$family" = nvidia-open ]; then
     install -Dm644 "$AETHER_NVIDIA_SOURCE/COPYING" "$DESTDIR/usr/share/licenses/aether-nvidia-open-runtime/COPYING"

@@ -1,5 +1,7 @@
 #include "netserver.h"
+#include "wifi.h"
 #include <aether/string.h>
+#include <aether/wireless.h>
 #include <lwip/inet.h>
 
 #define NLM_F_REQUEST 1U
@@ -569,9 +571,25 @@ static void generic_family_info(struct writer *writer,
     finish(writer);
 }
 
+static void wireless_family_info(struct writer *writer,
+                                 const struct nl_header *request,
+                                 const struct nlmsghdr *family, bool dump) {
+    struct nl_header header;
+    memcpy(&header, family, sizeof(header));
+    size_t start = writer->used;
+    append(writer, family, header.length);
+    if (!writer->failed) {
+        struct nl_header *reply = (void *)(writer->bytes + start);
+        reply->pid = request->pid;
+        reply->sequence = request->sequence;
+        reply->flags = dump ? NLM_F_MULTI : 0;
+    }
+}
+
 static bool generic_family_request(struct writer *writer,
                                    const struct nl_header *request,
-                                   const uint8_t *payload, size_t length) {
+                                   const uint8_t *payload, size_t length,
+                                   bool wifi) {
     if (request->type != GENL_FAMILY_NLCTRL ||
         length < sizeof(struct genl_header))
         return false;
@@ -588,6 +606,13 @@ static bool generic_family_request(struct writer *writer,
     bool by_id =
         attribute_u16(payload + sizeof(generic), length - sizeof(generic),
                       CTRL_ATTR_FAMILY_ID, &family_id);
+    const struct nlmsghdr *family = wifi ? net_wifi_family() : NULL;
+    if (family && ((by_id && family_id == AETHER_WIFI_FAMILY) ||
+                   (by_name && name_length == sizeof("nl80211") &&
+                    !memcmp(name, "nl80211", name_length)))) {
+        wireless_family_info(writer, request, family, false);
+        return true;
+    }
     if (by_name) {
         if (name_length == strlen("nlctrl") + 1 &&
             memcmp(name, "nlctrl", name_length) == 0) {
@@ -610,6 +635,8 @@ static bool generic_family_request(struct writer *writer,
         return true;
     }
     if (!by_name && !by_id && (request->flags & NLM_F_DUMP) == NLM_F_DUMP) {
+        if (family)
+            wireless_family_info(writer, request, family, true);
         generic_family_info(writer, request, GENL_FAMILY_NLCTRL, "nlctrl");
         generic_family_info(writer, request, GENL_FAMILY_ETHTOOL, "ethtool");
         begin(writer, request, NLMSG_DONE);
@@ -637,6 +664,7 @@ size_t net_link_message(struct netif *netif, enum net_link_event event,
 
 int net_route_request(struct net_service *service, void *bytes, size_t capacity,
                       size_t request_size, uint32_t protocol, uint32_t port,
+                      uint64_t wifi_token, uint32_t wifi_flags,
                       size_t *response_size) {
     (void)service;
     *response_size = 0;
@@ -676,9 +704,17 @@ int net_route_request(struct net_service *service, void *bytes, size_t capacity,
         }
         size_t before = writer.used;
         if (protocol == NETLINK_GENERIC) {
-            if (!generic_family_request(&writer, &request,
-                                        requests + offset + sizeof(request),
-                                        request.length - sizeof(request)))
+            if (request.type == AETHER_WIFI_FAMILY && wifi_token) {
+                int result = net_wifi_request(wifi_token, port, wifi_flags,
+                                              (void *)(requests + offset));
+                if (result != AETHER_OK) {
+                    ufree(requests);
+                    return result;
+                }
+            } else if (!generic_family_request(
+                           &writer, &request,
+                           requests + offset + sizeof(request),
+                           request.length - sizeof(request), wifi_token != 0))
                 error_reply(&writer, &request, 95); /* EOPNOTSUPP */
             else if (!writer.failed && !dump && (request.flags & NLM_F_ACK) &&
                      ((const struct nl_header *)(writer.bytes + before))

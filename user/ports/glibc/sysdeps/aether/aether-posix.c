@@ -370,7 +370,7 @@ static uint32_t granted_rights(uint32_t operation) {
     if (operation == AETHER_POSIX_FD_CDEV)
         return AETHER_CDEV_SHARE_RIGHTS;
     if (operation == AETHER_POSIX_WIFI_REGISTER)
-        return AETHER_RIGHT_WRITE;
+        return AETHER_RIGHT_WRITE | AETHER_RIGHT_TRANSFER;
     /* A memfd's memory stops being the request's and becomes a file's, which
        is all four things a memory can be used for plus the question of which
        buffer it is -- `AETHER_POSIX_MEMFD_ADOPT` is the one operation whose

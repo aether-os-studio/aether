@@ -163,7 +163,7 @@ struct fsclient {
 static struct fsclient clients[POSIX_FSCLIENT_SESSIONS];
 /* A worker keeps its binding across a replay. The last slot is the dispatcher.
  */
-static struct fsclient *bindings[POSIX_PROCESS_LIMIT + 3];
+static struct fsclient *bindings[POSIX_WORK_DISPATCHER_SLOT + 1];
 static struct fs_metadata_cache metadata_cache;
 static struct fs_data_cache data_cache;
 static uint64_t cache_generation;

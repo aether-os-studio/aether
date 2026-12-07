@@ -215,7 +215,8 @@ def input_paths(package, arch, sources):
             paths.append(port / "lkl.patch")
     elif script == "build-lcompat-driver.sh":
         paths.extend((REPO_ROOT / "drivers" / args[1] / "main.c",
-                      REPO_ROOT / "drivers" / args[1] / (Path(args[1]).name + "@.service"),
+                      REPO_ROOT / "sys/libsys/arch" / arch,
+                      ROOT / "arch" / arch / "program.ld",
                       ROOT / "tools/toolchain.sh"))
     elif script == "build-glibc.sh":
         paths.extend(REPO_ROOT / path for path in GLIBC_INPUTS)

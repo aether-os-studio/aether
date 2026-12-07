@@ -1,14 +1,9 @@
-#define _GNU_SOURCE
 #include <errno.h>
-#include <poll.h>
-#include <signal.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/signalfd.h>
-#include <unistd.h>
 #include <aether/syscall.h>
+#include <lcompat/device-aliases.h>
 #include <lcompat/host-firmware.h>
+#include <lcompat/host-thread.h>
+#include <lcompat/native.h>
 #include <lcompat/net.h>
 #include <lcompat/pci-host.h>
 #include <lkl_host.h>
@@ -22,48 +17,34 @@ static int remove_device(const char *path) {
     return written == 1 ? 0 : written < 0 ? (int)written : -EIO;
 }
 
-static int serve(int signal_fd, const char *binding) {
+static int serve(aether_handle_t management, const char *binding) {
     struct lcompat_net *net;
-    int result = (int)lkl_sys_access(binding, F_OK);
+    int result = (int)lkl_sys_access(binding, 0);
     if (result < 0)
         return result == -ENOENT ? -ENODEV : result;
-    result = lcompat_net_start(true, &net);
+    result = lcompat_net_start(management, true, &net);
     if (result)
         return result;
-    struct pollfd stop = {.fd = signal_fd, .events = POLLIN};
-    for (;;) {
-        int ready = poll(&stop, 1, 1000);
-        if (ready > 0) {
-            result = stop.revents & POLLIN ? 0 : -EIO;
-            break;
-        }
-        if (ready < 0 && errno != EINTR) {
-            result = -errno;
-            break;
-        }
+    do {
+        lcompat_delay(UINT64_C(1000000000));
         /* Firmware loading is asynchronous and can detach the driver. */
-        result = (int)lkl_sys_access(binding, F_OK);
-        if (result < 0) {
-            if (result == -ENOENT)
-                result = -ENODEV;
-            break;
-        }
-    }
+        result = (int)lkl_sys_access(binding, 0);
+    } while (!result);
     lcompat_net_stop(net);
-    return result;
+    return result == -ENOENT ? -ENODEV : result;
 }
 
-static int run(const char *slot, int signal_fd) {
+static int run(const struct aether_bootstrap *boot, const char *slot) {
+    aether_lkl_thread_init(boot);
     struct lkl_host_operations ops = lkl_host_ops;
     struct lcompat_pci *pci;
-    int result = lcompat_pci_host_open(slot, &ops, &pci);
+    int result = lcompat_pci_host_open(boot->devices, slot, &ops, &pci);
     if (result)
         return result;
     /* Legacy interrupts are polled. Shorten the wait for RX and TX completions.
      */
     lcompat_pci_host_set_irq_interval(pci, 250);
 
-    char *binding = NULL, *remove = NULL;
     struct aether_kernel_info system;
     if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &system, sizeof(system)) !=
         sizeof(system)) {
@@ -83,14 +64,17 @@ static int run(const char *slot, int signal_fd) {
 
     const struct aether_device_info *id = lcompat_pci_identity(pci);
     /* LKL mirrors the bus and function in its sole PCI domain (0000). */
-    if (asprintf(&binding, "/sys/bus/pci/drivers/iwlwifi/0000:%02x:%02x.%x",
-                 id->pci_bus, id->pci_slot, id->pci_function) < 0 ||
-        asprintf(&remove, "/sys/bus/pci/devices/0000:%02x:%02x.%x/remove",
-                 id->pci_bus, id->pci_slot, id->pci_function) < 0) {
-        result = -ENOMEM;
+    char binding[sizeof("/sys/bus/pci/drivers/iwlwifi/0000:ff:ff.f")];
+    char remove[sizeof("/sys/bus/pci/devices/0000:ff:ff.f/remove")];
+    usnprintf(binding, sizeof(binding),
+              "/sys/bus/pci/drivers/iwlwifi/0000:%02x:%02x.%x", id->pci_bus,
+              id->pci_slot, id->pci_function);
+    usnprintf(remove, sizeof(remove),
+              "/sys/bus/pci/devices/0000:%02x:%02x.%x/remove", id->pci_bus,
+              id->pci_slot, id->pci_function);
+    result = lcompat_firmware_host(boot, &ops);
+    if (result)
         goto close;
-    }
-    lcompat_firmware_host(&ops);
     result = lkl_init(&ops);
     if (result)
         goto close;
@@ -101,7 +85,7 @@ static int run(const char *slot, int signal_fd) {
         if (!result || result == -EEXIST)
             result = (int)lkl_sys_mount("sysfs", "/sys", "sysfs", 0, NULL);
         if (!result) {
-            result = serve(signal_fd, binding);
+            result = serve(boot->management, binding);
             int removed = remove_device(remove);
             if (!result)
                 result = removed;
@@ -112,34 +96,21 @@ static int run(const char *slot, int signal_fd) {
     }
     lkl_cleanup();
 close:
-    free(remove);
-    free(binding);
+    lcompat_firmware_host_close();
     lcompat_pci_host_close(pci);
     return result;
 }
 
-int main(int argc, char **argv) {
-    if (argc != 2) {
-        fprintf(stderr, "usage: iwlwifi PCI-device-path\n");
-        return EXIT_FAILURE;
-    }
-    sigset_t mask;
-    sigemptyset(&mask);
-    sigaddset(&mask, SIGINT);
-    sigaddset(&mask, SIGTERM);
-    if (sigprocmask(SIG_BLOCK, &mask, NULL) < 0) {
-        perror("iwlwifi: sigprocmask");
-        return EXIT_FAILURE;
-    }
-    int fd = signalfd(-1, &mask, SFD_CLOEXEC);
-    if (fd < 0) {
-        perror("iwlwifi: signalfd");
-        return EXIT_FAILURE;
-    }
-    const char *slot = strrchr(argv[1], '/');
-    int result = run(slot ? slot + 1 : argv[1], fd);
-    close(fd);
+int aether_main(const struct aether_bootstrap *boot) {
+    if (!boot->management || !boot->devices)
+        return -EINVAL;
+    const char *const *argv = (const void *)(uintptr_t)boot->argv;
+    if (boot->argument_count == 1)
+        return lcompat_pci_discover(boot, argv[0], device_aliases);
+    if (boot->argument_count != 2)
+        return -EINVAL;
+    int result = run(boot, argv[1]);
     if (result)
-        fprintf(stderr, "iwlwifi: %s: %s\n", argv[1], strerror(-result));
-    return result ? EXIT_FAILURE : EXIT_SUCCESS;
+        lcompat_log("iwlwifi: %s: driver stopped (%d)", argv[1], result);
+    return result;
 }

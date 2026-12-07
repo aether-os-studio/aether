@@ -107,7 +107,14 @@ struct usb_topology {
 struct usb_port_status {
     bool connected, enabled, changed;
     uint8_t speed;
+    bool needs_warm_reset;
 };
+
+/* USB 3.x port link states, shared by PORTSC and hub GET_STATUS. */
+static inline bool usb_link_needs_warm_reset(uint32_t status) {
+    uint32_t pls = (status >> 5) & 15U;
+    return pls == 6 /* SS.Inactive */ || pls == 10 /* Compliance */;
+}
 
 struct usb_host;
 struct usb_host_ops {

@@ -14,6 +14,11 @@ config CONSOLE     file /drivers/console.elf @sysroot/drivers/console.elf
 config BLOCKSERVER file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf
 config XHCI        file /drivers/xhci.elf @sysroot/drivers/xhci.elf
 config NETSERVER   file /drivers/netserver.elf @sysroot/drivers/netserver.elf
+config RTW88       file /drivers/rtw88.elf @sysroot/drivers/rtw88.elf
+config RTW88       tree /lib/firmware/rtw88 @sysroot/usr/lib/firmware/rtw88
+config RTW88       file /lib/firmware/regulatory.db @sysroot/usr/lib/firmware/regulatory.db 0644
+config RTW88       file /lib/firmware/regulatory.db.p7s @sysroot/usr/lib/firmware/regulatory.db.p7s 0644
+config RTW88       file /usr/lib/lcompat/rtw88/firmware.list @sysroot/usr/lib/lcompat/rtw88/firmware.list 0644
 config DISPLAY     file /drivers/display.elf @sysroot/drivers/display.elf
 config FBCON       file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf
 config PS2         file /drivers/ps2.elf @sysroot/drivers/ps2.elf

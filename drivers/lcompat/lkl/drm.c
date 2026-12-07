@@ -1,9 +1,11 @@
-#define _GNU_SOURCE
 #include "drm.h"
 #include "fbdev.h"
+#include "host-thread.h"
+#include "native.h"
 #include "pci-host.h"
 #include <aether/ambus.h>
 #include <aether/display.h>
+#include <aether/lock.h>
 #include <aether/posix.h>
 #include <aether/syscall.h>
 #include <aether/umalloc.h>
@@ -14,13 +16,9 @@
 #include <fcntl.h>
 #include <linux/close_range.h>
 #include <linux/sync_file.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include <lkl.h>
 #include <lkl_host.h>
 
@@ -54,7 +52,7 @@ struct lease {
     size_t holds;
 };
 
-static pthread_mutex_t lease_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct ulock lease_lock = ULOCK_INITIALIZER;
 static struct lease *leases;
 static uint32_t next_identifier;
 
@@ -70,17 +68,16 @@ struct transfer {
     void *buffer;
     struct output_fence *outputs;
 };
-static _Thread_local struct transfer *remote;
 static struct card *providers;
-static pthread_mutex_t providers_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct ulock providers_lock = ULOCK_INITIALIZER;
 
 static int client_file(int fd, struct lkl_gpu_file **reference, void **guard) {
-    if (!remote)
+    if (!aether_lkl_thread_context())
         return 0;
     *reference = NULL;
-    pthread_mutex_lock(&providers_lock);
+    ulock_lock(&providers_lock);
     struct card *card = providers;
-    pthread_mutex_unlock(&providers_lock);
+    ulock_unlock(&providers_lock);
     for (; card; card = card->next) {
         struct cdev_file *client = cdev_file_from_fd_of(fd, card->major);
         if (!client)
@@ -96,18 +93,19 @@ static int client_file(int fd, struct lkl_gpu_file **reference, void **guard) {
 static void put_client(void *guard) { cdev_file_put(guard); }
 
 static int next_client_fd(unsigned int first) {
-    return remote ? cdev_next_fd(first) : -LKL_ENOSYS;
+    return aether_lkl_thread_context() ? cdev_next_fd(first) : -LKL_ENOSYS;
 }
 
 static void add_provider(struct card *card) {
-    pthread_mutex_lock(&providers_lock);
+    ulock_lock(&providers_lock);
     card->next = providers;
     providers = card;
-    pthread_mutex_unlock(&providers_lock);
+    ulock_unlock(&providers_lock);
 }
 
 static unsigned long user_copy(void *to, const void *from, unsigned long length,
                                int write) {
+    struct transfer *remote = aether_lkl_thread_context();
     if (!remote) {
         memcpy(to, from, length);
         return 0;
@@ -140,7 +138,7 @@ struct shared_file {
     size_t page;
     bool publishing;
 };
-static pthread_mutex_t shared_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct ulock shared_lock = ULOCK_INITIALIZER;
 static struct shared_file *shared_files;
 
 static void signal_file(void *cookie, int error) {
@@ -165,12 +163,12 @@ static void drop_file(struct shared_file *entry) {
         (void)gpu(LKL_GPU_FILE_RELEASE, 0, 0, 0, &entry->file);
     if (entry->state)
         (void)aether_destroy_handle(entry->state);
-    free(entry);
+    ufree(entry);
 }
 
 static void reap_files(void) {
     struct shared_file *retired = NULL;
-    pthread_mutex_lock(&shared_lock);
+    ulock_lock(&shared_lock);
     struct shared_file **link = &shared_files;
     while (*link) {
         struct shared_file *entry = *link;
@@ -182,7 +180,7 @@ static void reap_files(void) {
             link = &entry->next;
         }
     }
-    pthread_mutex_unlock(&shared_lock);
+    ulock_unlock(&shared_lock);
     while (retired) {
         struct shared_file *next = retired->next;
         drop_file(retired);
@@ -193,7 +191,7 @@ static void reap_files(void) {
 /* Consume a descriptor from this worker's LKL file table. The status memory
  * follows dup, fork and SCM_RIGHTS through the POSIX open file description. */
 static int export_sync_fd(int linux_fd, size_t page, int *fd) {
-    struct shared_file *entry = calloc(1, sizeof(*entry));
+    struct shared_file *entry = ucalloc(1, sizeof(*entry));
     int result = -ENOMEM;
     if (entry) {
         int64_t state =
@@ -214,15 +212,15 @@ static int export_sync_fd(int linux_fd, size_t page, int *fd) {
         drop_file(entry);
         return result;
     }
-    pthread_mutex_lock(&shared_lock);
+    ulock_lock(&shared_lock);
     entry->publishing = true;
     entry->next = shared_files;
     shared_files = entry;
-    pthread_mutex_unlock(&shared_lock);
+    ulock_unlock(&shared_lock);
     result = cdev_fd_export_sync(entry->state, page, fd);
-    pthread_mutex_lock(&shared_lock);
+    ulock_lock(&shared_lock);
     entry->publishing = false;
-    pthread_mutex_unlock(&shared_lock);
+    ulock_unlock(&shared_lock);
     return result == AETHER_OK ? 0 : -EIO;
 }
 
@@ -231,11 +229,11 @@ static struct lkl_gpu_file *acquire_file(int fd, unsigned long *guard) {
     int status = cdev_fd_sync_memory(fd, &state);
     if (status != AETHER_OK) {
         if (fd >= 0)
-            fprintf(stderr, "lcompat DRM: sync_file fd=%d lookup failed (%d)\n",
-                    fd, status);
+            lcompat_log("lcompat DRM: sync_file fd=%d lookup failed (%d)\n", fd,
+                        status);
         return NULL;
     }
-    pthread_mutex_lock(&shared_lock);
+    ulock_lock(&shared_lock);
     struct lkl_gpu_file *file = NULL;
     for (struct shared_file *entry = shared_files; entry; entry = entry->next) {
         if (aether_memory_same(state, entry->state) == 1) {
@@ -243,12 +241,12 @@ static struct lkl_gpu_file *acquire_file(int fd, unsigned long *guard) {
             break;
         }
     }
-    pthread_mutex_unlock(&shared_lock);
+    ulock_unlock(&shared_lock);
     if (file)
         *guard = state;
     else {
-        fprintf(stderr,
-                "lcompat DRM: sync_file fd=%d has no retained LKL file\n", fd);
+        lcompat_log("lcompat DRM: sync_file fd=%d has no retained LKL file\n",
+                    fd);
         (void)aether_destroy_handle(state);
     }
     return file;
@@ -298,13 +296,13 @@ static void reap_eventfds(void) {
     while (entry) {
         struct eventfd_registration *next = entry->next;
         (void)aether_unmap(0, (uintptr_t)entry->state, AETHER_PAGE_SIZE);
-        free(entry);
+        ufree(entry);
         entry = next;
     }
 }
 
 static int get_eventfd(int fd, struct lkl_gpu_eventfd **notifier) {
-    if (!remote)
+    if (!aether_lkl_thread_context())
         return 0;
     aether_handle_t memory = 0;
     int status = cdev_fd_eventfd_memory(fd, &memory);
@@ -320,7 +318,7 @@ static int get_eventfd(int fd, struct lkl_gpu_eventfd **notifier) {
             return -LKL_EINVAL;
         }
     }
-    struct eventfd_registration *entry = malloc(sizeof(*entry));
+    struct eventfd_registration *entry = umalloc(sizeof(*entry));
     if (!entry) {
         (void)aether_destroy_handle(memory);
         return -LKL_ENOMEM;
@@ -329,7 +327,7 @@ static int get_eventfd(int fd, struct lkl_gpu_eventfd **notifier) {
                                      AETHER_PROT_READ | AETHER_PROT_WRITE);
     (void)aether_destroy_handle(memory);
     if (address < 0) {
-        free(entry);
+        ufree(entry);
         return address == AETHER_NO_MEMORY ? -LKL_ENOMEM : -LKL_EINVAL;
     }
     entry->state = (void *)(uintptr_t)address;
@@ -379,8 +377,8 @@ static int sync_ioctl(struct open_file *file, unsigned long request, void *args,
     (void)lkl_sys_close(imported);
     *fd = original;
     if (ret)
-        fprintf(stderr, "lcompat DRM: import fd=%d ioctl=%#lx returned %d\n",
-                original, request, ret);
+        lcompat_log("lcompat DRM: import fd=%d ioctl=%#lx returned %d\n",
+                    original, request, ret);
     return ret;
 }
 
@@ -417,9 +415,10 @@ static int64_t sync_file_ioctl(void *private, int fd, uint64_t request,
 }
 
 static void *reserve_output(unsigned long address, int fd) {
+    struct transfer *remote = aether_lkl_thread_context();
     if (!remote)
         return NULL;
-    struct output_fence *fence = malloc(sizeof(*fence));
+    struct output_fence *fence = umalloc(sizeof(*fence));
     if (fence) {
         *fence = (struct output_fence){remote->outputs, address, fd};
         remote->outputs = fence;
@@ -428,13 +427,14 @@ static void *reserve_output(unsigned long address, int fd) {
 }
 
 static void cancel_output(void *slot) {
+    struct transfer *remote = aether_lkl_thread_context();
     struct output_fence **link = &remote->outputs;
     while (*link && *link != slot)
         link = &(*link)->next;
     if (*link) {
         struct output_fence *fence = *link;
         *link = fence->next;
-        free(fence);
+        ufree(fence);
     }
 }
 
@@ -459,32 +459,32 @@ static struct lease *lookup(aether_handle_t memory) {
 }
 
 static uint32_t hold(aether_handle_t memory) {
-    pthread_mutex_lock(&lease_lock);
+    ulock_lock(&lease_lock);
     struct lease *l = lookup(memory);
     uint32_t id = 0;
     if (l && l->holds != SIZE_MAX) {
         ++l->holds;
         id = l->identifier;
     }
-    pthread_mutex_unlock(&lease_lock);
+    ulock_unlock(&lease_lock);
     return id;
 }
 
 static void release(uint32_t identifier) {
-    pthread_mutex_lock(&lease_lock);
+    ulock_lock(&lease_lock);
     for (struct lease *l = leases; l; l = l->next)
         if (l->identifier == identifier && l->holds) {
             --l->holds;
             break;
         }
-    pthread_mutex_unlock(&lease_lock);
+    ulock_unlock(&lease_lock);
 }
 
 /* The retained memory handle outlives file descriptors. Once only that
  * handle remains, every client mapping, queued transfer and child slice
  * has released the pinned pages. */
 static void reap(void) {
-    pthread_mutex_lock(&lease_lock);
+    ulock_lock(&lease_lock);
     struct lease **link = &leases;
     while (*link) {
         struct lease *l = *link;
@@ -492,17 +492,17 @@ static void reap(void) {
             gpu(LKL_GPU_UNPIN, 0, 0, 0, &l->map) == 0) {
             *link = l->next;
             aether_destroy_handle(l->view);
-            free(l);
+            ufree(l);
         } else {
             link = &l->next;
         }
     }
-    pthread_mutex_unlock(&lease_lock);
+    ulock_unlock(&lease_lock);
 }
 
 static int pin(struct open_file *file, unsigned op, uint64_t id, size_t length,
                uint32_t protections, aether_handle_t *memory, size_t *bytes) {
-    struct lease *l = calloc(1, sizeof(*l));
+    struct lease *l = ucalloc(1, sizeof(*l));
     if (!l)
         return -ENOMEM;
     l->map.protections = protections;
@@ -528,7 +528,7 @@ static int pin(struct open_file *file, unsigned op, uint64_t id, size_t length,
         goto close;
     }
     l->bytes = info.size;
-    pthread_mutex_lock(&lease_lock);
+    ulock_lock(&lease_lock);
     struct lease *same = NULL;
     if (l->map.object) {
         for (same = leases; same; same = same->next)
@@ -562,7 +562,7 @@ static int pin(struct open_file *file, unsigned op, uint64_t id, size_t length,
             leases = l;
         }
     }
-    pthread_mutex_unlock(&lease_lock);
+    ulock_unlock(&lease_lock);
     if (copy >= 0 && !same)
         return 0;
     error = copy < 0 ? -ENOMEM : 0;
@@ -571,7 +571,7 @@ close:
 unpin:
     (void)gpu(LKL_GPU_UNPIN, 0, 0, 0, &l->map);
 out:
-    free(l);
+    ufree(l);
     return error;
 }
 
@@ -581,11 +581,11 @@ static int import(struct open_file *f, struct drm_prime_handle *p) {
     if (cdev_fd_memory(p->fd, &mem, &size) != AETHER_OK)
         return -EBADF;
     long result = -EINVAL;
-    pthread_mutex_lock(&lease_lock);
+    ulock_lock(&lease_lock);
     struct lease *l = lookup(mem);
     if (l && l->bytes == size)
         result = gpu(LKL_GPU_IMPORT, f->fd, 0, 0, &l->map);
-    pthread_mutex_unlock(&lease_lock);
+    ulock_unlock(&lease_lock);
     aether_destroy_handle(mem);
     if (result < 0)
         return (int)result;
@@ -600,9 +600,9 @@ static int64_t driver_ioctl(void *private, struct cdev_file *client,
         struct transfer transfer = {.pointer = cdev_ioctl_pointer(client),
                                     .size = size,
                                     .buffer = argument};
-        remote = &transfer;
+        aether_lkl_thread_set_context(&transfer);
         long ret = lkl_sys_ioctl(f->fd, request, transfer.pointer);
-        remote = NULL;
+        aether_lkl_thread_set_context(NULL);
         return ret;
     }
     if (_IOC_TYPE(request) != DRM_IOCTL_BASE || size != _IOC_SIZE(request) ||
@@ -658,7 +658,7 @@ static int64_t driver_ioctl(void *private, struct cdev_file *client,
             return -EINVAL;
         /* Keep LKL descriptor numbers private while importing or exporting
          * them. The client can also write the cdev argument window. */
-        char *args = malloc(size);
+        char *args = umalloc(size);
         if (!args)
             return -ENOMEM;
         memcpy(args, argument, size);
@@ -666,7 +666,7 @@ static int64_t driver_ioctl(void *private, struct cdev_file *client,
                              cmd->export_fd);
         if (!ret && (_IOC_DIR(request) & _IOC_READ))
             memcpy(argument, args, size);
-        free(args);
+        ufree(args);
         return ret;
     }
     if (nr == _IOC_NR(DRM_IOCTL_MODE_CREATE_LEASE))
@@ -674,9 +674,9 @@ static int64_t driver_ioctl(void *private, struct cdev_file *client,
     struct transfer transfer = {.pointer = cdev_ioctl_pointer(client),
                                 .size = size,
                                 .buffer = argument};
-    remote = &transfer;
+    aether_lkl_thread_set_context(&transfer);
     long result = lkl_sys_ioctl(f->fd, request, transfer.pointer);
-    remote = NULL;
+    aether_lkl_thread_set_context(NULL);
     while (transfer.outputs) {
         struct output_fence *fence = transfer.outputs;
         transfer.outputs = fence->next;
@@ -689,7 +689,7 @@ static int64_t driver_ioctl(void *private, struct cdev_file *client,
         } else {
             (void)lkl_sys_close(fence->fd);
         }
-        free(fence);
+        ufree(fence);
     }
     return result;
 }
@@ -746,14 +746,14 @@ static int driver_open(void *context, struct cdev_file *client, uint32_t minor,
         path = NULL;
         for (size_t i = 0; i < card->node_count; i++)
             if (card->nodes[i].minor == minor) {
-                snprintf(node, sizeof(node), "/dev/%s", card->nodes[i].name);
+                usnprintf(node, sizeof(node), "/dev/%s", card->nodes[i].name);
                 path = node;
                 break;
             }
     }
     if (!path)
         return AETHER_NOT_FOUND;
-    struct open_file *f = calloc(1, sizeof(*f));
+    struct open_file *f = ucalloc(1, sizeof(*f));
     if (!f)
         return AETHER_NO_MEMORY;
     f->card = card;
@@ -784,7 +784,7 @@ static int driver_open(void *context, struct cdev_file *client, uint32_t minor,
     *private = f;
     return AETHER_OK;
 fail:
-    free(f);
+    ufree(f);
     return result == -LKL_ENOMEM ? AETHER_NO_MEMORY : AETHER_NOT_SUPPORTED;
 }
 
@@ -794,7 +794,7 @@ static void driver_close(void *private, struct cdev_file *client) {
     (void)gpu(LKL_GPU_UNWATCH, f->fd, 0, 0, &f->watch);
     (void)gpu(LKL_GPU_FILE_RELEASE, 0, 0, 0, &f->reference);
     (void)lkl_sys_close(f->fd);
-    free(f);
+    ufree(f);
 }
 
 struct worker {
@@ -802,25 +802,22 @@ struct worker {
     void *argument;
 };
 
-static void *launch(void *arg) {
+static void launch(void *arg) {
+    aether_lkl_thread_detach();
     struct worker w = *(struct worker *)arg;
-    free(arg);
+    ufree(arg);
     w.entry(w.argument);
-    return NULL;
 }
 
 static int start(void (*entry)(void *), void *argument) {
-    struct worker *w = malloc(sizeof(*w));
+    struct worker *w = umalloc(sizeof(*w));
     if (!w)
         return AETHER_NO_MEMORY;
     *w = (struct worker){entry, argument};
-    pthread_t tid;
-    int err = pthread_create(&tid, NULL, launch, w);
-    if (err) {
-        free(w);
+    if (!aether_lkl_thread_create(launch, w)) {
+        ufree(w);
         return AETHER_NO_MEMORY;
     }
-    pthread_detach(tid);
     return AETHER_OK;
 }
 
@@ -847,23 +844,32 @@ static int discover(struct card *card, unsigned int *primary_minor) {
         const char *name = entry->d_name;
         size_t prefix;
         char **path;
-        if (!strncmp(name, "card", 4)) {
+        if (strlen(name) >= 4 && !memcmp(name, "card", 4)) {
             prefix = 4;
             path = &card->primary;
-        } else if (!strncmp(name, "renderD", 7)) {
+        } else if (strlen(name) >= 7 && !memcmp(name, "renderD", 7)) {
             prefix = 7;
             path = &card->render;
         } else {
             continue;
         }
-        if (!name[prefix] || name[prefix + strspn(name + prefix, "0123456789")])
+        const char *end;
+        uint32_t minor;
+        if (!lcompat_decimal(name + prefix, &end, &minor) || *end)
             continue;
-        if (*path || asprintf(path, "/dev/dri/%s", name) < 0) {
-            result = *path ? -EEXIST : -ENOMEM;
+        if (*path) {
+            result = -EEXIST;
             break;
         }
+        size_t length = sizeof("/dev/dri/") + strlen(name);
+        *path = umalloc(length);
+        if (!*path) {
+            result = -ENOMEM;
+            break;
+        }
+        usnprintf(*path, length, "/dev/dri/%s", name);
         if (path == &card->primary)
-            *primary_minor = strtoul(name + prefix, NULL, 10);
+            *primary_minor = minor;
     }
     if (!result)
         result = lkl_errdir(dir);
@@ -883,7 +889,7 @@ static const struct cdev_ops ops = {.start_thread = start,
 int lcompat_cdev_publish(aether_handle_t bus, struct lcompat_pci *pci,
                          size_t page_size, struct aether_cdev_node *entries,
                          size_t count, bool stable_mappings) {
-    struct card *card = calloc(1, sizeof(*card));
+    struct card *card = ucalloc(1, sizeof(*card));
     if (!card)
         return -ENOMEM;
     *card = (struct card){.pci = pci,
@@ -894,7 +900,7 @@ int lcompat_cdev_publish(aether_handle_t bus, struct lcompat_pci *pci,
                           .node_count = count};
     struct cdev_server *server;
     if (cdev_server_start(&server, bus, card->major, &ops, card) != AETHER_OK) {
-        free(card);
+        ufree(card);
         return -EIO;
     }
     add_provider(card);
@@ -945,7 +951,8 @@ int lcompat_drm_serve(aether_handle_t bus, struct lcompat_pci *pci,
     lkl_sys_close(fd);
     if (result)
         goto out;
-    if (sync_driver && !strcmp(identity.name, sync_driver)) {
+    if (sync_driver && strlen(identity.name) == strlen(sync_driver) &&
+        !memcmp(identity.name, sync_driver, strlen(sync_driver))) {
         card.sync_ioctls = driver_sync_ioctls;
         card.sync_ioctl_count = driver_sync_ioctl_count;
     }
@@ -957,8 +964,8 @@ int lcompat_drm_serve(aether_handle_t bus, struct lcompat_pci *pci,
         goto out;
     }
     char name[AMBUS_NAME_SIZE];
-    snprintf(name, sizeof(name), AETHER_CDEV_PREFIX "%u/%u", AETHER_MAJOR_DRM,
-             card.number);
+    usnprintf(name, sizeof(name), AETHER_CDEV_PREFIX "%u/%u", AETHER_MAJOR_DRM,
+              card.number);
     struct cdev_server *server;
     stage = "register Aether DRM character devices";
     if (cdev_server_start_named(&server, bus, name, AETHER_MAJOR_DRM, &ops,
@@ -968,17 +975,18 @@ int lcompat_drm_serve(aether_handle_t bus, struct lcompat_pci *pci,
     }
     add_provider(&card);
     drm_display_ready();
-    fprintf(stderr, "%s: published /dev/dri/card%u and /dev/dri/renderD%u\n",
-            identity.name, card.number, AETHER_DRM_RENDER_BASE + card.number);
+    lcompat_log("%s: published /dev/dri/card%u and /dev/dri/renderD%u\n",
+                identity.name, card.number,
+                AETHER_DRM_RENDER_BASE + card.number);
     for (;;) {
         reap();
         reap_files();
         reap_eventfds();
-        usleep(100000);
+        lcompat_delay(UINT64_C(100000000));
     }
 out:
-    fprintf(stderr, "lcompat: %s: %s (%d)\n", stage, strerror(-result), result);
-    free(card.primary);
-    free(card.render);
+    lcompat_log("lcompat: %s failed (%d)", stage, result);
+    ufree(card.primary);
+    ufree(card.render);
     return result;
 }

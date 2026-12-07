@@ -1,1 +1,0 @@
-SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ENV{MODALIAS}=="usb:*ic03isc01ip01in*", ENV{AETHER_DRIVER}="rtw88"

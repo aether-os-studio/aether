@@ -6,7 +6,7 @@ packages:
     architecture: "@OPTION:arch@"
     from_source: linux
     sources_required: ["lkl-arch"]
-    pkgs_required: ["glibc", "aether-libusb"]
+    pkgs_required: ["glibc", "aether-libnative", "aether-libdriver", "aether-libusb"]
     build:
       - containerless: true
         environ:
@@ -56,7 +56,7 @@ packages:
     architecture: "@OPTION:arch@"
     from_source: linux
     sources_required: ["lkl-arch"]
-    pkgs_required: ["glibc"]
+    pkgs_required: ["glibc", "aether-libnative", "aether-libdriver"]
     build:
       - containerless: true
         environ:
@@ -122,7 +122,7 @@ packages:
     architecture: "@OPTION:arch@"
     from_source: linux
     sources_required: ["lkl-arch", "open-gpu-kernel-modules"]
-    pkgs_required: ["glibc", "aether-libdriver"]
+    pkgs_required: ["glibc", "aether-libdriver", "aether-libnative", "aether-libcdev"]
     build:
       - containerless: true
         environ:

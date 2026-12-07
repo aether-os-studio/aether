@@ -1,11 +1,8 @@
 #!/bin/bash
 set -eu
 export PATH=/bin:/usr/bin
-/tests/wifi-radio.elf &
-first=$!
-second=
 listener=
-trap 'kill "$first" ${second:+"$second"} ${listener:+"$listener"} 2>/dev/null || true' EXIT
+trap 'kill ${listener:+"$listener"} 2>/dev/null || true' EXIT
 await_radios() {
     local output line found
     for ((attempt=0; attempt<100; attempt++)); do
@@ -32,7 +29,10 @@ scan() {
     local dev=$1 count old
     scan_count "$dev"; old=$count
     for ((attempt=0; attempt<4; attempt++)); do
-        iw dev "$dev" scan trigger freq 2412
+        if ! iw dev "$dev" scan trigger freq 2412; then
+            sleep 0.1
+            continue
+        fi
         for ((tick=0; tick<20; tick++)); do
             scan_count "$dev"
             if ((count>old)); then
@@ -46,20 +46,21 @@ scan() {
     echo "$dev: scan completion missing" >&2
     return 1
 }
-await_radios 1
+await_radios 2
 original=${devices[0]}
 iw dev "$original" info
-/tests/wifi-radio.elf --unprivileged iw dev "$original" info
-if /tests/wifi-radio.elf --unprivileged iw dev "$original" scan trigger freq 2412; then
+/tests/wifi-control.elf --unprivileged iw dev "$original" info
+if denied=$(/tests/wifi-control.elf --unprivileged iw dev "$original" scan trigger freq 2412 2>&1); then
     echo "scan succeeded without CAP_NET_ADMIN" >&2
     exit 1
 fi
+case "$denied" in
+    *"Operation not permitted"*) ;;
+    *) echo "$denied" >&2; exit 1 ;;
+esac
 : >/tmp/wifi-events
 iw event >/tmp/wifi-events &
 listener=$!
-/tests/wifi-radio.elf &
-second=$!
-await_radios 2
 for dev in "${devices[@]}"; do
     iw dev "$dev" info
     scan "$dev"
@@ -71,14 +72,10 @@ for dev in "${devices[@]}"; do
 done
 # A removed bus can terminate its driver while Linux workers are in flight.
 # The surviving provider must still receive its own requests and events.
-kill -KILL "$first"
-wait "$first" || test "$?" -eq 137
+/tests/wifi-control.elf --remove
 await_radios 1
-test "${devices[0]}" != "$original"
 scan "${devices[0]}"
 kill "$listener"
 wait "$listener" || true
-kill "$second"
-wait "$second"
 trap - EXIT
 echo 'lcompat: iw enumerated independent radios and completed scans across hot removal'

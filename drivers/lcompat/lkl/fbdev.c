@@ -4,7 +4,6 @@
 #include <linux/fb.h>
 #include <lkl.h>
 #include <lkl_host.h>
-#include <unistd.h>
 
 struct surface {
     aether_handle_t memory;
@@ -85,7 +84,7 @@ static int create(aether_handle_t session, const uint64_t *args, uint64_t *out,
     if (buffers[slot].memory)
         return AETHER_LIMIT;
     size_t size = (size_t)args[1] * pitch;
-    size_t page = getpagesize();
+    size_t page = AETHER_PAGE_SIZE;
     if (size > SIZE_MAX - (page - 1))
         return AETHER_LIMIT;
     size = (size + page - 1) & ~(page - 1);

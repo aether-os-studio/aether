@@ -107,6 +107,14 @@ int device_register(const struct device_descriptor *descriptor) {
             descriptor->protections != AETHER_PROT_READ ||
             descriptor->dma_domain != NULL)
             return AETHER_INVALID;
+    } else if (descriptor->info.resource ==
+               AETHER_DEVICE_RESOURCE_PCI_FUNCTION_CONFIG) {
+        if (descriptor->info.kind != AETHER_DEVICE_PCI_BRIDGE ||
+            descriptor->info.address != 0 ||
+            descriptor->info.size != AETHER_PCI_CONFIG_SPACE_SIZE ||
+            descriptor->protections != AETHER_PROT_READ ||
+            descriptor->dma_domain != NULL)
+            return AETHER_INVALID;
     } else {
         return AETHER_NOT_SUPPORTED;
     }
@@ -296,6 +304,11 @@ struct memory *device_open(struct memory *authority, uint32_t index,
     if (descriptor->ops != NULL && descriptor->ops->present != NULL &&
         !descriptor->ops->present(descriptor)) {
         *error = AETHER_NOT_FOUND;
+        goto fail;
+    }
+    if (descriptor->info.resource ==
+        AETHER_DEVICE_RESOURCE_PCI_FUNCTION_CONFIG) {
+        *error = AETHER_NOT_SUPPORTED;
         goto fail;
     }
     /* A device that was stopped when the last handle to its domain went has to

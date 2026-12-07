@@ -228,11 +228,14 @@ static int advance(struct usb_hub *hub, int64_t now) {
             if (hub->transfer.actual != 4)
                 return AETHER_INVALID;
             uint16_t value = usb_get_le16(data);
-            hub->changes = usb_get_le16(data + 2) & 0xffU;
+            bool super = hub->device->topology.speed >= USB_SPEED_SUPER;
+            hub->changes = usb_get_le16(data + 2) & (super ? 0xf9U : 0x3fU);
             struct usb_port_status *status = &hub->ports[hub->port].status;
             status->connected = (value & 1U) != 0;
             status->enabled = (value & 2U) != 0;
             status->changed |= (hub->changes & 1U) != 0;
+            status->needs_warm_reset =
+                super && usb_link_needs_warm_reset(value);
             status->speed = hub->device->topology.speed >= USB_SPEED_SUPER
                                 ? USB_SPEED_SUPER
                             : (value & (1U << 9)) != 0  ? USB_SPEED_LOW
@@ -273,10 +276,13 @@ static int advance(struct usb_hub *hub, int64_t now) {
         if (hub->ports[hub->port].reset) {
             hub->ports[hub->port].reset = false;
             hub->step = HUB_RESET;
-            setup = (struct usb_setup){.request_type = 0x23,
-                                       .request = USB_SET_FEATURE,
-                                       .value = 4,
-                                       .index = hub->port};
+            setup = (struct usb_setup){
+                .request_type = 0x23,
+                .request = USB_SET_FEATURE,
+                .value = hub->ports[hub->port].status.needs_warm_reset
+                             ? 28 /* BH_PORT_RESET */
+                             : 4 /* PORT_RESET */,
+                .index = hub->port};
         } else {
             setup = (struct usb_setup){.request_type = 0xa3,
                                        .request = USB_GET_STATUS,
@@ -284,15 +290,22 @@ static int advance(struct usb_hub *hub, int64_t now) {
                                        .length = 4};
         }
         break;
-    case HUB_CLEAR:
+    case HUB_CLEAR: {
+        /* wPortChange bit positions are not feature selectors. Bit 5
+         * denotes L1 on USB 2 and a warm reset on SuperSpeed. */
+        const uint16_t features[] = {
+            16, 17, 18,
+            19, 20, hub->device->topology.speed >= USB_SPEED_SUPER ? 29U : 23U,
+            25, 26};
         for (hub->change = 0; (hub->changes & (1U << hub->change)) == 0;
              ++hub->change) {
         }
         setup = (struct usb_setup){.request_type = 0x23,
                                    .request = USB_CLEAR_FEATURE,
-                                   .value = (uint16_t)(16U + hub->change),
+                                   .value = features[hub->change],
                                    .index = hub->port};
         break;
+    }
     default:
         return AETHER_INVALID;
     }

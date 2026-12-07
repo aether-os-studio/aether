@@ -104,8 +104,8 @@ config NVIDIA_OPEN
 	depends on LINUX_DRIVERS && ARCH_X86_64
 	default n
 	help
-	  Build the Linux open kernel modules and their GSP firmware. udev
-	  starts the driver for supported NVIDIA devices (Turing and newer).
+	  Build the Linux open kernel modules and their GSP firmware. Native
+	  The driver starts from rootfs for supported NVIDIA devices (Turing and newer).
 
 config NVIDIA_USERSPACE
 	bool "NVIDIA OpenGL, EGL, GBM and Vulkan libraries"

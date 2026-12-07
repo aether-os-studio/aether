@@ -1,36 +1,83 @@
 #include "netserver.h"
+#include "wifi.h"
+#include <aether/wireless.h>
 #include <aether/syscall.h>
 #include <aether/string.h>
 
 /* Payloads up to this size are copied rather than mapped: a copy of a few pages
  * costs less than the page-table change and invalidation a mapping does. */
 #define NET_COPY_LIMIT (16U * 1024U)
+#define NET_WIFI_MULTICAST_LIMIT 64U
 
-static void deliver(struct net_service *service, struct net_client *client,
-                    const struct aether_message *message, bool owned) {
+static int queue_response(struct net_client *client,
+                          const struct aether_message *message, bool owned,
+                          bool multicast) {
     if (client->response_head == NULL) {
         int result = aether_channel_send(client->reply, message);
         if (result != AETHER_BUSY) {
             if (owned)
                 (void)aether_destroy_handle(message->capability);
-            if (result != AETHER_OK)
-                net_client_destroy(service, client);
-            return;
+            return result;
         }
     }
     struct net_response *response = umalloc(sizeof(*response));
     if (response == NULL) {
         if (owned)
             (void)aether_destroy_handle(message->capability);
-        net_client_destroy(service, client);
-        return;
+        return AETHER_NO_MEMORY;
     }
-    *response = (struct net_response){.message = *message, .owned = owned};
+    *response = (struct net_response){
+        .message = *message, .owned = owned, .multicast = multicast};
     if (client->response_tail != NULL)
         client->response_tail->next = response;
     else
         client->response_head = response;
     client->response_tail = response;
+    if (multicast)
+        ++client->pending_multicast;
+    return AETHER_OK;
+}
+
+static void deliver(struct net_service *service, struct net_client *client,
+                    const struct aether_message *message, bool owned) {
+    if (queue_response(client, message, owned, false))
+        net_client_destroy(service, client);
+}
+
+int net_wifi_event(struct net_service *service, uint32_t operation,
+                   uint64_t token, uint32_t value, uint32_t flags,
+                   const void *bytes, size_t length) {
+    struct net_client *client = service->wireless_client;
+    if (!client)
+        return AETHER_CLOSED;
+    /* A stalled compatibility client can miss multicast notifications.
+     * Leave room for command replies and link updates. */
+    bool multicast = operation == AETHER_NET_WIFI_EVENT && value != 0;
+    if (multicast && client->pending_multicast >= NET_WIFI_MULTICAST_LIMIT)
+        return AETHER_BUSY;
+    struct aether_net_control control = {.version = AETHER_NET_VERSION,
+                                         .operation = operation,
+                                         .socket = token,
+                                         .value = value,
+                                         .flags = flags,
+                                         .length = (uint32_t)length};
+    struct aether_message message = {.control_length = sizeof(control)};
+    if (length) {
+        int64_t memory =
+            aether_memory_create(length, AETHER_PROT_READ | AETHER_PROT_WRITE);
+        if (memory < 0)
+            return (int)memory;
+        message.capability = (aether_handle_t)memory;
+        message.length = length;
+        message.rights = AETHER_RIGHT_READ;
+        int result = aether_memory_write(message.capability, 0, bytes, length);
+        if (result != AETHER_OK) {
+            (void)aether_destroy_handle(message.capability);
+            return result;
+        }
+    }
+    memcpy(message.control, &control, sizeof(control));
+    return queue_response(client, &message, length != 0, multicast);
 }
 
 static void answer(struct net_service *service, struct net_client *client,
@@ -40,12 +87,14 @@ static void answer(struct net_service *service, struct net_client *client,
         .cookie = cookie,
         .capability = capability,
         .control_length = sizeof(*control),
-        .rights = capability != 0
-                      ? AETHER_RIGHT_DUPLICATE | AETHER_RIGHT_TRANSFER |
-                            AETHER_RIGHT_WRITE | AETHER_RIGHT_INSPECT
-                      : 0};
+        .rights = !capability ? 0
+                  : control->operation == AETHER_NET_WIFI_REGISTER
+                      ? AETHER_RIGHT_WRITE | AETHER_RIGHT_TRANSFER
+                      : AETHER_RIGHT_DUPLICATE | AETHER_RIGHT_TRANSFER |
+                            AETHER_RIGHT_WRITE | AETHER_RIGHT_INSPECT};
     memcpy(message.control, control, sizeof(*control));
-    deliver(service, client, &message, false);
+    deliver(service, client, &message,
+            capability && control->operation == AETHER_NET_WIFI_REGISTER);
 }
 
 /* Every client hears of interfaces coming and going: an event for socket 0
@@ -86,6 +135,10 @@ void net_link_notify(struct net_service *service, struct netif *netif,
 
 void net_client_destroy(struct net_service *service,
                         struct net_client *client) {
+    if (service->wireless_client == client) {
+        service->wireless_client = NULL;
+        net_wifi_reset();
+    }
     while (client->response_head != NULL) {
         struct net_response *response = client->response_head;
         client->response_head = response->next;
@@ -113,7 +166,7 @@ static struct net_client *new_client(struct net_service *service,
                                      const struct aether_completion *completion,
                                      aether_handle_t reply) {
     if (service->next_client == 0 ||
-        service->next_client == NET_LINK_FACTORY_TAG ||
+        service->next_client >= NET_POSIX_FACTORY_TAG ||
         !uhashmap_reserve(&service->clients_by_id,
                           service->clients_by_id.count + 1))
         return NULL;
@@ -210,14 +263,24 @@ void net_process_request(struct net_service *service,
     if (control.version != AETHER_NET_VERSION || control.status != 0 ||
         (control.reserved != 0 && control.operation != AETHER_NET_ROUTING))
         goto release;
-    if (completion->tag == 0) {
+    bool managed = completion->tag == NET_POSIX_FACTORY_TAG;
+    if (completion->tag == 0 || managed) {
         if (control.operation != AETHER_NET_HELLO || capability == 0 ||
             completion->flags != AETHER_COMPLETION_CHANNEL ||
             completion->length != 0 || completion->offset != 0)
             goto release;
-        struct net_client *client = new_client(service, completion, capability);
-        if (client == NULL) {
-            control.status = AETHER_NO_MEMORY;
+        struct net_client *old = service->wireless_client;
+        if (managed && old && aether_channel_status(old->reply) != AETHER_OK)
+            net_client_destroy(service, old);
+        struct net_client *client = NULL;
+        if (managed && service->wireless_client)
+            control.status = AETHER_BUSY;
+        else {
+            client = new_client(service, completion, capability);
+            if (!client)
+                control.status = AETHER_NO_MEMORY;
+        }
+        if (!client) {
             struct aether_message response = {.cookie = completion->cookie,
                                               .control_length =
                                                   sizeof(control)};
@@ -225,13 +288,30 @@ void net_process_request(struct net_service *service,
             (void)aether_channel_send(capability, &response);
             goto release;
         }
+        if (managed)
+            service->wireless_client = client;
         answer(service, client, &control, completion->cookie, client->session);
+        if (managed && service->wireless_client)
+            net_wifi_snapshot(service);
         return; /* The client owns the received reply capability. */
     }
     struct net_client *client =
         uhashmap_get(&service->clients_by_id, completion->tag);
     if (client == NULL || client->owner != completion->sender_program)
         goto release;
+    if (control.operation == AETHER_NET_WIFI_REGISTER) {
+        if (client != service->wireless_client || !capability ||
+            completion->flags != AETHER_COMPLETION_CHANNEL ||
+            completion->length || completion->offset)
+            goto release;
+        int64_t channel = net_wifi_register(control.socket, capability);
+        if (channel > 0)
+            capability = 0;
+        control.status = channel > 0 ? AETHER_OK : (int)channel;
+        answer(service, client, &control, completion->cookie,
+               channel > 0 ? (aether_handle_t)channel : 0);
+        goto release;
+    }
     struct net_socket *socket =
         uhashmap_get(&client->identifiers, control.socket);
     control.status = AETHER_INVALID;
@@ -359,11 +439,17 @@ perform:
             control.status = AETHER_OK;
             break;
         }
+    } else if (control.operation == AETHER_NET_WIFI_CLOSE && !capability &&
+               client == service->wireless_client) {
+        net_wifi_close(control.socket);
+        control.status = AETHER_OK;
     } else if (control.operation == AETHER_NET_ROUTING) {
         size_t length = 0;
-        control.status = net_route_request(service, bytes, capacity,
-                                           control.value, control.flags,
-                                           (uint32_t)control.reserved, &length);
+        bool wifi = client == service->wireless_client;
+        control.status = net_route_request(
+            service, bytes, capacity, control.value, control.flags & 255U,
+            (uint32_t)control.reserved, wifi ? control.socket : 0,
+            wifi ? control.flags >> 8 : 0, &length);
         control.length = (uint32_t)length;
         control.reserved = 0;
     } else {
@@ -415,6 +501,8 @@ bool net_service_poll(struct net_service *service) {
                     client->response_tail = NULL;
                 if (response->owned)
                     (void)aether_destroy_handle(response->message.capability);
+                if (response->multicast)
+                    --client->pending_multicast;
                 ufree(response);
                 work = true;
             } else {
@@ -425,10 +513,11 @@ bool net_service_poll(struct net_service *service) {
         }
     }
     unsigned budget = 64;
-    while (service->dirty_head != NULL && budget-- != 0) {
-        struct net_socket *socket = service->dirty_head;
+    for (struct net_socket *socket = service->dirty_head, *next;
+         socket != NULL && budget != 0; socket = next) {
+        next = socket->dirty_next;
         if (socket->client->response_head != NULL)
-            break;
+            continue;
         struct aether_net_control event = {
             .version = AETHER_NET_VERSION,
             .operation = AETHER_NET_EVENT,
@@ -440,14 +529,9 @@ bool net_service_poll(struct net_service *service) {
         memcpy(message.control, &event, sizeof(event));
         int result = aether_channel_send(socket->client->reply, &message);
         if (result == AETHER_BUSY)
-            break;
-        service->dirty_head = socket->dirty_next;
-        if (service->dirty_head != NULL)
-            service->dirty_head->dirty_previous = NULL;
-        else
-            service->dirty_tail = NULL;
-        socket->dirty = false;
-        socket->dirty_next = socket->dirty_previous = NULL;
+            continue;
+        net_socket_quiet(service, socket);
+        --budget;
         work = true;
     }
     return work;

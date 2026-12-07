@@ -20,6 +20,28 @@ int64_t posix_pci_open(aether_handle_t authority, uint64_t index,
     return bar;
 }
 
+int64_t posix_pci_describe(aether_handle_t authority,
+                           const struct aether_device_info *info,
+                           char slot[POSIX_PCI_SLOT_SIZE],
+                           char alias[POSIX_PCI_ALIAS_SIZE]) {
+    int64_t id = aether_device_config(authority, info->index, 0, 4);
+    if (id < 0 ||
+        (uint32_t)id != ((uint32_t)info->pci_device << 16 | info->pci_vendor))
+        return AETHER_NOT_FOUND;
+    int64_t revision = aether_device_config(authority, info->index, 8, 4);
+    if (revision < 0 || revision == UINT32_MAX)
+        return AETHER_NOT_FOUND;
+    usnprintf(slot, POSIX_PCI_SLOT_SIZE, "%04x:%02x:%02x.%x", info->pci_segment,
+              info->pci_bus, info->pci_slot, info->pci_function);
+    usnprintf(alias, POSIX_PCI_ALIAS_SIZE,
+              "pci:v%08Xd%08Xsv%08Xsd%08Xbc%02Xsc%02Xi%02X", info->pci_vendor,
+              info->pci_device, info->pci_subsystem_vendor,
+              info->pci_subsystem_device, (unsigned)(revision >> 24),
+              (unsigned)(revision >> 16) & 255U,
+              (unsigned)(revision >> 8) & 255U);
+    return revision;
+}
+
 void posix_pci_publish(aether_handle_t authority) {
     struct aether_device_info info;
     for (uint64_t offset = 0;
@@ -28,25 +50,15 @@ void posix_pci_publish(aether_handle_t authority) {
          offset += sizeof(info)) {
         if (info.kind != AETHER_DEVICE_PCI_BAR)
             continue;
-        char slot[sizeof("ffff:ff:ff.f")];
-        usnprintf(slot, sizeof(slot), "%04x:%02x:%02x.%x", info.pci_segment,
-                  info.pci_bus, info.pci_slot, info.pci_function);
+        char slot[POSIX_PCI_SLOT_SIZE], alias[POSIX_PCI_ALIAS_SIZE];
+        int64_t revision = posix_pci_describe(authority, &info, slot, alias);
+        if (revision < 0)
+            continue;
         char path[sizeof("bus/pci/devices/") + sizeof(slot)];
         usnprintf(path, sizeof(path), "bus/pci/devices/%s", slot);
         struct aether_archive_entry existing;
         if (posix_hotplug_lookup(path, &existing) == AETHER_OK)
             continue;
-        int64_t revision = aether_device_config(authority, info.index, 8, 4);
-        if (revision < 0)
-            continue;
-        char alias[sizeof(
-            "pci:v00000000d00000000sv00000000sd00000000bc00sc00i00")];
-        usnprintf(alias, sizeof(alias),
-                  "pci:v%08Xd%08Xsv%08Xsd%08Xbc%02Xsc%02Xi%02X",
-                  info.pci_vendor, info.pci_device, info.pci_subsystem_vendor,
-                  info.pci_subsystem_device, (unsigned)(revision >> 24),
-                  (unsigned)(revision >> 16) & 255U,
-                  (unsigned)(revision >> 8) & 255U);
         char vendor[sizeof("0xffff")], device[sizeof(vendor)],
             subsystem_vendor[sizeof(vendor)], subsystem_device[sizeof(vendor)],
             rev[sizeof("0xff")], class[sizeof("0xffffff")];

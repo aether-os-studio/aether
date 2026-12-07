@@ -1,12 +1,15 @@
 #pragma once
 #include <aether/device.h>
+#include <aether/boot.h>
 #include <stddef.h>
 
 struct lkl_host_operations;
 struct lcompat_pci;
 
+int lcompat_pci_discover(const struct aether_bootstrap *boot, const char *path,
+                         const char *const *aliases);
 /* One LKL instance owns one PCI function and its DMA domain. */
-int lcompat_pci_host_open(const char *slot,
+int lcompat_pci_host_open(aether_handle_t devices, const char *slot,
                           struct lkl_host_operations *operations,
                           struct lcompat_pci **out);
 /* Configure before starting LKL. */

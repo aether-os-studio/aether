@@ -41,13 +41,13 @@ int xhci_pci_open(struct xhci *xhci, aether_handle_t authority,
     if (info == NULL || info->kind != AETHER_DEVICE_PCI_BAR ||
         info->pci_bar != 0 || info->resource != AETHER_DEVICE_RESOURCE_MMIO)
         return AETHER_NOT_FOUND;
+    int result = match_class(authority, info);
+    if (result != AETHER_OK)
+        return result;
     size_t prefix = (size_t)(info->address & 4095U);
     if (info->size < 0x1000 || info->size > UINT32_MAX ||
         info->size > SIZE_MAX - prefix - 4095U)
         return AETHER_INVALID;
-    int result = match_class(authority, info);
-    if (result != AETHER_OK)
-        return result;
     int64_t handle = aether_device_open(authority, info->index);
     if (handle < 0)
         return (int)handle;

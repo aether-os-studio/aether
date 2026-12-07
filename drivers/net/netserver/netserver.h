@@ -22,6 +22,7 @@
 #define NET_RECEIVE_BUDGET (256U * 1024U)
 #define NET_TRANSMIT_BUDGET (4U * 1024U * 1024U)
 #define NET_LINK_FACTORY_TAG UINT64_MAX
+#define NET_POSIX_FACTORY_TAG (UINT64_MAX - 1)
 /* USB devices found to be no network card, so their sessions are left alone.
  */
 #define NET_USB_IGNORED 64U
@@ -89,6 +90,7 @@ struct net_response {
     struct aether_message message;
     /* The capability was made for this message and is dropped with it. */
     bool owned;
+    bool multicast;
 };
 
 struct net_client {
@@ -100,6 +102,7 @@ struct net_client {
     aether_handle_t reply;
     aether_handle_t session;
     struct net_response *response_head, *response_tail;
+    unsigned pending_multicast;
 };
 struct net_tx_packet {
     struct net_tx_packet *next;
@@ -150,6 +153,7 @@ struct net_discovery {
     bool pending;
 };
 struct net_service {
+    struct net_client *wireless_client;
     struct net_interface *interfaces;
     /* Hotplugged devices still starting, and removed interfaces whose last
      * received buffers lwIP still holds. */
@@ -220,6 +224,8 @@ void net_link_attach(struct net_service *service,
                      const struct aether_completion *c,
                      aether_handle_t provider);
 aether_handle_t net_link_queue(const struct net_device *device);
+bool net_link_owned(const struct net_service *service, uint32_t index,
+                    uint64_t owner, const char name[16]);
 bool net_link_receive_vnet(struct net_interface *iface, uint8_t *packet,
                            size_t length, uint32_t max_frame);
 void net_interface_input(struct net_interface *iface, struct pbuf *packet);
@@ -234,6 +240,7 @@ void net_link_notify(struct net_service *service, struct netif *netif,
                      enum net_link_event event);
 int net_route_request(struct net_service *service, void *bytes, size_t capacity,
                       size_t request_size, uint32_t protocol, uint32_t port,
+                      uint64_t wifi_token, uint32_t wifi_flags,
                       size_t *response_size);
 void net_process_request(struct net_service *service,
                          const struct aether_completion *completion,

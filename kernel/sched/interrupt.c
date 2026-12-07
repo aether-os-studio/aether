@@ -49,6 +49,10 @@ int thread_context_restore(const struct aether_registers *registers) {
 bool thread_interrupt_prepare(struct thread *thread) {
     if (!atomic_load_explicit(&thread->interrupt_pending, memory_order_acquire))
         return true;
+    /* A remote CPU may hold the signal stack's mapping range while waiting
+     * for this CPU to acknowledge its TLB shootdown. */
+    uint64_t irq_flags = arch_irq_save();
+    arch_irq_enable();
     struct address_space *space = thread_address_space(thread);
     struct aether_interrupt_gate state;
     uint64_t gate = thread->interrupt_gate;
@@ -58,8 +62,6 @@ bool thread_interrupt_prepare(struct thread *thread) {
         result = address_space_write(
             space, gate + offsetof(struct aether_interrupt_gate, pending),
             &pending, sizeof(pending));
-        if (result == AETHER_OK)
-            return true;
     } else if (result == AETHER_OK) {
         uint64_t flags = wait_lock();
         atomic_store_explicit(&thread->interrupt_pending, false,
@@ -83,6 +85,7 @@ bool thread_interrupt_prepare(struct thread *thread) {
             }
         }
     }
+    arch_irq_restore(irq_flags);
     if (result == AETHER_OK)
         return true;
     thread_stop(thread, AETHER_EXIT_FAULT, result);

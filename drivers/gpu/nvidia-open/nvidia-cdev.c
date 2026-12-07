@@ -1,15 +1,11 @@
-#define _GNU_SOURCE
 #include "nvidia-cdev.h"
 #include <aether/cdev.h>
 #include <lcompat/drm.h>
+#include <lcompat/native.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <stdio.h>
 #include <stdbool.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/sysmacros.h>
 #include <lkl.h>
 #include <nv-chardev-numbers.h>
 #include <nv_drm_common_ioctl.h>
@@ -40,7 +36,7 @@ static char *read_text(const char *path, int *error) {
                 break;
             }
             size_t next = capacity ? capacity * 2 : 256;
-            char *buf = realloc(data, next);
+            char *buf = urealloc(data, next);
             if (!buf) {
                 *error = -ENOMEM;
                 break;
@@ -58,7 +54,7 @@ static char *read_text(const char *path, int *error) {
     }
     lkl_sys_close(fd);
     if (*error) {
-        free(data);
+        ufree(data);
         return NULL;
     }
     return data;
@@ -80,15 +76,17 @@ struct group {
 static int add_node(struct group *group, const char *name, unsigned major,
                     unsigned minor, unsigned mode) {
     struct aether_cdev_node *entries =
-        reallocarray(group->nodes, group->count + 1, sizeof(*entries));
+        urealloc(group->nodes, (group->count + 1) * sizeof(*entries));
     if (!entries)
         return -ENOMEM;
     group->nodes = entries;
     char path[sizeof("/dev/") + AETHER_CDEV_NAME_MAX];
     if (strlen(name) >= AETHER_CDEV_NAME_MAX)
         return -ENAMETOOLONG;
-    snprintf(path, sizeof(path), "/dev/%s", name);
-    int ret = lkl_sys_mknod(path, S_IFCHR | mode, makedev(major, minor));
+    usnprintf(path, sizeof(path), "/dev/%s", name);
+    int ret =
+        lkl_sys_mknod(path, S_IFCHR | mode,
+                      (minor & 255U) | (major << 8) | ((minor & ~255U) << 12));
     if (ret && ret != -EEXIST)
         return ret;
     struct aether_cdev_node *entry = &entries[group->count++];
@@ -96,8 +94,31 @@ static int add_node(struct group *group, const char *name, unsigned major,
                                        .minor = minor,
                                        .mode = mode,
                                        .kind = AETHER_CDEV_KIND_CHAR};
-    strcpy(entry->name, name);
+    memcpy(entry->name, name, strlen(name) + 1);
     return 0;
+}
+
+static char *next_line(char **rest) {
+    char *start = *rest;
+    if (!start)
+        return NULL;
+    char *end = start;
+    while (*end && *end != '\n')
+        ++end;
+    *rest = *end ? end + 1 : NULL;
+    *end = 0;
+    return start;
+}
+
+static const char *skip_space(const char *text) {
+    while (*text == ' ' || *text == '\t')
+        ++text;
+    return text;
+}
+
+static bool same(const char *text, const char *value) {
+    size_t length = strlen(value);
+    return strlen(text) == length && !memcmp(text, value, length);
 }
 
 static int gpu_nodes(struct group *group, unsigned major) {
@@ -109,27 +130,37 @@ static int gpu_nodes(struct group *group, unsigned major) {
     while ((entry = lkl_readdir(dir))) {
         if (entry->d_name[0] == '.')
             continue;
-        char *path;
-        if (asprintf(&path, "/proc/driver/nvidia/gpus/%s/information",
-                     entry->d_name) < 0) {
-            ret = -ENOMEM;
+        char path[sizeof("/proc/driver/nvidia/gpus//information") + 32];
+        int length =
+            usnprintf(path, sizeof(path),
+                      "/proc/driver/nvidia/gpus/%s/information", entry->d_name);
+        if (length < 0 || (size_t)length >= sizeof(path)) {
+            ret = -ENAMETOOLONG;
             break;
         }
         char *info = read_text(path, &ret);
-        free(path);
         if (!info)
             break;
-        unsigned minor;
-        const char *line = strstr(info, "Device Minor:");
-        if (!line || sscanf(line, "Device Minor: %u", &minor) != 1 ||
-            minor > NV_MINOR_DEVICE_NUMBER_REGULAR_MAX)
+        const char prefix[] = "Device Minor:";
+        char *rest = info, *line;
+        uint32_t minor = UINT32_MAX;
+        while ((line = next_line(&rest))) {
+            if (strlen(line) < sizeof(prefix) - 1 ||
+                memcmp(line, prefix, sizeof(prefix) - 1))
+                continue;
+            const char *end;
+            (void)lcompat_decimal(skip_space(line + sizeof(prefix) - 1), &end,
+                                  &minor);
+            break;
+        }
+        if (minor > NV_MINOR_DEVICE_NUMBER_REGULAR_MAX)
             ret = -EINVAL;
         else {
             char name[AETHER_CDEV_NAME_MAX];
-            snprintf(name, sizeof(name), "nvidia%u", minor);
+            usnprintf(name, sizeof(name), "nvidia%u", minor);
             ret = add_node(group, name, major, minor, 0666);
         }
-        free(info);
+        ufree(info);
         if (ret)
             break;
     }
@@ -145,38 +176,36 @@ int lcompat_nvidia_publish(aether_handle_t bus, struct lcompat_pci *pci,
                                 sizeof(sync_ioctls) / sizeof(sync_ioctls[0]));
     int ret = mount_fs("/proc", "proc");
     if (ret) {
-        fprintf(stderr, "nvidia-open: %s: mount Linux procfs: %s\n", slot,
-                strerror(-ret));
+        lcompat_log("nvidia-open: %s: mount Linux procfs: %d\n", slot, ret);
         return ret;
     }
     char *devices = read_text("/proc/devices", &ret);
     if (!devices) {
-        fprintf(stderr, "nvidia-open: %s: read /proc/devices: %s\n", slot,
-                strerror(-ret));
+        lcompat_log("nvidia-open: %s: read /proc/devices: %d\n", slot, ret);
         return ret;
     }
     struct group rm = {0}, uvm = {0};
     char *rest = devices, *line;
     bool gpu = false;
-    while (!ret && (line = strsep(&rest, "\n"))) {
-        if (!strcmp(line, "Block devices:"))
+    while (!ret && (line = next_line(&rest))) {
+        if (same(line, "Block devices:"))
             break;
-        char *end;
-        unsigned long major = strtoul(line, &end, 10);
-        if (line == end || major > UINT32_MAX)
+        const char *end;
+        uint32_t major;
+        if (!lcompat_decimal(skip_space(line), &end, &major) || major > 4095)
             continue;
-        end += strspn(end, " \t");
-        if (!strcmp(end, "nvidia")) {
+        end = skip_space(end);
+        if (same(end, "nvidia")) {
             size_t before = rm.count;
             ret = gpu_nodes(&rm, major);
             gpu |= rm.count > before;
-        } else if (!strcmp(end, "nvidiactl"))
+        } else if (same(end, "nvidiactl"))
             ret = add_node(&rm, end, major,
                            NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE, 0666);
-        else if (!strcmp(end, "nvidia-modeset"))
+        else if (same(end, "nvidia-modeset"))
             ret = add_node(&rm, end, major,
                            NV_MINOR_DEVICE_NUMBER_MODESET_DEVICE, 0666);
-        else if (!strcmp(end, "nvidia-uvm")) {
+        else if (same(end, "nvidia-uvm")) {
             /* The UVM userspace ABI uses consecutive primary and tools minors.
              */
             ret = add_node(&uvm, end, major, 0, 0666);
@@ -184,12 +213,12 @@ int lcompat_nvidia_publish(aether_handle_t bus, struct lcompat_pci *pci,
                 ret = add_node(&uvm, "nvidia-uvm-tools", major, 1, 0660);
         }
     }
-    free(devices);
+    ufree(devices);
     if (ret)
-        fprintf(stderr, "nvidia-open: %s: enumerate NVIDIA device nodes: %s\n",
-                slot, strerror(-ret));
+        lcompat_log("nvidia-open: %s: enumerate NVIDIA device nodes: %d\n",
+                    slot, ret);
     if (!ret && !gpu) {
-        fprintf(stderr, "nvidia-open: %s: no GPU registered by RM\n", slot);
+        lcompat_log("nvidia-open: %s: no GPU registered by RM\n", slot);
         ret = -ENODEV;
     }
     if (!ret) {
@@ -198,8 +227,7 @@ int lcompat_nvidia_publish(aether_handle_t bus, struct lcompat_pci *pci,
         if (!ret)
             rm.nodes = NULL;
         else
-            fprintf(stderr, "nvidia-open: %s: publish RM devices: %s\n", slot,
-                    strerror(-ret));
+            lcompat_log("nvidia-open: %s: publish RM devices: %d\n", slot, ret);
     }
     if (!ret && uvm.count) {
         /* UVM can migrate pages after a fault. An Aether memory slice can
@@ -209,10 +237,10 @@ int lcompat_nvidia_publish(aether_handle_t bus, struct lcompat_pci *pci,
         if (!ret)
             uvm.nodes = NULL;
         else
-            fprintf(stderr, "nvidia-open: %s: publish UVM devices: %s\n", slot,
-                    strerror(-ret));
+            lcompat_log("nvidia-open: %s: publish UVM devices: %d\n", slot,
+                        ret);
     }
-    free(rm.nodes);
-    free(uvm.nodes);
+    ufree(rm.nodes);
+    ufree(uvm.nodes);
     return ret;
 }

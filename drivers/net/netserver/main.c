@@ -1,4 +1,5 @@
 #include "netserver.h"
+#include "wifi.h"
 #include <aether/ambus.h>
 #include <aether/boot.h>
 #include <aether/cpu.h>
@@ -6,6 +7,7 @@
 #include <aether/net-link.h>
 #include <aether/syscall.h>
 #include <aether/string.h>
+#include <aether/wireless.h>
 
 static struct net_service service;
 
@@ -95,9 +97,6 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         result = net_usb_start(&service);
     if (result != AETHER_OK)
         return result;
-    result = publish(bootstrap->endpoint, service.endpoint, "net/0", 1);
-    if (result != AETHER_OK)
-        return result;
     const char ready[] = "net: lwIP service ready";
     if (bootstrap->management) {
         int64_t factory =
@@ -109,7 +108,27 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         (void)aether_destroy_handle((aether_handle_t)factory);
         if (result != AETHER_OK)
             return result;
+        factory = net_wifi_start();
+        if (factory < 0)
+            return (int)factory;
+        result = publish(bootstrap->management, (aether_handle_t)factory,
+                         AETHER_WIFI_SERVICE, 3);
+        (void)aether_destroy_handle((aether_handle_t)factory);
+        if (result != AETHER_OK)
+            return result;
+        factory =
+            aether_channel_create_tagged(service.queue, NET_POSIX_FACTORY_TAG);
+        if (factory < 0)
+            return (int)factory;
+        result = publish(bootstrap->management, (aether_handle_t)factory,
+                         AETHER_NET_POSIX_SERVICE, 4);
+        (void)aether_destroy_handle((aether_handle_t)factory);
+        if (result != AETHER_OK)
+            return result;
     }
+    result = publish(bootstrap->endpoint, service.endpoint, "net/0", 1);
+    if (result != AETHER_OK)
+        return result;
     (void)aether_log_print(AETHER_LOG_INFO, ready, sizeof(ready) - 1);
     const struct aether_queue_header *discovery =
         (const void *)service.discovery.mapping;
@@ -119,7 +138,11 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                                               aether_queue_sequence(header)};
         waits[1] = (struct aether_queue_wait){service.discovery.queue,
                                               aether_queue_sequence(discovery)};
-        bool work = false;
+        size_t count = 2;
+        struct aether_queue_wait wifi = net_wifi_observe();
+        if (wifi.queue)
+            waits[count++] = wifi;
+        bool work = net_wifi_poll(&service);
         result = net_usb_poll(&service, aether_clock(AETHER_CLOCK_MONOTONIC));
         if (result != AETHER_OK)
             return result;
@@ -164,7 +187,6 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         if (work)
             continue;
         uint32_t delay = sys_timeouts_sleeptime();
-        size_t count = 2;
         bool poll_devices = service.probing != NULL;
         for (struct net_interface *iface = service.interfaces; iface != NULL;
              iface = iface->next) {

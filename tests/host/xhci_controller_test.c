@@ -76,7 +76,7 @@ static void completed(struct usb_transfer *transfer, int status) {
 }
 
 int main(void) {
-    uint32_t registers[256] = {0};
+    uint32_t registers[512] = {0};
     struct xhci_endpoint endpoint = {.type = USB_BULK, .packet = 512};
     struct xhci_endpoint ep0 = {.type = USB_CONTROL, .packet = 64};
     struct xhci_endpoint *endpoints[32] = {[1] = &ep0, [3] = &endpoint};
@@ -89,6 +89,26 @@ int main(void) {
                         .doorbells = 128,
                         .event_cycle = 1};
     xhci.host.state = &xhci;
+    uint8_t port_major[] = {0, 3};
+    xhci.port_major = port_major;
+    xhci.host.ports = 1;
+    uint32_t *portsc = &registers[OP_PORTS / 4U];
+    struct usb_port_status port;
+    const uint32_t fault_states[] = {6U << 5, 10U << 5, 1U << 24};
+    for (size_t i = 0; i < 3; ++i) {
+        *portsc = fault_states[i];
+        assert(port_status(&xhci.host, 1, &port) == AETHER_OK &&
+               !port.connected && port.needs_warm_reset);
+        assert(port_reset(&xhci.host, 1) == AETHER_OK && *portsc == (1U << 31));
+    }
+    *portsc = 5U << 5; /* RxDetect on an empty port. */
+    assert(port_status(&xhci.host, 1, &port) == AETHER_OK &&
+           !port.needs_warm_reset);
+    assert(port_reset(&xhci.host, 1) == AETHER_CLOSED);
+    port_major[1] = 2;
+    *portsc = 6U << 5;
+    assert(port_status(&xhci.host, 1, &port) == AETHER_OK &&
+           !port.needs_warm_reset);
     running = &xhci;
     xhci.context_size = 32;
     assert(usb_dma_create(&xhci.host, 8192, &device.contexts) == AETHER_OK);

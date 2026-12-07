@@ -2,6 +2,7 @@
 #include "hotplug.h"
 #include <aether/ambus.h>
 #include <aether/format.h>
+#include <aether/lock.h>
 #include <aether/syscall.h>
 #include <aether/usb-protocol.h>
 
@@ -13,10 +14,14 @@ struct device {
     char name[AMBUS_NAME_SIZE];
     bool seen;
     size_t count;
-    struct hotplug_device **interfaces;
+    struct posix_usb_interface {
+        struct hotplug_device *node;
+        char alias[POSIX_USB_ALIAS_SIZE];
+    } *interfaces;
 };
 
 static struct device *devices, *pending;
+static struct ulock devices_lock;
 static size_t ordinal;
 static aether_handle_t queue, reply, endpoint;
 static const struct aether_queue_header *mapping;
@@ -54,8 +59,8 @@ bool posix_usbclient_observe(struct aether_queue_wait *wait) {
 
 static void release(struct device *d) {
     for (size_t i = 0; i < d->count; ++i)
-        if (d->interfaces[i])
-            posix_hotplug_remove(d->interfaces[i]);
+        if (d->interfaces[i].node)
+            posix_hotplug_remove(d->interfaces[i].node);
     ufree(d->interfaces);
     ufree(d);
 }
@@ -108,13 +113,14 @@ static bool valid_endpoint(const char *s) {
 }
 
 static struct hotplug_device *publish(const char *endpoint_name,
-                                      const struct usb_match_info *id) {
-    char name[AMBUS_NAME_SIZE + 8], alias[80], number[3], properties[128];
+                                      const struct usb_match_info *id,
+                                      char alias[POSIX_USB_ALIAS_SIZE]) {
+    char name[AMBUS_NAME_SIZE + 8], number[3], properties[128];
     const char *suffix = endpoint_name + sizeof(PREFIX) - 1;
     usnprintf(name, sizeof(name), "usb%.16s.%s.%02x", suffix, suffix + 17,
               id->number);
     usnprintf(number, sizeof(number), "%02x", id->number);
-    usnprintf(alias, sizeof(alias),
+    usnprintf(alias, POSIX_USB_ALIAS_SIZE,
               "usb:v%04Xp%04Xd%04Xdc%02Xdsc%02Xdp%02Xic%02Xisc%02Xip%02Xin%02X",
               id->vendor, id->product, id->revision, id->device_class,
               id->device_subclass, id->device_protocol, id->interface_class,
@@ -138,29 +144,60 @@ static void described(const struct usb_control *c) {
             goto failed;
         pending->count = c->actual;
     }
-    if (c->actual != pending->count ||
-        !(pending->interfaces[ordinal] = publish(pending->name, &c->identity)))
+    if (c->actual != pending->count)
+        goto failed;
+    struct posix_usb_interface *iface = &pending->interfaces[ordinal];
+    iface->node = publish(pending->name, &c->identity, iface->alias);
+    if (!iface->node)
         goto failed;
     if (++ordinal < pending->count)
         return;
     pending->seen = true;
+    ulock_lock(&devices_lock);
     pending->next = devices;
     devices = pending;
+    ulock_unlock(&devices_lock);
     pending = NULL;
 failed:
     finish_device();
 }
 
 static void scan_finished(void) {
+    struct device *gone = NULL;
+    ulock_lock(&devices_lock);
     for (struct device **it = &devices; *it;) {
         struct device *d = *it;
         if (d->seen) {
             it = &d->next;
         } else {
             *it = d->next;
-            release(d);
+            d->next = gone;
+            gone = d;
         }
     }
+    ulock_unlock(&devices_lock);
+    while (gone) {
+        struct device *next = gone->next;
+        release(gone);
+        gone = next;
+    }
+}
+
+size_t posix_usbclient_matches(struct posix_usb_match *matches, size_t room) {
+    size_t count = 0;
+    ulock_lock(&devices_lock);
+    for (const struct device *d = devices; d; d = d->next) {
+        for (size_t i = 0; i < d->count; ++i) {
+            if (count < room) {
+                memcpy(matches[count].name, d->name, sizeof(d->name));
+                memcpy(matches[count].alias, d->interfaces[i].alias,
+                       sizeof(matches[count].alias));
+            }
+            ++count;
+        }
+    }
+    ulock_unlock(&devices_lock);
+    return count;
 }
 
 bool posix_usbclient_poll(aether_handle_t bus, uint64_t now) {

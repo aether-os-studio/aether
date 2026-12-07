@@ -1,9 +1,17 @@
 #ifndef POSIX_WORK_H
 #define POSIX_WORK_H
 
+#include "state.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+enum posix_worker_slot {
+    POSIX_WORK_ACCEPT_SLOT = POSIX_PROCESS_LIMIT,
+    POSIX_WORK_SERVICE_SLOT,
+    POSIX_WORK_DRIVER_SLOT,
+    POSIX_WORK_DISPATCHER_SLOT
+};
 
 enum posix_work_kind {
     POSIX_WORK_FRESH,
@@ -15,6 +23,7 @@ enum posix_work_kind {
     POSIX_WORK_MONITOR,
     POSIX_WORK_PROBE,
     POSIX_WORK_SERVICES,
+    POSIX_WORK_DRIVERS,
     POSIX_WORK_CONNECT,
     POSIX_WORK_SIGNAL,
     POSIX_WORK_CONTROL

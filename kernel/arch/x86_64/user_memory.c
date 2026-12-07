@@ -202,6 +202,8 @@ void arch_user_invalidate(uint16_t asid, uint64_t start, uint64_t length) {
 }
 
 void arch_user_invalidate_cpu(void) {
+    if (atomic_load_explicit(&invalidate_pending, memory_order_acquire) == 0)
+        return;
     invalidate_local(invalidate_pcid, invalidate_start, invalidate_length);
     atomic_fetch_sub_explicit(&invalidate_pending, 1, memory_order_release);
 }

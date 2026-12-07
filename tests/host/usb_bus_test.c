@@ -16,6 +16,7 @@ static bool malformed, stalled, reset_fails, address_fails;
 static int poll_result;
 static int64_t now;
 static unsigned int errors;
+static unsigned int warm_resets;
 
 int aether_log_print(enum aether_log_level level, const char *message,
                      size_t length) {
@@ -57,6 +58,13 @@ static int port_status(struct usb_host *host, uint8_t port,
 }
 static int port_reset(struct usb_host *host, uint8_t port) {
     (void)host;
+    if (ports[port].needs_warm_reset) {
+        ++warm_resets;
+        if (!reset_fails) {
+            ports[port].needs_warm_reset = false;
+            ports[port].connected = true;
+        }
+    }
     ports[port].enabled = !reset_fails;
     return reset_fails ? AETHER_FAULT : 0;
 }
@@ -173,6 +181,63 @@ static void ticks(struct usb_bus *bus, unsigned int count) {
     }
 }
 
+static int configure_hub(struct usb_host *host, uint8_t address, uint8_t count,
+                         bool multi_tt, uint8_t think_time) {
+    (void)host;
+    assert(address == 1 && count == 1 && !multi_tt && think_time == 0);
+    return AETHER_OK;
+}
+
+static void superspeed_hub_recovery(void) {
+    struct usb_host_ops hub_ops = ops;
+    hub_ops.hub_configure = configure_hub;
+    struct usb_host host = {.ops = &hub_ops};
+    struct usb_bus parent = {.host = &host};
+    uint8_t data[128] = {0};
+    struct usb_bus_device hub = {.address = 1,
+                                 .topology.speed = USB_SPEED_SUPER,
+                                 .descriptors = {.memory = 1,
+                                                 .mapping = (uintptr_t)data,
+                                                 .size = sizeof(data)}};
+    assert(usb_hub_start(&parent, &hub, now) == AETHER_OK);
+    uint16_t changes = 0xe0; /* BH reset, link state and config error */
+    bool reset = false;
+    for (unsigned int tick = 0; tick < 40; ++tick) {
+        struct usb_transfer *transfer = pending[1];
+        if (transfer != NULL) {
+            pending[1] = NULL;
+            struct usb_setup setup = transfer->setup;
+            if (setup.request == USB_GET_DESCRIPTOR) {
+                data[0] = 12;
+                data[1] = 0x2a;
+                data[2] = 1;
+                transfer->actual = 12;
+            } else if (setup.request == USB_GET_STATUS) {
+                usb_put_le16(data, (reset ? 5U : 6U) << 5);
+                usb_put_le16(data + 2, changes);
+                transfer->actual = 4;
+            } else if (setup.request == USB_CLEAR_FEATURE) {
+                uint16_t bit = setup.value == 29   ? 0x20
+                               : setup.value == 25 ? 0x40
+                               : setup.value == 26 ? 0x80
+                                                   : 0;
+                assert(bit && (changes & bit));
+                changes &= ~bit;
+            } else if (setup.request == USB_SET_FEATURE && setup.value != 8) {
+                assert(setup.value == 28 && !reset);
+                reset = true;
+            } else {
+                assert(setup.request == 12 || setup.value == 8);
+            }
+            transfer->complete(transfer, AETHER_OK);
+        }
+        now += 20000000;
+        assert(usb_hub_poll(hub.hub, now) == AETHER_OK);
+    }
+    assert(reset && changes == 0);
+    assert(usb_hub_stop(hub.hub) == AETHER_OK);
+}
+
 int main(void) {
     struct usb_host host = {.ops = &ops, .ports = 2};
     struct usb_bus bus;
@@ -245,11 +310,28 @@ int main(void) {
     ports[2].enabled = false;
     ticks(&bus, 16);
     assert(attached == 6 && detached == 4);
+    /* A persistent SS link fault with CCS clear can still recover. An
+     * actual unplug that briefly reports SS.Inactive must not be reset. */
+    ports[2].connected = ports[2].enabled = false;
+    ports[2].needs_warm_reset = true;
+    ticks(&bus, 1);
+    assert(detached == 5 && warm_resets == 0);
+    ports[2].needs_warm_reset = false;
+    ticks(&bus, 10);
+    assert(warm_resets == 0);
+    ports[2].needs_warm_reset = true;
+    reset_fails = true;
+    ticks(&bus, 45);
+    assert(warm_resets == 1 && attached == 6);
+    reset_fails = false;
+    ticks(&bus, 45);
+    assert(warm_resets == 2 && attached == 7);
     poll_result = AETHER_FAULT;
     assert(usb_bus_poll(&bus, now) == AETHER_FAULT);
-    assert(allocated == 0 && detached == 6 && bus.host == NULL &&
+    assert(allocated == 0 && detached == 7 && bus.host == NULL &&
            released >= 8);
     usb_bus_stop(&bus);
+    superspeed_hub_recovery();
     assert(usb_test_allocations == 0);
     puts("usb bus: debounce, enumeration, unplug in flight, generation IDs, "
          "retries, timeouts and host loss passed");

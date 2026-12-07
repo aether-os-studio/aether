@@ -27,7 +27,7 @@ static struct hotplug_device *devices;
 static uint64_t next_inode = BUS_INODE_BASE;
 
 /* The VFS consumes a symlink target after lookup releases the registry lock. */
-static char link_text[POSIX_PROCESS_LIMIT + 3][POSIX_MOUNT_PATH_MAX];
+static char link_text[POSIX_WORK_DISPATCHER_SLOT + 1][POSIX_MOUNT_PATH_MAX];
 
 static char *join(const char *a, const char *b, const char *c) {
     size_t x = strlen(a), y = strlen(b), z = strlen(c);

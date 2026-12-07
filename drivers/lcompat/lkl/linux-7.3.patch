@@ -580,3 +580,62 @@
  	clockevents_config_and_register(&clockevent, NSEC_PER_SEC, 1, ULONG_MAX);
  
  	boot_time = lkl_ops->time();
+--- a/arch/lkl/include/asm/thread_info.h
++++ b/arch/lkl/include/asm/thread_info.h
+@@ -31,6 +31,7 @@
+ 	int preempt_count;
+ 	struct lkl_sem *sched_sem;
+ 	struct lkl_jmp_buf sched_jb;
++	bool host_exiting;
+ 	bool dead;
+ 	lkl_thread_t tid;
+ 	struct task_struct *prev_sched;
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -100,7 +100,8 @@
+ 
+ 	switch_to_host_task(task);
+ 	host_task_id--;
+-	set_ti_thread_flag(ti, TIF_SCHED_JB);
++	/* do_exit() may sleep before the task reaches TASK_DEAD. */
++	ti->host_exiting = true;
+ 	lkl_ops->jmp_buf_set(&ti->sched_jb, exit_task);
+ }
+ 
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -13,6 +13,7 @@
+ 	if (!ti->sched_sem)
+ 		return -ENOMEM;
+ 
++	ti->host_exiting = false;
+ 	ti->dead = false;
+ 	ti->prev_sched = NULL;
+ 	ti->tid = 0;
+@@ -89,7 +90,8 @@
+ {
+ 	struct thread_info *_prev = task_thread_info(prev);
+ 	struct thread_info *_next = task_thread_info(next);
+-	unsigned long _prev_flags = _prev->flags;
++	bool jump = test_ti_thread_flag(_prev, TIF_SCHED_JB) ||
++		    (_prev->host_exiting && READ_ONCE(prev->__state) == TASK_DEAD);
+ 	struct lkl_jmp_buf _prev_jb;
+ 
+ 	_current_thread_info = task_thread_info(next);
+@@ -99,14 +101,14 @@
+ 	BUG_ON(!_next->tid);
+ 	lkl_cpu_change_owner(_next->tid);
+ 
+-	if (test_bit(TIF_SCHED_JB, &_prev_flags)) {
++	if (jump) {
+ 		/* Atomic. Must be done before wakeup next */
+ 		clear_ti_thread_flag(_prev, TIF_SCHED_JB);
+ 		_prev_jb = _prev->sched_jb;
+ 	}
+ 
+ 	lkl_ops->sem_up(_next->sched_sem);
+-	if (test_bit(TIF_SCHED_JB, &_prev_flags)) {
++	if (jump) {
+ 		lkl_ops->jmp_buf_longjmp(&_prev_jb, 1);
+ 	} else {
+ 		lkl_ops->sem_down(_prev->sched_sem);

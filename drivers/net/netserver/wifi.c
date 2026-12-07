@@ -1,5 +1,6 @@
 #include "wifi.h"
-#include "hotplug.h"
+#include "netserver.h"
+#include <aether/string.h>
 #include <aether/format.h>
 #include <aether/genl.h>
 #include <aether/syscall.h>
@@ -12,7 +13,6 @@
  * at the boundary, leaving cfg80211 in charge of the command and its state. */
 struct wifi_link {
     struct wifi_link *next;
-    struct hotplug_device *node;
     uint32_t host, local, phy, host_phy;
     bool notify_mapped;
     char name[16];
@@ -23,7 +23,7 @@ struct outstanding {
 };
 struct mirror {
     struct mirror *next;
-    uint64_t token;
+    uint64_t token, client_token;
     bool closing;
     struct outstanding *acks;
 };
@@ -50,21 +50,25 @@ static struct provider *providers;
 static struct dump *dumps;
 static aether_handle_t queue;
 static const struct aether_queue_header *mapping;
-static uint64_t next_tag = 1, next_phy;
+static uint64_t next_tag = 1, next_phy, next_mirror = 1;
 
-int64_t posix_wifi_register(uint64_t owner, aether_handle_t requests) {
-    if (!mapping) {
-        int64_t q = aether_queue_create(AETHER_QUEUE_FAST_CAPACITY);
-        if (q < 0)
-            return q;
-        int64_t address = aether_queue_map((aether_handle_t)q, 0, 0);
-        if (address < 0) {
-            (void)aether_destroy_handle((aether_handle_t)q);
-            return address;
-        }
-        queue = (aether_handle_t)q;
-        mapping = (const void *)(uintptr_t)address;
+int64_t net_wifi_start(void) {
+    int64_t q = aether_queue_create(AETHER_QUEUE_FAST_CAPACITY);
+    if (q < 0)
+        return q;
+    int64_t address = aether_queue_map((aether_handle_t)q, 0, 0);
+    if (address < 0) {
+        (void)aether_destroy_handle((aether_handle_t)q);
+        return address;
     }
+    queue = (aether_handle_t)q;
+    mapping = (const void *)(uintptr_t)address;
+    return aether_channel_create(queue);
+}
+
+int64_t net_wifi_register(uint64_t owner, aether_handle_t requests) {
+    if (!queue || !owner || !requests)
+        return AETHER_INVALID;
     if (!next_tag)
         return AETHER_LIMIT;
     struct provider *p = ucalloc(1, sizeof(*p));
@@ -90,11 +94,27 @@ int64_t posix_wifi_register(uint64_t owner, aether_handle_t requests) {
     providers = p;
     return reply;
 }
-bool posix_wifi_observe(struct aether_queue_wait *w) {
-    if (!queue)
-        return false;
-    *w = (struct aether_queue_wait){queue, aether_queue_sequence(mapping)};
-    return true;
+struct aether_queue_wait net_wifi_observe(void) {
+    return (struct aether_queue_wait){
+        queue, mapping ? aether_queue_sequence(mapping) : 0};
+}
+
+static int notify_link(struct net_service *service, struct wifi_link *link,
+                       bool mapped) {
+    return net_wifi_event(service, AETHER_NET_WIFI_LINK, link->host,
+                          link->host_phy, mapped, NULL, 0);
+}
+
+void net_wifi_snapshot(struct net_service *service) {
+    for (struct provider *p = providers; p; p = p->next)
+        for (struct wifi_link *l = p->links; l; l = l->next)
+            (void)notify_link(service, l, true);
+}
+
+static int deliver(uint64_t token, uint32_t group, const void *bytes,
+                   size_t length) {
+    return net_wifi_event(net_active_service(), AETHER_NET_WIFI_EVENT, token,
+                          group, 0, bytes, length);
 }
 
 static struct wifi_link *lookup(struct provider *p, bool phy, bool host,
@@ -107,16 +127,6 @@ static struct wifi_link *lookup(struct provider *p, bool phy, bool host,
     }
     return NULL;
 }
-bool posix_wifi_phy(uint32_t index, uint32_t *phy) {
-    for (struct provider *p = providers; p; p = p->next) {
-        struct wifi_link *l = lookup(p, false, true, index);
-        if (l) {
-            *phy = l->host_phy;
-            return true;
-        }
-    }
-    return false;
-}
 static void unmap_link(struct provider *p, uint32_t index) {
     struct wifi_link **at = &p->links;
     while (*at && (*at)->local != index)
@@ -124,14 +134,15 @@ static void unmap_link(struct provider *p, uint32_t index) {
     if (*at) {
         struct wifi_link *l = *at;
         *at = l->next;
-        if (!lookup(p, true, false, l->phy))
-            posix_hotplug_remove(l->node);
+        (void)notify_link(net_active_service(), l, false);
         ufree(l);
     }
 }
-static int map_link(struct provider *p, const struct aether_wifi_message *m) {
+static int map_link(struct net_service *service, struct provider *p,
+                    const struct aether_wifi_message *m) {
     if (!m->host_index || !m->ifindex || !m->name[0] ||
-        m->name[sizeof(m->name) - 1])
+        m->name[sizeof(m->name) - 1] ||
+        !net_link_owned(service, m->host_index, p->owner, m->name))
         return AETHER_INVALID;
     for (struct provider *q = providers; q; q = q->next)
         if (lookup(q, false, true, m->host_index))
@@ -150,22 +161,8 @@ static int map_link(struct provider *p, const struct aether_wifi_message *m) {
                             .host_phy =
                                 phy ? phy->host_phy : (uint32_t)next_phy++};
     memcpy(l->name, m->name, sizeof(l->name));
-    if (phy)
-        l->node = phy->node;
-    else {
-        char label[sizeof("phy4294967295")], text[sizeof("4294967295")];
-        usnprintf(label, sizeof(label), "phy%u", l->host_phy);
-        usnprintf(text, sizeof(text), "%u", l->host_phy);
-        const struct hotplug_attribute attrs[] = {{"index", text},
-                                                  {"name", label}};
-        l->node = posix_hotplug_class("ieee80211", label, attrs,
-                                      sizeof(attrs) / sizeof(*attrs));
-        if (!l->node) {
-            ufree(l);
-            return AETHER_NO_MEMORY;
-        }
-    }
     p->links = l;
+    (void)notify_link(service, l, true);
     return 0;
 }
 
@@ -224,10 +221,10 @@ static int translate(struct provider *p, struct nlmsghdr *h, bool to_linux,
     size_t size = h->nlmsg_len;
     if (name_len)
         size = size - (size_t)NLA_ALIGN(name->nla_len) +
-               (size_t)NLA_ALIGN(sizeof(*a) + name_len);
+               ((sizeof(*a) + name_len + 3U) & ~(size_t)3U);
     if (label_len)
         size = size - (size_t)NLA_ALIGN(phy_name->nla_len) +
-               (size_t)NLA_ALIGN(sizeof(*a) + label_len);
+               ((sizeof(*a) + label_len + 3U) & ~(size_t)3U);
     if (size > UINT32_MAX)
         return -EMSGSIZE;
     struct nlmsghdr *out = ucalloc(1, size);
@@ -282,7 +279,7 @@ static int ack(uint64_t token, const struct nlmsghdr *req, int error) {
                    .nlmsg_seq = req->nlmsg_seq,
                    .nlmsg_pid = req->nlmsg_pid},
              .e = {.error = error, .msg = *req}};
-    return posix_inet_wifi_deliver(token, 0, &msg, sizeof(msg));
+    return deliver(token, 0, &msg, sizeof(msg));
 }
 static struct dump **find_dump(uint64_t token, uint32_t seq) {
     struct dump **d = &dumps;
@@ -304,7 +301,7 @@ static void done(struct dump **at, bool notify) {
                .status = d->error};
         if (m.status)
             m.h.nlmsg_flags |= NLM_F_DUMP_INTR;
-        (void)posix_inet_wifi_deliver(d->token, 0, &m, sizeof(m));
+        (void)deliver(d->token, 0, &m, sizeof(m));
     }
     while (d->waiting) {
         struct part *n = d->waiting;
@@ -327,9 +324,11 @@ static void finish_part(struct dump *d, struct provider *p, int error) {
         d->error = error;
 }
 
-static struct mirror *mirror_of(struct provider *p, uint64_t token) {
+static struct mirror *mirror_of(struct provider *p, uint64_t token,
+                                bool client) {
     for (struct mirror *m = p->mirrors; m; m = m->next)
-        if (m->token == token)
+        if (client ? (!m->closing && m->client_token == token)
+                   : m->token == token)
             return m;
     return NULL;
 }
@@ -340,7 +339,7 @@ static void free_mirror(struct mirror **slot, bool disconnected) {
         struct outstanding *a = m->acks;
         m->acks = a->next;
         if (disconnected && !m->closing)
-            (void)ack(m->token, &a->header, -ENODEV);
+            (void)ack(m->client_token, &a->header, -ENODEV);
         ufree(a);
     }
     ufree(m);
@@ -348,9 +347,10 @@ static void free_mirror(struct mirror **slot, bool disconnected) {
 
 static void dispatch(struct provider *p, struct aether_wifi_message m,
                      void *buf, size_t len) {
-    struct mirror *mirror = mirror_of(p, m.socket);
+    struct mirror *mirror = mirror_of(p, m.socket, false);
     if (m.socket && (!mirror || mirror->closing))
         return;
+    uint64_t token = mirror ? mirror->client_token : 0;
     size_t off = 0;
     while (off < len) {
         struct nlmsghdr *h = (void *)((uint8_t *)buf + off);
@@ -371,7 +371,7 @@ static void dispatch(struct provider *p, struct aether_wifi_message m,
                 ufree(old);
             }
         }
-        struct dump **job = find_dump(m.socket, h->nlmsg_seq);
+        struct dump **job = find_dump(token, h->nlmsg_seq);
         if (*job &&
             (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR)) {
             int32_t status = -EPROTO;
@@ -393,7 +393,7 @@ static void dispatch(struct provider *p, struct aether_wifi_message m,
                 continue;
             h = mapped;
         }
-        (void)posix_inet_wifi_deliver(m.socket, m.group, h, h->nlmsg_len);
+        (void)deliver(token, m.group, h, h->nlmsg_len);
         ufree(mapped);
     }
 }
@@ -421,7 +421,42 @@ static void drop(struct provider **at) {
     ufree(p->family);
     ufree(p);
 }
-bool posix_wifi_poll(void) {
+/* A native provider holds a management factory capability. Its return
+ * channel is also the channel to which this handshake sends the reply. */
+static void register_provider(const struct aether_completion *c,
+                              aether_handle_t requests) {
+    struct aether_wifi_message control;
+    if (c->control_length != sizeof(control) || !requests ||
+        c->flags != AETHER_COMPLETION_CHANNEL || c->offset || c->length ||
+        !c->sender_program) {
+        if (requests)
+            (void)aether_destroy_handle(requests);
+        return;
+    }
+    memcpy(&control, c->control, sizeof(control));
+    if (control.operation != AETHER_WIFI_REGISTER ||
+        control.version != AETHER_WIFI_VERSION) {
+        (void)aether_destroy_handle(requests);
+        return;
+    }
+    int64_t reply = net_wifi_register(c->sender_program, requests);
+    control.flags = reply < 0 ? (uint32_t)reply : 0;
+    struct aether_message response = {
+        .capability = reply < 0 ? 0 : (aether_handle_t)reply,
+        .rights = reply < 0 ? 0 : AETHER_RIGHT_WRITE,
+        .control_length = sizeof(control)};
+    memcpy(response.control, &control, sizeof(control));
+    int sent = aether_channel_send(requests, &response);
+    if (reply > 0) {
+        (void)aether_destroy_handle((aether_handle_t)reply);
+        if (sent != AETHER_OK)
+            drop(&providers);
+    } else {
+        (void)aether_destroy_handle(requests);
+    }
+}
+
+bool net_wifi_poll(struct net_service *service) {
     if (!queue)
         return false;
     bool work = false;
@@ -431,17 +466,21 @@ bool posix_wifi_poll(void) {
         if (aether_queue_receive(queue, mapping, &c, &mem))
             break;
         work = true;
+        if (c.tag == 0) {
+            register_provider(&c, mem);
+            continue;
+        }
         struct provider *p = providers;
         while (p && (p->tag != c.tag || p->owner != c.sender_program))
             p = p->next;
         struct aether_wifi_message m;
         if (p && !aether_wifi_decode(&c, &m)) {
             if (m.operation == AETHER_WIFI_MAP && !mem)
-                (void)map_link(p, &m);
+                (void)map_link(service, p, &m);
             else if (m.operation == AETHER_WIFI_UNMAP && !mem)
                 unmap_link(p, m.ifindex);
             else if (mem && c.length >= sizeof(struct nlmsghdr) &&
-                     c.length <= UINT32_MAX) {
+                     c.length <= AETHER_NET_TRANSFER_MAX) {
                 struct nlmsghdr *h = umalloc((size_t)c.length);
                 if (h && !aether_memory_read(mem, 0, h, (size_t)c.length)) {
                     if (m.operation == AETHER_WIFI_FAMILY_INFO &&
@@ -498,11 +537,11 @@ bool posix_wifi_poll(void) {
     }
     return work;
 }
-void posix_wifi_close(uint64_t token) {
+void net_wifi_close(uint64_t token) {
     if (!token)
         return;
     for (struct provider *p = providers; p; p = p->next) {
-        struct mirror *m = mirror_of(p, token);
+        struct mirror *m = mirror_of(p, token, true);
         if (m)
             m->closing = true;
     }
@@ -513,8 +552,19 @@ void posix_wifi_close(uint64_t token) {
             d = &(*d)->next;
 }
 
-static int submit(uint64_t token, uint32_t port, uint32_t flags,
-                  struct nlmsghdr *h) {
+void net_wifi_reset(void) {
+    for (struct provider *p = providers; p; p = p->next)
+        for (struct mirror *m = p->mirrors; m; m = m->next)
+            m->closing = true;
+    while (dumps)
+        done(&dumps, false);
+}
+
+int net_wifi_request(uint64_t token, uint32_t port, uint32_t flags,
+                     struct nlmsghdr *h) {
+    if (!token || h->nlmsg_len < NLMSG_HDRLEN + GENL_HDRLEN)
+        return AETHER_INVALID;
+    h->nlmsg_pid = port;
     bool dumping = (h->nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP;
     struct dump *d = NULL;
     if (dumping) {
@@ -546,11 +596,15 @@ static int submit(uint64_t token, uint32_t port, uint32_t flags,
             error = -ENOMEM;
             break;
         }
-        struct mirror *m = mirror_of(p, token);
+        struct mirror *m = mirror_of(p, token, true);
         struct mirror *fresh = NULL;
-        if (!m) {
+        if (!m && next_mirror) {
             fresh = ucalloc(1, sizeof(*fresh));
             m = fresh;
+            if (m) {
+                m->client_token = token;
+                m->token = next_mirror++;
+            }
         }
         bool wants_ack = !d && (h->nlmsg_flags & NLM_F_ACK);
         struct outstanding *a = wants_ack ? umalloc(sizeof(*a)) : NULL;
@@ -565,7 +619,7 @@ static int submit(uint64_t token, uint32_t port, uint32_t flags,
         r = aether_wifi_send(
             p->requests,
             (struct aether_wifi_message){.operation = AETHER_WIFI_REQUEST,
-                                         .socket = token,
+                                         .socket = m->token,
                                          .port = port,
                                          .flags = flags},
             mapped, mapped->nlmsg_len);
@@ -579,7 +633,6 @@ static int submit(uint64_t token, uint32_t port, uint32_t flags,
         }
         if (fresh) {
             fresh->next = p->mirrors;
-            fresh->token = token;
             p->mirrors = fresh;
         }
         if (a) {
@@ -607,64 +660,9 @@ static int submit(uint64_t token, uint32_t port, uint32_t flags,
     return 0;
 }
 
-int posix_wifi_request(uint64_t token, uint32_t port, uint32_t flags,
-                       const void *bytes, size_t length, bool *handled) {
-    *handled = false;
-    if (length < NLMSG_HDRLEN + GENL_HDRLEN)
-        return 0;
-    struct nlmsghdr head;
-    memcpy(&head, bytes, sizeof(head));
-    if (head.nlmsg_type != GENL_ID_CTRL &&
-        head.nlmsg_type != AETHER_WIFI_FAMILY)
-        return 0;
-    if (head.nlmsg_len != length)
-        return AETHER_INVALID;
-    struct nlmsghdr *h = umalloc(length);
-    if (!h)
-        return AETHER_NO_MEMORY;
-    memcpy(h, bytes, length);
-    int ret = AETHER_INVALID;
-    if (h->nlmsg_len != length || h->nlmsg_type != head.nlmsg_type ||
-        !(h->nlmsg_flags & NLM_F_REQUEST))
-        goto out;
-    h->nlmsg_pid = port;
-    if (h->nlmsg_type == AETHER_WIFI_FAMILY) {
-        *handled = true;
-        ret = submit(token, port, flags, h);
-        goto out;
-    }
-    ret = 0;
-    struct genlmsghdr *gen = NLMSG_DATA(h);
-    if (gen->cmd != CTRL_CMD_GETFAMILY)
-        goto out;
-    struct genl_attrs attrs = genl_payload(h);
-    uint16_t id = 0;
-    (void)genl_value(genl_attr(attrs, CTRL_ATTR_FAMILY_ID), &id, sizeof(id));
-    /* A family cache is populated by an unfiltered controller dump. Queue
-     * the wireless entry before netserver adds its families and NLMSG_DONE. */
-    bool dump = (h->nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP &&
-                !genl_attr(attrs, CTRL_ATTR_FAMILY_ID) &&
-                !genl_attr(attrs, CTRL_ATTR_FAMILY_NAME);
-    if (!dump && id != AETHER_WIFI_FAMILY &&
-        !genl_string(genl_attr(attrs, CTRL_ATTR_FAMILY_NAME),
-                     NL80211_GENL_NAME))
-        goto out;
-    *handled = !dump;
-    struct provider *p = providers;
-    while (p && (!p->family || !p->links))
-        p = p->next;
-    if (!p) {
-        if (!dump)
-            ret = ack(token, h, -ENOENT);
-        goto out;
-    }
-    p->family->nlmsg_seq = h->nlmsg_seq;
-    p->family->nlmsg_pid = port;
-    p->family->nlmsg_flags = dump ? NLM_F_MULTI : 0;
-    ret = posix_inet_wifi_deliver(token, 0, p->family, p->family->nlmsg_len);
-    if (!ret && !dump && (h->nlmsg_flags & NLM_F_ACK))
-        ret = ack(token, h, 0);
-out:
-    ufree(h);
-    return ret;
+const struct nlmsghdr *net_wifi_family(void) {
+    for (struct provider *p = providers; p; p = p->next)
+        if (p->family && p->links)
+            return p->family;
+    return NULL;
 }

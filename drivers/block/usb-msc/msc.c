@@ -8,6 +8,9 @@
 #include <aether/usb-service.h>
 
 #define DATA_OFFSET 4096U
+/* Keep the original CBW and outbound payload intact during REQUEST SENSE. */
+#define SENSE_CBW_OFFSET 64U
+#define SENSE_DATA_OFFSET 128U
 #define MSC_TRANSFER AETHER_BLOCK_MAX_TRANSFER
 #define COMMAND_FAILED (-67)
 /* Linux's usb-storage times out SCSI I/O after 30 s; the probe stays short so
@@ -106,10 +109,11 @@ static int submit_phase(struct msc *msc, uint8_t phase) {
     if (phase == CBW) {
         request.endpoint = msc->output;
         request.length = 31;
+        request.offset = msc->sense ? SENSE_CBW_OFFSET : 0;
     } else if (phase == DATA) {
         request.endpoint = msc->incoming ? msc->input : msc->output;
         request.length = msc->length;
-        request.offset = DATA_OFFSET;
+        request.offset = msc->sense ? SENSE_DATA_OFFSET : DATA_OFFSET;
     } else if (phase == CSW) {
         request.endpoint = msc->input;
         request.offset = 32;
@@ -175,7 +179,8 @@ static int transfer(struct msc *msc, uint8_t phase) {
 
 static int command(struct msc *msc, const uint8_t *cdb, uint8_t size,
                    uint32_t length, bool input) {
-    uint8_t *cbw = (void *)msc->client.buffer.mapping;
+    uint8_t *cbw = (void *)(msc->client.buffer.mapping +
+                            (msc->sense ? SENSE_CBW_OFFSET : 0));
     memset(cbw, 0, 31);
     usb_put_le32(cbw, 0x43425355);
     usb_put_le32(cbw + 4, ++msc->tag);
@@ -291,12 +296,45 @@ static int skip_step(struct msc *msc) {
     return msc->probe == TEST_READY ? transfer(msc, DEVICE_ID) : probe(msc);
 }
 
+static int retry_io(struct msc *msc) {
+    uint8_t *cbw = (void *)msc->client.buffer.mapping;
+    usb_put_le32(cbw + 4, ++msc->tag);
+    msc->io_retried = true;
+    msc->command = true;
+    msc->actual = 0;
+    msc->length = msc->request_length;
+    msc->incoming = cbw[12] == USB_DIR_IN;
+    msc->csw_retry = false;
+    return transfer(msc, CBW);
+}
+
 static int command_done(struct msc *msc, int result) {
     uint8_t *data = (void *)(msc->client.buffer.mapping + DATA_OFFSET);
     msc->command = false;
     if (msc->sense) {
         msc->sense = false;
-        uint8_t key = msc->actual >= 3 ? data[2] & 15U : 0;
+        const uint8_t *sense =
+            (void *)(msc->client.buffer.mapping + SENSE_DATA_OFFSET);
+        unsigned int key = 0xff, asc = 0xff;
+        uint8_t format = msc->actual ? sense[0] & 0x7fU : 0;
+        if (result == AETHER_OK && (format == 0x70 || format == 0x71) &&
+            msc->actual >= 3) {
+            key = sense[2] & 15U;
+            if (msc->actual >= 14 && sense[7] >= 6)
+                asc = sense[12];
+        } else if (result == AETHER_OK && (format == 0x72 || format == 0x73) &&
+                   msc->actual >= 4) {
+            key = sense[1] & 15U;
+            asc = sense[2];
+        }
+        if (msc->ready) {
+            /* Current UNIT ATTENTION after a reset: this command did not run.
+             * A medium change or a deferred error cannot be retried this way.
+             */
+            if ((format == 0x70 || format == 0x72) && key == 6 && asc == 0x29 &&
+                !msc->io_retried)
+                return retry_io(msc);
+        }
         if (!msc->ready && result == AETHER_OK && (key == 6 || key == 2) &&
             msc->retries++ < READY_RETRIES) {
             msc->retry_at =
@@ -511,13 +549,8 @@ static int advance(struct msc *msc) {
         msc->recovery_error = AETHER_OK;
         /* The reset and both halt clears leave the CBW and data intact.
          * Retry the same sector request once before completing its caller. */
-        if (msc->complete != NULL && !msc->sense && !msc->io_retried) {
-            msc->io_retried = true;
-            msc->actual = 0;
-            msc->csw_retry = false;
-            usb_put_le32((void *)(msc->client.buffer.mapping + 4), ++msc->tag);
-            return transfer(msc, CBW);
-        }
+        if (msc->complete != NULL && !msc->sense && !msc->io_retried)
+            return retry_io(msc);
         return command_done(msc, failure);
     }
     default:

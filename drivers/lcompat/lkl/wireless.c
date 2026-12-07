@@ -1,9 +1,9 @@
 #include "wireless.h"
+#include "native.h"
 #include "genl.h"
 #include <aether/genl.h>
 #include <errno.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <linux/genetlink.h>
@@ -26,7 +26,7 @@ static int exchange(int fd, struct genl_request *req, struct nlmsghdr **reply) {
     if (n < (long)sizeof(struct nlmsghdr))
         return n < 0 ? (int)n : -EPROTO;
     size_t size = (size_t)n;
-    struct nlmsghdr *h = malloc(size);
+    struct nlmsghdr *h = umalloc(size);
     if (!h)
         return -ENOMEM;
     n = lkl_sys_recv(fd, h, size, 0);
@@ -45,7 +45,7 @@ static int exchange(int fd, struct genl_request *req, struct nlmsghdr **reply) {
         return 0;
     } else
         result = -EPROTO;
-    free(h);
+    ufree(h);
     return result;
 }
 
@@ -70,13 +70,13 @@ int lcompat_wifi_family(int fd, struct nlmsghdr **description) {
     uint16_t id;
     if (!genl_value(genl_attr(genl_payload(reply), CTRL_ATTR_FAMILY_ID), &id,
                     sizeof(id))) {
-        free(reply);
+        ufree(reply);
         return -EPROTO;
     }
     if (description)
         *description = reply;
     else
-        free(reply);
+        ufree(reply);
     return id;
 }
 

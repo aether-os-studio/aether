@@ -17,8 +17,8 @@ struct posix_worker {
 };
 
 /* The extra slot accepts connections before they have a process record. */
-static struct posix_worker workers[POSIX_PROCESS_LIMIT + 2];
-static _Atomic uintptr_t worker_stacks[POSIX_PROCESS_LIMIT + 2];
+static struct posix_worker workers[POSIX_WORK_DISPATCHER_SLOT];
+static _Atomic uintptr_t worker_stacks[POSIX_WORK_DISPATCHER_SLOT];
 static void (*run_work)(const struct posix_work *);
 static void (*work_done)(size_t);
 
@@ -77,7 +77,7 @@ static void worker_release(struct posix_worker *worker) {
 }
 
 bool posix_work_prepare(size_t slot) {
-    if (slot > POSIX_PROCESS_LIMIT + 1)
+    if (slot >= POSIX_WORK_DISPATCHER_SLOT)
         return false;
     struct posix_worker *worker = &workers[slot];
     if (worker->thread != 0) {
@@ -165,11 +165,11 @@ void posix_work_retire(size_t slot) {
 
 size_t posix_work_current_slot(void) {
     uintptr_t here = (uintptr_t)&here;
-    for (size_t index = 0; index < POSIX_PROCESS_LIMIT + 2; ++index) {
+    for (size_t index = 0; index < POSIX_WORK_DISPATCHER_SLOT; ++index) {
         uintptr_t stack =
             atomic_load_explicit(&worker_stacks[index], memory_order_relaxed);
         if (stack != 0 && here >= stack && here - stack < POSIX_WORK_STACK)
             return index;
     }
-    return POSIX_PROCESS_LIMIT + 2;
+    return POSIX_WORK_DISPATCHER_SLOT;
 }

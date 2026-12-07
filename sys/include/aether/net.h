@@ -58,8 +58,14 @@ enum aether_net_operation {
     AETHER_NET_EVENT,
     AETHER_NET_TCP_INFO,
     AETHER_NET_PENDING,
-    AETHER_NET_SET_LINK_UP
+    AETHER_NET_SET_LINK_UP,
+    AETHER_NET_WIFI_REGISTER,
+    AETHER_NET_WIFI_CLOSE,
+    AETHER_NET_WIFI_EVENT,
+    AETHER_NET_WIFI_LINK
 };
+
+#define AETHER_NET_POSIX_SERVICE "net/posix"
 
 struct aether_net_tcp_info {
     uint32_t state, options, retransmits, window_scale;

@@ -1,19 +1,18 @@
-#define _GNU_SOURCE
 #include "pci-host.h"
+#include "host-thread.h"
+#include "native.h"
 #include <aether/io.h>
+#include <aether/lock.h>
 #include <aether/syscall.h>
 #include <errno.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <unistd.h>
 #include <lkl.h>
 #include <lkl_host.h>
+
+#define PCI_BUS_NUMBERS_OFFSET 0x18U
 
 struct bar {
     struct bar *next;
@@ -24,13 +23,32 @@ struct bar {
     bool probe_low, probe_high;
 };
 
+struct pci_bridge {
+    struct pci_bridge *next;
+    struct aether_device_info info;
+    uint32_t bus_numbers;
+    uint8_t *configuration;
+    uint8_t *cached;
+    bool exposed;
+};
+
 struct dma_extent {
     uint64_t offset;
     struct aether_dma_run run;
 };
 
+struct wc_mapping {
+    struct wc_mapping *next;
+    uintptr_t base, returned;
+    uint64_t physical;
+    size_t size;
+};
+
 struct lcompat_pci {
     struct bar *bars, *control;
+    struct pci_bridge *bridges;
+    aether_handle_t devices;
+    struct wc_mapping *wc_mappings;
     struct dma_extent *extents;
     size_t extent_count;
     aether_handle_t ram;
@@ -38,29 +56,185 @@ struct lcompat_pci {
     uintptr_t vmap_base;
     size_t vmap_size;
     size_t size, page_size;
+    uint8_t root_bus;
     uint8_t *page_cache;
-    pthread_t poller;
-    struct timespec poll_interval;
+    lkl_thread_t poller, presence;
+    uint64_t poll_interval;
     atomic_int irq;
-    bool polling;
+    atomic_bool closing;
     struct lkl_host_operations original;
     struct lkl_host_operations *operations;
 };
 
 /* The LKL host memory callbacks have no context argument. */
 static struct lcompat_pci *active;
-static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct ulock cache_lock = ULOCK_INITIALIZER;
+static struct ulock bridge_config_lock = ULOCK_INITIALIZER;
 
 const struct aether_device_info *
 lcompat_pci_identity(const struct lcompat_pci *pci) {
     return &pci->control->info;
 }
 
+static bool device_present(const struct lcompat_pci *pci) {
+    const struct bar *bar = pci->control;
+    int64_t identity = aether_pci_read(bar->memory, 0, 4);
+    return identity >= 0 &&
+           (uint32_t)identity ==
+               ((uint32_t)bar->info.pci_device << 16 | bar->info.pci_vendor);
+}
+
+static void watch_presence(void *argument) {
+    struct lcompat_pci *pci = argument;
+    bool missing = false;
+    while (!atomic_load_explicit(&pci->closing, memory_order_acquire)) {
+        bool present = device_present(pci);
+        /* Avoid Linux teardown if workers are waiting for removed hardware. */
+        if (!present && missing)
+            aether_program_exit(0);
+        missing = !present;
+        lcompat_delay(UINT64_C(250000000));
+    }
+}
+
+static void pci_slot(const struct aether_device_info *info, char name[13]) {
+    usnprintf(name, 13, "%04x:%02x:%02x.%x", info->pci_segment, info->pci_bus,
+              info->pci_slot, info->pci_function);
+}
+
+static int add_bridge(struct lcompat_pci *pci,
+                      const struct aether_device_info *info) {
+    int64_t numbers = aether_device_config(pci->devices, info->index,
+                                           PCI_BUS_NUMBERS_OFFSET, 4);
+    if (numbers < 0)
+        return lcompat_errno(numbers);
+
+    struct pci_bridge *bridge = ucalloc(1, sizeof(*bridge));
+    if (!bridge)
+        return -ENOMEM;
+    bridge->info = *info;
+    bridge->bus_numbers = (uint32_t)numbers;
+    uint8_t primary = (uint8_t)bridge->bus_numbers;
+    uint8_t secondary = (uint8_t)(bridge->bus_numbers >> 8);
+    uint8_t subordinate = (uint8_t)(bridge->bus_numbers >> 16);
+    if (primary != info->pci_bus || secondary <= primary ||
+        subordinate < secondary) {
+        ufree(bridge);
+        return 0;
+    }
+    bridge->next = pci->bridges;
+    pci->bridges = bridge;
+    return 0;
+}
+
+static void free_bridge(struct pci_bridge *bridge) {
+    ufree(bridge->configuration);
+    ufree(bridge->cached);
+    ufree(bridge);
+}
+
+static int select_bridge_chain(struct lcompat_pci *pci) {
+    uint8_t bus = pci->control->info.pci_bus;
+    while (true) {
+        struct pci_bridge *parent = NULL;
+        for (struct pci_bridge *bridge = pci->bridges; bridge;
+             bridge = bridge->next) {
+            uint8_t primary = (uint8_t)bridge->bus_numbers;
+            uint8_t secondary = (uint8_t)(bridge->bus_numbers >> 8);
+            if (secondary == bus && primary == bridge->info.pci_bus) {
+                parent = bridge;
+                break;
+            }
+        }
+        if (!parent)
+            break;
+        parent->exposed = true;
+        bus = parent->info.pci_bus;
+    }
+    pci->root_bus = bus;
+
+    struct pci_bridge **link = &pci->bridges;
+    while (*link) {
+        struct pci_bridge *bridge = *link;
+        if (!bridge->exposed) {
+            *link = bridge->next;
+            free_bridge(bridge);
+            continue;
+        }
+        bridge->configuration = ucalloc(1, AETHER_PCI_CONFIG_SPACE_SIZE);
+        bridge->cached = ucalloc(AETHER_PCI_CONFIG_SPACE_SIZE / 4, 1);
+        if (!bridge->configuration || !bridge->cached)
+            return -ENOMEM;
+        for (unsigned int byte = 0; byte < 4; ++byte)
+            bridge->configuration[PCI_BUS_NUMBERS_OFFSET + byte] =
+                (uint8_t)(bridge->bus_numbers >> (byte * 8));
+        bridge->cached[PCI_BUS_NUMBERS_OFFSET / 4] = 1;
+        link = &bridge->next;
+    }
+    return 0;
+}
+
+int lcompat_pci_discover(const struct aether_bootstrap *boot, const char *path,
+                         const char *const *aliases) {
+    if (!boot->devices || boot->argument_count != 1)
+        return -EINVAL;
+    struct aether_archive archive = {0};
+    int result = 0;
+    char previous[13] = {0};
+    for (uint64_t offset = 0;; offset += sizeof(struct aether_device_info)) {
+        struct aether_device_info info;
+        int64_t n = aether_get_kernel_info(AETHER_INFO_DEVICES, offset, &info,
+                                           sizeof(info));
+        if (n != sizeof(info)) {
+            if (n && !result)
+                result = -EIO;
+            break;
+        }
+        if (info.kind != AETHER_DEVICE_PCI_BAR)
+            continue;
+        char slot[sizeof(previous)] = {0};
+        pci_slot(&info, slot);
+        /* The catalog emits all BARs of a function together. */
+        if (!memcmp(previous, slot, sizeof(slot)))
+            continue;
+        memcpy(previous, slot, sizeof(slot));
+        int64_t revision =
+            aether_device_config(boot->devices, info.index, 8, 4);
+        if (revision < 0)
+            continue;
+        char alias[sizeof(
+            "pci:v00000000d00000000sv00000000sd00000000bc00sc00i00")];
+        usnprintf(alias, sizeof(alias),
+                  "pci:v%08Xd%08Xsv%08Xsd%08Xbc%02Xsc%02Xi%02X",
+                  info.pci_vendor, info.pci_device, info.pci_subsystem_vendor,
+                  info.pci_subsystem_device, (unsigned)revision >> 24,
+                  ((unsigned)revision >> 16) & 255U,
+                  ((unsigned)revision >> 8) & 255U);
+        if (!lcompat_matches(alias, aliases))
+            continue;
+        if (!archive.data) {
+            int error = lcompat_archive_open(boot, &archive);
+            if (error)
+                return error;
+        }
+        aether_handle_t child;
+        int error = lcompat_spawn(boot, &archive, path, slot, &child);
+        if (error) {
+            lcompat_log("lcompat: %s: failed to start %s (%d)", path, slot,
+                        error);
+            if (!result)
+                result = error;
+        } else {
+            (void)aether_destroy_handle(child);
+        }
+    }
+    lcompat_archive_close(&archive);
+    return result;
+}
+
 void lcompat_pci_host_set_irq_interval(struct lcompat_pci *pci,
                                        unsigned int microseconds) {
-    pci->poll_interval =
-        (struct timespec){.tv_sec = microseconds / 1000000,
-                          .tv_nsec = (microseconds % 1000000) * 1000};
+    pci->poll_interval = (uint64_t)microseconds * 1000;
 }
 
 static struct bar *find_region(uint64_t physical, size_t length) {
@@ -76,13 +250,13 @@ int64_t lcompat_pci_gather(struct lcompat_pci *pci,
                            const unsigned long *addresses, size_t pages,
                            size_t page_size, bool iomem, uint32_t protections,
                            uint32_t cache) {
-    struct aether_device_range *ranges = calloc(pages, sizeof(*ranges));
+    struct aether_device_range *ranges = ucalloc(pages, sizeof(*ranges));
     if (!ranges)
         return -ENOMEM;
     aether_handle_t source = pci->ram;
     uint64_t base = pci->base, size = pci->size;
     int64_t result = -EINVAL;
-    pthread_mutex_lock(&cache_lock);
+    ulock_lock(&cache_lock);
     if (iomem) {
         struct bar *b = pages ? find_region(addresses[0], page_size) : NULL;
         if (!b)
@@ -113,8 +287,8 @@ int64_t lcompat_pci_gather(struct lcompat_pci *pci,
     if (result < 0)
         result = -ENOMEM;
 out:
-    pthread_mutex_unlock(&cache_lock);
-    free(ranges);
+    ulock_unlock(&cache_lock);
+    ufree(ranges);
     return result;
 }
 
@@ -127,9 +301,74 @@ static void *map_io(long physical, unsigned long size) {
     return (char *)b->mapping + ((unsigned long)physical - b->info.address);
 }
 
+static void *map_io_wc(long address, unsigned long size) {
+    uint64_t physical = (unsigned long)address;
+    struct bar *bar = size ? find_region(physical, size) : NULL;
+    if (!bar)
+        return map_io(address, size);
+
+    size_t mask = active->page_size - 1;
+    size_t head = physical & mask;
+    if (size > SIZE_MAX - head - mask)
+        return NULL;
+    uint64_t start = physical - head;
+    size_t bytes = (head + size + mask) & ~mask;
+    if (find_region(start, bytes) != bar)
+        return map_io(address, size);
+
+    struct wc_mapping *mapping = umalloc(sizeof(*mapping));
+    if (!mapping)
+        return NULL;
+    uint32_t protections = AETHER_PROT_READ | AETHER_PROT_WRITE;
+    int64_t view =
+        aether_device_slice(bar->memory, start - bar->info.address, bytes,
+                            protections, AETHER_SLICE_WRITE_COMBINE);
+    int64_t base = view;
+    if (view >= 0) {
+        base = aether_map_any(0, view, 0, bytes, protections);
+        (void)aether_destroy_handle(view);
+    }
+    if (base < 0) {
+        ufree(mapping);
+        return NULL;
+    }
+    *mapping = (struct wc_mapping){.next = active->wc_mappings,
+                                   .base = (uintptr_t)base,
+                                   .returned = (uintptr_t)base + head,
+                                   .physical = start,
+                                   .size = bytes};
+    active->wc_mappings = mapping;
+    return (void *)mapping->returned;
+}
+
+static void drop_wc_mapping(struct wc_mapping **link) {
+    struct wc_mapping *mapping = *link;
+    *link = mapping->next;
+    (void)aether_unmap(0, mapping->base, mapping->size);
+    ufree(mapping);
+}
+
+static void unmap_io(void *address) {
+    /* The other ioremap addresses are offsets into the lifetime BAR maps. */
+    for (struct wc_mapping **link = &active->wc_mappings; *link;
+         link = &(*link)->next) {
+        if ((*link)->returned == (uintptr_t)address) {
+            drop_wc_mapping(link);
+            return;
+        }
+    }
+}
+
 static int physical_io(const void *addr, unsigned long size,
                        unsigned long *out) {
     uintptr_t address = (uintptr_t)addr;
+    for (const struct wc_mapping *m = active->wc_mappings; m; m = m->next) {
+        if (address >= m->base && size <= m->size &&
+            address - m->base <= m->size - size) {
+            *out = m->physical + address - m->base;
+            return 0;
+        }
+    }
     for (struct bar *b = active->bars; b; b = b->next) {
         uintptr_t base = (uintptr_t)b->mapping;
         if (base && address >= base && size <= b->info.size &&
@@ -179,12 +418,8 @@ static int access_io(const volatile void *addr, void *val, int size,
     uintptr_t address = (uintptr_t)addr;
     if (address <= UINT16_MAX)
         return access_port(address, val, size, write);
-    for (struct bar *b = active->bars; b; b = b->next) {
-        uintptr_t base = (uintptr_t)b->mapping;
-        if (!base || address < base || size <= 0 ||
-            (unsigned)size > b->info.size ||
-            address - base > b->info.size - (unsigned)size)
-            continue;
+    unsigned long physical;
+    if (size > 0 && !physical_io((const void *)addr, size, &physical)) {
 #define ACCESS(type)                                                           \
     do {                                                                       \
         type v;                                                                \
@@ -240,14 +475,14 @@ int lcompat_pci_host_reserve_ram(struct lcompat_pci *pci, size_t size) {
             goto fail;
         }
         struct dma_extent *next =
-            reallocarray(extents, (size_t)index + 1, sizeof(*next));
+            urealloc(extents, ((size_t)index + 1) * sizeof(*next));
         if (!next)
             goto fail;
         extents = next;
         extents[index++] = (struct dma_extent){offset, run};
         offset += run.length;
     }
-    uint8_t *cache = calloc(size / pci->page_size, 1);
+    uint8_t *cache = ucalloc(size / pci->page_size, 1);
     if (!cache)
         goto fail;
     pci->ram = (aether_handle_t)h;
@@ -257,7 +492,7 @@ int lcompat_pci_host_reserve_ram(struct lcompat_pci *pci, size_t size) {
     pci->size = size;
     return 0;
 fail:
-    free(extents);
+    ufree(extents);
     aether_destroy_handle((aether_handle_t)h);
     return result;
 }
@@ -306,13 +541,13 @@ static int set_ram_cache(void *address, unsigned long size,
         (size | offset) % active->page_size)
         return -EINVAL;
     uint32_t cache = cache_mode(prot);
-    pthread_mutex_lock(&cache_lock);
+    ulock_lock(&cache_lock);
     int ret = map_range(address, active->ram, offset, size,
                         AETHER_PROT_READ | AETHER_PROT_WRITE, cache, true);
     if (!ret)
         memset(active->page_cache + offset / active->page_size, cache,
                size / active->page_size);
-    pthread_mutex_unlock(&cache_lock);
+    ulock_unlock(&cache_lock);
     return ret;
 }
 
@@ -325,9 +560,8 @@ static unsigned long reserve_vmalloc(unsigned long hint, unsigned long size) {
                                          .length = size};
     int64_t address = aether_map(&options);
     if (address < 0) {
-        fprintf(stderr,
-                "lcompat: could not reserve %lu bytes for vmalloc: %lld\n",
-                size, (long long)address);
+        lcompat_log("lcompat: could not reserve %lu bytes for vmalloc: %lld\n",
+                    size, (long long)address);
         return 0;
     }
     active->vmap_base = (uintptr_t)address;
@@ -427,7 +661,7 @@ static void *map_shared(void *address, unsigned long offset, unsigned long size,
     bool replace = in_vmalloc((uintptr_t)address, size);
     if (memory == active->ram && cache == AETHER_SLICE_DEFAULT) {
         unsigned long done = 0;
-        pthread_mutex_lock(&cache_lock);
+        ulock_lock(&cache_lock);
         while (done < size) {
             size_t index = (offset + done) / active->page_size;
             unsigned long bytes = active->page_size;
@@ -440,12 +674,12 @@ static void *map_shared(void *address, unsigned long offset, unsigned long size,
                           flags, cache, replace)) {
                 if (done)
                     (void)unmap_shared(address, done);
-                pthread_mutex_unlock(&cache_lock);
+                ulock_unlock(&cache_lock);
                 return NULL;
             }
             done += bytes;
         }
-        pthread_mutex_unlock(&cache_lock);
+        ulock_unlock(&cache_lock);
         return address;
     }
     return map_range(address, memory, offset, size, flags, cache, replace)
@@ -465,14 +699,18 @@ static struct lkl_pci_dev *add_device(const char *name, void *ram,
     return (struct lkl_pci_dev *)active;
 }
 
-static void *poll_interrupt(void *arg) {
+static unsigned int root_bus(struct lkl_pci_dev *handle) {
+    const struct lcompat_pci *pci = (const void *)handle;
+    return pci->root_bus;
+}
+
+static void poll_interrupt(void *arg) {
     struct lcompat_pci *pci = arg;
     int irq;
     while ((irq = atomic_load(&pci->irq)) > 0) {
         (void)lkl_trigger_irq(irq);
-        nanosleep(&pci->poll_interval, NULL);
+        lcompat_delay(pci->poll_interval);
     }
-    return NULL;
 }
 
 static int init_irq(struct lkl_pci_dev *handle, int irq) {
@@ -480,11 +718,11 @@ static int init_irq(struct lkl_pci_dev *handle, int irq) {
     if (irq <= 0)
         return -EINVAL;
     atomic_store(&pci->irq, irq);
-    int err = pthread_create(&pci->poller, NULL, poll_interrupt, pci);
-    pci->polling = !err;
-    if (err)
-        atomic_store(&pci->irq, 0);
-    return -err;
+    pci->poller = aether_lkl_thread_create(poll_interrupt, pci);
+    if (pci->poller)
+        return 0;
+    atomic_store(&pci->irq, 0);
+    return -ENOMEM;
 }
 
 static void remove_device(struct lkl_pci_dev *handle) {
@@ -492,9 +730,9 @@ static void remove_device(struct lkl_pci_dev *handle) {
     atomic_store(&pci->irq, 0);
 }
 
-static struct bar *config_bar(int where, bool *high) {
+static struct bar *config_bar(struct lcompat_pci *pci, int where, bool *high) {
     unsigned index = (unsigned)(where - 0x10) / 4;
-    for (struct bar *b = active->bars; b; b = b->next) {
+    for (struct bar *b = pci->bars; b; b = b->next) {
         *high = index != b->info.pci_bar;
         if (!*high ||
             ((b->flags & 7U) == 4U && index == (unsigned)b->info.pci_bar + 1))
@@ -503,49 +741,137 @@ static struct bar *config_bar(int where, bool *high) {
     return NULL;
 }
 
-static int config_read(struct lkl_pci_dev *handle, int where, int size,
-                       void *value) {
-    (void)handle;
+static struct pci_bridge *find_bridge(struct lcompat_pci *pci, unsigned int bus,
+                                      unsigned int devfn) {
+    for (struct pci_bridge *bridge = pci->bridges; bridge;
+         bridge = bridge->next) {
+        if (bridge->info.pci_bus == bus &&
+            bridge->info.pci_slot == devfn >> 3 &&
+            bridge->info.pci_function == (devfn & 7U))
+            return bridge;
+    }
+    return NULL;
+}
+
+static int bridge_config_access(struct lcompat_pci *pci,
+                                struct pci_bridge *bridge, int where, int size,
+                                uint32_t *value, bool write) {
+    if (where < 0 || (size != 1 && size != 2 && size != 4) || where % size ||
+        (unsigned int)where > AETHER_PCI_CONFIG_SPACE_SIZE - (unsigned int)size)
+        return -EINVAL;
+
+    /* The host exposes bridge windows, while bridge BARs and ROM have no
+     * backing. BAR sizing writes must read back zero for them. */
+    if ((where >= 0x10 && (unsigned int)where < PCI_BUS_NUMBERS_OFFSET) ||
+        (where >= 0x38 && where < 0x3c)) {
+        if (!write)
+            *value = 0;
+        return size;
+    }
+
+    ulock_lock(&bridge_config_lock);
+    unsigned int end = (unsigned int)where + (unsigned int)size;
+    for (unsigned int offset = (unsigned int)where & ~3U; offset < end;
+         offset += 4) {
+        unsigned int index = offset / 4;
+        if (bridge->cached[index])
+            continue;
+        int64_t dword =
+            aether_device_config(pci->devices, bridge->info.index, offset, 4);
+        if (dword < 0) {
+            ulock_unlock(&bridge_config_lock);
+            return -EIO;
+        }
+        for (unsigned int byte = 0; byte < 4; ++byte)
+            bridge->configuration[offset + byte] =
+                (uint8_t)((uint64_t)dword >> (byte * 8));
+        bridge->cached[index] = 1;
+    }
+
+    if (write) {
+        for (int byte = 0; byte < size; ++byte)
+            bridge->configuration[where + byte] =
+                (uint8_t)(*value >> (byte * 8));
+    } else {
+        *value = 0;
+        for (int byte = 0; byte < size; ++byte)
+            *value |= (uint32_t)bridge->configuration[where + byte]
+                      << (byte * 8);
+    }
+    ulock_unlock(&bridge_config_lock);
+    return size;
+}
+
+static bool is_gpu_function(const struct lcompat_pci *pci, unsigned int bus,
+                            unsigned int devfn) {
+    return pci->control->info.pci_bus == bus &&
+           pci->control->info.pci_slot == devfn >> 3 &&
+           pci->control->info.pci_function == (devfn & 7U);
+}
+
+static int config_read(struct lkl_pci_dev *handle, unsigned int bus,
+                       unsigned int devfn, int where, int size, void *value) {
+    struct lcompat_pci *pci = (void *)handle;
     if (size != 1 && size != 2 && size != 4)
         return -EINVAL;
-    int64_t bits = aether_pci_read(active->control->memory, where, size);
+
+    struct pci_bridge *bridge = find_bridge(pci, bus, devfn);
+    if (bridge) {
+        uint32_t bits;
+        int result =
+            bridge_config_access(pci, bridge, where, size, &bits, false);
+        if (result < 0)
+            return result;
+        memcpy(value, &bits, size);
+        return size;
+    }
+    if (!is_gpu_function(pci, bus, devfn))
+        return -ENODEV;
+
+    int64_t bits = aether_pci_read(pci->control->memory, where, size);
     if (bits < 0)
         return -EIO;
     if (where >= 0x10 && where < 0x28) {
         bool high;
-        struct bar *b = config_bar(where, &high);
+        struct bar *b = config_bar(pci, where, &high);
         if (!b)
             bits = 0;
         else if (high ? b->probe_high : b->probe_low) {
             uint64_t mask = ~(b->info.size - 1) | b->flags;
             bits = (uint32_t)(mask >> ((high ? 32 : 0) + (where % 4) * 8));
         }
-    } else if (where >= 0x30 && where < 0x34)
+    } else if (where >= 0x30 && where < 0x34) {
         bits = 0; /* The catalog does not expose a writable PCI ROM BAR. */
+    }
     uint32_t result = (uint32_t)bits;
     memcpy(value, &result, size);
     return size;
 }
 
-static int config_write(struct lkl_pci_dev *handle, int where, int size,
-                        void *value) {
-    (void)handle;
+static int config_write(struct lkl_pci_dev *handle, unsigned int bus,
+                        unsigned int devfn, int where, int size, void *value) {
+    struct lcompat_pci *pci = (void *)handle;
     if (size != 1 && size != 2 && size != 4)
         return -EINVAL;
     uint32_t bits = 0;
     memcpy(&bits, value, size);
+    struct pci_bridge *bridge = find_bridge(pci, bus, devfn);
+    if (bridge)
+        return bridge_config_access(pci, bridge, where, size, &bits, true);
+    if (!is_gpu_function(pci, bus, devfn))
+        return -ENODEV;
     if ((where >= 0x10 && where < 0x28) || (where >= 0x30 && where < 0x34)) {
         /* Linux sizes BARs by writing ones. The Aether PCI enumerator owns
          * their placement, so consume these probes in the virtual bridge. */
         if (where < 0x28 && size == 4) {
             bool high;
-            struct bar *b = config_bar(where, &high);
+            struct bar *b = config_bar(pci, where, &high);
             if (b)
                 *(high ? &b->probe_high : &b->probe_low) = bits == UINT32_MAX;
         }
         return size;
     }
-    return aether_pci_write(active->control->memory, where, size, bits) ==
+    return aether_pci_write(pci->control->memory, where, size, bits) ==
                    AETHER_OK
                ? size
                : -EIO;
@@ -553,8 +879,8 @@ static int config_write(struct lkl_pci_dev *handle, int where, int size,
 
 static void *resource(struct lkl_pci_dev *handle, unsigned long size,
                       int index) {
-    (void)handle;
-    for (struct bar *b = active->bars; b; b = b->next)
+    struct lcompat_pci *pci = (void *)handle;
+    for (struct bar *b = pci->bars; b; b = b->next)
         if (b->info.pci_bar == index && b->mapping && size == b->info.size)
             return (void *)(uintptr_t)b->info.address;
     return NULL;
@@ -594,21 +920,22 @@ static void dma_unmap(struct lkl_pci_dev *handle, unsigned long long address,
 static struct lkl_dev_pci_ops pci_ops = {.add = add_device,
                                          .remove = remove_device,
                                          .irq_init = init_irq,
+                                         .root_bus = root_bus,
                                          .read = config_read,
                                          .write = config_write,
                                          .resource_alloc = resource,
                                          .map_page = dma_address,
                                          .unmap_page = dma_unmap};
 
-static int open_bar(struct lcompat_pci *pci,
+static int open_bar(struct lcompat_pci *pci, aether_handle_t devices,
                     const struct aether_device_info *info) {
-    struct bar *b = calloc(1, sizeof(*b));
+    struct bar *b = ucalloc(1, sizeof(*b));
     if (!b)
         return -ENOMEM;
-    int64_t h = aether_pci_open_bar(info->index);
+    int64_t h = aether_device_open(devices, info->index);
     if (h < 0) {
-        free(b);
-        return (int)h;
+        ufree(b);
+        return lcompat_errno(h);
     }
     b->info = *info;
     b->memory = (aether_handle_t)h;
@@ -631,14 +958,18 @@ static int open_bar(struct lcompat_pci *pci,
     return 0;
 }
 
-int lcompat_pci_host_open(const char *slot, struct lkl_host_operations *ops,
+int lcompat_pci_host_open(aether_handle_t devices, const char *slot,
+                          struct lkl_host_operations *ops,
                           struct lcompat_pci **out) {
+    if (!devices)
+        return -EACCES;
     if (active)
         return -EBUSY;
-    struct lcompat_pci *pci = calloc(1, sizeof(*pci));
+    struct lcompat_pci *pci = ucalloc(1, sizeof(*pci));
     if (!pci)
         return -ENOMEM;
     lcompat_pci_host_set_irq_interval(pci, 1000);
+    pci->devices = devices;
     int result = 0;
     struct aether_device_info info;
     for (uint64_t offset = 0;; offset += sizeof(info)) {
@@ -650,24 +981,46 @@ int lcompat_pci_host_open(const char *slot, struct lkl_host_operations *ops,
             result = -EIO;
             break;
         }
+        if (info.kind == AETHER_DEVICE_PCI_BRIDGE) {
+            char name[sizeof("ffff:ff:ff.f")];
+            pci_slot(&info, name);
+            if (strlen(slot) == sizeof(name) - 1 && !memcmp(slot, name, 4) &&
+                (result = add_bridge(pci, &info)) != 0)
+                break;
+            continue;
+        }
         if (info.kind != AETHER_DEVICE_PCI_BAR)
             continue;
         char name[sizeof("ffff:ff:ff.f")];
-        snprintf(name, sizeof(name), "%04x:%02x:%02x.%x", info.pci_segment,
-                 info.pci_bus, info.pci_slot, info.pci_function);
-        if (!strcmp(slot, name) && (result = open_bar(pci, &info)) != 0)
+        pci_slot(&info, name);
+        if (strlen(slot) == sizeof(name) - 1 &&
+            !memcmp(slot, name, sizeof(name)) &&
+            (result = open_bar(pci, devices, &info)) != 0)
             break;
     }
     if (result || !pci->control) {
         lcompat_pci_host_close(pci);
         return result ? result : -ENODEV;
     }
-    long page_size = sysconf(_SC_PAGESIZE);
-    if (page_size <= 0) {
+    result = select_bridge_chain(pci);
+    if (result) {
+        lcompat_pci_host_close(pci);
+        return result;
+    }
+    struct aether_kernel_info system;
+    if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &system, sizeof(system)) !=
+            sizeof(system) ||
+        !system.page_size) {
         lcompat_pci_host_close(pci);
         return -EINVAL;
     }
-    pci->page_size = page_size;
+    pci->page_size = system.page_size;
+    atomic_init(&pci->closing, false);
+    pci->presence = aether_lkl_thread_create(watch_presence, pci);
+    if (!pci->presence) {
+        lcompat_pci_host_close(pci);
+        return -ENOMEM;
+    }
     active = pci;
     pci->original = *ops;
     pci->operations = ops;
@@ -680,6 +1033,8 @@ int lcompat_pci_host_open(const char *slot, struct lkl_host_operations *ops,
     ops->munmap = unmap_shared;
     ops->page_free = free_pages;
     ops->ioremap = map_io;
+    ops->ioremap_wc = map_io_wc;
+    ops->iounmap = unmap_io;
     ops->iomem_access = access_io;
     *out = pci;
     return 0;
@@ -688,9 +1043,13 @@ int lcompat_pci_host_open(const char *slot, struct lkl_host_operations *ops,
 void lcompat_pci_host_close(struct lcompat_pci *pci) {
     if (!pci)
         return;
-    if (pci->polling) {
+    if (pci->presence) {
+        atomic_store_explicit(&pci->closing, true, memory_order_release);
+        aether_lkl_thread_join(pci->presence);
+    }
+    if (pci->poller) {
         atomic_store(&pci->irq, 0);
-        pthread_join(pci->poller, NULL);
+        aether_lkl_thread_join(pci->poller);
     }
     if (pci->operations)
         *pci->operations = pci->original;
@@ -698,18 +1057,25 @@ void lcompat_pci_host_close(struct lcompat_pci *pci) {
         active = NULL;
     if (pci->vmap_base)
         (void)aether_unmap(0, pci->vmap_base, pci->vmap_size);
-    free(pci->page_cache);
-    free(pci->extents);
+    ufree(pci->page_cache);
+    ufree(pci->extents);
+    while (pci->wc_mappings)
+        drop_wc_mapping(&pci->wc_mappings);
     while (pci->bars) {
         struct bar *b = pci->bars;
         pci->bars = b->next;
         if (b->mapping)
             aether_unmap(0, (uintptr_t)b->mapping, b->info.size);
         aether_destroy_handle(b->memory);
-        free(b);
+        ufree(b);
+    }
+    while (pci->bridges) {
+        struct pci_bridge *bridge = pci->bridges;
+        pci->bridges = bridge->next;
+        free_bridge(bridge);
     }
     /* Closing the last BAR quiesces DMA before the backing pages are freed. */
     if (pci->ram)
         aether_destroy_handle(pci->ram);
-    free(pci);
+    ufree(pci);
 }

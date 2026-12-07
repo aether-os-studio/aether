@@ -198,6 +198,23 @@ aether_handle_t net_link_queue(const struct net_device *device) {
     return link->queue;
 }
 
+bool net_link_owned(const struct net_service *service, uint32_t index,
+                    uint64_t owner, const char name[16]) {
+    for (const struct net_interface *iface = service->interfaces; iface;
+         iface = iface->next) {
+        if (netif_get_index(&iface->netif) != index || iface->retired ||
+            iface->device.ops != &external_ops || iface->device.failed)
+            continue;
+        const struct external_link *link = iface->device.context;
+        char actual[6] = {0};
+        net_netif_name(&iface->netif, actual);
+        size_t length = strnlen(actual, sizeof(actual));
+        return link->owner == owner && link->info.wireless &&
+               strnlen(name, 16) == length && !memcmp(name, actual, length);
+    }
+    return false;
+}
+
 static int create(struct net_service *s, struct net_interface *iface,
                   const struct aether_link_message *msg, uint64_t owner) {
     if (!msg->index || !msg->mtu || msg->mtu > UINT16_MAX - 18U ||

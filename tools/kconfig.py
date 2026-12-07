@@ -275,19 +275,20 @@ def write_if_changed(path, text):
 
 
 def values_for(arch, config=None, kconfig=ROOT / "Kconfig"):
-    """The resolved options for `arch`, from `config` if it exists."""
+    """The architecture symbols and resolved options used by image manifests."""
     _, symbols = load(kconfig)
     chosen = read_config(config, symbols) if config is not None else {}
-    return resolve(symbols, arch, chosen)
+    return {**architecture_symbols(arch), **resolve(symbols, arch, chosen)}
 
 
 def selects(condition, values):
-    """Whether a manifest's `NAME` or `!NAME` condition holds."""
-    negated = condition.startswith("!")
-    name = condition[1:] if negated else condition
-    if name not in values:
-        raise ConfigError(f"unknown configuration option '{name}'")
-    return values[name] != negated
+    """Evaluate a manifest condition, rejecting unknown options."""
+    expression = parse_expression(condition)
+    for name in tokenize(condition):
+        if re.fullmatch(r"[A-Za-z0-9_]+", name) and name not in ("y", "n"):
+            if name not in values:
+                raise ConfigError(f"unknown configuration option '{name}'")
+    return evaluate(expression, values)
 
 
 # ---------------------------------------------------------------------------

@@ -103,7 +103,8 @@ static int runtime_size(const struct posix_filesystem *driver, void *context,
             result = AETHER_INVALID;
             goto done;
         }
-        if (size != 0 && first + size > end)
+        /* A BSS-only PT_LOAD still has an offset the image parser checks. */
+        if (first + size > end)
             end = first + size;
     }
     *length = (size_t)end;

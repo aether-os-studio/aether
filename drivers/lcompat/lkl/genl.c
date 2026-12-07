@@ -1,9 +1,10 @@
 #include "genl.h"
+#include "native.h"
 #include <aether/genl.h>
+#include <aether/ambus.h>
 #include <aether/syscall.h>
 #include <aether/wireless.h>
 #include <errno.h>
-#include <stdlib.h>
 #include <sys/socket.h>
 #include <lkl.h>
 
@@ -93,7 +94,7 @@ static int subscribe(struct wifi_relay *r, struct nlmsghdr *family) {
                                           (char *)&local, sizeof(local));
         if (ret < 0)
             return ret;
-        struct group *g = malloc(sizeof(*g));
+        struct group *g = umalloc(sizeof(*g));
         if (!g)
             return -ENOMEM;
         *g = (struct group){
@@ -104,8 +105,8 @@ static int subscribe(struct wifi_relay *r, struct nlmsghdr *family) {
     return list.invalid ? -EPROTO : 0;
 }
 
-int wifi_relay_create(struct wifi_relay **out) {
-    struct wifi_relay *r = calloc(1, sizeof(*r));
+int wifi_relay_create(aether_handle_t management, struct wifi_relay **out) {
+    struct wifi_relay *r = ucalloc(1, sizeof(*r));
     if (!r)
         return -ENOMEM;
     r->events = open_socket();
@@ -143,9 +144,17 @@ int wifi_relay_create(struct wifi_relay **out) {
     if (obj < 0)
         goto fail;
     r->endpoint = (aether_handle_t)obj;
-    obj = aether_wireless_register(r->endpoint);
+    int64_t factory =
+        ambus_resolve(management, AETHER_WIFI_SERVICE, UINT64_C(100000000));
+    if (factory < 0) {
+        err = lcompat_errno(factory);
+        goto fail;
+    }
+    obj = aether_wifi_connect((aether_handle_t)factory, r->endpoint, r->queue,
+                              r->mapping);
+    (void)aether_destroy_handle((aether_handle_t)factory);
     if (obj <= 0) {
-        err = obj < 0 ? (int)obj : -EIO;
+        err = obj < 0 ? lcompat_errno(obj) : -EIO;
         goto fail;
     }
     r->reply = (aether_handle_t)obj;
@@ -157,11 +166,11 @@ int wifi_relay_create(struct wifi_relay **out) {
               : 0;
     if (!err) {
         *out = r;
-        free(desc);
+        ufree(desc);
         return 0;
     }
 fail:
-    free(desc);
+    ufree(desc);
     wifi_relay_free(r);
     return err;
 }
@@ -190,7 +199,7 @@ static int reject(struct wifi_relay *r, struct aether_wifi_message m,
     struct {
         struct nlmsghdr h;
         struct nlmsgerr e;
-    } *ack = calloc(1, sizeof(*ack));
+    } *ack = ucalloc(1, sizeof(*ack));
     if (!ack)
         return -ENOMEM;
     ack->h = (struct nlmsghdr){.nlmsg_len = sizeof(*ack),
@@ -218,7 +227,7 @@ static int send_request(struct wifi_relay *r, struct aether_wifi_message m,
         p = p->next;
     int err = 0;
     if (!p) {
-        p = calloc(1, sizeof(*p));
+        p = ucalloc(1, sizeof(*p));
         if (!p)
             return reject(r, m, h, -ENOMEM);
         err = restrict_caps(r, m.flags & AETHER_WIFI_OPEN_ADMIN);
@@ -227,11 +236,11 @@ static int send_request(struct wifi_relay *r, struct aether_wifi_message m,
         if (restore(r) < 0) {
             if (err >= 0)
                 lkl_sys_close((unsigned)err);
-            free(p);
+            ufree(p);
             return -EPERM;
         }
         if (err < 0) {
-            free(p);
+            ufree(p);
             return reject(r, m, h, err);
         }
         *p = (struct peer){
@@ -259,7 +268,7 @@ static int receive_one(struct wifi_relay *r, struct peer *p) {
     if (n < NLMSG_HDRLEN)
         return n < 0 ? (int)n : -EPROTO;
     size_t len = (size_t)n;
-    void *buf = malloc(len);
+    void *buf = umalloc(len);
     if (!buf)
         return -ENOMEM;
     struct iovec vec = {buf, len};
@@ -273,7 +282,7 @@ static int receive_one(struct wifi_relay *r, struct peer *p) {
                          .msg_controllen = sizeof(anc)};
     n = lkl_sys_recvmsg(fd, (struct lkl_user_msghdr *)&msg, MSG_DONTWAIT);
     if (n != (long)len) {
-        free(buf);
+        ufree(buf);
         return n < 0 ? (int)n : -EPROTO;
     }
     uint32_t group = 0;
@@ -291,7 +300,7 @@ static int receive_one(struct wifi_relay *r, struct peer *p) {
                     group = g->published;
         }
         if (!group) {
-            free(buf);
+            ufree(buf);
             return 1;
         }
     }
@@ -300,7 +309,7 @@ static int receive_one(struct wifi_relay *r, struct peer *p) {
         struct nlmsghdr *h = (void *)((uint8_t *)buf + off);
         if (len - off < sizeof(*h) || h->nlmsg_len < sizeof(*h) ||
             NLMSG_ALIGN(h->nlmsg_len) > len - off) {
-            free(buf);
+            ufree(buf);
             return -EPROTO;
         }
         if (h->nlmsg_type == r->family)
@@ -345,16 +354,16 @@ static int pull(struct wifi_relay *r, uint32_t *mapped_host) {
                 struct peer *p = *slot;
                 *slot = p->next;
                 lkl_sys_close((unsigned)p->fd);
-                free(p);
+                ufree(p);
             }
             err = 0;
         } else if (m.operation == AETHER_WIFI_REQUEST && mem) {
-            void *buf = malloc((size_t)c.length);
+            void *buf = umalloc((size_t)c.length);
             if (!buf)
                 err = -ENOMEM;
             else if (!aether_memory_read(mem, 0, buf, (size_t)c.length))
                 err = send_request(r, m, buf, (size_t)c.length);
-            free(buf);
+            ufree(buf);
         }
     }
     if (mem)
@@ -389,7 +398,7 @@ int wifi_relay_poll(struct wifi_relay *r, uint32_t *mapped_host) {
             return work;
         if (n)
             return -ENOTCONN;
-        free(r->bytes);
+        ufree(r->bytes);
         r->bytes = NULL;
         work = 1;
     }
@@ -413,15 +422,15 @@ void wifi_relay_free(struct wifi_relay *r) {
         struct peer *p = r->peers;
         r->peers = p->next;
         lkl_sys_close((unsigned)p->fd);
-        free(p);
+        ufree(p);
     }
     if (r->events >= 0)
         lkl_sys_close((unsigned)r->events);
     while (r->groups) {
         struct group *g = r->groups;
         r->groups = g->next;
-        free(g);
+        ufree(g);
     }
-    free(r->bytes);
-    free(r);
+    ufree(r->bytes);
+    ufree(r);
 }

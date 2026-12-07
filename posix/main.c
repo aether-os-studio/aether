@@ -3,6 +3,7 @@
 #include "blockclient.h"
 #include "cdevclient.h"
 #include "usbclient.h"
+#include "drivers.h"
 #include "pci.h"
 #include "drmclient.h"
 #include "dmabuf.h"
@@ -1691,7 +1692,6 @@ static void dispatch(struct posix_request *request,
             result = (int)channel;
             break;
         }
-        request->capability = capability = 0;
         request->response_owned = request->response.capability =
             (aether_handle_t)channel;
         request->response.rights = AETHER_RIGHT_WRITE;
@@ -2147,6 +2147,10 @@ static void run_work(const struct posix_work *work) {
         service_main();
         return;
     }
+    if (work->kind == POSIX_WORK_DRIVERS) {
+        posix_drivers_run();
+        return;
+    }
     if (work->kind == POSIX_WORK_CONNECT) {
         const struct posix_connection *connection = (void *)work->argument;
         accept_root(&connection->completion, connection->reply);
@@ -2209,6 +2213,7 @@ static void run_work(const struct posix_work *work) {
     case POSIX_WORK_CONTROL:
     case POSIX_WORK_CONNECT:
     case POSIX_WORK_SERVICES:
+    case POSIX_WORK_DRIVERS:
         break;
     }
     if (dispatching)
@@ -2498,8 +2503,6 @@ static void service_main(void) {
             if (observed[count].queue != 0)
                 ++count;
         }
-        if (posix_inet_wifi_observe(&observed[count]))
-            ++count;
         count += posix_fsclient_observe(&observed[count]);
         if (posix_blockclient_watching())
             posix_blockclient_observe(&observed[count++]);
@@ -2560,12 +2563,13 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         return result;
     posix_vfs_init(&archive, bootstrap->initramfs,
                    (const uint8_t *)(uintptr_t)image, (size_t)size);
+    posix_drivers_init(bootstrap, &archive);
     result = posix_pager_init(page_size);
     if (result != AETHER_OK)
         return result;
     posix_execution_init(bootstrap, page_size);
     posix_files_init(&archive, bootstrap, page_size);
-    posix_inet_init(bootstrap->endpoint, page_size);
+    posix_inet_init(bootstrap->endpoint, bootstrap->management, page_size);
     posix_pty_init();
     posix_memfd_init(page_size);
     posix_dmabuf_init(bootstrap->endpoint);
@@ -2708,9 +2712,12 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
      * everything they run against -- the filesystems, the clients, the watches,
      * the queue that reports back -- has to exist first. */
     posix_work_init(run_work, worker_done);
-    if (!posix_work_prepare(POSIX_PROCESS_LIMIT) ||
-        !posix_work_try_post(POSIX_PROCESS_LIMIT + 1, 0, POSIX_WORK_SERVICES))
+    if (!posix_work_prepare(POSIX_WORK_ACCEPT_SLOT) ||
+        !posix_work_try_post(POSIX_WORK_SERVICE_SLOT, 0, POSIX_WORK_SERVICES))
         return AETHER_NO_MEMORY;
+    if (!posix_work_try_post(POSIX_WORK_DRIVER_SLOT, 0, POSIX_WORK_DRIVERS))
+        (void)aether_log_print(AETHER_LOG_WARN, "drivers: cannot start worker",
+                               sizeof("drivers: cannot start worker") - 1);
     struct posix_connection connection;
     for (;;) {
         if (hot_turns < HOT_TURNS && serve_ready()) {

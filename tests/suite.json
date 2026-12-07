@@ -388,6 +388,7 @@
       "sources": [
         "tests/host/xhci_controller_test.c",
         "drivers/usb/controllers/xhci/ring.c",
+        "sys/libnative/format.c",
         "drivers/usb/libusb/descriptor.c"
       ],
       "includes": [
@@ -1645,37 +1646,23 @@
       }
     },
     "rtw88-runtime": {
-      "mode": "poweroff",
+      "mode": "smoke",
       "architectures": [
         "x86_64"
       ],
-      "expect": "rtw88: upstream bus drivers registered and disk firmware verified",
+      "expect": "rtw88: upstream bus drivers registered and boot firmware verified",
       "timeout": "60",
-      "disk_required": true,
-      "distro": true,
       "image_spec": {
         "files": [
           "@native",
-          "@console",
-          "@dist-shell",
-          "@loader",
-          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
           "file /etc/aether/boot.conf @generated/boot.conf",
-          "file /bin/mount @dist/usr/bin/mount",
-          "file /bin/switch_root @dist/usr/bin/switch_root",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
+          "file /tests/rtw88-runtime.elf @build/tests/rtw88-runtime.elf",
+          "tree /lib/firmware/rtw88 @sysroot/usr/lib/firmware/rtw88",
+          "file /lib/firmware/regulatory.db @sysroot/usr/lib/firmware/regulatory.db",
+          "file /lib/firmware/regulatory.db.p7s @sysroot/usr/lib/firmware/regulatory.db.p7s",
+          "file /usr/lib/lcompat/rtw88/firmware.list @sysroot/usr/lib/lcompat/rtw88/firmware.list"
         ],
         "boot": "rtw88-runtime"
-      },
-      "disk_spec": {
-        "copy": "{rootfs}",
-        "inject": [
-          {
-            "destination": "/rtw88-runtime",
-            "source": "{output}/rtw88-runtime.elf"
-          }
-        ]
       }
     },
     "usb-udev-systemd": {
@@ -1726,47 +1713,27 @@
     },
     "lcompat-usb": {
       "mode": "smoke",
-      "disk_required": true,
-      "distro": true,
       "architectures": [
         "x86_64"
       ],
-      "timeout": "180",
-      "expect": "lcompat: USB descriptors read through xHCI on coldplug and reinsertion",
-      "qmp_actions": "tests/fixtures/usb-udev-systemd.json",
+      "timeout": "90",
+      "expect": "SerialNumber: lcompat-reinsert",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'New USB device found, idVendor=0627, idProduct=0001' --marker 'usb: device disconnected id=1' --marker 'usb: device configured id=2' --marker 'SerialNumber: lcompat-reinsert' --forbid 'fault: thread'",
+      "qmp_actions": "tests/fixtures/lcompat-usb.json",
       "qemu_extra": "-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,port=1,id=kbd",
       "image_spec": {
         "files": [
-          "@usb-udev"
+          "@native",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/xhci.elf @sysroot/drivers/xhci.elf",
+          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf",
+          "file /tests/lcompat-usb-driver.elf @build/tests/lcompat-usb-driver.elf",
+          "tree /lib/firmware/rtw88 @sysroot/usr/lib/firmware/rtw88",
+          "file /lib/firmware/regulatory.db @sysroot/usr/lib/firmware/regulatory.db",
+          "file /lib/firmware/regulatory.db.p7s @sysroot/usr/lib/firmware/regulatory.db.p7s",
+          "file /usr/lib/lcompat/rtw88/firmware.list @sysroot/usr/lib/lcompat/rtw88/firmware.list"
         ],
-        "boot": "usb-udev-systemd"
-      },
-      "disk_spec": {
-        "copy": "{rootfs}",
-        "directories": [
-          "/etc/systemd/system/rtw88@.service.d"
-        ],
-        "inject": [
-          {
-            "destination": "/etc/systemd/system/aether-boot-check.service",
-            "source": "tests/fixtures/usb-udev-check.service",
-            "mode": "0100644"
-          },
-          {
-            "destination": "/systemd-check.sh",
-            "source": "tests/fixtures/lcompat-usb.sh"
-          },
-          {
-            "destination": "/usr/lib/udev/rules.d/76-lcompat-usb-test.rules",
-            "source": "tests/fixtures/76-lcompat-usb-test.rules",
-            "mode": "0100644"
-          },
-          {
-            "destination": "/etc/systemd/system/rtw88@.service.d/log.conf",
-            "source": "tests/fixtures/lcompat-usb-log.conf",
-            "mode": "0100644"
-          }
-        ]
+        "boot": "lcompat-usb"
       }
     },
     "usb-hotplug": {
@@ -1892,7 +1859,8 @@
           "@console",
           "file /etc/aether/boot.conf @generated/boot.conf",
           "file /drivers/netserver.elf @sysroot/drivers/netserver.elf",
-          "file /tests/lcompat-net.elf @build/tests/lcompat-net.elf"
+          "file /tests/lcompat-net.elf @build/tests/lcompat-net.elf",
+          "file /tests/lcompat-tap.elf @build/tests/lcompat-tap.elf"
         ],
         "boot": "lcompat-net"
       }
@@ -1918,7 +1886,8 @@
           "file /bin/sleep @dist/usr/bin/sleep",
           "@loader",
           "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
+          "libs /usr/lib @sysroot/lib",
+          "file /tests/wifi-control.elf @build/tests/wifi-control.elf"
         ],
         "boot": "lcompat-wireless"
       }
@@ -2424,11 +2393,7 @@
     ],
     "rtw88-runtime": [
       "@native",
-      "driver /drivers/blockserver.elf",
-      "await fs/0",
-      "@console",
-      "env PATH=/bin:/usr/bin",
-      "session /bin/bash /init /rtw88-runtime"
+      "driver /tests/rtw88-runtime.elf"
     ],
     "usb-udev-systemd": [
       "@native",
@@ -2468,6 +2433,7 @@
       "@native",
       "admin driver /drivers/netserver.elf --dhcp",
       "await net/0",
+      "admin driver /tests/lcompat-tap.elf",
       "@console",
       "session /tests/lcompat-net.elf"
     ],
@@ -2475,6 +2441,8 @@
       "@native",
       "admin driver /drivers/netserver.elf",
       "await net/0",
+      "admin driver /tests/wifi-radio.elf --removable",
+      "admin driver /tests/wifi-radio.elf",
       "@console",
       "env PATH=/bin:/usr/bin",
       "session /bin/bash /wifi.sh"
@@ -2483,9 +2451,17 @@
       "@native",
       "admin driver /drivers/netserver.elf --dhcp",
       "await net/0",
+      "admin driver /tests/wifi-radio.elf --pair",
       "@console",
       "env PATH=/bin:/usr/bin",
       "session /bin/bash /wifi.sh"
+    ],
+    "lcompat-usb": [
+      "@native",
+      "driver /drivers/xhci.elf",
+      "admin driver /drivers/netserver.elf",
+      "await net/0",
+      "admin driver /tests/lcompat-usb-driver.elf"
     ]
   },
   "source_groups": {
@@ -2504,16 +2480,21 @@
   },
   "programs": {
     "rtw88-runtime": {
-      "profile": "static",
+      "profile": "native",
       "sources": [
         "tests/user/rtw88-runtime.c"
       ],
       "cflags": [
         "-isystem",
-        "{sysroot}/usr/lib/lcompat/rtw88/include"
+        "{sysroot}/usr/lib/lcompat/rtw88/include",
+        "-isystem",
+        "{sysroot}/usr/include"
       ],
       "libraries": [
-        "lcompat-rtw88"
+        "lcompat-rtw88",
+        "driver",
+        "native",
+        "sys"
       ]
     },
     "block": {
@@ -2915,26 +2896,25 @@
         "tests/user/lcompat-net.c"
       ],
       "cflags": [
-        "-isystem",
-        "{sysroot}/usr/lib/lcompat/rtw88/include"
-      ],
-      "libraries": [
-        "lcompat-rtw88",
-        "driver"
+        "-Itests/include"
       ]
     },
     "wifi-radio": {
-      "profile": "static",
+      "profile": "native",
       "sources": [
         "tests/user/wifi-radio.c"
       ],
       "cflags": [
         "-isystem",
-        "{sysroot}/usr/lib/lcompat/rtw88/include"
+        "{sysroot}/usr/lib/lcompat/rtw88/include",
+        "-isystem",
+        "{sysroot}/usr/include"
       ],
       "libraries": [
         "lcompat-rtw88",
-        "driver"
+        "driver",
+        "native",
+        "sys"
       ],
       "generate": [
         {
@@ -2949,6 +2929,66 @@
       ],
       "objects": [
         "{output}/hwsim/lkl.o"
+      ]
+    },
+    "lcompat-tap": {
+      "profile": "native",
+      "sources": [
+        "tests/user/lcompat-tap.c"
+      ],
+      "cflags": [
+        "-isystem",
+        "{sysroot}/usr/lib/lcompat/rtw88/include",
+        "-isystem",
+        "{sysroot}/usr/include"
+      ],
+      "objects": [
+        "{output}/hwsim/lkl.o"
+      ],
+      "generate": [
+        {
+          "tool": "tests/tools/build-simulated-radio.sh",
+          "args": [
+            "{sysroot}",
+            "{output}/hwsim",
+            "{arch}"
+          ],
+          "timeout": 900
+        }
+      ],
+      "libraries": [
+        "lcompat-rtw88",
+        "driver",
+        "native",
+        "sys"
+      ]
+    },
+    "wifi-control": {
+      "profile": "static",
+      "sources": [
+        "tests/user/wifi-control.c"
+      ]
+    },
+    "lcompat-usb-driver": {
+      "profile": "native",
+      "sources": [
+        "drivers/net/rtw88/main.c"
+      ],
+      "cflags": [
+        "-Itests/fixtures/lcompat-usb/include",
+        "-Idrivers/usb/include",
+        "-isystem",
+        "{sysroot}/usr/lib/lcompat/rtw88/include",
+        "-isystem",
+        "{sysroot}/usr/include",
+        "-Wno-sign-conversion"
+      ],
+      "libraries": [
+        "lcompat-rtw88",
+        "usb",
+        "driver",
+        "native",
+        "sys"
       ]
     }
   },

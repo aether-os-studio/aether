@@ -12,10 +12,15 @@
 #define AETHER_DEVICE_PCI_BAR 5U
 #define AETHER_DEVICE_PS2 6U
 #define AETHER_DEVICE_FRAMEBUFFER 7U
+#define AETHER_DEVICE_PCI_BRIDGE 8U
 
 #define AETHER_DEVICE_RESOURCE_MMIO 1U
 #define AETHER_DEVICE_RESOURCE_IOPORT 2U
 #define AETHER_DEVICE_RESOURCE_PCI_CONFIG 3U
+#define AETHER_DEVICE_RESOURCE_PCI_FUNCTION_CONFIG 4U
+
+/* PCI Express functions expose a 4 KiB configuration space. */
+#define AETHER_PCI_CONFIG_SPACE_SIZE 0x1000U
 
 /* The DMA domain guarantees CPU/device cache coherence. Publication still
  * requires the driver's normal memory ordering barriers. */

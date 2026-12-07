@@ -39,8 +39,9 @@ that asks for it stops loading. The interpreter is not one of them: a program
 names it by absolute path in its own header rather than by name, so it is
 placed at that path by a ``file`` line of its own.
 
-A line prefixed ``config NAME`` (or ``!NAME``) is kept only as Kconfig says;
-``template DEST SRC [MODE]`` is a ``file`` whose own such lines are filtered.
+A line prefixed ``config CONDITION`` is kept when its Kconfig expression
+holds. Write the expression without spaces. ``template DEST SRC [MODE]``
+is a ``file`` whose own such lines are filtered.
 """
 
 import argparse

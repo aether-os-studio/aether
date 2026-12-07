@@ -1,10 +1,8 @@
 #!/bin/bash
 set -eu
 export PATH=/bin:/usr/bin
-/tests/wifi-radio.elf --pair &
-radio=$!
 ap_pid= sta_pid=
-trap 'kill ${sta_pid:+"$sta_pid"} ${ap_pid:+"$ap_pid"} "$radio" 2>/dev/null || true' EXIT
+trap 'kill ${sta_pid:+"$sta_pid"} ${ap_pid:+"$ap_pid"} 2>/dev/null || true' EXIT
 for ((i=0;i<100;i++)); do
     devs=()
     while read -r line; do
@@ -64,7 +62,5 @@ busybox arping -I "$sta" -s 192.0.2.2 -c 3 -w 5 192.0.2.1
 kill "$sta_pid" "$ap_pid"
 wait "$sta_pid" || true
 wait "$ap_pid" || true
-kill "$radio"
-wait "$radio"
 trap - EXIT
 echo 'lcompat: WPA2 station associated with a simulated access point'

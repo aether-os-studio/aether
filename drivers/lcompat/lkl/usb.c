@@ -1,9 +1,7 @@
 #include "usb.h"
-#include <arpa/inet.h>
+#include "native.h"
 #include <errno.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <aether/usb-service.h>
 #include <linux/usbip.h>
@@ -88,17 +86,18 @@ static int send_bytes(int fd, const void *data, size_t length) {
 
 static int reply(int fd, uint32_t op, uint32_t seq, int status,
                  uint32_t actual) {
-    struct wire w = {
-        .command = htonl(op),
-        .sequence = htonl(seq),
-        .result = {.status = htonl((uint32_t)status), .actual = htonl(actual)}};
+    struct wire w = {.command = __builtin_bswap32(op),
+                     .sequence = __builtin_bswap32(seq),
+                     .result = {.status = __builtin_bswap32((uint32_t)status),
+                                .actual = __builtin_bswap32(actual)}};
     return send_bytes(fd, &w, sizeof(w));
 }
 
 static int unlink_urb(struct lcompat_usb *bus, const struct wire *w) {
-    uint32_t seq = ntohl(w->sequence);
+    uint32_t seq = __builtin_bswap32(w->sequence);
     for (struct urb *u = bus->requests; u; u = u->next) {
-        if (u->sequence != ntohl(w->unlink_sequence) || u->unlinking)
+        if (u->sequence != __builtin_bswap32(w->unlink_sequence) ||
+            u->unlinking)
             continue;
         u->unlinking = true;
         u->unlink_sequence = seq;
@@ -110,17 +109,17 @@ static int unlink_urb(struct lcompat_usb *bus, const struct wire *w) {
 }
 
 static int new_urb(struct lcompat_usb *bus, const struct wire *w) {
-    uint32_t len = ntohl(w->submit.length);
-    uint32_t ep = ntohl(w->ep);
+    uint32_t len = __builtin_bswap32(w->submit.length);
+    uint32_t ep = __builtin_bswap32(w->ep);
     bool in = w->in != 0;
-    if (ep > USB_ENDPOINT_NUMBER || ntohl(w->in) > 1 ||
+    if (ep > USB_ENDPOINT_NUMBER || __builtin_bswap32(w->in) > 1 ||
         len > bus->client.buffer.size || w->submit.packets != 0)
         return -EPROTO;
-    struct urb *u = calloc(1, sizeof(*u) + (in ? 0 : len));
+    struct urb *u = ucalloc(1, sizeof(*u) + (in ? 0 : len));
     if (!u)
         return -ENOMEM;
-    u->sequence = ntohl(w->sequence);
-    u->flags = ntohl(w->submit.flags);
+    u->sequence = __builtin_bswap32(w->sequence);
+    u->flags = __builtin_bswap32(w->submit.flags);
     u->in = in;
     u->length = len;
     u->endpoint = (uint8_t)(ep && in ? ep | USB_DIR_IN : ep);
@@ -166,11 +165,11 @@ static int read_packet(struct lcompat_usb *bus) {
     bus->received = 0;
     if (!u) {
         const struct wire *w = &bus->header;
-        if (ntohl(w->command) == CMD_UNLINK) {
+        if (__builtin_bswap32(w->command) == CMD_UNLINK) {
             int err = unlink_urb(bus, w);
             return err ? err : 1;
         }
-        if (ntohl(w->command) != CMD_SUBMIT)
+        if (__builtin_bswap32(w->command) != CMD_SUBMIT)
             return -EPROTO;
         int err = new_urb(bus, w);
         if (err)
@@ -310,7 +309,7 @@ static int service_requests(struct lcompat_usb *bus) {
         *link = u->next;
         if (!*link)
             bus->tail = link;
-        free(u);
+        ufree(u);
     }
     return 0;
 }
@@ -337,15 +336,15 @@ void lcompat_usb_detach(struct lcompat_usb *bus) {
     usb_client_close(&bus->client);
     while (bus->requests) {
         struct urb *next = bus->requests->next;
-        free(bus->requests);
+        ufree(bus->requests);
         bus->requests = next;
     }
-    free(bus->incoming);
-    free(bus);
+    ufree(bus->incoming);
+    ufree(bus);
 }
 
 int lcompat_usb_attach(aether_handle_t endpoint, struct lcompat_usb **out) {
-    struct lcompat_usb *bus = calloc(1, sizeof(*bus));
+    struct lcompat_usb *bus = ucalloc(1, sizeof(*bus));
     if (!bus)
         return -ENOMEM;
     bus->socket = -1;
@@ -366,7 +365,7 @@ int lcompat_usb_attach(aether_handle_t endpoint, struct lcompat_usb **out) {
         /* Linux reserves speed 4 for Wireless USB. Each process owns port 0. */
         unsigned int speed = bus->client.speed +
                              (bus->client.speed >= USB_SPEED_SUPER ? 1U : 0U);
-        int n = snprintf(arg, sizeof(arg), "0 %d 1 %u", pair[1], speed);
+        int n = usnprintf(arg, sizeof(arg), "0 %d 1 %u", pair[1], speed);
         r = send_bytes(fd, arg, (size_t)n);
         lkl_sys_close(fd);
     }

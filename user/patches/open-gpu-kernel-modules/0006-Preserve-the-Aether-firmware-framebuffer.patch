@@ -1,0 +1,55 @@
+Subject: [PATCH] Preserve the Aether firmware framebuffer
+
+The boot framebuffer runs outside the library kernel. Pass its geometry to
+RM when it belongs to BAR1 so both host RM and GSP reserve the console
+surface before setting up BAR1 and allocating VRAM.
+Suspend Aether's console alongside Linux's console during those transitions.
+
+diff --git a/kernel-open/nvidia/nv.c b/kernel-open/nvidia/nv.c
+--- a/kernel-open/nvidia/nv.c
++++ b/kernel-open/nvidia/nv.c
+@@ -6509,6 +6509,22 @@ void NV_API_CALL nv_get_screen_info(
+     *pPhysicalAddress = 0;
+     *pFbWidth = *pFbHeight = *pFbDepth = *pFbPitch = *pFbSize = 0;
+ 
++#if defined(CONFIG_LKL_NVIDIA_OPEN)
++    if ((pci_dev != NULL) && !NV_HAS_CONSOLE_IN_SYSMEM_CARVEOUT(nv))
++    {
++        unsigned long size;
++
++        if (lkl_nvidia_boot_framebuffer(nv->fb->cpu_address, nv->fb->size,
++                                        &size, pFbWidth, pFbHeight,
++                                        pFbDepth, pFbPitch))
++        {
++            *pPhysicalAddress = nv->fb->cpu_address;
++            *pFbSize = size;
++            return;
++        }
++    }
++#endif
++
+ #if defined(CONFIG_OF)
+     //
+     // Try to get the framebuffer information from device tree simple-framebuffer node.
+diff --git a/kernel-open/nvidia/os-interface.c b/kernel-open/nvidia/os-interface.c
+--- a/kernel-open/nvidia/os-interface.c
++++ b/kernel-open/nvidia/os-interface.c
+@@ -85,12 +85,18 @@
+ 
+ void NV_API_CALL os_disable_console_access(void)
+ {
+     console_lock();
++#if defined(CONFIG_LKL_NVIDIA_OPEN)
++    lkl_nvidia_boot_console_access(false);
++#endif
+ }
+ 
+ void NV_API_CALL os_enable_console_access(void)
+ {
++#if defined(CONFIG_LKL_NVIDIA_OPEN)
++    lkl_nvidia_boot_console_access(true);
++#endif
+     console_unlock();
+ }
+ 
+ typedef struct semaphore os_mutex_t;
