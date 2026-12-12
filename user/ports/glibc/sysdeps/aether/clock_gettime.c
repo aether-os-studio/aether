@@ -3,10 +3,8 @@
    `time/clock_gettime.c` is only the symbol wrapper -- it is a stub that says
    ENOSYS -- and the implementation glibc reaches for is
    `sysdeps/unix/sysv/linux/clock_gettime.c`, whose body is a vDSO lookup and a
-   system call number. Neither exists here. There is also no posix server in
-   this path: the clock is one of the calls the kernel answers directly
-   (`AETHER_SYS_CLOCK`, see `sys/include/aether/syscall.h`), which is why this
-   file is arithmetic rather than a request.
+   system call number. This port reads the real-time and monotonic clocks
+   and the calling thread's runtime directly from the kernel.
 
    The kernel samples the RTC once at boot, then advances that baseline with
    the monotonic clock. A single nanosecond reading keeps the seconds and
@@ -43,8 +41,8 @@ int __clock_gettime64(clockid_t clock_id, struct __timespec64 *tp) {
         return 0;
     }
 
-    /* Every other name a reading is answered for is a reading of the same
-       counter. They differ by adjustments this system does not make: nothing
+    /* These clocks share the monotonic counter. They differ by adjustments
+       this system does not make: nothing
        here suspends a machine (so BOOTTIME is MONOTONIC), nothing disciplines
        the clock (so RAW is MONOTONIC), and the COARSE names are permission to
        be less precise about the same number rather than a different one. */
@@ -60,12 +58,16 @@ int __clock_gettime64(clockid_t clock_id, struct __timespec64 *tp) {
         return 0;
     }
 
-    /* The CPU-time clocks are the ones this cannot answer. The kernel counts
-       how long a thread has run -- a scheduler could not work without it --
-       but nothing exposes the count to a program, and a program measuring its
-       own cost is better told the call is not there than handed a number that
-       is something else. The ALARM names exist to wake a machine out of
-       suspend and this one never sleeps. */
+    case CLOCK_THREAD_CPUTIME_ID: {
+        struct aether_thread_info info;
+        int status = aether_thread_info(AETHER_CURRENT_THREAD, &info);
+        if (status != AETHER_OK)
+            return time_failure(status);
+        tp->tv_sec = info.runtime_ns / 1000000000;
+        tp->tv_nsec = info.runtime_ns % 1000000000;
+        return 0;
+    }
+
     default:
         __set_errno(EINVAL);
         return -1;

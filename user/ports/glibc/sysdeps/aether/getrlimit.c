@@ -12,9 +12,9 @@
 
 #include "aether-posix.h"
 
-int __getrlimit(enum __rlimit_resource resource, struct rlimit *limits) {
-    if (limits == NULL)
-        return __aether_finish(EFAULT);
+int __aether_getrlimit(enum __rlimit_resource resource,
+                       struct rlimit *limits) attribute_hidden;
+int __aether_getrlimit(enum __rlimit_resource resource, struct rlimit *limits) {
     if ((uint64_t)resource >= AETHER_POSIX_RLIMIT_COUNT)
         return __aether_finish(EINVAL);
 
@@ -50,6 +50,15 @@ int __getrlimit(enum __rlimit_resource resource, struct rlimit *limits) {
     limits->rlim_cur = (rlim_t)control.arguments[0];
     limits->rlim_max = (rlim_t)control.arguments[1];
     return 0;
+}
+
+int __getrlimit(enum __rlimit_resource resource, struct rlimit *limits) {
+    if (limits == NULL)
+        return __aether_finish(EFAULT);
+    struct rlimit value;
+    if (__aether_getrlimit(resource, &value) != 0)
+        return -1;
+    return __aether_finish(__aether_copy_out(limits, &value, sizeof(value)));
 }
 
 libc_hidden_def(__getrlimit) weak_alias(__getrlimit, getrlimit);

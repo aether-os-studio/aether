@@ -29,6 +29,8 @@ struct posix_poll_state {
     struct posix_poll_target *targets;
     struct posix_poll_link *links;
     uint32_t events;
+    uint32_t watch_events;
+    uint32_t read_edge, write_edge, priority_edge;
 };
 
 /* The readiness of a state has moved, and the watches that follow it are to be

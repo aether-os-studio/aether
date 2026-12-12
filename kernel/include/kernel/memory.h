@@ -104,6 +104,8 @@ uint32_t memory_page_protections(struct memory *memory, size_t index,
                                  uint32_t protections);
 /* Read without creating a private copy of a file or fork-shared page. */
 void *memory_page_read(struct memory *memory, size_t index);
+/* Detach a private mapping's page. The caller retires its translation. */
+void *memory_take_private_page(struct memory *memory, size_t index);
 /* Copy within a single page while serializing with COW snapshots. */
 int memory_read_fragment(struct memory *memory, size_t index, size_t offset,
                          void *destination, size_t length);

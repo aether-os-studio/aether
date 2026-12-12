@@ -128,9 +128,9 @@ static struct hotplug_device *publish(const char *endpoint_name,
     usnprintf(properties, sizeof(properties),
               "DEVTYPE=usb_interface\nMODALIAS=%s\n", alias);
     const struct hotplug_attribute attrs[] = {
-        {"modalias", alias},
-        {"aether_endpoint", endpoint_name},
-        {"bInterfaceNumber", number}};
+        {.name = "modalias", .value = alias},
+        {.name = "aether_endpoint", .value = endpoint_name},
+        {.name = "bInterfaceNumber", .value = number}};
     return posix_hotplug_add("usb", name, properties, attrs,
                              sizeof(attrs) / sizeof(*attrs));
 }

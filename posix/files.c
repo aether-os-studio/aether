@@ -230,14 +230,12 @@ static int link_target(const struct posix_process *process,
 
 /* Walk `path` to the entry it names, and say whether the process was allowed to
  * walk it. */
-static int resolve_path_with_file(const struct posix_process *process,
-                                  const char *path, const char *directory,
-                                  bool follow,
-                                  struct aether_archive_entry *entry,
-                                  struct aether_archive_entry *holder,
-                                  char canonical[AETHER_POSIX_PATH_MAX],
-                                  struct posix_description **file, bool socket,
-                                  const struct posix_file_identity *identity) {
+static int resolve_path_with_file(
+    const struct posix_process *process, const char *path,
+    const char *directory, bool follow, struct aether_archive_entry *entry,
+    struct aether_archive_entry *holder, char canonical[AETHER_POSIX_PATH_MAX],
+    struct posix_description **file, bool socket, bool stat_target,
+    const struct posix_file_identity *identity) {
     struct posix_file_identity effective;
     if (identity == NULL) {
         effective = posix_credential_file_identity(process, true);
@@ -311,6 +309,19 @@ static int resolve_path_with_file(const struct posix_process *process,
         if (type == 0120000U && (follow || *cursor == '/')) {
             if (++links > 40)
                 return AETHER_POSIX_SYMLINK_LOOP;
+            if (stat_target && *cursor == 0) {
+                struct posix_description *description;
+                result = posix_procfs_self_fd(process, entry->identifier,
+                                              &description);
+                if (result != AETHER_OK)
+                    return result;
+                if (description != NULL) {
+                    result = refresh(description);
+                    if (result == AETHER_OK)
+                        *entry = description->entry;
+                    return result;
+                }
+            }
             if (file != NULL && *cursor == 0) {
                 result = posix_procfs_reopen(process, entry->identifier, socket,
                                              file);
@@ -365,7 +376,7 @@ static int resolve_path(const struct posix_process *process, const char *path,
                         struct aether_archive_entry *holder,
                         char canonical[AETHER_POSIX_PATH_MAX]) {
     return resolve_path_with_file(process, path, directory, follow, entry,
-                                  holder, canonical, NULL, false, NULL);
+                                  holder, canonical, NULL, false, false, NULL);
 }
 
 int posix_resolve(const struct posix_process *process, const char *path,
@@ -520,7 +531,7 @@ static int path_access(struct posix_process *process, const char *path,
         }
         result = resolve_path_with_file(
             process, path, base, (flags & AETHER_POSIX_ACCESS_NOFOLLOW) == 0,
-            &entry, NULL, canonical, NULL, false, &identity);
+            &entry, NULL, canonical, NULL, false, false, &identity);
     }
     if (result != AETHER_OK || mode == 0)
         return result;
@@ -2414,7 +2425,8 @@ int posix_file_request(struct posix_process *process,
     } else {
         result = resolve_path_with_file(
             process, path, base, follow, &entry, &holder, canonical,
-            connecting || reopening ? &reopened : NULL, connecting, NULL);
+            connecting || reopening ? &reopened : NULL, connecting,
+            control->operation == AETHER_POSIX_PATH_STAT, NULL);
     }
 
     if (control->operation == AETHER_POSIX_NAME_TO_HANDLE)

@@ -295,11 +295,14 @@ int __aether_posix_state(uint32_t descriptor,
 }
 
 mode_t __aether_umask(mode_t mask) {
-    if (__aether_connect() != 0)
-        return 0;
-    struct aether_posix_view *view = (void *)connection->client.view_address;
-    return (mode_t)atomic_exchange_explicit(
-        &view->umask, (uint32_t)mask & 0777U, memory_order_acq_rel);
+    struct aether_posix_control control = {
+        .version = AETHER_POSIX_VERSION,
+        .operation = AETHER_POSIX_UMASK,
+        .arguments = {(uint32_t)mask & 0777U}};
+    int error = __aether_posix_request(&control, 0, 0, NULL, NULL);
+    if (error != 0)
+        return (mode_t)__aether_finish(error);
+    return (mode_t)control.arguments[0];
 }
 
 int __aether_group_count(uint32_t *count) {
@@ -841,6 +844,25 @@ int __aether_scratch(void **address, size_t *capacity) {
 
 aether_handle_t __aether_scratch_memory(void) { return scratch.memory; }
 
+int __aether_copy_out(void *destination, const void *source, size_t size) {
+    __aether_signal_hold();
+    void *address;
+    size_t capacity;
+    int error = __aether_scratch(&address, &capacity);
+    if (error == 0) {
+        if (size > capacity) {
+            error = EINVAL;
+        } else {
+            memcpy(address, source, size);
+            if (aether_memory_read(scratch.memory, 0, destination, size) !=
+                AETHER_OK)
+                error = EFAULT;
+        }
+    }
+    __aether_signal_release();
+    return error;
+}
+
 void __aether_scratch_thread_exit(void) {
     if (scratch.mapping != 0) {
         (void)aether_unmap(0, scratch.mapping, scratch.capacity);
@@ -1110,9 +1132,17 @@ int __aether_message_send(int descriptor, const struct msghdr *message,
                           int flags, ssize_t *actual) {
     if (message == NULL || actual == NULL)
         return EFAULT;
+    int error =
+        __aether_stream_message(descriptor, message, flags, true, actual);
+    if (error >= 0) {
+        if (error == EPIPE && (flags & MSG_NOSIGNAL) == 0)
+            (void)__aether_signal_send(__getpid(), (uint64_t)__aether_gettid(),
+                                       SIGPIPE);
+        return error;
+    }
     void *address;
     size_t capacity;
-    int error = __aether_scratch(&address, &capacity);
+    error = __aether_scratch(&address, &capacity);
     if (error != 0)
         return error;
     unsigned char *region = address;
@@ -1220,9 +1250,19 @@ int __aether_message_receive(int descriptor, struct msghdr *message, int flags,
                              ssize_t *actual) {
     if (message == NULL || actual == NULL)
         return EFAULT;
+    int error =
+        __aether_stream_message(descriptor, message, flags, false, actual);
+    if (error >= 0) {
+        if (error == 0) {
+            message->msg_flags = 0;
+            message->msg_namelen = 0;
+            message->msg_controllen = 0;
+        }
+        return error;
+    }
     void *address;
     size_t capacity;
-    int error = __aether_scratch(&address, &capacity);
+    error = __aether_scratch(&address, &capacity);
     if (error != 0)
         return error;
     unsigned char *region = address;
@@ -1241,8 +1281,8 @@ int __aether_message_receive(int descriptor, struct msghdr *message, int flags,
     size_t offered = 0;
     for (size_t index = 0; index < message->msg_iovlen; ++index)
         offered += message->msg_iov[index].iov_len;
-    size_t source_room = message->msg_name ? sizeof(struct sockaddr_storage)
-                                           : AETHER_POSIX_MESSAGE_SOURCE_MAX;
+    size_t source_room =
+        message->msg_name ? sizeof(struct sockaddr_storage) : 0;
     size_t overhead =
         message_part(0, descriptor_room) + control_room + source_room;
     size_t payload_room = capacity > overhead ? capacity - overhead : 0;
@@ -1855,6 +1895,10 @@ void __aether_posix_fork(aether_handle_t endpoint) {
  * protocol the port does not know, and a program that read it as a positive
  * value would take a failure for a success. */
 int __aether_errno(int result) {
+    if (result < -AETHER_POSIX_SECCOMP_ERRNO_BASE &&
+        result >=
+            -AETHER_POSIX_SECCOMP_ERRNO_BASE - (int)AETHER_SECCOMP_ERRNO_MAX)
+        return -result - AETHER_POSIX_SECCOMP_ERRNO_BASE;
     switch (result) {
     case AETHER_OK:
         return 0;

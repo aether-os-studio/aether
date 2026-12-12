@@ -88,10 +88,15 @@ pacman
 archlinux-keyring
 nginx
 apache
-firefox
+chromium
+xcb-util-cursor
 binutils
 gcc
 vim
+
+# Optional application runtimes.
+config WINE wine
+config OPENJDK25 jdk25-openjdk
 
 # Drawing: Cairo and Pango through GLib, the font backend they draw text with,
 # and the font files themselves. The compositor's own frames are drawn with

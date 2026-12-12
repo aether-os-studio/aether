@@ -32,15 +32,20 @@ struct net_packet {
     struct pbuf *buffer;
     ip_addr_t source;
     uint16_t port;
-    uint16_t offset;
+    uint32_t offset;
+    uint32_t length;
     struct aether_net_address address;
     struct pbuf_custom view;
     struct pbuf *owner;
     uint8_t hop_limit;
     uint64_t timestamp;
     struct aether_net_error error;
+    uint8_t payload[];
 };
 struct net_client;
+struct net_tcp_keepalive {
+    uint32_t idle, interval, count;
+};
 struct net_socket {
     struct net_socket *next;
     struct net_socket *packet_next;
@@ -63,6 +68,7 @@ struct net_socket {
     size_t filter_count;
     bool auxiliary;
     struct tcp_pcb *tcp;
+    struct net_tcp_keepalive keepalive;
     struct udp_pcb *udp;
     struct raw_pcb *raw;
     uint16_t ping_id;
@@ -102,6 +108,8 @@ struct net_client {
     aether_handle_t reply;
     aether_handle_t session;
     struct net_response *response_head, *response_tail;
+    void *transfer_bytes;
+    size_t transfer_size;
     unsigned pending_multicast;
 };
 struct net_tx_packet {
@@ -180,7 +188,7 @@ struct net_service {
     /* Keep one payload window alive between requests. */
     uintptr_t transfer_mapping;
     size_t transfer_size;
-    void *transfer_bytes;
+    struct net_client *transfer_owner;
     uint16_t next_pair_port;
 };
 
@@ -210,7 +218,8 @@ void net_socket_changed(struct net_service *service, struct net_socket *socket);
 void net_socket_quiet(struct net_service *service, struct net_socket *socket);
 int net_socket_request(struct net_service *service, struct net_socket *socket,
                        struct aether_net_control *control, void *bytes,
-                       size_t capacity);
+                       size_t capacity, aether_handle_t memory,
+                       uint64_t offset);
 int net_interface_start(struct net_service *service,
                         struct net_interface *iface);
 void net_interface_poll(struct net_service *service,

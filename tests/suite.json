@@ -486,7 +486,6 @@
           "@shell",
           "@loader",
           "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib",
           "file /drivers/netserver.elf @sysroot/drivers/netserver.elf"
         ],
         "boot": "network"
@@ -555,11 +554,11 @@
           },
           {
             "destination": "/lib/libc.so.6",
-            "source": "{sysroot}/lib/libc.so.6"
+            "source": "{sysroot}/usr/lib/libc.so.6"
           },
           {
             "destination": "/lib/libresolv.so.2",
-            "source": "{sysroot}/lib/libresolv.so.2"
+            "source": "{sysroot}/usr/lib/libresolv.so.2"
           },
           {
             "destination": "/etc/os-release",
@@ -670,7 +669,8 @@
           "file /etc/aether/boot.conf @generated/boot.conf",
           "file /tests/diskfs.elf @build/tests/diskfs.elf",
           "@loader",
-          "libs /usr/lib @sysroot/lib",
+          "file /usr/lib/libc.so.6 @sysroot/usr/lib/libc.so.6",
+          "file /usr/lib/libm.so.6 @sysroot/usr/lib/libm.so.6",
           "closure /usr/lib"
         ],
         "boot": "diskfs"
@@ -700,8 +700,7 @@
           "file /bin/switch_root @sysroot/usr/bin/switch_root",
           "file /bin/cat @sysroot/usr/bin/cat",
           "@loader",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
+          "closure /usr/lib"
         ],
         "boot": "switchroot"
       },
@@ -738,8 +737,7 @@
           "file /bin/findmnt @sysroot/usr/bin/findmnt",
           "file /bin/df @sysroot/usr/bin/df",
           "@loader",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
+          "closure /usr/lib"
         ],
         "boot": "mounts"
       }
@@ -760,8 +758,7 @@
           "file /bin/switch_root @sysroot/usr/bin/switch_root",
           "file /bin/cat @sysroot/usr/bin/cat",
           "@loader",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
+          "closure /usr/lib"
         ],
         "boot": "cmdline"
       },
@@ -808,7 +805,6 @@
           "@console",
           "file /etc/aether/boot.conf @generated/boot.conf",
           "@loader",
-          "libs /usr/lib @sysroot/lib",
           "file /usr/lib/libgcc_s.so.1 @sysroot/usr/lib/libgcc_s.so.1",
           "closure /usr/lib",
           "file /tests/stdio.elf @build/tests/libc-shared.elf",
@@ -837,7 +833,6 @@
           "file /etc/aether/boot.conf @generated/boot.conf",
           "file /tests/libc.elf @build/tests/libc-shared.elf",
           "@loader",
-          "libs /usr/lib @sysroot/lib",
           "closure /usr/lib"
         ],
         "boot": "libc-stages"
@@ -863,7 +858,6 @@
           "file /tests/startup.elf @build/tests/libc.elf",
           "@shell",
           "@loader",
-          "libs /usr/lib @sysroot/lib",
           "closure /usr/lib"
         ],
         "boot": "libc-modes"
@@ -908,8 +902,7 @@
           "file /bin/timeout @sysroot/usr/bin/timeout",
           "file /bin/sleep @sysroot/usr/bin/sleep",
           "@loader",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
+          "closure /usr/lib"
         ],
         "boot": "libc-console"
       }
@@ -925,7 +918,6 @@
           "file /etc/aether/boot.conf @generated/boot.conf",
           "file /bin/true @sysroot/usr/bin/true",
           "@loader",
-          "libs /usr/lib @sysroot/lib",
           "closure /usr/lib"
         ],
         "boot": "poweroff"
@@ -948,8 +940,7 @@
           "tree /usr/share/dbus-1 @sysroot/usr/share/dbus-1 0755",
           "dir /tmp 1777",
           "@loader",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
+          "closure /usr/lib"
         ],
         "boot": "dbus"
       }
@@ -1009,8 +1000,7 @@
           "file /bin/switch_root @sysroot/usr/bin/switch_root",
           "file /bin/cat @sysroot/usr/bin/cat",
           "@loader",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
+          "closure /usr/lib"
         ],
         "boot": "systemd"
       },
@@ -1047,8 +1037,7 @@
           "file /bin/switch_root @sysroot/usr/bin/switch_root",
           "file /bin/cat @sysroot/usr/bin/cat",
           "@loader",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
+          "closure /usr/lib"
         ],
         "boot": "systemd"
       },
@@ -1340,7 +1329,6 @@
           "dir /run 0755",
           "@loader",
           "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib",
           "libs /usr/lib/systemd @sysroot/usr/lib/systemd"
         ],
         "boot": "udev"
@@ -1374,7 +1362,6 @@
           "dir /run 0755",
           "@loader",
           "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib",
           "libs /usr/lib/systemd @sysroot/usr/lib/systemd"
         ],
         "boot": "libinput"
@@ -1407,7 +1394,6 @@
           "file /tests/input @repo/tests/fixtures/linux-dist.input",
           "dir /run 0755",
           "@loader",
-          "libs /usr/lib @sysroot/lib",
           "closure /usr/lib"
         ],
         "boot": "distro"
@@ -1433,7 +1419,6 @@
           "@dist-shell",
           "file /usr/bin/curl @dist/usr/bin/curl",
           "@loader",
-          "libs /usr/lib @sysroot/lib",
           "closure /usr/lib"
         ],
         "boot": "curl"
@@ -1475,8 +1460,7 @@
           "tree /usr/share/NetworkManager @dist/usr/share/NetworkManager",
           "tree /usr/share/dbus-1 @dist/usr/share/dbus-1",
           "@loader",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
+          "closure /usr/lib"
         ],
         "boot": "networkmanager"
       },
@@ -1522,8 +1506,7 @@
           "tree /usr/share/NetworkManager @dist/usr/share/NetworkManager",
           "tree /usr/share/dbus-1 @dist/usr/share/dbus-1",
           "@loader",
-          "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib"
+          "closure /usr/lib"
         ],
         "boot": "networkmanager-hotplug"
       },
@@ -1559,7 +1542,6 @@
           "file /usr/bin/iperf3 @dist/usr/bin/iperf3",
           "file /usr/lib/libgcc_s.so.1 @dist/usr/lib/libgcc_s.so.1",
           "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib",
           "file /drivers/netserver.elf @sysroot/drivers/netserver.elf"
         ],
         "boot": "iperf"
@@ -1886,7 +1868,6 @@
           "file /bin/sleep @dist/usr/bin/sleep",
           "@loader",
           "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib",
           "file /tests/wifi-control.elf @build/tests/wifi-control.elf"
         ],
         "boot": "lcompat-wireless"
@@ -1914,7 +1895,6 @@
           "file /bin/sleep @dist/usr/bin/sleep",
           "@loader",
           "closure /usr/lib",
-          "libs /usr/lib @sysroot/lib",
           "file /usr/bin/wpa_supplicant @dist/usr/bin/wpa_supplicant",
           "file /usr/bin/wpa_cli @dist/usr/bin/wpa_cli"
         ],
@@ -2058,8 +2038,7 @@
         "file /bin/mount @dist/usr/bin/mount",
         "file /bin/switch_root @dist/usr/bin/switch_root",
         "file /bin/cat @dist/usr/bin/cat",
-        "closure /usr/lib",
-        "libs /usr/lib @sysroot/lib"
+        "closure /usr/lib"
       ]
     },
     "boot": {

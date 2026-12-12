@@ -374,6 +374,8 @@ void posix_publish(struct posix_process *process) {
                           memory_order_relaxed);
     atomic_store_explicit(&process->view->state, process->state,
                           memory_order_relaxed);
+    atomic_store_explicit(&process->view->umask, posix_umask(process),
+                          memory_order_relaxed);
     /* The identity is published for the same reason as `umask`: it is asked
      * constantly and changes almost never. */
     atomic_store_explicit(&process->view->uid, process->uid,
@@ -403,12 +405,50 @@ void posix_publish(struct posix_process *process) {
 }
 
 uint32_t posix_umask(const struct posix_process *process) {
-    return atomic_load_explicit(&process->view->umask, memory_order_acquire);
+    return atomic_load_explicit(&process->fs->umask, memory_order_acquire);
 }
 
 uint32_t posix_set_umask(struct posix_process *process, uint32_t mask) {
-    return atomic_exchange_explicit(&process->view->umask, mask,
-                                    memory_order_acq_rel);
+    uint32_t previous = atomic_exchange_explicit(&process->fs->umask, mask,
+                                                 memory_order_acq_rel);
+    ulock_lock(&posix_process_pool.lock);
+    for (size_t index = 0; index < posix_process_scan_limit(); ++index) {
+        struct posix_process *member = posix_processes[index];
+        if (member != NULL && member->pid != 0 && member->fs == process->fs)
+            atomic_store_explicit(&member->view->umask, mask,
+                                  memory_order_release);
+    }
+    ulock_unlock(&posix_process_pool.lock);
+    return previous;
+}
+
+void posix_fs_share(struct posix_process *process,
+                    struct posix_process *parent) {
+    ulock_lock(&posix_process_pool.lock);
+    struct posix_fs_context *previous = process->fs;
+    process->fs = parent->fs;
+    process->cwd = process->fs->cwd;
+    process->root = process->fs->root;
+    atomic_fetch_add_explicit(&process->fs->references, 1,
+                              memory_order_relaxed);
+    if (atomic_fetch_sub_explicit(&previous->references, 1,
+                                  memory_order_acq_rel) == 1)
+        ufree(previous);
+    atomic_store_explicit(&process->view->umask, posix_umask(process),
+                          memory_order_release);
+    ulock_unlock(&posix_process_pool.lock);
+}
+
+void posix_fs_release(struct posix_process *process) {
+    ulock_lock(&posix_process_pool.lock);
+    struct posix_fs_context *context = process->fs;
+    process->fs = NULL;
+    process->cwd = NULL;
+    process->root = NULL;
+    if (context != NULL && atomic_fetch_sub_explicit(&context->references, 1,
+                                                     memory_order_acq_rel) == 1)
+        ufree(context);
+    ulock_unlock(&posix_process_pool.lock);
 }
 
 struct posix_poll_state *
@@ -452,6 +492,10 @@ static void publish_descriptor(struct posix_descriptor *descriptor) {
                        ? AETHER_POSIX_CONSUMABLE_POLL
                        : 0) |
                   (description->pipe != NULL ? AETHER_POSIX_SHARED_RING : 0) |
+                  (description->pipe != NULL && description->socket != NULL &&
+                           description->socket->type == POSIX_SOCKET_STREAM
+                       ? AETHER_POSIX_STREAM_SOCKET
+                       : 0) |
                   (description->kind == POSIX_DESCRIPTION_PIDFD ||
                            description->kind == POSIX_DESCRIPTION_SYNC
                        ? AETHER_POSIX_SHARED_POLL
@@ -544,12 +588,26 @@ struct posix_process *posix_create(struct posix_process *parent, uint32_t pid,
         *error = (int)address;
         return NULL;
     }
+    struct posix_fs_context *fs = umalloc(sizeof(*fs));
+    if (fs == NULL) {
+        (void)aether_unmap(0, (uintptr_t)address, size);
+        (void)aether_destroy_handle((uint64_t)memory);
+        *error = AETHER_NO_MEMORY;
+        return NULL;
+    }
+    atomic_init(&fs->references, 1);
+    atomic_init(&fs->umask, parent != NULL ? posix_umask(parent) : 022);
+    const char *cwd = parent != NULL ? parent->cwd : "/";
+    memcpy(fs->cwd, cwd, strlen(cwd) + 1);
+    const char *root = parent != NULL ? parent->root : "/";
+    memcpy(fs->root, root, strlen(root) + 1);
     /* The room is taken last, once nothing that can fail is left to do, so a
      * process that was never built does not leave its slot held. */
     size_t slot = 0;
     struct posix_process *process =
         session_pool_acquire(&posix_process_pool, &slot);
     if (process == NULL) {
+        ufree(fs);
         (void)aether_unmap(0, (uintptr_t)address, size);
         (void)aether_destroy_handle((uint64_t)memory);
         *error = AETHER_LIMIT;
@@ -558,29 +616,27 @@ struct posix_process *posix_create(struct posix_process *parent, uint32_t pid,
     *error = AETHER_OK;
     /* The pool cleared the record. Its live-list links may already be changing
      * as other workers create processes. */
+    process->slot = (uint32_t)slot;
+    process->view = (void *)(uintptr_t)address;
+    process->view_memory = (uint64_t)memory;
+    process->view_size = size;
+    process->fs = fs;
+    process->cwd = fs->cwd;
+    process->root = fs->root;
     process->pid = pid != 0 ? pid
                             : (uint32_t)atomic_fetch_add_explicit(
                                   &next_pid, 1, memory_order_relaxed);
-    process->slot = (uint32_t)slot;
     process->ppid = parent != NULL ? parent->pid : 0;
     process->state = AETHER_POSIX_RUNNING;
     process->start_ticks =
         (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) / UINT64_C(10000000);
     process->connected = parent == NULL;
-    process->view = (void *)(uintptr_t)address;
-    process->view_memory = (uint64_t)memory;
-    process->view_size = size;
     posix_cgroupfs_inherit(process, parent);
     process->pgid = parent != NULL ? parent->pgid : process->pid;
     process->parent_pgid = parent != NULL ? parent->pgid : 0;
-    const char *cwd = parent != NULL ? parent->cwd : "/";
-    memcpy(process->cwd, cwd, strlen(cwd) + 1);
-    /* The top of the filesystem, which a fork carries as the working
-     * directory is carried: a child is inside what its parent was inside. */
-    const char *root = parent != NULL ? parent->root : "/";
-    memcpy(process->root, root, strlen(root) + 1);
     process->sid = parent != NULL ? parent->sid : process->pid;
     process->parent_sid = parent != NULL ? parent->sid : 0;
+    process->dumpable = parent != NULL ? parent->dumpable : 1;
     process->terminal = parent != NULL ? parent->terminal : NULL;
     process->pty = parent != NULL ? parent->pty : NULL;
     /* Who a process is is carried the same way and for the same reason: a fork
@@ -602,8 +658,12 @@ struct posix_process *posix_create(struct posix_process *parent, uint32_t pid,
      * short: what a process chose for itself is part of what it is, so a fork
      * carries it and a process made by nobody begins at zero -- which is where
      * Linux begins one too. */
-    process->oom_score_adjust =
-        parent != NULL ? parent->oom_score_adjust : (int64_t)0;
+    atomic_init(&process->oom_score_adjust,
+                parent != NULL ? atomic_load_explicit(&parent->oom_score_adjust,
+                                                      memory_order_relaxed)
+                               : 0);
+    process->oom_score_adjust_min =
+        parent != NULL ? parent->oom_score_adjust_min : 0;
     /* And the name, which a fork carries the same way and for the same reason.
      */
     if (parent != NULL)
@@ -613,8 +673,7 @@ struct posix_process *posix_create(struct posix_process *parent, uint32_t pid,
                sizeof(process->executable));
     process->view->version = AETHER_POSIX_VERSION;
     process->view->fd_limit = AETHER_POSIX_FD_LIMIT;
-    atomic_store_explicit(&process->view->umask,
-                          parent != NULL ? posix_umask(parent) : 022,
+    atomic_store_explicit(&process->view->umask, posix_umask(process),
                           memory_order_relaxed);
     for (unsigned int index = 0; index < AETHER_POSIX_FD_LIMIT; ++index) {
         struct posix_descriptor *descriptor = &process->descriptors[index];
@@ -911,6 +970,7 @@ static bool reap_owned(struct posix_process *process) {
         (void)aether_destroy_handle(process->reply);
     (void)aether_unmap(0, (uintptr_t)process->view, process->view_size);
     (void)aether_destroy_handle(process->view_memory);
+    posix_fs_release(process);
     session_pool_release(&posix_process_pool, process);
     posix_groups_changed(&snapshot);
     return true;

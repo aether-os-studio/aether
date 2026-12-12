@@ -48,6 +48,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <linux/seccomp.h>
 #include <sys/reboot.h>
 #include <sys/resource.h>
 #include <sys/random.h>
@@ -390,6 +391,23 @@ long int syscall(long int number, ...) {
         result = (long int)sched_yield();
         break;
 
+#ifdef SYS_sched_getparam
+    case SYS_sched_getparam: {
+        pid_t thread = (pid_t)va_arg(arguments, long int);
+        struct sched_param *parameters = va_arg(arguments, void *);
+        result = sched_getparam(thread, parameters);
+        break;
+    }
+#endif
+
+#ifdef SYS_sched_getscheduler
+    case SYS_sched_getscheduler: {
+        pid_t thread = (pid_t)va_arg(arguments, long int);
+        result = sched_getscheduler(thread);
+        break;
+    }
+#endif
+
     case SYS_prctl: {
         int option = (int)va_arg(arguments, long int);
         long second = va_arg(arguments, long int);
@@ -399,6 +417,26 @@ long int syscall(long int number, ...) {
         result = (long int)__aether_prctl(option, second, third, fourth, fifth);
         break;
     }
+
+#ifdef SYS_seccomp
+    case SYS_seccomp: {
+        unsigned int operation = (unsigned int)va_arg(arguments, unsigned long);
+        unsigned int flags = (unsigned int)va_arg(arguments, unsigned long);
+        const void *argument = va_arg(arguments, const void *);
+        if (operation == SECCOMP_SET_MODE_FILTER) {
+            result =
+                __aether_linux_seccomp(AETHER_SECCOMP_INSTALL, flags, argument);
+        } else if (operation == SECCOMP_GET_ACTION_AVAIL) {
+            result = __aether_linux_seccomp(AETHER_SECCOMP_ACTION_AVAILABLE,
+                                            flags, argument);
+        } else if (operation == SECCOMP_GET_NOTIF_SIZES) {
+            result = __aether_finish(EOPNOTSUPP);
+        } else {
+            result = __aether_finish(EINVAL);
+        }
+        break;
+    }
+#endif
 
     case SYS_capget: {
         cap_user_header_t header = va_arg(arguments, cap_user_header_t);
@@ -1115,6 +1153,14 @@ long int syscall(long int number, ...) {
     case SYS_munlockall:
         result = (long int)munlockall();
         break;
+
+    case SYS_madvise: {
+        void *address = va_arg(arguments, void *);
+        size_t length = (size_t)va_arg(arguments, unsigned long int);
+        int advice = (int)va_arg(arguments, long int);
+        result = (long int)madvise(address, length, advice);
+        break;
+    }
 
     case SYS_mincore: {
         void *address = va_arg(arguments, void *);

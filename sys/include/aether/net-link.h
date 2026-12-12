@@ -12,6 +12,9 @@
     8U /* supported by the receiver, in the attach reply                       \
         */
 
+#define AETHER_LINK_SHARED 16U       /* shared packet rings, attach request */
+#define AETHER_LINK_SHARED_REPLY 32U /* shared packet rings, attach reply */
+
 enum aether_link_op {
     AETHER_LINK_ATTACH = 1, /* provider channel in, per-link channel out */
     AETHER_LINK_RX,         /* received Ethernet frame */
@@ -19,7 +22,9 @@ enum aether_link_op {
     AETHER_LINK_TX_DONE,
     AETHER_LINK_STATE,
     AETHER_LINK_READY,
-    AETHER_LINK_RX_VNET /* virtio header followed by an Ethernet packet */
+    AETHER_LINK_RX_VNET, /* virtio header followed by an Ethernet packet */
+    AETHER_LINK_BUFFER,  /* read-only mapping of the sender's ring */
+    AETHER_LINK_KICK     /* packets or completions published in the ring */
 };
 
 /* PACKET_VNET_HDR layout. Multibyte fields are little-endian. */

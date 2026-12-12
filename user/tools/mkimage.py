@@ -514,17 +514,27 @@ def extract_tls_trust(root, compiler="trust"):
                                extra_groups=[])
         env = dict(os.environ, XDG_CONFIG_HOME=str(work / "config"))
         env.pop("P11_KIT_NO_USER_CONFIG", None)
-        bundle = output / "tls-ca-bundle.pem"
-        subprocess.run([
-            compiler, "extract", "--quiet", "--overwrite", "--format=pem-bundle",
-            "--filter=ca-anchors", "--filter=pkcs11:token=aether-image-trust",
-            "--purpose=server-auth", str(bundle),
-        ], check=True, env=env, **credentials)
-        destination = image_path(root,
-            "/etc/ca-certificates/extracted/tls-ca-bundle.pem", follow_last=True)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(bundle, destination)
-        destination.chmod(0o644)
+        bundles = {"tls-ca-bundle.pem": "pem-bundle"}
+        java_certs = image_path(root, "/etc/ssl/certs/java", follow_last=True)
+        if java_certs.is_dir():
+            bundles["java-cacerts.jks"] = "java-cacerts"
+        for name, format_name in bundles.items():
+            bundle = output / name
+            subprocess.run([
+                compiler, "extract", "--quiet", "--overwrite",
+                f"--format={format_name}", "--filter=ca-anchors",
+                "--filter=pkcs11:token=aether-image-trust",
+                "--purpose=server-auth", str(bundle),
+            ], check=True, env=env, **credentials)
+            destination = image_path(root, "/etc/ca-certificates/extracted/" + name,
+                                     follow_last=True)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(bundle, destination)
+            destination.chmod(0o644)
+        if "java-cacerts.jks" in bundles:
+            link = java_certs / "cacerts"
+            link.unlink(missing_ok=True)
+            link.symlink_to(os.path.relpath(destination, java_certs))
 
 
 # ---------------------------------------------------------------------------

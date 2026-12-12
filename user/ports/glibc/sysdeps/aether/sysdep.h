@@ -107,6 +107,9 @@ extern int __aether_gettid(void);
 extern int __aether_set_tid_address(int *);
 extern int __aether_set_robust_list(void *, unsigned long);
 extern int __aether_sched_yield(void);
+struct sched_param;
+extern int __aether_sched_getparam(int, struct sched_param *);
+extern int __aether_sched_getscheduler(int);
 
 extern int __aether_tgkill(int, int, int);
 extern int __aether_rt_tgsigqueueinfo(int, int, int, const void *);

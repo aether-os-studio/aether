@@ -2,6 +2,7 @@
 #define ARCH_CPU_H
 
 #include <kernel/base.h>
+#include <arch/segments.h>
 #include <arch/thread.h>
 
 struct cpu;
@@ -127,8 +128,8 @@ struct arch_cpu {
     uintptr_t idle_stack_top;
     struct arch_context idle;
     uint32_t apic_id;
-    bool timer_periodic;
-    uint64_t gdt[7];
+    uint64_t timer_tick, timer_deadline;
+    uint64_t gdt[X86_TLS_FIRST + X86_TLS_COUNT];
     uint8_t tss[X86_TSS_FIXED_SIZE + X86_IO_BITMAP_BYTES + 1];
     /* Whose vector state is live in the processor, if any. */
     struct thread *fp_owner;

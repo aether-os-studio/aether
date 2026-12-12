@@ -156,27 +156,26 @@ static uint32_t epoll_events(const struct aether_epoll_watch *watch,
  * are counted apart, because a socket that stays writable must still report
  * an incoming message. */
 static uint32_t epoll_report(struct aether_epoll_watch *watch,
-                             const struct aether_posix_poll_ready *entry) {
+                             const struct aether_posix_poll_ready *entry,
+                             bool consume) {
     uint32_t ready = epoll_events(watch, entry);
     if ((watch->events & EPOLLET) == 0)
         return ready;
-    if (entry->read_edge != watch->read_edge) {
+    uint32_t reported = watch->reported;
+    if (entry->read_edge != watch->read_edge)
+        reported &= ~(EPOLLIN | EPOLLRDHUP | EPOLLHUP);
+    if (entry->write_edge != watch->write_edge)
+        reported &= ~EPOLLOUT;
+    /* A pollable sysfs attribute signals changes with both bits. */
+    if (entry->priority_edge != watch->priority_edge)
+        reported &= ~(EPOLLPRI | EPOLLERR);
+    if (consume) {
         watch->read_edge = entry->read_edge;
-        watch->reported &= ~(EPOLLIN | EPOLLRDHUP | EPOLLHUP);
-    }
-    if (entry->write_edge != watch->write_edge) {
         watch->write_edge = entry->write_edge;
-        watch->reported &= ~EPOLLOUT;
-    }
-    if (entry->priority_edge != watch->priority_edge) {
         watch->priority_edge = entry->priority_edge;
-        /* A pollable sysfs attribute signals changes with both bits. */
-        watch->reported &= ~(EPOLLPRI | EPOLLERR);
+        watch->reported = ready;
     }
-    /* Rearm each event independently when its condition goes away. Keeping
-       one boolean here loses read edges on a socket that remains writable. */
-    watch->reported &= ready;
-    return ready & ~watch->reported;
+    return ready & ~reported;
 }
 
 /* The events a watch is ready for, asked without recording that it has been
@@ -434,7 +433,7 @@ int __aether_epoll_pending(struct aether_epoll_set *set, unsigned int depth) {
                 watch_for(set, set->watch->ready[index].descriptor);
             if (watch == NULL)
                 continue;
-            if (epoll_events(watch, &set->watch->ready[index]) != 0)
+            if (epoll_report(watch, &set->watch->ready[index], false) != 0)
                 return 1;
         }
     }
@@ -635,7 +634,7 @@ static int epoll_wait_common(int epoll, struct epoll_event *events,
                     watch_for(set, entry->descriptor);
                 if (watch == NULL)
                     continue;
-                uint32_t bits = epoll_report(watch, entry);
+                uint32_t bits = epoll_report(watch, entry, true);
                 if (bits == 0)
                     continue;
                 events[ready].events = bits;

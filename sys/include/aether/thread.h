@@ -65,7 +65,8 @@ struct aether_thread_clone_result {
 #define AETHER_VECTOR_STATE_ALIGNMENT 64U
 
 struct aether_registers {
-    /* On x86_64, general[0..14] hold GPRs and general[15] is user GS base. */
+    /* On x86_64, general[0..14] hold GPRs, general[15] is user GS base,
+       general[16] packs CS, GS, FS and SS, and general[17] packs DS and ES. */
     uint64_t general[31];
     uint64_t stack;
     uint64_t pc;
@@ -76,6 +77,9 @@ struct aether_registers {
     uint32_t floating_control;
     uint32_t floating_status;
 };
+
+#define AETHER_X86_SEGMENTS_REGISTER 16
+#define AETHER_X86_DATA_SEGMENTS_REGISTER 17
 
 struct aether_thread_info {
     uint64_t identifier;

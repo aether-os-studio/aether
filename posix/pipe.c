@@ -1357,13 +1357,9 @@ void posix_pipe_stamp(struct posix_process *process, uint64_t descriptor,
     struct posix_pipe *read = message_ring(process, descriptor, false);
     struct posix_pipe *write = message_ring(process, descriptor, true);
     if (read != NULL)
-        *read_stamp = (uint64_t)atomic_load_explicit(&read->header->waiting,
-                                                     memory_order_acquire) +
-                      1;
+        *read_stamp = aether_ring_stamp(&read->header->waiting);
     if (write != NULL)
-        *write_stamp = (uint64_t)atomic_load_explicit(&write->header->space,
-                                                      memory_order_acquire) +
-                       1;
+        *write_stamp = aether_ring_stamp(&write->header->space);
 }
 
 /* Where each part of a message sits in the one region it travels in. */
@@ -1969,11 +1965,9 @@ int posix_pipe_receive_message(struct posix_process *process,
                              ? unix_length
                              : AETHER_POSIX_MESSAGE_SOURCE_MAX;
     /* A caller can receive just the payload without reserving address space. */
-    if (completion->length - total < source_room)
+    if (completion->length - total < source_room) {
         unix_length = 0;
-    if (source_known && completion->length - total < source_room) {
-        session_pool_put(&message_pool, message);
-        return AETHER_INVALID;
+        source_known = false;
     }
     /* The source address occupies the reserved tail of the receive region. */
     size_t mapped_length =

@@ -78,7 +78,7 @@ gsettings-system-schemas
 # Some useful apps
 nginx
 apache
-firefox
+chromium
 binutils
 gcc
 vim

@@ -17,6 +17,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 
 #include <aether/lock.h>
@@ -34,6 +35,7 @@
 /* Bound mappings while retaining the read and write rings of a desktop's
    idle sockets across readiness scans. */
 #define STREAM_SLOTS 256U
+#define STREAM_IOV_MAX 8U
 
 /* The ring's question has been asked and the answer was no. */
 #define RING_ABSENT ((struct aether_ring *)1)
@@ -191,7 +193,7 @@ static void *poll_grow(void *buffer, void *local, size_t *capacity,
     return grown;
 }
 
-void __aether_poll_word(const uint32_t *word) {
+static void poll_word(const uint32_t *word, uint32_t expected) {
     if (poll_wait == NULL)
         return;
     __aether_signal_hold();
@@ -209,10 +211,14 @@ void __aether_poll_word(const uint32_t *word) {
         poll_wait->words = grown;
     }
     poll_wait->words[poll_wait->count++] = (struct aether_futex_wait){
-        .address = (uintptr_t)word,
-        .expected = __atomic_load_n(word, __ATOMIC_ACQUIRE)};
+        .address = (uintptr_t)word, .expected = expected};
 out:
     __aether_signal_release();
+}
+
+void __aether_poll_word(const uint32_t *word) {
+    if (poll_wait != NULL)
+        poll_word(word, __atomic_load_n(word, __ATOMIC_ACQUIRE));
 }
 
 void __aether_poll_fallback(void) {
@@ -374,6 +380,32 @@ static void revive(struct aether_ring *ring, uint32_t gone) {
         (void)aether_futex_wake((const uint32_t *)&ring->lock, AETHER_RING_ALL);
 }
 
+static inline void ring_copy(unsigned char *bytes, size_t capacity,
+                             size_t offset, const struct iovec *parts,
+                             size_t skip, size_t amount, bool writing) {
+    while (amount != 0) {
+        while (skip >= parts->iov_len) {
+            skip -= parts->iov_len;
+            ++parts;
+        }
+        size_t count = parts->iov_len - skip;
+        if (count > amount)
+            count = amount;
+        if (count > capacity - offset)
+            count = capacity - offset;
+        unsigned char *buffer = (unsigned char *)parts->iov_base + skip;
+        if (writing)
+            memcpy(bytes + offset, buffer, count);
+        else
+            memcpy(buffer, bytes + offset, count);
+        skip += count;
+        amount -= count;
+        offset += count;
+        if (offset == capacity)
+            offset = 0;
+    }
+}
+
 /* One read out of a mapped ring, in the order the server's own read uses.
  *
  * The word this loop sleeps on is read before the state it is about and before
@@ -382,7 +414,7 @@ static void revive(struct aether_ring *ring, uint32_t gone) {
  * critical section and leave the word set for good. Read the word first and the
  * state after, and a change made in between is one the wait refuses to sleep
  * through rather than one that is missed. */
-static int ring_read(struct aether_ring *ring, unsigned char *buffer,
+static int ring_read(struct aether_ring *ring, const struct iovec *parts,
                      size_t size, bool nonblock, ssize_t *actual, int *error) {
     for (;;) {
         uint32_t seen =
@@ -400,12 +432,8 @@ static int ring_read(struct aether_ring *ring, unsigned char *buffer,
             uint32_t capacity = ring->capacity;
             uint32_t head = ring->begin;
             size_t amount = used < size ? used : size;
-            size_t first = capacity - head;
-            if (first > amount)
-                first = amount;
             unsigned char *bytes = (unsigned char *)ring + ring->offset;
-            memcpy(buffer, bytes + head, first);
-            memcpy(buffer + first, bytes, amount - first);
+            ring_copy(bytes, capacity, head, parts, 0, amount, false);
             ring->begin = (uint32_t)((head + amount) % capacity);
             ring->used = (uint32_t)(used - amount);
             aether_ring_unlock(ring);
@@ -421,7 +449,7 @@ static int ring_read(struct aether_ring *ring, unsigned char *buffer,
         aether_ring_unlock(ring);
         /* Every writer gone is the end of the file, and a read at the end
            answers nothing rather than waiting. */
-        if ((ended & AETHER_RING_WRITERS) != 0) {
+        if ((ended & (AETHER_RING_WRITERS | AETHER_RING_FORWARD_SHUT)) != 0) {
             *actual = 0;
             *error = 0;
             return 0;
@@ -447,7 +475,7 @@ static int ring_read(struct aether_ring *ring, unsigned char *buffer,
  * it, because a record has to arrive whole or not at all; a larger one is
  * allowed to be short, because waiting for room for a size that would not fit
  * in a ring anyway is waiting for a program that is waiting for this one. */
-static int ring_write(struct aether_ring *ring, const unsigned char *buffer,
+static int ring_write(struct aether_ring *ring, const struct iovec *parts,
                       size_t size, bool nonblock, ssize_t *actual, int *error) {
     size_t done = 0;
     for (;;) {
@@ -470,7 +498,7 @@ static int ring_write(struct aether_ring *ring, const unsigned char *buffer,
         /* A write to a stream nobody reads fails whether or not there is room:
            what the far end has stopped doing is reading, and the room is room
            nobody will make by reading. */
-        if ((ended & AETHER_RING_READERS) != 0) {
+        if ((ended & (AETHER_RING_READERS | AETHER_RING_FORWARD_SHUT)) != 0) {
             aether_ring_unlock(ring);
             *actual = (ssize_t)done;
             *error = done != 0 ? 0 : EPIPE;
@@ -482,12 +510,8 @@ static int ring_write(struct aether_ring *ring, const unsigned char *buffer,
             (size > AETHER_RING_ATOMIC_SIZE || room >= remaining)) {
             size_t amount = room < remaining ? room : remaining;
             size_t tail = ((size_t)ring->begin + used) % capacity;
-            size_t first = capacity - tail;
-            if (first > amount)
-                first = amount;
             unsigned char *bytes = (unsigned char *)ring + ring->offset;
-            memcpy(bytes + tail, buffer + done, first);
-            memcpy(bytes, buffer + done + first, amount - first);
+            ring_copy(bytes, capacity, tail, parts, done, amount, true);
             ring->used = (uint32_t)(used + amount);
             atomic_fetch_add_explicit(&ring->written, amount,
                                       memory_order_relaxed);
@@ -517,7 +541,8 @@ static int ring_write(struct aether_ring *ring, const unsigned char *buffer,
     }
 }
 
-static int stream_io(int descriptor, void *buffer, size_t size, bool writing,
+static int stream_io(int descriptor, const struct iovec *parts, size_t size,
+                     bool writing, bool socket_only, bool nonblock,
                      ssize_t *actual) {
     if (size == 0) {
         *actual = 0;
@@ -525,6 +550,9 @@ static int stream_io(int descriptor, void *buffer, size_t size, bool writing,
     }
     struct aether_posix_snapshot snapshot;
     if (__aether_posix_state((uint32_t)descriptor, &snapshot) != 0)
+        return -1;
+    if (socket_only &&
+        (snapshot.status_flags & AETHER_POSIX_STREAM_SOCKET) == 0)
         return -1;
     if (!writing && (snapshot.status_flags & AETHER_POSIX_READ) != 0 &&
         (snapshot.status_flags & AETHER_POSIX_DIRECT_POLL) != 0 &&
@@ -548,10 +576,10 @@ static int stream_io(int descriptor, void *buffer, size_t size, bool writing,
     int error = 0;
     int answered = 0;
     if (ring != NULL) {
-        bool nonblock = (snapshot.status_flags & AETHER_POSIX_NONBLOCK) != 0;
-        answered =
-            writing ? ring_write(ring, buffer, size, nonblock, actual, &error)
-                    : ring_read(ring, buffer, size, nonblock, actual, &error);
+        nonblock |= (snapshot.status_flags & AETHER_POSIX_NONBLOCK) != 0;
+        answered = writing
+                       ? ring_write(ring, parts, size, nonblock, actual, &error)
+                       : ring_read(ring, parts, size, nonblock, actual, &error);
     }
     release(slot, slot == &temporary);
     if (ring == NULL || answered != 0)
@@ -561,12 +589,38 @@ static int stream_io(int descriptor, void *buffer, size_t size, bool writing,
 
 int __aether_stream_read(int descriptor, void *buffer, size_t size,
                          ssize_t *actual) {
-    return stream_io(descriptor, buffer, size, false, actual);
+    struct iovec part = {buffer, size};
+    return stream_io(descriptor, &part, size, false, false, false, actual);
 }
 
 int __aether_stream_write(int descriptor, const void *buffer, size_t size,
                           ssize_t *actual) {
-    return stream_io(descriptor, (void *)buffer, size, true, actual);
+    struct iovec part = {(void *)buffer, size};
+    return stream_io(descriptor, &part, size, true, false, false, actual);
+}
+
+int __aether_stream_message(int descriptor, const struct msghdr *message,
+                            int flags, bool writing, ssize_t *actual) {
+    int allowed = MSG_DONTWAIT | (writing ? MSG_NOSIGNAL : MSG_CMSG_CLOEXEC);
+    size_t count = message->msg_iovlen;
+    if ((flags & ~allowed) != 0 || message->msg_name != NULL ||
+        (writing && message->msg_controllen != 0) || message->msg_iov == NULL ||
+        count > STREAM_IOV_MAX)
+        return -1;
+    struct iovec parts[STREAM_IOV_MAX];
+    size_t size = 0;
+    for (size_t index = 0; index < count; ++index) {
+        parts[index] = message->msg_iov[index];
+        if (parts[index].iov_len >= AETHER_POSIX_TRANSFER_MAX - size) {
+            size = AETHER_POSIX_TRANSFER_MAX;
+            break;
+        }
+        size += parts[index].iov_len;
+    }
+    if (size == 0)
+        return -1;
+    return stream_io(descriptor, parts, size, writing, true,
+                     (flags & MSG_DONTWAIT) != 0, actual);
 }
 
 int __aether_stream_pending(int descriptor, int *pending) {
@@ -616,8 +670,8 @@ int __aether_stream_readiness(int descriptor, uint32_t direction, int *ready,
     __aether_signal_hold();
     bool pinned = poll_pin_available();
     if (pinned) {
-        __aether_poll_word(
-            (const uint32_t *)(direction ? &ring->space : &ring->waiting));
+        _Atomic uint32_t *word = direction ? &ring->space : &ring->waiting;
+        poll_word((const uint32_t *)word, aether_ring_arm(word));
         poll_wait->held[poll_wait->pins++] =
             (struct aether_poll_pin){.slot = slot == &temporary ? NULL : slot,
                                      .mapping = ring,
@@ -767,12 +821,9 @@ int __aether_stream_stamp(int descriptor, uint64_t *stamp,
             release(slot, slot == &temporary);
             return -1;
         }
-        stamps[direction] =
-            (uint64_t)atomic_load_explicit(
-                direction == AETHER_POSIX_STREAM_RING_READ ? &ring->waiting
-                                                           : &ring->space,
-                memory_order_acquire) +
-            1;
+        stamps[direction] = aether_ring_stamp(
+            direction == AETHER_POSIX_STREAM_RING_READ ? &ring->waiting
+                                                       : &ring->space);
         release(slot, slot == &temporary);
     }
     *stamp = stamps[0];

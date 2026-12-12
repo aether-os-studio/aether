@@ -29,6 +29,7 @@ struct posix_description;
  * by taking off the name the mount was given -- so each mount keeps its own. */
 
 /* Mount procfs at `path`. */
+int posix_procfs_init(uint32_t cpu_count);
 int posix_procfs_mount(const char *path,
                        const struct posix_mount_origin *origin);
 
@@ -36,6 +37,10 @@ int posix_procfs_mount(const char *path,
  * thing here whose content changes for a reason other than a process starting
  * or stopping -- and so the one thing here a program waits to see change. */
 bool posix_procfs_mount_table(uint64_t identifier);
+
+/* Resolve a procfs descriptor link owned by the caller. */
+int posix_procfs_self_fd(const struct posix_process *requester,
+                         uint64_t identifier, struct posix_description **file);
 
 /* Resolve anonymous files for open, or a socket path descriptor for connect. */
 int posix_procfs_reopen(const struct posix_process *requester,

@@ -74,9 +74,20 @@ for name in hashmap.c umalloc.c lock.c; do
         "$AETHER_SOURCE/sysdeps/aether/libnative-$name"
 done
 
+for header in bits/types/stack_t.h bits/ss_flags.h; do
+    cp "$AETHER_SOURCE/sysdeps/unix/sysv/linux/$header" \
+        "$AETHER_SOURCE/sysdeps/aether/$header"
+done
+
 # Native entry conventions and syscall instructions are selected by sysdeps.
 # Keep the copied routine names independent of the selected architecture.
 case "$AETHER_ARCH" in
+    x86_64)
+        machine_sysdeps=x86_64
+        mkdir -p "$AETHER_SOURCE/sysdeps/aether/x86_64/sys"
+        cp "$AETHER_SOURCE/sysdeps/unix/sysv/linux/x86/sys/ucontext.h" \
+            "$AETHER_SOURCE/sysdeps/aether/x86_64/sys/ucontext.h"
+        ;;
     riscv32 | riscv64)
         machine_sysdeps=riscv
         mkdir -p "$AETHER_SOURCE/sysdeps/aether/riscv/sys"
@@ -106,7 +117,6 @@ case "$AETHER_ARCH" in
             cp "$linux_aarch64/$file" "$AETHER_SOURCE/sysdeps/aether/aarch64/$file"
         done
         ;;
-    *) machine_sysdeps="$AETHER_ARCH" ;;
 esac
 mkdir -p "$AETHER_SOURCE/sysdeps/aether/$machine_sysdeps"
 for file in syscall.S thread.c image.c; do
@@ -162,7 +172,8 @@ cd "$build_dir"
 
 # `--host` is `$AETHER_ARCH-aether`: the port's own name, which `config.sub`
 # has been taught, and which is what makes glibc select `sysdeps/aether` at all
-"$AETHER_SOURCE/configure" \
+# Match the distribution's merged /usr while retaining the interpreter path.
+libc_cv_slibdir=/usr/lib libc_cv_rtlddir=/lib "$AETHER_SOURCE/configure" \
 	--host="$AETHER_ARCH-aether" \
 	--build=x86_64-unknown-linux-gnu \
 	--prefix=/usr \

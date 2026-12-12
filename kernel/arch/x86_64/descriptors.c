@@ -11,7 +11,6 @@
 #define IA32_STAR UINT32_C(0xc0000081)
 #define IA32_LSTAR UINT32_C(0xc0000082)
 #define IA32_FMASK UINT32_C(0xc0000084)
-#define TSS_SELECTOR 0x28
 
 struct table_pointer {
     uint16_t limit;
@@ -58,11 +57,13 @@ static void idt_initialize(void) {
         /* Three of the gates name a stack of their own, which is what the IST
          * field is for. */
         uint8_t ist = vector == 2 || vector == 8 || vector == 18 ? 1 : 0;
+        uint8_t attributes =
+            vector == 3 || vector == X86_COMPAT_SYSCALL ? 0xee : 0x8e;
         idt[vector] =
             (struct idt_entry){.offset_low = (uint16_t)handler,
-                               .selector = 8,
+                               .selector = X86_KERNEL_CS,
                                .ist = ist,
-                               .attributes = 0x8e,
+                               .attributes = attributes,
                                .offset_middle = (uint16_t)(handler >> 16),
                                .offset_high = (uint32_t)(handler >> 32)};
     }
@@ -80,14 +81,15 @@ static void tss_initialize(struct cpu *cpu) {
     cpu->arch.gdt[0] = 0;
     cpu->arch.gdt[1] = UINT64_C(0x00af9a000000ffff);
     cpu->arch.gdt[2] = UINT64_C(0x00cf92000000ffff);
-    cpu->arch.gdt[3] = UINT64_C(0x00cff2000000ffff);
-    cpu->arch.gdt[4] = UINT64_C(0x00affa000000ffff);
+    cpu->arch.gdt[X86_USER_CS32 >> 3] = UINT64_C(0x00cffa000000ffff);
+    cpu->arch.gdt[X86_USER_DS >> 3] = UINT64_C(0x00cff2000000ffff);
+    cpu->arch.gdt[X86_USER_CS64 >> 3] = UINT64_C(0x00affa000000ffff);
     uintptr_t base = (uintptr_t)cpu->arch.tss;
     uint64_t limit = sizeof(cpu->arch.tss) - 1;
-    cpu->arch.gdt[5] = limit | ((base & UINT64_C(0xffffff)) << 16) |
-                       (UINT64_C(0x89) << 40) |
-                       (((base >> 24) & UINT64_C(0xff)) << 56);
-    cpu->arch.gdt[6] = base >> 32;
+    cpu->arch.gdt[X86_TSS >> 3] = limit | ((base & UINT64_C(0xffffff)) << 16) |
+                                  (UINT64_C(0x89) << 40) |
+                                  (((base >> 24) & UINT64_C(0xff)) << 56);
+    cpu->arch.gdt[(X86_TSS >> 3) + 1] = base >> 32;
     struct table_pointer pointer = {.limit =
                                         (uint16_t)(sizeof(cpu->arch.gdt) - 1),
                                     .base = (uintptr_t)cpu->arch.gdt};
@@ -100,12 +102,12 @@ static void tss_initialize(struct cpu *cpu) {
                      :
                      :
                      : "rax", "memory");
-    uint16_t data = 0x10;
+    uint16_t data = X86_KERNEL_DS;
     __asm__ volatile("movw %0, %%ds\nmovw %0, %%es\nmovw %0, %%ss"
                      :
                      : "r"(data)
                      : "memory");
-    __asm__ volatile("ltr %0" : : "r"((uint16_t)TSS_SELECTOR) : "memory");
+    __asm__ volatile("ltr %0" : : "r"((uint16_t)X86_TSS) : "memory");
 }
 
 /* Turn on the segment-base instructions, if this processor has them. */
@@ -261,7 +263,8 @@ void arch_descriptor_cpu_init(void) {
 
     uint64_t efer = msr_read(IA32_EFER) | 1;
     msr_write(IA32_EFER, efer);
-    msr_write(IA32_STAR, (UINT64_C(0x13) << 48) | (UINT64_C(0x08) << 32));
+    msr_write(IA32_STAR, ((uint64_t)X86_USER_CS32 << 48) |
+                             ((uint64_t)X86_KERNEL_CS << 32));
     msr_write(IA32_LSTAR, (uintptr_t)x86_syscall_entry);
     msr_write(IA32_FMASK, (UINT64_C(1) << 9) | (UINT64_C(1) << 10));
 }

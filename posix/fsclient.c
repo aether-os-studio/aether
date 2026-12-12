@@ -12,9 +12,6 @@
 #include <stdatomic.h>
 
 /* Each session preserves its request sequence while other sessions progress. */
-#define FSCLIENT_TRANSCRIPT_LIMIT 1024
-#define FSCLIENT_TRANSCRIPT_BYTES                                              \
-    ((size_t)AETHER_FS_MAX_TRANSFER * FSCLIENT_TRANSCRIPT_LIMIT)
 #define FSCLIENT_DIRECTORY_BATCH                                               \
     (AETHER_FS_MAX_TRANSFER / sizeof(struct aether_fs_dirent))
 
@@ -73,7 +70,8 @@ struct fsclient_answer {
     uint32_t received;
     uint16_t name_length;
     uint16_t reserved;
-    uint64_t data_offset;
+    void *data;
+    aether_handle_t destination;
     struct fsclient_fields fields;
     char name[AETHER_FS_NAME_MAX + 1];
     struct aether_fs_dirent *dirents;
@@ -133,15 +131,15 @@ struct fsclient {
      * is in flight. */
     aether_handle_t transfer_memory;
     uint64_t transfer_offset;
-    aether_handle_t transcript_memory;
+    aether_handle_t read_destination;
     uintptr_t queue_mapping;
     uint8_t *scratch;
     size_t scratch_size;
     uint64_t lookup_cookie, retry_at;
     bool watching;
-    struct fsclient_answer transcript[FSCLIENT_TRANSCRIPT_LIMIT];
+    struct fsclient_answer *transcript;
     _Atomic size_t transcript_count;
-    size_t transcript_bytes;
+    size_t transcript_capacity;
     size_t replay;
     const struct fsclient_answer *directory_batch;
     size_t directory_index;
@@ -708,34 +706,18 @@ static bool poll_client(struct fsclient *client, bool probe_peer) {
                     answer->status = AETHER_INVALID;
                     break;
                 }
-                if (!client->serial && control.length != 0) {
-                    if (client->transcript_memory == 0) {
-                        int64_t created = aether_memory_create(
-                            FSCLIENT_TRANSCRIPT_BYTES,
-                            AETHER_PROT_READ | AETHER_PROT_WRITE);
-                        if (created < 0) {
-                            answer->status = (int32_t)created;
-                            break;
-                        }
-                        client->transcript_memory = (aether_handle_t)created;
-                    }
-                    if (client->transcript_bytes >
-                        FSCLIENT_TRANSCRIPT_BYTES - control.length) {
+                if (!client->serial && control.length != 0 &&
+                    answer->destination == 0) {
+                    answer->data = umalloc((size_t)control.length);
+                    if (answer->data == NULL) {
                         answer->status = AETHER_NO_MEMORY;
                         break;
                     }
-                    answer->data_offset = client->transcript_bytes;
-                    int copied = aether_memory_copy(
+                    answer->status = aether_memory_read(
                         response_memory,
                         client->transfer_memory != 0 ? client->transfer_offset
                                                      : 0,
-                        client->transcript_memory, answer->data_offset,
-                        control.length);
-                    if (copied != AETHER_OK) {
-                        answer->status = copied;
-                        break;
-                    }
-                    client->transcript_bytes += control.length;
+                        answer->data, (size_t)control.length);
                 }
                 break;
             default:
@@ -837,13 +819,15 @@ int posix_fsclient_begin_file(uint64_t cookie, uint64_t order, bool serial) {
         client->order = order;
         client->holding = true;
         client->transcript_count = 0;
-        client->transcript_bytes = 0;
+        client->transcript = &client->serial_answer;
+        client->transcript_capacity = 1;
         client->inflight = false;
         client->serial = serial;
         client->serial_ready = false;
     }
     bindings[posix_work_current_slot()] = client;
     client->replay = 0;
+    client->read_destination = 0;
     client->directory_batch = NULL;
     client->directory_inode = 0;
     ulock_unlock(&lock);
@@ -861,14 +845,20 @@ static bool finish_locked(struct fsclient *client) {
     /* A hold given back while its caller is asleep on a call is a caller that
      * would sleep for ever: nothing is left that could answer it. */
     bool waking = client->inflight ? drop_session(client) : false;
-    for (size_t index = 0; index < client->transcript_count; ++index)
-        ufree(client->transcript[index].dirents);
-    ufree(client->serial_answer.dirents);
+    for (size_t index = 0; index < client->transcript_count; ++index) {
+        struct fsclient_answer *entry = &client->transcript[index];
+        if (entry->dirents != NULL)
+            ufree(entry->dirents);
+        if (entry->data != NULL)
+            ufree(entry->data);
+    }
+    if (client->serial)
+        ufree(client->serial_answer.dirents);
+    if (client->transcript != &client->serial_answer)
+        ufree(client->transcript);
+    client->transcript = NULL;
     client->serial_answer.dirents = NULL;
-    if (client->transcript_memory != 0)
-        (void)aether_destroy_handle(client->transcript_memory);
-    client->transcript_memory = 0;
-    client->transcript_bytes = 0;
+    client->serial_answer.data = NULL;
     client->directory_batch = NULL;
     client->directory_inode = 0;
     client->holding = false;
@@ -1001,6 +991,30 @@ static int serial_wait(struct fsclient *client,
     return AETHER_TIMED_OUT;
 }
 
+static bool reserve_answer(struct fsclient *client) {
+    if (client->transcript_count < client->transcript_capacity)
+        return true;
+    if (client->transcript_capacity >
+        SIZE_MAX / sizeof(*client->transcript) / 2)
+        return false;
+    size_t capacity = client->transcript_capacity * 2;
+    bool embedded = client->transcript == &client->serial_answer;
+    size_t batch = client->directory_batch == NULL
+                       ? 0
+                       : (size_t)(client->directory_batch - client->transcript);
+    struct fsclient_answer *grown = urealloc(
+        embedded ? NULL : client->transcript, capacity * sizeof(*grown));
+    if (grown == NULL)
+        return false;
+    if (embedded)
+        grown[0] = client->serial_answer;
+    if (client->directory_batch != NULL)
+        client->directory_batch = &grown[batch];
+    client->transcript = grown;
+    client->transcript_capacity = capacity;
+    return true;
+}
+
 /* Issue one call, or hand back the answer it already has. */
 static int submit(struct fsclient *client, uint32_t operation, uint64_t inode,
                   uint64_t offset, const char *name, uint32_t length,
@@ -1025,17 +1039,21 @@ static int submit(struct fsclient *client, uint32_t operation, uint64_t inode,
             return AETHER_INVALID;
         if (known->operation == AETHER_FS_READ && known->status == AETHER_OK &&
             known->received != 0) {
-            if (client->transcript_memory == 0)
-                return AETHER_NO_MEMORY;
             aether_handle_t destination = client->transfer_memory != 0
                                               ? client->transfer_memory
                                               : client->memory;
-            int copied = aether_memory_copy(
-                client->transcript_memory, known->data_offset, destination,
-                client->transfer_memory != 0 ? client->transfer_offset : 0,
-                known->received);
-            if (copied != AETHER_OK)
-                return copied;
+            if (known->destination != 0) {
+                if (destination != known->destination ||
+                    client->transfer_offset != 0)
+                    return AETHER_INVALID;
+            } else {
+                int copied = aether_memory_write(
+                    destination,
+                    client->transfer_memory != 0 ? client->transfer_offset : 0,
+                    known->data, known->received);
+                if (copied != AETHER_OK)
+                    return copied;
+            }
         }
         ++client->replay;
         if (answer != NULL)
@@ -1050,17 +1068,16 @@ static int submit(struct fsclient *client, uint32_t operation, uint64_t inode,
         ulock_unlock(&lock);
         return AETHER_BUSY;
     }
+    if (!client->serial && !reserve_answer(client)) {
+        ulock_unlock(&lock);
+        return AETHER_NO_MEMORY;
+    }
     int cached_status;
     struct aether_fs_stat cached_stat = {0};
     /* Mutations evict their affected entries before submission. Other cached
      * inodes remain valid while a write or flush is on the wire. */
     if (fs_metadata_get(&metadata_cache, operation, inode, name, &cached_status,
                         &cached_stat)) {
-        if (!client->serial &&
-            client->transcript_count == FSCLIENT_TRANSCRIPT_LIMIT) {
-            ulock_unlock(&lock);
-            return AETHER_LIMIT;
-        }
         struct fsclient_answer *known =
             client->serial ? &client->serial_answer
                            : &client->transcript[client->transcript_count++];
@@ -1146,10 +1163,6 @@ static int submit(struct fsclient *client, uint32_t operation, uint64_t inode,
         ulock_unlock(&lock);
         return serial_wait(client, answer);
     }
-    if (client->transcript_count == FSCLIENT_TRANSCRIPT_LIMIT) {
-        ulock_unlock(&lock);
-        return AETHER_LIMIT;
-    }
     if (name_length != 0)
         memcpy(client->scratch, name, (size_t)name_length + 1);
     if (client->next_cookie < FSCLIENT_COOKIE_BASE)
@@ -1191,6 +1204,9 @@ static int submit(struct fsclient *client, uint32_t operation, uint64_t inode,
                                         .offset = offset,
                                         .length = length,
                                         .name_length = name_length};
+    if (operation == AETHER_FS_READ && client->transfer_offset == 0 &&
+        client->transfer_memory == client->read_destination)
+        pending->destination = client->read_destination;
     if (fields != NULL)
         pending->fields = *fields;
     if (name_length != 0)
@@ -1225,6 +1241,8 @@ bool posix_fsclient_read_cached(uint64_t cookie, uint64_t identifier,
                                     client->replay == client->transcript_count);
     bool kept = fresh && fs_data_read(&data_cache, inode_of(identifier), offset,
                                       length, memory, 0, actual);
+    if (client != NULL && fresh && !kept)
+        client->read_destination = memory;
     ulock_unlock(&lock);
     return kept;
 }

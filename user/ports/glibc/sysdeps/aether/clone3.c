@@ -44,7 +44,7 @@ int __clone3(struct clone_args *input, size_t size, int (*function)(void *),
        libc's per-process IPC and TLS. The caller waits for exec or exit. */
     if ((args.flags & (CLONE_VM | CLONE_VFORK | CLONE_THREAD)) ==
         (CLONE_VM | CLONE_VFORK))
-        args.flags &= ~(uint64_t)CLONE_VM;
+        args.flags &= ~((uint64_t)CLONE_VM | (uint64_t)CLONE_SETTLS);
     if ((args.flags & CLONE_VM) != 0)
         return __aether_clone_thread(&args, function, argument);
     return __aether_clone_callback(&args, function, argument);

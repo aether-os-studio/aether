@@ -176,6 +176,12 @@ static void notify(struct virtio_transport *transport, uint16_t index) {
     aether_io_barrier();
 }
 
+static void set_config(struct virtio_transport *transport, uint32_t offset,
+                       uint32_t value) {
+    *(volatile uint32_t *)(transport->device_config + offset) = value;
+    aether_io_barrier();
+}
+
 static uint32_t config(struct virtio_transport *transport, uint32_t offset) {
     uint32_t value = *(volatile uint32_t *)(transport->device_config + offset);
     aether_io_barrier();
@@ -202,6 +208,7 @@ static const struct virtio_transport_ops pci_ops = {
     .queue = setup_queue,
     .notify = notify,
     .config = config,
+    .set_config = set_config,
     .generation = generation,
     .acknowledge = acknowledge,
 };

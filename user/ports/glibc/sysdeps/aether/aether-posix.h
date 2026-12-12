@@ -119,7 +119,7 @@ int __aether_posix_state(uint32_t descriptor,
                          struct aether_posix_snapshot *snapshot)
     attribute_hidden;
 
-/* `umask` lives in the shared process view and is updated without a request. */
+/* `umask` is updated in the server's shared filesystem context. */
 mode_t __aether_umask(mode_t mask) attribute_hidden;
 int __aether_group_count(uint32_t *count) attribute_hidden;
 /* The process itself or its parent, answered from the shared view. */
@@ -130,6 +130,8 @@ int __aether_own_id(pid_t pid, int session, pid_t *id) attribute_hidden;
    through it, and independent regions let concurrent requests keep their
    contents until their answers arrive. */
 int __aether_scratch(void **address, size_t *capacity) attribute_hidden;
+int __aether_copy_out(void *destination, const void *source,
+                      size_t size) attribute_hidden;
 
 /* Which process a descriptor watches, for a descriptor that watches one --
    a pidfd. The number is read out of the descriptor's own `fdinfo`, which is
@@ -320,6 +322,8 @@ int __aether_clone_args(struct clone_args *args, const void *input,
 long __aether_clone3(const void *input, size_t size) attribute_hidden;
 int __aether_prctl(int option, unsigned long second, unsigned long third,
                    unsigned long fourth, unsigned long fifth) attribute_hidden;
+int __aether_linux_seccomp(unsigned int operation, unsigned int flags,
+                           const void *argument) attribute_hidden;
 int __aether_clone_callback(const struct clone_args *args,
                             int (*function)(void *),
                             void *argument) attribute_hidden;

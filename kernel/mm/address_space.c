@@ -1458,6 +1458,51 @@ int address_space_protect(struct address_space *space, uint64_t address,
     return AETHER_OK;
 }
 
+int address_space_discard(struct address_space *space, uint64_t address,
+                          size_t length) {
+    if (length == 0 || ((address | length) & (PAGE_SIZE - 1)) != 0)
+        return AETHER_INVALID;
+    if (address < PAGE_SIZE || !range_valid(address, length, USER_LIMIT))
+        return AETHER_NOT_FOUND;
+    struct page_cursor cursor;
+    int result = page_cursor_open(&cursor, space, address, length);
+    if (result != AETHER_OK)
+        return result;
+    result = check_range(&cursor, 0);
+    if (result != AETHER_OK) {
+        page_cursor_close(&cursor);
+        return result;
+    }
+    for (uint64_t at = address; at < cursor.end;) {
+        void *retired[UNMAP_BATCH];
+        size_t count = 0;
+        uint64_t start = at;
+        bool invalidate = false;
+        uint64_t flags = spin_lock_irqsave(&space->tree_lock);
+        struct page_table_node *node = cursor_seek(&cursor, at, CURSOR_LOOKUP);
+        uint64_t end = MIN(cursor.end, leaf_end(at));
+        while (at < end && count < UNMAP_BATCH) {
+            size_t index = arch_pt_index(at, ARCH_PT_LEVELS - 1);
+            struct mapping_owner owner = mapping_at(node, index);
+            retired[count++] = memory_take_private_page(
+                owner.memory, (size_t)(owner.offset / PAGE_SIZE));
+            if (node->table != NULL) {
+                invalidate |= node->table[index] != 0;
+                arch_pt_store(&node->table[index], 0);
+            }
+            at += PAGE_SIZE;
+        }
+        spin_unlock_irqrestore(&space->tree_lock, flags);
+        if (invalidate)
+            arch_user_invalidate(space->asid, start, at - start);
+        for (size_t index = 0; index < count; ++index)
+            if (retired[index] != NULL)
+                (void)page_free(retired[index]);
+    }
+    page_cursor_close(&cursor);
+    return AETHER_OK;
+}
+
 int address_space_unmap(struct address_space *space, uint64_t address,
                         size_t length) {
     if (!mapping_range_valid(address, length))

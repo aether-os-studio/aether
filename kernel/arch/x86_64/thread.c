@@ -5,7 +5,8 @@
 #include <kernel/thread.h>
 #include <aether/syscall.h>
 
-#define USER_FLAGS UINT64_C(0x0000000000000cd5)
+#define USER_FLAGS UINT64_C(0x0000000000000dd5)
+#define USER_TRAMPOLINE_CLEAR_FLAGS UINT64_C(0x500)
 #define USER_STATUS (UINT64_C(0x202))
 #define IA32_FS_BASE UINT32_C(0xc0000100)
 #define USER_RED_ZONE_SIZE UINT64_C(128)
@@ -79,6 +80,70 @@ static bool canonical_user(uint64_t address) {
     return address >= PAGE_SIZE && address < USER_LIMIT;
 }
 
+static uint16_t read_fs(void) {
+    uint16_t selector;
+    __asm__ volatile("movw %%fs, %0" : "=r"(selector));
+    return selector;
+}
+
+static uint16_t read_gs(void) {
+    uint16_t selector;
+    __asm__ volatile("movw %%gs, %0" : "=r"(selector));
+    return selector;
+}
+
+static uint16_t read_ds(void) {
+    uint16_t selector;
+    __asm__ volatile("movw %%ds, %0" : "=r"(selector));
+    return selector;
+}
+
+static uint16_t read_es(void) {
+    uint16_t selector;
+    __asm__ volatile("movw %%es, %0" : "=r"(selector));
+    return selector;
+}
+
+static bool tls_selector(uint16_t selector) {
+    return (selector & 7) == 3 && (selector >> 3) >= X86_TLS_FIRST &&
+           (selector >> 3) < X86_TLS_FIRST + X86_TLS_COUNT;
+}
+
+static uint16_t user_selector(uint16_t selector, const struct arch_cpu *cpu) {
+    if (selector == X86_USER_DS || selector == X86_USER_CS32 ||
+        selector == X86_USER_CS64 ||
+        (tls_selector(selector) && cpu->gdt[selector >> 3] != 0))
+        return selector;
+    return 0;
+}
+
+static void restore_segments(struct thread *thread) {
+    struct arch_cpu *cpu = &arch_cpu_current()->arch;
+    uint64_t segments = thread->registers.general[AETHER_X86_SEGMENTS_REGISTER];
+    uint64_t data =
+        thread->registers.general[AETHER_X86_DATA_SEGMENTS_REGISTER];
+    uint16_t fs = user_selector((uint16_t)(segments >> 32), cpu);
+    uint16_t gs = user_selector((uint16_t)(segments >> 16), cpu);
+    uint16_t ds = user_selector((uint16_t)data, cpu);
+    uint16_t es = user_selector((uint16_t)(data >> 16), cpu);
+    if (read_ds() != ds || tls_selector(ds))
+        __asm__ volatile("movw %0, %%ds" : : "r"(ds) : "memory");
+    if (read_es() != es || tls_selector(es))
+        __asm__ volatile("movw %0, %%es" : : "r"(es) : "memory");
+    if (read_fs() != fs || tls_selector(fs))
+        __asm__ volatile("movw %0, %%fs" : : "r"(fs) : "memory");
+    if (read_gs() != gs || tls_selector(gs)) {
+        uint64_t flags = arch_irq_save();
+        __asm__ volatile("swapgs\n\tmovw %0, %%gs\n\tswapgs"
+                         :
+                         : "r"(gs)
+                         : "memory");
+        arch_irq_restore(flags);
+    }
+    x86_fs_base_write(thread->registers.tls);
+    x86_user_gs_base_write(thread->registers.general[15]);
+}
+
 static bool vector_state_valid(const struct aether_registers *registers) {
     uint32_t mxcsr, supported;
     memcpy(&mxcsr, registers->vectors + X86_MXCSR_OFFSET, sizeof(mxcsr));
@@ -101,9 +166,13 @@ static bool vector_state_valid(const struct aether_registers *registers) {
 }
 
 bool arch_registers_valid(const struct aether_registers *registers) {
+    uint16_t code = (uint16_t)registers->general[AETHER_X86_SEGMENTS_REGISTER];
     return canonical_user(registers->pc) &&
            registers->stack >= PAGE_SIZE + 16 &&
-           registers->stack <= USER_LIMIT && (registers->stack & 7) == 0 &&
+           registers->stack <= USER_LIMIT &&
+           (code == 0 || code == X86_USER_CS64 ||
+            (code == X86_USER_CS32 && registers->pc <= UINT32_MAX &&
+             registers->stack <= UINT32_MAX)) &&
            (registers->flags & ~USER_FLAGS) == 0 &&
            registers->tls < USER_LIMIT && registers->general[15] < USER_LIMIT &&
            vector_state_valid(registers);
@@ -128,8 +197,19 @@ bool arch_thread_interrupt(struct aether_registers *registers, uint64_t entry,
                                 AETHER_VECTOR_STATE_ALIGNMENT);
     registers->stack = *saved_address - 8;
     registers->pc = entry;
+    registers->flags &= ~USER_TRAMPOLINE_CLEAR_FLAGS;
     registers->general[5] = *saved_address;
     return true;
+}
+
+void arch_thread_interrupt_segment(const struct thread *thread,
+                                   struct aether_registers *registers) {
+    uint64_t *segments = &registers->general[AETHER_X86_SEGMENTS_REGISTER];
+    if (tls_selector((uint16_t)(*segments >> 32))) {
+        registers->tls = thread->arch.interrupt_tls;
+        *segments &= ~(UINT64_C(0xffff) << 32);
+    }
+    *segments = (*segments & ~UINT64_C(0xffff)) | X86_USER_CS64;
 }
 
 void arch_thread_initialize(struct aether_registers *registers,
@@ -137,6 +217,8 @@ void arch_thread_initialize(struct aether_registers *registers,
     registers->pc = options->entry;
     registers->stack = options->stack;
     registers->general[5] = options->argument;
+    registers->general[AETHER_X86_DATA_SEGMENTS_REGISTER] =
+        X86_USER_DS | (X86_USER_DS << 16);
     registers->tls = options->tls < USER_LIMIT ? options->tls : 0;
     memcpy(registers->vectors, initial_extended_state,
            sizeof(initial_extended_state));
@@ -197,6 +279,10 @@ static void frame_to_registers(struct aether_registers *registers,
     registers->stack = frame->stack;
     registers->pc = frame->pc;
     registers->flags = frame->status & USER_FLAGS;
+    uint64_t *segments = &registers->general[AETHER_X86_SEGMENTS_REGISTER];
+    *segments = (*segments & UINT64_C(0x0000ffffffff0000)) |
+                (uint16_t)frame->code |
+                ((uint64_t)(uint16_t)frame->segment << 48);
 }
 
 static void registers_to_frame(const struct aether_registers *registers,
@@ -218,15 +304,16 @@ static void registers_to_frame(const struct aether_registers *registers,
     frame->r14 = registers->general[13];
     frame->r15 = registers->general[14];
     frame->pc = registers->pc;
-    frame->code = 0x23;
+    uint16_t code = (uint16_t)registers->general[AETHER_X86_SEGMENTS_REGISTER];
+    frame->code = code == X86_USER_CS32 ? X86_USER_CS32 : X86_USER_CS64;
     frame->status = (registers->flags & USER_FLAGS) | USER_STATUS;
     frame->stack = registers->stack;
-    frame->segment = 0x1b;
+    frame->segment = X86_USER_DS;
     frame->vector =
         (registers->pc < USER_LIMIT && registers->general[2] == registers->pc &&
          registers->general[10] ==
              ((registers->flags & USER_FLAGS) | USER_STATUS))
-            ? 0x80
+            ? X86_SYSCALL_FRAME
             : 0;
 }
 
@@ -253,24 +340,26 @@ bool arch_thread_create(struct thread *thread) {
     return true;
 }
 
-/* The segment bases and the vector unit, which are in the processor rather
+/* The segment registers and the vector unit, which are in the processor rather
    than in the frame. The vector unit is saved only when the thread owns it. */
 void arch_thread_state_save(struct thread *thread) {
     thread->registers.tls = x86_fs_base();
     thread->registers.general[15] = x86_user_gs_base();
+    thread->registers.general[AETHER_X86_SEGMENTS_REGISTER] =
+        ((uint64_t)read_fs() << 32) | ((uint64_t)read_gs() << 16);
+    thread->registers.general[AETHER_X86_DATA_SEGMENTS_REGISTER] =
+        (uint64_t)read_ds() | ((uint64_t)read_es() << 16);
     struct cpu *cpu = arch_cpu_current();
     if (cpu->arch.fp_owner != thread)
         return;
     x86_cpu_clear_ts();
     vector_state_save(&thread->registers);
     cpu->arch.fp_owner = NULL;
-    x86_cpu_set_ts();
 }
 
 void arch_thread_state_restore(struct thread *thread) {
     x86_cpu_clear_ts();
-    x86_fs_base_write(thread->registers.tls);
-    x86_user_gs_base_write(thread->registers.general[15]);
+    restore_segments(thread);
     vector_state_restore(&thread->registers);
     arch_cpu_current()->arch.fp_owner = thread;
 }
@@ -304,15 +393,79 @@ void arch_thread_frame_result(struct thread *thread, int result) {
 void arch_thread_apply(const struct aether_registers *registers,
                        struct arch_frame *frame) {
     registers_to_frame(registers, frame);
-    x86_fs_base_write(registers->tls);
-    x86_user_gs_base_write(registers->general[15]);
-    arch_cpu_current()->arch.fp_owner = NULL;
+}
+
+/* Linux i386's user_desc layout. The hardware descriptor is rebuilt with
+ * user privilege and a data segment type regardless of the input. */
+int arch_thread_set_area(struct thread *thread, uintptr_t address) {
+    struct {
+        int32_t entry;
+        uint32_t base, limit, flags;
+    } user;
+    struct address_space *space = thread_address_space(thread);
+    if (address_space_read(space, &user, address, sizeof(user)) != AETHER_OK)
+        return -14; /* EFAULT */
+
+    bool empty = user.base == 0 && user.limit == 0 &&
+                 (user.flags == 0 || user.flags == 0x28);
+    if (!empty && ((user.flags & 1) == 0 || (user.flags & 0x24) != 0))
+        return -22; /* EINVAL */
+
+    uint64_t *descriptors = thread->arch.tls_descriptors;
+    int32_t entry = user.entry;
+    if (entry == -1) {
+        entry = X86_TLS_FIRST;
+        while (entry < X86_TLS_FIRST + X86_TLS_COUNT &&
+               descriptors[entry - X86_TLS_FIRST] != 0)
+            ++entry;
+        if (entry == X86_TLS_FIRST + X86_TLS_COUNT)
+            return -3; /* ESRCH */
+        if (address_space_write(space, address, &entry, sizeof(entry)) !=
+            AETHER_OK)
+            return -14; /* EFAULT */
+    } else if (entry < X86_TLS_FIRST ||
+               entry >= X86_TLS_FIRST + X86_TLS_COUNT) {
+        return -22; /* EINVAL */
+    }
+
+    uint64_t descriptor = 0;
+    if (!empty) {
+        uint64_t base = user.base;
+        uint64_t limit = user.limit;
+        uint64_t access =
+            0xf1 | ((user.flags & 2) << 1) | ((user.flags & 8) == 0 ? 2 : 0);
+        uint64_t flags =
+            4 | ((user.flags & 0x10) >> 1) | ((user.flags & 0x40) >> 6);
+        descriptor = (limit & 0xffff) | ((base & 0xffffff) << 16) |
+                     (access << 40) | ((limit & 0xf0000) << 32) |
+                     (flags << 52) | ((base & 0xff000000) << 32);
+    }
+    uint16_t selector = (uint16_t)(entry * 8 + 3);
+    uint16_t next = empty ? 0 : selector;
+    uint64_t irq = arch_irq_save();
+    descriptors[entry - X86_TLS_FIRST] = descriptor;
+    arch_cpu_current()->arch.gdt[entry] = descriptor;
+    if (read_ds() == selector)
+        __asm__ volatile("movw %0, %%ds" : : "r"(next) : "memory");
+    if (read_es() == selector)
+        __asm__ volatile("movw %0, %%es" : : "r"(next) : "memory");
+    if (read_fs() == selector)
+        __asm__ volatile("movw %0, %%fs" : : "r"(next) : "memory");
+    if (read_gs() == selector)
+        __asm__ volatile("swapgs\n\tmovw %0, %%gs\n\tswapgs"
+                         :
+                         : "r"(next)
+                         : "memory");
+    arch_irq_restore(irq);
+    return 0;
 }
 
 int arch_thread_set_tls(struct thread *thread, uint64_t pointer) {
     if (pointer >= USER_LIMIT)
         return AETHER_INVALID;
     thread->registers.tls = pointer;
+    if (read_fs() != 0)
+        __asm__ volatile("movw %0, %%fs" : : "r"((uint16_t)0) : "memory");
     x86_fs_base_write(pointer);
     return AETHER_OK;
 }
@@ -381,6 +534,15 @@ void arch_thread_activate(struct thread *thread) {
         io_bitmap_update(bitmap, cpu->active_io[index].base,
                          cpu->active_io[index].length, true);
     cpu->active_io_count = 0;
+    /* An interrupt from userspace leaves SS null. On AMD, SYSRET changes the
+     * selector but keeps the cached descriptor and can leave it unusable. */
+    uint16_t ss;
+    __asm__ volatile("movw %%ss, %0" : "=r"(ss));
+    if (ss != X86_KERNEL_DS)
+        __asm__ volatile("movw %0, %%ss"
+                         :
+                         : "r"((uint16_t)X86_KERNEL_DS)
+                         : "memory");
     if (thread == NULL) {
         cpu->fp_owner = NULL;
         x86_cpu_set_ts();
@@ -393,14 +555,13 @@ void arch_thread_activate(struct thread *thread) {
         cpu->active_io[index].length = permission->length;
     }
     cpu->active_io_count = thread->arch.io_count;
-    x86_fs_base_write(thread->registers.tls);
-    x86_user_gs_base_write(thread->registers.general[15]);
-    if (cpu->fp_owner == thread)
-        x86_cpu_clear_ts();
-    else {
-        cpu->fp_owner = NULL;
-        x86_cpu_set_ts();
-    }
+    memcpy(cpu->gdt + X86_TLS_FIRST, thread->arch.tls_descriptors,
+           sizeof(thread->arch.tls_descriptors));
+    restore_segments(thread);
+    /* User XSAVE must see the incoming thread's state on its first
+     * instruction. Some virtual CPUs omit the task-switched exception. */
+    if (cpu->fp_owner != thread)
+        arch_thread_fp_load(thread);
 }
 
 void arch_thread_destroy(struct thread *thread) {

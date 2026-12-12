@@ -72,6 +72,10 @@ user-packages: $(USER_SITE)
 # Only the latter enters rootfs, so SDK leftovers never enter the image.
 DISTRO_SYSROOT_LIST := user/arch/$(ARCH)/distro.list
 DISTRO_SYSROOT_STAMP := $(USER_BUILD)/distro-packages.stamp
+DISTRO_EXTRA_FILES :=
+ifneq ($(filter x86_64 aarch64,$(ARCH)),)
+DISTRO_EXTRA_FILES := --extra-file chromium:usr/lib/chromium/chrome-sandbox:usr/lib/chromium/chrome-sandbox
+endif
 
 # A distribution is optional: an architecture with no package list for it has
 # no rootfs to cut, and so no disk either. Its initramfs stands alone.
@@ -88,7 +92,7 @@ endif
 $(DISTRO_SYSROOT_STAMP): FORCE user-packages
 	@mkdir -p $(USER_BUILD)
 	@$(KCONFIG) packages $(DISTRO_SYSROOT_LIST) > $@.list.tmp
-	@sha256sum $@.list.tmp user/tools/fetch-distro.py user/tools/elf.py \
+	@sha256sum $@.list.tmp mk/userland.mk user/tools/fetch-distro.py user/tools/elf.py \
 		user/tools/package_tree.py user/tools/pacman_db.py $(USER_NATIVE_LIST) | sha256sum | cut -c1-32 > $@.tmp
 	@if ! cmp -s $@.tmp $@ || test ! -d $(USER_RUNTIME_ROOT); then \
 		echo 'user: the distribution package list changed, unpacking it'; \
@@ -96,6 +100,7 @@ $(DISTRO_SYSROOT_STAMP): FORCE user-packages
 			--sysroot $(USER_SYSROOT) --cache $(USER_DISTRO_CACHE) \
 			--runtime-root $(USER_RUNTIME_ROOT) \
 			--packages-root $(USER_BUILD)/packages --package-list $(USER_NATIVE_LIST) \
+			$(DISTRO_EXTRA_FILES) \
 			$$(cat $@.list.tmp) || exit 1; \
 		cp $@.tmp $@; \
 	fi

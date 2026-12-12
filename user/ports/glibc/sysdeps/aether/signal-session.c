@@ -105,6 +105,29 @@ static _Noreturn void cannot_continue(void) { aether_program_exit(127); }
 
 static void leave(void);
 void __aether_signal_deliver(struct aether_registers *registers);
+#if defined(__x86_64__)
+extern _Noreturn void
+__aether_signal_entry(struct aether_registers *registers) attribute_hidden;
+extern _Noreturn void __aether_fault_entry(struct aether_registers *registers,
+                                           uint64_t syndrome, uintptr_t address,
+                                           int status) attribute_hidden;
+_Noreturn void __aether_signal_fault(struct aether_registers *registers,
+                                     uint64_t syndrome, uintptr_t address,
+                                     int status) attribute_hidden;
+
+/* The x86_64 signal entry describes this layout to DWARF unwinders. */
+_Static_assert(offsetof(struct aether_registers, stack) == 248 &&
+                   offsetof(struct aether_registers, pc) == 256,
+               "signal entry register layout");
+
+static int configure_fault(const stack_t *stack) {
+    return __aether_errno((int)aether_call6(
+        AETHER_SYS_FAULT_CONFIGURE, (uintptr_t)__aether_fault_entry,
+        (uintptr_t)stack->ss_sp, stack->ss_size, 0, 0, 0));
+}
+#else
+#define __aether_signal_entry __aether_signal_deliver
+#endif
 
 /* Enter and leave the critical section. Both are read-modify-writes of the
    count the gate holds, which is why they are atomics and not increments: the
@@ -145,6 +168,9 @@ uint32_t __aether_signal_depth(void) {
 /* Drop the session's handles and mapping before discarding its state. */
 static void dispose(void) {
     state.initialized = false;
+#if defined(__x86_64__)
+    (void)aether_call6(AETHER_SYS_FAULT_CONFIGURE, 0, 0, 0, 0, 0, 0);
+#endif
     (void)aether_interrupt_configure(0, NULL);
     if (state.channel != 0)
         (void)aether_destroy_handle(state.channel);
@@ -346,7 +372,11 @@ int __aether_signal_init(uint64_t mask, int inherit) {
        a notification with nowhere to go. */
     if (error == 0)
         error = __aether_errno(aether_interrupt_configure(
-            (uintptr_t)__aether_signal_deliver, &state.gate));
+            (uintptr_t)__aether_signal_entry, &state.gate));
+#if defined(__x86_64__)
+    if (error == 0)
+        error = configure_fault(&state.altstack);
+#endif
 
     if (error == 0) {
         struct aether_posix_control control;
@@ -399,15 +429,20 @@ int __aether_signal_altstack(const stack_t *stack, stack_t *previous) {
                  selected.ss_flags != SS_ONSTACK)
             error = EINVAL;
         else if (selected.ss_flags == SS_DISABLE)
-            state.altstack = (stack_t){0};
+            selected = (stack_t){0};
         else if (selected.ss_size < MINSIGSTKSZ)
             error = ENOMEM;
         else if ((uintptr_t)selected.ss_sp > UINTPTR_MAX - selected.ss_size)
             error = EINVAL;
-        else {
+        if (error == 0) {
             selected.ss_flags = 0;
-            state.altstack = selected;
+#if defined(__x86_64__)
+            if (state.initialized)
+                error = configure_fault(&selected);
+#endif
         }
+        if (error == 0)
+            state.altstack = selected;
     }
     if (error == 0 && previous != NULL)
         *previous = old;
@@ -423,34 +458,97 @@ extern void __aether_signal_call_stack(void *top, void (*call)(void *),
 
 struct signal_call {
     struct aether_posix_control *control;
+    struct aether_registers *registers;
     stack_t stack;
+    siginfo_t *fault;
+    uint64_t syndrome;
+    uint64_t restore_mask;
 };
 
+#if defined(__x86_64__)
+/* Order of general[] in the x86 Aether register ABI. */
+static const int signal_gregs[] = {
+    REG_RAX, REG_RBX, REG_RCX, REG_RDX, REG_RSI, REG_RDI, REG_RBP, REG_R8,
+    REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15,
+};
+
+static void load_context(ucontext_t *context, const struct signal_call *call) {
+    const struct aether_registers *registers = call->registers;
+    greg_t *gregs = context->uc_mcontext.gregs;
+    for (size_t i = 0; i < sizeof(signal_gregs) / sizeof(signal_gregs[0]); ++i)
+        gregs[signal_gregs[i]] = registers->general[i];
+    gregs[REG_RIP] = registers->pc;
+    gregs[REG_RSP] = registers->stack;
+    gregs[REG_EFL] = registers->flags | 0x202;
+    gregs[REG_CSGSFS] = registers->general[AETHER_X86_SEGMENTS_REGISTER];
+    gregs[REG_TRAPNO] = call->syndrome >> 32;
+    gregs[REG_ERR] = (uint32_t)call->syndrome;
+    if (gregs[REG_TRAPNO] == 14)
+        gregs[REG_CR2] = (uintptr_t)call->fault->si_addr;
+    memcpy(&context->__fpregs_mem, registers->vectors,
+           sizeof(context->__fpregs_mem));
+    context->uc_mcontext.fpregs = &context->__fpregs_mem;
+}
+
+static void save_context(const ucontext_t *context,
+                         struct aether_registers *registers) {
+    const greg_t *gregs = context->uc_mcontext.gregs;
+    for (size_t i = 0; i < sizeof(signal_gregs) / sizeof(signal_gregs[0]); ++i)
+        registers->general[i] = gregs[signal_gregs[i]];
+    registers->pc = gregs[REG_RIP];
+    registers->stack = gregs[REG_RSP];
+    registers->flags = gregs[REG_EFL] & 0xdd5;
+    registers->general[AETHER_X86_SEGMENTS_REGISTER] = gregs[REG_CSGSFS];
+    if (context->uc_mcontext.fpregs != NULL)
+        memcpy(registers->vectors, context->uc_mcontext.fpregs,
+               sizeof(context->__fpregs_mem));
+}
+#endif
+
 static void call_handler(void *argument) {
-    const struct signal_call *call = argument;
+    struct signal_call *call = argument;
     const struct aether_posix_control *control = call->control;
     int number = (int)control->arguments[0];
     uintptr_t handler = control->arguments[1];
+#if defined(__x86_64__)
+    uintptr_t tls = (uintptr_t)__builtin_thread_pointer();
+#endif
     /* Keep the gate held until we have switched stacks. */
     leave();
     if ((control->arguments[2] & AETHER_SIGNAL_SIGINFO) != 0) {
         siginfo_t info;
         memset(&info, 0, sizeof(info));
-        info.si_signo = number;
-        uint32_t origin = AETHER_SIGNAL_SOURCE_ORIGIN(control->arguments[5]);
-        info.si_code = origin == AETHER_SIGNAL_FROM_THREAD    ? SI_TKILL
-                       : origin == AETHER_SIGNAL_FROM_PROCESS ? SI_USER
-                                                              : SI_KERNEL;
-        info.si_pid = (pid_t)AETHER_SIGNAL_SOURCE_PID(control->arguments[5]);
-        /* Native faults currently use a separate kernel path. The POSIX
-           notification supplies signal metadata, not a machine context. */
+        if (call->fault != NULL)
+            info = *call->fault;
+        else {
+            info.si_signo = number;
+            uint32_t origin =
+                AETHER_SIGNAL_SOURCE_ORIGIN(control->arguments[5]);
+            info.si_code = origin == AETHER_SIGNAL_FROM_THREAD    ? SI_TKILL
+                           : origin == AETHER_SIGNAL_FROM_PROCESS ? SI_USER
+                                                                  : SI_KERNEL;
+            info.si_pid =
+                (pid_t)AETHER_SIGNAL_SOURCE_PID(control->arguments[5]);
+        }
         ucontext_t context;
         memset(&context, 0, sizeof(context));
         context.uc_stack = call->stack;
-        context.uc_sigmask.__val[0] = control->arguments[3];
+        context.uc_sigmask.__val[0] = call->restore_mask;
+#if defined(__x86_64__)
+        load_context(&context, call);
+#endif
         ((void (*)(int, siginfo_t *, void *))handler)(number, &info, &context);
+#if defined(__x86_64__)
+        /* A handler can change FS before returning to the signal trampoline. */
+        (void)aether_thread_pointer(AETHER_THREAD_WRITE_TLS, tls);
+        save_context(&context, call->registers);
+#endif
+        call->restore_mask = context.uc_sigmask.__val[0];
     } else {
         ((void (*)(int))handler)(number);
+#if defined(__x86_64__)
+        (void)aether_thread_pointer(AETHER_THREAD_WRITE_TLS, tls);
+#endif
     }
     __aether_signal_enter();
 }
@@ -463,18 +561,23 @@ static void call_handler(void *argument) {
    It counts a notification even when there turns out to be nothing to take,
    because the count is what `sigsuspend` watches and a wakeup that found
    nothing is still a reason to look again. */
-void __aether_signal_deliver(struct aether_registers *registers) {
-    ++state.notifications;
+static _Noreturn void deliver(struct aether_registers *registers,
+                              siginfo_t *fault, uint64_t syndrome) {
     int saved_errno = errno;
-    for (;;) {
+    do {
         struct aether_posix_control control;
         memset(&control, 0, sizeof(control));
         control.version = AETHER_POSIX_VERSION;
         control.operation = AETHER_SIGNAL_TAKE;
+        if (fault != NULL)
+            control.arguments[0] = fault->si_signo;
         if (transaction(state.channel, &control, false) != 0)
             cannot_continue();
-        if (control.arguments[0] == 0)
+        if (control.arguments[0] == 0) {
+            if (fault != NULL)
+                cannot_continue();
             break;
+        }
         unsigned int number = (unsigned int)control.arguments[0];
         if (number > AETHER_SIGNAL_LIMIT ||
             control.arguments[1] <= AETHER_SIGNAL_IGNORE)
@@ -482,20 +585,33 @@ void __aether_signal_deliver(struct aether_registers *registers) {
         /* The mask the handler must run under, and the one to go back to: the
            server has already added the signal's own bit and the handler's
            mask to the session's, and hands back both. */
-        uint64_t previous = control.arguments[3];
         state.mask = control.arguments[4];
         ++state.caught;
         if ((control.arguments[2] & AETHER_SIGNAL_RESTART) == 0)
             ++state.nonrestart;
 
         struct signal_call call = {.control = &control,
-                                   .stack = state.altstack};
+                                   .registers = registers,
+                                   .stack = state.altstack,
+                                   .fault = fault,
+                                   .syndrome = syndrome,
+                                   .restore_mask = control.arguments[3]};
         bool active = on_altstack(&call);
-        call.stack.ss_flags = active                    ? SS_ONSTACK
+        bool interrupted_on_altstack = on_altstack((void *)registers->stack);
+        bool use_altstack =
+            interrupted_on_altstack ||
+            ((control.arguments[2] & AETHER_SIGNAL_ONSTACK) != 0 &&
+             call.stack.ss_size != 0);
+        call.stack.ss_flags = interrupted_on_altstack   ? SS_ONSTACK
                               : call.stack.ss_size == 0 ? SS_DISABLE
                                                         : 0;
-        if ((control.arguments[2] & AETHER_SIGNAL_ONSTACK) != 0 &&
-            state.altstack.ss_size != 0 && !active)
+#if defined(__x86_64__)
+        if (active && !use_altstack)
+            __aether_signal_call_stack((void *)(registers->stack - 128),
+                                       call_handler, &call);
+        else
+#endif
+            if (use_altstack && !active)
             __aether_signal_call_stack((char *)state.altstack.ss_sp +
                                            state.altstack.ss_size,
                                        call_handler, &call);
@@ -504,9 +620,9 @@ void __aether_signal_deliver(struct aether_registers *registers) {
         /* A handler that returned has finished with the mask it ran under, so
            the one it interrupted goes back. The server keeps the mask per
            session, and this is the only place it is put back. */
-        if (change_mask(AETHER_SIGNAL_MASK_SET, previous, NULL) != 0)
+        if (change_mask(AETHER_SIGNAL_MASK_SET, call.restore_mask, NULL) != 0)
             cannot_continue();
-    }
+    } while (fault == NULL);
     errno = saved_errno;
     leave();
     (void)aether_context_restore(registers);
@@ -514,6 +630,54 @@ void __aether_signal_deliver(struct aether_registers *registers) {
        return; reaching this is a system call that failed to. */
     cannot_continue();
 }
+
+void __aether_signal_deliver(struct aether_registers *registers) {
+    ++state.notifications;
+    deliver(registers, NULL, 0);
+}
+
+#if defined(__x86_64__)
+_Noreturn void __aether_signal_fault(struct aether_registers *registers,
+                                     uint64_t syndrome, uintptr_t address,
+                                     int status) {
+    unsigned int vector = syndrome >> 32;
+    siginfo_t info = {.si_signo = SIGSEGV, .si_code = SI_KERNEL};
+    switch (vector) {
+    case 0:
+        info.si_signo = SIGFPE;
+        info.si_code = FPE_INTDIV;
+        break;
+    case 1:
+        info.si_signo = SIGTRAP;
+        info.si_code = TRAP_TRACE;
+        break;
+    case 3:
+        info.si_signo = SIGTRAP;
+        break;
+    case 6:
+        info.si_signo = SIGILL;
+        info.si_code = ILL_ILLOPN;
+        break;
+    case 14:
+        info.si_code = status == AETHER_DENIED ? SEGV_ACCERR : SEGV_MAPERR;
+        break;
+    case 16:
+    case 19:
+        info.si_signo = SIGFPE;
+        info.si_code = FPE_FLTINV;
+        break;
+    case 17:
+        info.si_signo = SIGBUS;
+        info.si_code = BUS_ADRALN;
+        break;
+    }
+    if (vector == 14)
+        info.si_addr = (void *)address;
+    else if (info.si_code != SI_KERNEL)
+        info.si_addr = (void *)registers->pc;
+    deliver(registers, &info, syndrome);
+}
+#endif
 
 /* The two bits of a `sigset_t` that travel. A set is one word here -- see
    `sigsetops.h` -- so there is nothing to walk and nothing to convert. */
@@ -574,7 +738,7 @@ int __aether_signal_action(int number, const struct sigaction *action,
     if (action != NULL &&
         ((unsigned int)action->sa_flags &
          ~(unsigned int)(SA_RESTART | SA_NODEFER | SA_RESETHAND | SA_NOCLDSTOP |
-                         SA_SIGINFO | SA_ONSTACK)) != 0)
+                         SA_SIGINFO | SA_ONSTACK | SA_EXPOSE_TAGBITS)) != 0)
         return ENOTSUP;
     int error = __aether_signal_init(0, 1);
     if (error != 0)
@@ -597,7 +761,10 @@ int __aether_signal_action(int number, const struct sigaction *action,
             ((action->sa_flags & SA_NOCLDSTOP) != 0 ? AETHER_SIGNAL_NOCLDSTOP
                                                     : 0) |
             ((action->sa_flags & SA_SIGINFO) != 0 ? AETHER_SIGNAL_SIGINFO : 0) |
-            ((action->sa_flags & SA_ONSTACK) != 0 ? AETHER_SIGNAL_ONSTACK : 0);
+            ((action->sa_flags & SA_ONSTACK) != 0 ? AETHER_SIGNAL_ONSTACK : 0) |
+            ((action->sa_flags & SA_EXPOSE_TAGBITS) != 0
+                 ? AETHER_SIGNAL_EXPOSE_TAGBITS
+                 : 0);
     }
     error = transaction(state.channel, &control, false);
     if (error == 0 && previous != NULL) {
@@ -618,7 +785,10 @@ int __aether_signal_action(int number, const struct sigaction *action,
             ((control.arguments[2] & AETHER_SIGNAL_SIGINFO) != 0 ? SA_SIGINFO
                                                                  : 0) |
             ((control.arguments[2] & AETHER_SIGNAL_ONSTACK) != 0 ? SA_ONSTACK
-                                                                 : 0);
+                                                                 : 0) |
+            ((control.arguments[2] & AETHER_SIGNAL_EXPOSE_TAGBITS) != 0
+                 ? SA_EXPOSE_TAGBITS
+                 : 0);
     }
     leave();
     return error;

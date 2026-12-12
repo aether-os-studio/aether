@@ -54,6 +54,9 @@ void arch_thread_initialize(struct aether_registers *registers,
 }
 void arch_thread_cpu_init(void) {
     struct cpu *cpu = arch_cpu_current();
+    uint64_t midr;
+    __asm__ volatile("mrs %0, midr_el1" : "=r"(midr));
+    cpu->signature = (uint32_t)midr;
     cpu->arch.idle_stack_top = cpu->stack_top;
     *(struct cpu **)cpu->stack_top = cpu;
     cpu->arch.fp_owner = NULL;
@@ -166,6 +169,9 @@ void arch_thread_activate(struct thread *thread) {
     *(struct cpu **)top = cpu;
     if (thread != NULL)
         arch_thread_state_restore(thread);
+    else
+        /* The previous thread can migrate while this CPU is idle. */
+        cpu->arch.fp_owner = NULL;
 }
 void arch_thread_destroy(struct thread *thread) {
     if (thread->arch.stack_allocation != NULL)

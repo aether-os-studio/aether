@@ -22,6 +22,7 @@ struct cpu {
     void *stack_allocation;
     uint64_t hardware_id;
     size_t index;
+    uint32_t signature;
     atomic_uint state;
     atomic_uint_fast64_t timer_ticks;
     atomic_uint_fast64_t notifications;

@@ -48,6 +48,10 @@ int64_t aether_memory_create(size_t size, uint32_t protections) {
     return aether_call6(AETHER_SYS_MEMORY_CREATE, size, protections, 0, 0, 0,
                         0);
 }
+int64_t aether_memory_create_shared(size_t size, uint32_t protections) {
+    return aether_call6(AETHER_SYS_MEMORY_CREATE, size, protections,
+                        AETHER_MEMORY_SHARED, 0, 0, 0);
+}
 int aether_memory_busy(aether_handle_t memory) {
     return (int)aether_call6(AETHER_SYS_MEMORY_BUSY, memory, 0, 0, 0, 0, 0);
 }
@@ -159,6 +163,10 @@ int aether_mincore(aether_handle_t space, uint64_t address, size_t length,
     return (int)aether_call6(AETHER_SYS_MINCORE, space, address, length,
                              (uintptr_t)vector, 0, 0);
 }
+int aether_discard(aether_handle_t space, uint64_t address, size_t length) {
+    return (int)aether_call6(AETHER_SYS_DISCARD, space, address, length, 0, 0,
+                             0);
+}
 int aether_get_registers(aether_handle_t thread,
                          struct aether_registers *registers) {
     return (int)aether_call6(AETHER_SYS_GET_REGISTERS, thread,
@@ -185,6 +193,10 @@ int aether_stop_program(aether_handle_t anchor, int64_t code) {
 }
 int64_t aether_program_thread(aether_handle_t anchor, uint64_t identifier) {
     return aether_call6(AETHER_SYS_PROGRAM_THREAD, anchor, identifier, 0, 0, 0,
+                        0);
+}
+int64_t aether_program_thread_at(aether_handle_t anchor, uint64_t index) {
+    return aether_call6(AETHER_SYS_PROGRAM_THREAD_AT, anchor, index, 0, 0, 0,
                         0);
 }
 int aether_pause_program(aether_handle_t anchor) {

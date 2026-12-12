@@ -1,45 +1,4 @@
-/* `mmap`, which this system answers with a memory object and a mapping of it.
-
-   glibc's own is `misc/mmap.c` and it is a stub: the real one lives under
-   `unix/sysv/linux`, which this port's chain does not have, so the file that
-   gets compiled answers `ENOSYS`. That was invisible until something asked.
-   Two things ask at once, and they are the reason this file is the one that
-   matters:
-
-     * `malloc`. There is no break here -- `brk` and `sbrk` are stubs by
-       design, see `dl-sysdep.c` -- so the main arena is grown with `mmap`.
-       The first `malloc` in every statically linked program happens in
-       `_dl_non_dynamic_init`, which runs before `main`, which is why a static
-       program died with "cannot create search path array" and never printed
-       anything at all.
-
-     * The dynamic loader, which maps a program's segments out of the file it
-       read them from. `pread64` was the first thing it needed and `mmap` is
-       the second.
-
-   The object is made for the call and the call's protections are its own,
-   because a mapping may never ask for more than the object grants
-   (`memory_mapping_acquire` checks exactly that) and an object may not be
-   writable and executable at once. So the bytes are staged while the object
-   is writable and an executable request seals it afterwards -- which is the
-   order `sys/libsys/process.c` lays a program's segments in, and the only
-   order that works, since `memory_seal` refuses while a writable mapping of
-   the object is still open.
-
-   A file mapping is a copy and not a view. Nothing maps a descriptor's own
-   pages into a program: when the posix server loads a program it reads the
-   file into an object of its own, and that object is not handed on. So the
-   copy is what there is, and it is the right shape for the call this system
-   has -- `MAP_PRIVATE` means changes are not shared, which a copy honours
-   exactly. `MAP_SHARED` means the opposite, and a copy answering it would be
-   a private mapping wearing the word shared; what a copy cannot honour is a
-   *writable* one, because the bytes written through it would never reach the
-   file, and that is what is refused. A shared mapping that may only be read
-   is answered with the copy: reading a file is the whole of what such a call
-   asks for, a program cannot tell the difference through it, and refusing it
-   refuses the ordinary way a program reads a file it wants to walk. It is how
-   `libxkbcommon` reads the keyboard rules, and a compositor that cannot read
-   them has no keymap. */
+/* Map memory-backed files directly and use the POSIX pager for disk files. */
 
 #include <errno.h>
 #include <stdbool.h>
@@ -93,8 +52,9 @@ static void *failed(int error) {
    nothing about where they come from, so they are taken and not acted on. */
 static int flags_understood(int flags) {
     const int understood = MAP_PRIVATE | MAP_SHARED | MAP_FIXED |
-                           MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK |
-                           MAP_POPULATE | MAP_DENYWRITE | MAP_EXECUTABLE;
+                           MAP_FIXED_NOREPLACE | MAP_ANONYMOUS | MAP_NORESERVE |
+                           MAP_STACK | MAP_POPULATE | MAP_DENYWRITE |
+                           MAP_EXECUTABLE;
     if ((flags & ~understood) != 0)
         return 0;
     /* One of the two, and not both: glibc's own header calls the pair
@@ -105,18 +65,26 @@ static int flags_understood(int flags) {
     return pair == MAP_PRIVATE || pair == MAP_SHARED;
 }
 
-static int64_t replace_memory(void *addr, aether_handle_t memory, size_t offset,
-                              size_t length, uint32_t protections) {
-    const struct aether_map_options options = {
-        .version = AETHER_MAP_OPTIONS_VERSION,
-        .flags = AETHER_MAP_FIXED | AETHER_MAP_REPLACE,
-        .memory = memory,
-        .hint = (uintptr_t)addr,
-        .offset = offset,
-        .length = length,
-        .protections = protections};
+static uint32_t map_placement(int flags) {
+    if ((flags & MAP_FIXED_NOREPLACE) != 0)
+        return AETHER_MAP_FIXED;
+    if ((flags & MAP_FIXED) != 0)
+        return AETHER_MAP_FIXED | AETHER_MAP_REPLACE;
+    return 0;
+}
+
+static int64_t map_memory(void *addr, aether_handle_t memory, size_t offset,
+                          size_t length, uint32_t protections, uint32_t flags) {
+    const struct aether_map_options options = {.version =
+                                                   AETHER_MAP_OPTIONS_VERSION,
+                                               .flags = flags,
+                                               .memory = memory,
+                                               .hint = (uintptr_t)addr,
+                                               .offset = offset,
+                                               .length = length,
+                                               .protections = protections};
     int64_t result = aether_map(&options);
-    if (result >= 0)
+    if (result >= 0 && (flags & AETHER_MAP_REPLACE) != 0)
         __aether_window_forget((uintptr_t)addr, length);
     return result;
 }
@@ -174,16 +142,8 @@ static int shared_memory(int fd, void *addr, size_t len, int prot, int flags,
     /* Start with the access the descriptor permits, then apply the requested
        protections. A read-only descriptor never gets a writable capability. */
     const uint32_t writable = maximum_access;
-    int64_t placed;
-    if ((flags & MAP_FIXED) != 0) {
-        if (addr == NULL || ((uintptr_t)addr & (AETHER_PAGE_SIZE - 1)) != 0) {
-            (void)aether_destroy_handle(memory);
-            return EINVAL;
-        }
-        placed = replace_memory(addr, memory, (size_t)offset, length, writable);
-    } else {
-        placed = aether_map_any(0, memory, (size_t)offset, length, writable);
-    }
+    int64_t placed = map_memory(addr, memory, (size_t)offset, length, writable,
+                                map_placement(flags) | AETHER_MAP_SHARED);
     /* What keeps the mapping alive is the mapping: the object is not needed
        after it, and this is the only handle to it. */
     if (placed < 0) {
@@ -232,6 +192,7 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
              off_t offset) {
     if (len == 0)
         return failed(EINVAL);
+    uint32_t placement = map_placement(flags);
 
     /* A card's buffer is already mapped, so the window is the address the
        offset names. Asked before the flags are judged: a card is a mapping
@@ -245,6 +206,11 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
         if (__aether_card_map(fd, (uint64_t)offset, len, &pixels, &card))
             return card == 0 ? pixels : failed(card);
     }
+
+    if (addr != NULL && ((uintptr_t)addr & (AETHER_PAGE_SIZE - 1)) != 0)
+        return failed(EINVAL);
+    if (placement != 0 && addr == NULL)
+        return failed(EINVAL);
 
     /* Memfds and tmpfs regular files already have a shared backing object.
        Map that object directly; other files use the file mapping path below. */
@@ -269,11 +235,6 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
         return failed(ENOTSUP);
     if (!flags_understood(flags))
         return failed((flags & MAP_SHARED) != 0 ? ENOSYS : EINVAL);
-    if (addr != NULL && ((uintptr_t)addr & (AETHER_PAGE_SIZE - 1)) != 0)
-        return failed(EINVAL);
-    if ((flags & MAP_FIXED) != 0 && addr == NULL)
-        return failed(EINVAL);
-
     const int anonymous = (flags & MAP_ANONYMOUS) != 0;
     if (!anonymous) {
         if (fd < 0)
@@ -294,18 +255,8 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
     /* Private anonymous mappings retain their backing across JIT permission
        changes, including simultaneous write and execute access. */
     if (anonymous && (flags & MAP_PRIVATE) != 0) {
-        const struct aether_map_options options = {
-            .version = AETHER_MAP_OPTIONS_VERSION,
-            .flags = AETHER_MAP_ANONYMOUS |
-                     ((flags & MAP_FIXED) != 0
-                          ? AETHER_MAP_FIXED | AETHER_MAP_REPLACE
-                          : 0),
-            .hint = (uintptr_t)addr,
-            .length = length,
-            .protections = access_of(prot)};
-        int64_t mapped = aether_map(&options);
-        if (mapped >= 0 && (flags & MAP_FIXED) != 0)
-            __aether_window_forget((uintptr_t)addr, length);
+        int64_t mapped = map_memory(addr, 0, 0, length, access_of(prot),
+                                    AETHER_MAP_ANONYMOUS | placement);
         return mapped < 0 ? failed(__aether_errno((int)mapped))
                           : (void *)(uintptr_t)mapped;
     }
@@ -320,13 +271,14 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
        slower mapping rather than a failed one. */
     aether_handle_t memory = 0;
     bool paged = false;
+    uint32_t file_access = 0;
     const uint32_t read_write = AETHER_PROT_READ | AETHER_PROT_WRITE;
     uint32_t copy_access = read_write;
     int error = 0;
-    if (!anonymous && prot != PROT_NONE) {
+    if (!anonymous && (prot != PROT_NONE || (flags & MAP_PRIVATE) != 0)) {
         uint32_t ceiling = access_of(prot);
         if ((flags & MAP_PRIVATE) != 0)
-            ceiling &= ~(uint32_t)AETHER_PROT_WRITE;
+            ceiling = AETHER_PROT_READ | AETHER_PROT_EXECUTE;
         struct aether_posix_control control = {
             .version = AETHER_POSIX_VERSION,
             .operation = AETHER_POSIX_MAP_FILE,
@@ -334,11 +286,19 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
                 (uint64_t)(uint32_t)fd, (uint64_t)offset, (uint64_t)len,
                 ceiling,
                 (flags & MAP_SHARED) != 0 ? AETHER_POSIX_MAP_FILE_SHARED : 0}};
+        struct aether_posix_control request = control;
         aether_handle_t object = 0;
         int asked = __aether_posix_request(&control, 0, 0, NULL, &object);
+        if (asked == EACCES && (flags & MAP_PRIVATE) != 0 &&
+            (prot & PROT_EXEC) == 0) {
+            ceiling = AETHER_PROT_READ;
+            request.arguments[AETHER_POSIX_MAP_FILE_PROTECTIONS] = ceiling;
+            asked = __aether_posix_request(&request, 0, 0, NULL, &object);
+        }
         if (asked == 0 && object != 0) {
             memory = object;
             paged = true;
+            file_access = ceiling;
         }
         if (asked == EACCES)
             return failed(asked);
@@ -355,7 +315,32 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
                                      &source_access) == 0) {
                 if ((source_access & AETHER_PROT_EXECUTE) != 0)
                     copy_access |= AETHER_PROT_EXECUTE;
-                else {
+                uint64_t end = (used + AETHER_PAGE_SIZE - 1) &
+                               ~(uint64_t)(AETHER_PAGE_SIZE - 1);
+                if (end > capacity)
+                    end = capacity;
+                if ((uint64_t)offset < end &&
+                    length <= end - (uint64_t)offset &&
+                    (access_of(prot) & ~copy_access) == 0) {
+                    int64_t view =
+                        map_memory(addr, source, (size_t)offset, length,
+                                   copy_access, placement | AETHER_MAP_PRIVATE);
+                    if (view >= 0) {
+                        (void)aether_destroy_handle(source);
+                        int result = aether_protect(0, (uint64_t)view, length,
+                                                    access_of(prot));
+                        if (result != AETHER_OK) {
+                            (void)aether_unmap(0, (uint64_t)view, length);
+                            return failed(__aether_errno(result));
+                        }
+                        return (void *)(uintptr_t)view;
+                    }
+                    if (view != AETHER_NOT_SUPPORTED) {
+                        (void)aether_destroy_handle(source);
+                        return failed(__aether_errno((int)view));
+                    }
+                }
+                if ((source_access & AETHER_PROT_EXECUTE) == 0) {
                     (void)aether_destroy_handle(source);
                     source = 0;
                 }
@@ -408,48 +393,22 @@ void *__mmap(void *addr, size_t len, int prot, int flags, int fd,
     if (!anonymous && (flags & MAP_PRIVATE) != 0 && !closed &&
         (prot & PROT_EXEC) == 0)
         access |= AETHER_PROT_WRITE;
+    /* Executable private file mappings can switch between writable and
+       executable permissions after relocation. Their backing stays COW. */
+    if (paged && (flags & MAP_PRIVATE) != 0)
+        access |= file_access | AETHER_PROT_WRITE;
     if ((copy_access & AETHER_PROT_EXECUTE) != 0)
         access = copy_access;
 
     int64_t placed = (int64_t)(intptr_t)-1;
     if (error == 0) {
-        if (paged || anonymous) {
-            const struct aether_map_options options = {
-                .version = AETHER_MAP_OPTIONS_VERSION,
-                .flags = (anonymous                    ? AETHER_MAP_SHARED
-                          : (flags & MAP_PRIVATE) != 0 ? AETHER_MAP_PRIVATE
-                                                       : 0) |
-                         ((flags & MAP_FIXED) != 0
-                              ? AETHER_MAP_FIXED | AETHER_MAP_REPLACE
-                              : 0),
-                .memory = memory,
-                .hint = (uintptr_t)addr,
-                .length = length,
-                .protections = access};
-            placed = aether_map(&options);
-            if (placed >= 0 && (flags & MAP_FIXED) != 0)
-                __aether_window_forget((uintptr_t)addr, length);
-        } else if ((flags & MAP_FIXED) != 0) {
-            /* Replacement and placement share one range lock in the kernel.
-               Unmapping first would let another thread allocate the hole. */
-            placed = replace_memory(addr, memory, 0, length, access);
-        } else if (addr != NULL) {
-            /* A hint, not an instruction: the kernel places the mapping where
-               it is asked to when it can and elsewhere when it cannot. */
-            const struct aether_map_options options = {
-                .version = AETHER_MAP_OPTIONS_VERSION,
-                .flags = 0,
-                .address_space = 0,
-                .memory = memory,
-                .hint = (uint64_t)(uintptr_t)addr,
-                .offset = 0,
-                .length = length,
-                .protections = access};
-            placed = aether_map(&options);
-        } else {
-            placed = aether_map_any(0, memory, 0, length, access);
-        }
-        if (placed < 0 && error == 0)
+        uint32_t backing = anonymous ? AETHER_MAP_SHARED
+                           : paged && (flags & MAP_PRIVATE) != 0
+                               ? AETHER_MAP_PRIVATE
+                               : 0;
+        placed =
+            map_memory(addr, memory, 0, length, access, placement | backing);
+        if (placed < 0)
             error = __aether_errno((int)placed);
     }
 

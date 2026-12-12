@@ -802,8 +802,8 @@ void posix_signal_request(struct posix_process *process,
                 (arguments[4] &
                  ~(uint64_t)(AETHER_SIGNAL_RESTART | AETHER_SIGNAL_NODEFER |
                              AETHER_SIGNAL_RESETHAND | AETHER_SIGNAL_NOCLDSTOP |
-                             AETHER_SIGNAL_SIGINFO | AETHER_SIGNAL_ONSTACK)) !=
-                    0)
+                             AETHER_SIGNAL_SIGINFO | AETHER_SIGNAL_ONSTACK |
+                             AETHER_SIGNAL_EXPOSE_TAGBITS)) != 0)
                 break;
             process->actions[number - 1] = (struct aether_signal_action){
                 arguments[2], clean_mask(arguments[3]), arguments[4]};
@@ -883,8 +883,10 @@ void posix_signal_request(struct posix_process *process,
     case AETHER_SIGNAL_PENDING:
     case AETHER_SIGNAL_TAKE:
     case AETHER_SIGNAL_DISCONNECT: {
-        bool valid = true;
-        for (size_t index = 0; index < 6; ++index)
+        uint64_t fault = arguments[0];
+        bool valid = fault == 0 || (control.operation == AETHER_SIGNAL_TAKE &&
+                                    fault <= AETHER_SIGNAL_LIMIT);
+        for (size_t index = 1; index < 6; ++index)
             valid = valid && arguments[index] == 0;
         if (!valid)
             break;
@@ -894,21 +896,24 @@ void posix_signal_request(struct posix_process *process,
         } else if (control.operation == AETHER_SIGNAL_DISCONNECT) {
             session->closing = true;
         } else {
-            session->notified = false;
-            pending &= ~session->mask;
-            if (process->stop_signal != 0)
-                pending = 0;
-            if (pending != 0) {
-                unsigned int number =
-                    (unsigned int)__builtin_ctzll(pending) + 1;
+            unsigned int number = (unsigned int)fault;
+            if (fault == 0) {
+                session->notified = false;
+                pending &= ~session->mask;
+                if (pending != 0 && process->stop_signal == 0) {
+                    number = (unsigned int)__builtin_ctzll(pending) + 1;
+                    if ((session->pending & signal_bit(number)) != 0)
+                        session->pending &= ~signal_bit(number);
+                    else
+                        process->signal_pending &= ~signal_bit(number);
+                }
+            }
+            arguments[0] = 0;
+            if (number != 0) {
                 const struct aether_signal_action action =
                     process->actions[number - 1];
-                if ((session->pending & signal_bit(number)) != 0)
-                    session->pending &= ~signal_bit(number);
-                else
-                    process->signal_pending &= ~signal_bit(number);
-                if (!ignored(process, number) &&
-                    action.handler != AETHER_SIGNAL_DEFAULT) {
+                if (action.handler > AETHER_SIGNAL_IGNORE &&
+                    (session->mask & signal_bit(number)) == 0) {
                     arguments[0] = number;
                     arguments[1] = action.handler;
                     arguments[2] = action.flags;
@@ -919,12 +924,15 @@ void posix_signal_request(struct posix_process *process,
                     arguments[4] = session->mask;
                     /* Who asked for it, for a handler that was installed asking
                      * to be told. */
-                    arguments[5] = AETHER_SIGNAL_SOURCE(
-                        process->signal_sender[number - 1],
-                        process->signal_origin[number - 1]);
+                    if (fault == 0)
+                        arguments[5] = AETHER_SIGNAL_SOURCE(
+                            process->signal_sender[number - 1],
+                            process->signal_origin[number - 1]);
                     if ((action.flags & AETHER_SIGNAL_RESETHAND) != 0)
                         process->actions[number - 1] =
                             (struct aether_signal_action){0};
+                } else if (fault != 0) {
+                    (void)terminate(process, number);
                 } else if (!ignored(process, number)) {
                     (void)default_action(process, number);
                 }

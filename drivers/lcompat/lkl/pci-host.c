@@ -2,6 +2,7 @@
 #include "host-thread.h"
 #include "native.h"
 #include <aether/io.h>
+#include <aether/ipc.h>
 #include <aether/lock.h>
 #include <aether/syscall.h>
 #include <errno.h>
@@ -708,8 +709,11 @@ static void poll_interrupt(void *arg) {
     struct lcompat_pci *pci = arg;
     int irq;
     while ((irq = atomic_load(&pci->irq)) > 0) {
+        uint64_t next =
+            (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + pci->poll_interval;
         (void)lkl_trigger_irq(irq);
-        lcompat_delay(pci->poll_interval);
+        /* IRQ delivery can run the LKL handler and its softirqs here. */
+        (void)aether_wait_queues(NULL, 0, next);
     }
 }
 

@@ -81,6 +81,8 @@ int address_space_map_segments_any(struct address_space *space, uint64_t hint,
                                    size_t count, uint64_t *address);
 int address_space_unmap(struct address_space *space, uint64_t address,
                         size_t length);
+int address_space_discard(struct address_space *space, uint64_t address,
+                          size_t length);
 int address_space_remap(struct address_space *space, uint64_t address,
                         struct memory *memory, size_t offset, size_t length,
                         uint32_t protections);

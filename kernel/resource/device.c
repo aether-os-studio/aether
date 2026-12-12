@@ -109,7 +109,8 @@ int device_register(const struct device_descriptor *descriptor) {
             return AETHER_INVALID;
     } else if (descriptor->info.resource ==
                AETHER_DEVICE_RESOURCE_PCI_FUNCTION_CONFIG) {
-        if (descriptor->info.kind != AETHER_DEVICE_PCI_BRIDGE ||
+        if ((descriptor->info.kind != AETHER_DEVICE_PCI_BRIDGE &&
+             descriptor->info.kind != AETHER_DEVICE_PCI_FUNCTION) ||
             descriptor->info.address != 0 ||
             descriptor->info.size != AETHER_PCI_CONFIG_SPACE_SIZE ||
             descriptor->protections != AETHER_PROT_READ ||

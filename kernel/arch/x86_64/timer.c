@@ -2,6 +2,7 @@
 #include <arch/cpu.h>
 #include <kernel/cpu.h>
 #include <kernel/scheduler.h>
+#include <kernel/wait.h>
 
 #define IA32_TSC_DEADLINE UINT32_C(0x6e0)
 #define APIC_LVT_TIMER 0x320
@@ -10,17 +11,17 @@
 #define APIC_TIMER_DIVIDE 0x3e0
 #define APIC_TIMER_VECTOR 0x40
 #define APIC_TIMER_DEADLINE (2U << 17)
-#define APIC_TIMER_PERIODIC (1U << 17)
 #define APIC_TIMER_MASK (1U << 16)
+#define NANOSECONDS_PER_SECOND UINT64_C(1000000000)
+#define SCHED_TICK_NS (NANOSECONDS_PER_SECOND / SCHED_TICK_HZ)
 
 static uint64_t tsc_frequency;
 static uint64_t tsc_origin;
-static uint64_t tsc_interval;
 
 /* Counts to nanoseconds without dividing. */
 #define TSC_SCALE_SHIFT 32
 static uint64_t tsc_scale;
-static uint32_t apic_interval;
+static uint64_t apic_frequency;
 static bool deadline_timer;
 
 static uint64_t scale_from(uint64_t frequency) {
@@ -113,7 +114,6 @@ bool arch_timer_init(const struct boot_info *info) {
         return false;
     tsc_scale = scale_from(tsc_frequency);
     tsc_origin = counter_read();
-    tsc_interval = tsc_frequency / SCHED_TICK_HZ;
     if (!deadline_timer) {
         uint64_t window = tsc_frequency / 100;
         x86_apic_write(APIC_LVT_TIMER, APIC_TIMER_MASK | APIC_TIMER_VECTOR);
@@ -126,28 +126,69 @@ bool arch_timer_init(const struct boot_info *info) {
         x86_apic_write(APIC_TIMER_INITIAL, 0);
         if (elapsed < 100)
             return false;
-        apic_interval = elapsed;
+        /* The APIC calibration window is 10 ms. */
+        apic_frequency = (uint64_t)elapsed * 100;
     }
     arch_timer_rearm();
     return true;
 }
 
-void arch_timer_rearm(void) {
+static void program_timer(struct arch_cpu *cpu, uint64_t now,
+                          uint64_t deadline) {
+    uint64_t ns = deadline > now ? deadline - now : 0;
+    uint64_t frequency = deadline_timer ? tsc_frequency : apic_frequency;
+    uint64_t counts =
+        (ns * frequency + NANOSECONDS_PER_SECOND - 1) / NANOSECONDS_PER_SECOND;
+    cpu->timer_deadline = deadline;
     if (deadline_timer) {
-        /* A deadline is one shot, so every tick has to set the next one. */
-        x86_apic_write(APIC_LVT_TIMER, APIC_TIMER_DEADLINE | APIC_TIMER_VECTOR);
-        uint64_t deadline = counter_read() + tsc_interval;
+        uint64_t cycles = counter_read() + MAX(counts, UINT64_C(1));
         __asm__ volatile("wrmsr"
                          :
-                         : "c"(IA32_TSC_DEADLINE), "a"((uint32_t)deadline),
-                           "d"((uint32_t)(deadline >> 32))
+                         : "c"(IA32_TSC_DEADLINE), "a"((uint32_t)cycles),
+                           "d"((uint32_t)(cycles >> 32))
                          : "memory");
-    } else if (apic_interval != 0 && !arch_cpu_current()->arch.timer_periodic) {
-        x86_apic_write(APIC_TIMER_DIVIDE, 0x0b);
-        x86_apic_write(APIC_LVT_TIMER, APIC_TIMER_PERIODIC | APIC_TIMER_VECTOR);
-        x86_apic_write(APIC_TIMER_INITIAL, apic_interval);
-        arch_cpu_current()->arch.timer_periodic = true;
+    } else {
+        x86_apic_write(APIC_TIMER_INITIAL, (uint32_t)MAX(counts, UINT64_C(1)));
     }
+}
+
+void arch_timer_rearm(void) {
+    struct arch_cpu *cpu = &arch_cpu_current()->arch;
+    if (!deadline_timer)
+        x86_apic_write(APIC_TIMER_DIVIDE, 0x0b);
+    x86_apic_write(APIC_LVT_TIMER,
+                   APIC_TIMER_VECTOR |
+                       (deadline_timer ? APIC_TIMER_DEADLINE : 0));
+    uint64_t now = arch_time_ns();
+    cpu->timer_tick = now + SCHED_TICK_NS;
+    program_timer(cpu, now, cpu->timer_tick);
+}
+
+void arch_timer_interrupt(void) {
+    struct cpu *cpu = arch_cpu_current();
+    struct arch_cpu *timer = &cpu->arch;
+    uint64_t now = arch_time_ns();
+    bool early = timer->timer_deadline < timer->timer_tick;
+    if (now >= timer->timer_tick) {
+        timer->timer_tick = now + SCHED_TICK_NS;
+        atomic_fetch_add_explicit(&cpu->timer_ticks, 1, memory_order_relaxed);
+        scheduler_tick();
+    } else {
+        wait_expire(now);
+    }
+    /* A CPU handling a short wait can cover the next one, without making
+     * every CPU's ordinary scheduling tick follow the global wait queue. */
+    uint64_t deadline = timer->timer_tick;
+    if (early)
+        deadline = MIN(deadline, wait_next_deadline());
+    program_timer(timer, arch_time_ns(), deadline);
+}
+
+void arch_timer_wait_deadline(uint64_t deadline) {
+    /* The wait lock keeps local interrupts disabled through registration. */
+    struct arch_cpu *cpu = &arch_cpu_current()->arch;
+    if (deadline < cpu->timer_deadline)
+        program_timer(cpu, arch_time_ns(), deadline);
 }
 
 uint64_t arch_time_ns(void) {

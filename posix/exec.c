@@ -323,7 +323,12 @@ int posix_spawn_image(struct posix_process *parent, aether_handle_t memory,
         result = thread < 0 ? (int)thread : AETHER_OK;
         if (result == AETHER_OK) {
             child->thread = (uint64_t)thread;
-            result = spawn_attributes(child, flags, terminal);
+            if (parent->thread != 0)
+                result = (int)aether_call6(
+                    AETHER_SYS_SECCOMP, AETHER_SECCOMP_INHERIT, parent->thread,
+                    child->thread, 0, 0, 0);
+            if (result == AETHER_OK)
+                result = spawn_attributes(child, flags, terminal);
             if (result == AETHER_OK) {
                 child->execed = true;
                 /* The child is the parent's a moment ago and is this file's
@@ -433,6 +438,10 @@ void posix_exec_progress(struct posix_process *process) {
         result = AETHER_CLOSED;
     if (result == AETHER_OK && group.members != 1)
         result = AETHER_BUSY;
+    if (result == AETHER_OK)
+        result = (int)aether_call6(AETHER_SYS_SECCOMP, AETHER_SECCOMP_INHERIT,
+                                   process->thread, process->replacement.thread,
+                                   0, 0, 0);
     if (result != AETHER_OK) {
         uint64_t cookie = process->replacement.cookie;
         discard(&process->replacement);
@@ -514,9 +523,9 @@ static int clone_begin(struct posix_process *process, uint64_t entry,
     if (entry == 0 || stack == 0)
         return AETHER_INVALID;
     const uint64_t supported =
-        AETHER_POSIX_CLONE_PIDFD | AETHER_POSIX_CLONE_VFORK |
-        AETHER_POSIX_CLONE_PARENT_SETTID | AETHER_POSIX_CLONE_CHILD_SETTID |
-        AETHER_POSIX_CLONE_CLEAR_SIGHAND;
+        AETHER_POSIX_CLONE_FS | AETHER_POSIX_CLONE_PIDFD |
+        AETHER_POSIX_CLONE_VFORK | AETHER_POSIX_CLONE_PARENT_SETTID |
+        AETHER_POSIX_CLONE_CHILD_SETTID | AETHER_POSIX_CLONE_CLEAR_SIGHAND;
     if (clone == NULL || (clone->flags & ~supported) != 0)
         return AETHER_INVALID;
     /* Other exit signals require Linux's __WCLONE wait selection. */
@@ -756,10 +765,13 @@ void posix_clone_progress(struct posix_process *process) {
         return;
     }
     struct posix_process *child = posix_create(process, 0, &result);
-    if (child != NULL)
+    if (child != NULL) {
+        if ((process->clone_args.flags & AETHER_POSIX_CLONE_FS) != 0)
+            posix_fs_share(child, process);
         posix_signal_inherit(child, process,
                              (process->clone_args.flags &
                               AETHER_POSIX_CLONE_CLEAR_SIGHAND) == 0);
+    }
     struct aether_thread_clone_result clone = {0};
     if (child != NULL)
         result = posix_setup_queue(child);

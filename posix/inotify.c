@@ -1,5 +1,6 @@
 #include "inotify.h"
 #include "pipe.h"
+#include <aether/info.h>
 #include <aether/posix.h>
 #include <aether/string.h>
 
@@ -11,6 +12,7 @@ struct posix_inotify {
     struct session_link link;
     struct posix_pipe_end *reader;
     struct posix_pipe_end *source;
+    uint32_t uid;
     uint32_t next_watch;
     /* Whether an event was dropped because the reader had not caught up. */
     bool overflowed;
@@ -55,6 +57,17 @@ static struct session_pool watch_pool = {.live = NULL,
                                              sizeof(struct posix_inotify_watch),
                                          .chunk = INOTIFY_WATCH_CHUNK,
                                          .live_count = 0};
+
+size_t posix_inotify_watch_limit(void) {
+    struct aether_kernel_info info;
+    if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &info, sizeof(info)) !=
+        sizeof(info))
+        return 0;
+    /* Budget one percent of physical memory per user for watch records. */
+    uint64_t count = info.total_pages * info.page_size / 100U /
+                     sizeof(struct posix_inotify_watch);
+    return count < INT32_MAX ? (size_t)count : INT32_MAX;
+}
 
 /* Every path has room for the bytes of its name and the record that carries it,
  * and a name that does not fit is not one this system has: the file layer
@@ -160,6 +173,7 @@ int posix_inotify_create(struct posix_process *process, uint32_t status,
     }
     instance->reader = reader;
     instance->source = source;
+    instance->uid = process->euid;
     instance->next_watch = 1;
     ulock_unlock(&instance_pool.lock);
     *descriptor = number;
@@ -267,10 +281,15 @@ int posix_inotify_watch(struct posix_inotify *instance, const char *path,
      * section: an event arriving between them would be judged against the old
      * mask, and the whole reason the mask is written rather than a second watch
      * made is that the two are meant to be one fact. */
+    size_t watches = 0;
+    size_t limit = posix_inotify_watch_limit();
+    sweep();
     ulock_lock(&watch_pool.lock);
     for (struct session_link *link = watch_pool.live; link != NULL;
          link = link->next) {
         struct posix_inotify_watch *watch = (struct posix_inotify_watch *)link;
+        if (watch->instance->uid == instance->uid)
+            ++watches;
         if (watch->instance != instance)
             continue;
         if (strlen(watch->path) != length ||
@@ -282,6 +301,10 @@ int posix_inotify_watch(struct posix_inotify *instance, const char *path,
         ulock_unlock(&watch_pool.lock);
         return AETHER_OK;
     }
+    if (watches >= limit) {
+        ulock_unlock(&watch_pool.lock);
+        return AETHER_NO_SPACE;
+    }
     /* The room is taken once the name is known to fit, so a name that is too
      * long holds nothing and the watch is not left half made. */
     size_t id = 0;
@@ -289,7 +312,7 @@ int posix_inotify_watch(struct posix_inotify *instance, const char *path,
         session_pool_acquire_locked(&watch_pool, &id);
     if (watch == NULL) {
         ulock_unlock(&watch_pool.lock);
-        return AETHER_LIMIT;
+        return AETHER_NO_MEMORY;
     }
     watch->instance = instance;
     watch->number = instance->next_watch++;

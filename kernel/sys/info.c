@@ -94,6 +94,7 @@ int64_t kernel_info_read(struct address_space *space, uint64_t selector,
     /* What `AETHER_INFO_BASIC` is answered from, when the answer is not the
      * frozen one. */
     struct aether_kernel_info live;
+    struct aether_cpu_info processor;
     switch (selector) {
     case AETHER_INFO_RANDOM:
         return random_read(space, offset, buffer, capacity);
@@ -124,6 +125,23 @@ int64_t kernel_info_read(struct address_space *space, uint64_t selector,
     case AETHER_INFO_DEVICES:
         source = (const void *)device_catalog(&size);
         break;
+    case AETHER_INFO_CPU: {
+        size = sizeof(processor);
+        if (offset % size != 0 || offset / size > cpu_count())
+            return AETHER_INVALID;
+        if (offset / size == cpu_count())
+            return 0;
+        const struct cpu *cpu = cpu_get((size_t)(offset / size));
+        bool online = atomic_load_explicit(&cpu->state, memory_order_acquire) ==
+                      CPU_ONLINE;
+        processor =
+            (struct aether_cpu_info){.hardware_id = cpu->hardware_id,
+                                     .flags = online ? AETHER_CPU_ONLINE : 0,
+                                     .signature = online ? cpu->signature : 0};
+        source = (const void *)&processor;
+        offset = 0;
+        break;
+    }
     case AETHER_INFO_FRAMEBUFFER:
         if (!aether_framebuffer_valid(&framebuffer))
             return AETHER_NOT_FOUND;

@@ -432,7 +432,10 @@ static int routes(int type, int family) {
     struct epoll_event event = {.events = EPOLLIN | EPOLLOUT | EPOLLET,
                                 .data.fd = fd};
     REQUIRE(set >= 0 && epoll_ctl(set, EPOLL_CTL_ADD, fd, &event) == 0);
+    struct pollfd pending = {.fd = set, .events = POLLIN};
+    REQUIRE(poll(&pending, 1, 0) == 1 && pending.revents == POLLIN);
     REQUIRE(epoll_wait(set, &event, 1, 0) == 1 && event.events == EPOLLOUT);
+    REQUIRE(poll(&pending, 1, 0) == 0);
     REQUIRE(epoll_wait(set, &event, 1, 0) == 0);
     /* Publish from another process after the parent starts waiting. */
     pid_t child = fork();
@@ -445,9 +448,15 @@ static int routes(int type, int family) {
     }
     REQUIRE(epoll_wait(set, &event, 1, 2000) == 1 && event.data.fd == fd &&
             event.events == EPOLLIN);
+    REQUIRE(poll(&pending, 1, 0) == 0);
+    REQUIRE(epoll_wait(set, &event, 1, 0) == 0);
+    event.events = EPOLLIN | EPOLLOUT | EPOLLET;
+    REQUIRE(epoll_ctl(set, EPOLL_CTL_MOD, fd, &event) == 0);
+    REQUIRE(epoll_wait(set, &event, 1, 0) == 1 &&
+            event.events == (EPOLLIN | EPOLLOUT));
+    REQUIRE(epoll_wait(set, &event, 1, 0) == 0);
     int status;
     REQUIRE(waitpid(child, &status, 0) == child && status == 0);
-    REQUIRE(close(set) == 0);
     unsigned char bytes[8192];
     struct sockaddr_nl sender = {0};
     socklen_t sender_size = sizeof(sender);
@@ -473,6 +482,34 @@ static int routes(int type, int family) {
         }
     }
     REQUIRE(done && count > 0);
+    REQUIRE(sendto(fd, &request, request.header.nlmsg_len, 0, (void *)&kernel,
+                   sizeof(kernel)) == request.header.nlmsg_len);
+    REQUIRE(poll(&pending, 1, 0) == 1 && pending.revents == POLLIN);
+    REQUIRE(epoll_wait(set, &event, 1, 0) == 1 && event.events == EPOLLIN);
+    int alias = dup(fd);
+    event.events = EPOLLOUT | EPOLLET;
+    event.data.fd = alias;
+    REQUIRE(alias >= 0 && epoll_ctl(set, EPOLL_CTL_ADD, alias, &event) == 0);
+    REQUIRE(epoll_wait(set, &event, 1, 0) == 1 && event.data.fd == alias &&
+            event.events == EPOLLOUT);
+    REQUIRE(epoll_wait(set, &event, 1, 0) == 0);
+    event.events = EPOLLIN | EPOLLET;
+    REQUIRE(epoll_ctl(set, EPOLL_CTL_MOD, alias, &event) == 0);
+    event.data.fd = fd;
+    REQUIRE(epoll_ctl(set, EPOLL_CTL_MOD, fd, &event) == 0);
+    REQUIRE(epoll_wait(set, &event, 1, 0) == 1 && event.events == EPOLLIN);
+    int first = event.data.fd;
+    REQUIRE(first == alias || first == fd);
+    REQUIRE(poll(&pending, 1, 0) == 1 && pending.revents == POLLIN);
+    REQUIRE(epoll_wait(set, &event, 1, 0) == 1 && event.events == EPOLLIN &&
+            event.data.fd == (first == alias ? fd : alias));
+    REQUIRE(epoll_wait(set, &event, 1, 0) == 0);
+    event.data.fd = fd;
+    REQUIRE(epoll_ctl(set, EPOLL_CTL_MOD, fd, &event) == 0);
+    for (int turn = 0; turn < 2; ++turn)
+        REQUIRE(epoll_wait(set, &event, 1, 0) == 1 && event.data.fd == fd &&
+                event.events == EPOLLIN);
+    REQUIRE(close(alias) == 0 && close(set) == 0);
     close(fd);
     return external;
 }

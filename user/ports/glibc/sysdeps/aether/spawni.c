@@ -148,7 +148,8 @@ int __spawni(pid_t *pid, const char *file,
         _exit(127);
     }
 
-    *pid = child;
+    if (pid != NULL)
+        *pid = child;
     (void)__sigprocmask(SIG_SETMASK, &saved, NULL);
     return 0;
 }

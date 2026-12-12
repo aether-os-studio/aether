@@ -16,8 +16,7 @@ static struct aether_message requests[POSIX_FSCLIENT_SESSIONS];
 static atomic_uint sends[POSIX_FSCLIENT_SESSIONS];
 static unsigned int unmaps;
 static uint8_t memory_destinations[POSIX_FSCLIENT_SESSIONS * 2][16];
-static uint8_t transcript_bytes[POSIX_FSCLIENT_SESSIONS][128];
-static unsigned int transcript_handles;
+static bool fail_growth;
 static int copy_error;
 static unsigned int memory_copies;
 
@@ -29,75 +28,24 @@ static size_t target_index(aether_handle_t memory) {
 int aether_memory_copy(aether_handle_t source, uint64_t source_offset,
                        aether_handle_t destination, uint64_t destination_offset,
                        size_t length) {
-    assert(length <= 16);
-    if (copy_error != AETHER_OK)
-        return copy_error;
-    size_t index = 0;
-    while (index < POSIX_FSCLIENT_SESSIONS && clients[index].memory != source)
-        ++index;
-    if (index < POSIX_FSCLIENT_SESSIONS) {
-        assert(source_offset == 0);
-        if (destination == clients[index].transcript_memory) {
-            assert(destination_offset + length <=
-                   sizeof(transcript_bytes[index]));
-            memcpy(transcript_bytes[index] + destination_offset,
-                   clients[index].scratch, length);
-            return AETHER_OK;
-        }
-        assert(destination >= 1000 &&
-               destination < 1000 + POSIX_FSCLIENT_SESSIONS * 2 &&
-               destination_offset + length <= 16);
-        ++memory_copies;
-        memcpy(memory_destinations[destination - 1000] + destination_offset,
-               clients[index].scratch, length);
-        return AETHER_OK;
-    }
-    index = 0;
-    while (index < POSIX_FSCLIENT_SESSIONS &&
-           clients[index].transcript_memory != source)
-        ++index;
-    if (index < POSIX_FSCLIENT_SESSIONS) {
-        assert(source_offset + length <= sizeof(transcript_bytes[index]));
-        if (destination == clients[index].memory) {
-            assert(destination_offset == 0);
-            memcpy(clients[index].scratch,
-                   transcript_bytes[index] + source_offset, length);
-        } else {
-            size_t target = target_index(destination);
-            assert(clients[index].transfer_memory == destination);
-            assert(destination_offset + length <= 16);
-            ++memory_copies;
-            memcpy(memory_destinations[target] + destination_offset,
-                   transcript_bytes[index] + source_offset, length);
-        }
-        return AETHER_OK;
-    }
-    assert(source >= 1000 && source < 1000 + POSIX_FSCLIENT_SESSIONS * 2 &&
-           source_offset + length <= 16);
-    index = 0;
-    while (index < POSIX_FSCLIENT_SESSIONS &&
-           clients[index].transfer_memory != source)
-        ++index;
-    if (index < POSIX_FSCLIENT_SESSIONS) {
-        assert(destination == clients[index].transcript_memory &&
-               destination_offset + length <= sizeof(transcript_bytes[index]));
-        memcpy(transcript_bytes[index] + destination_offset,
-               memory_destinations[target_index(source)] + source_offset,
-               length);
-        return AETHER_OK;
-    }
-    assert(destination_offset == 0);
-    index = 0;
-    while (index < POSIX_FSCLIENT_SESSIONS &&
-           clients[index].memory != destination)
-        ++index;
-    assert(index < POSIX_FSCLIENT_SESSIONS);
-    memcpy(clients[index].scratch,
-           memory_destinations[target_index(source)] + source_offset, length);
-    return AETHER_OK;
+    uint8_t bytes[sizeof(memory_destinations[0])];
+    assert(length <= sizeof(bytes));
+    int result = aether_memory_read(source, source_offset, bytes, length);
+    return result == AETHER_OK
+               ? aether_memory_write(destination, destination_offset, bytes,
+                                     length)
+               : result;
 }
 int aether_memory_read(aether_handle_t memory, uint64_t offset,
                        void *destination, size_t length) {
+    if (memory >= 1000) {
+        if (copy_error != AETHER_OK)
+            return copy_error;
+        assert(offset + length <= sizeof(memory_destinations[0]));
+        memcpy(destination, memory_destinations[target_index(memory)] + offset,
+               length);
+        return AETHER_OK;
+    }
     size_t index = 0;
     while (index < POSIX_FSCLIENT_SESSIONS && clients[index].memory != memory)
         ++index;
@@ -108,6 +56,15 @@ int aether_memory_read(aether_handle_t memory, uint64_t offset,
 }
 int aether_memory_write(aether_handle_t memory, uint64_t offset,
                         const void *source, size_t length) {
+    if (memory >= 1000) {
+        if (copy_error != AETHER_OK)
+            return copy_error;
+        assert(offset + length <= sizeof(memory_destinations[0]));
+        ++memory_copies;
+        memcpy(memory_destinations[target_index(memory)] + offset, source,
+               length);
+        return AETHER_OK;
+    }
     size_t index = 0;
     while (index < POSIX_FSCLIENT_SESSIONS && clients[index].memory != memory)
         ++index;
@@ -119,6 +76,9 @@ int aether_memory_write(aether_handle_t memory, uint64_t offset,
 
 size_t posix_work_current_slot(void) { return worker; }
 void *umalloc(size_t size) { return malloc(size); }
+void *urealloc(void *pointer, size_t size) {
+    return fail_growth ? NULL : realloc(pointer, size);
+}
 void *ucalloc(size_t n, size_t size) { return calloc(n, size); }
 void ufree(void *pointer) { free(pointer); }
 void ulock_lock(struct ulock *guard) {
@@ -186,11 +146,8 @@ int64_t aether_channel_create(aether_handle_t queue) {
 }
 int64_t aether_memory_create(size_t size, uint32_t protections) {
     assert(protections == (AETHER_PROT_READ | AETHER_PROT_WRITE));
-    /* Exercise reads on the wire with only transcript storage available. */
-    if (size != FSCLIENT_TRANSCRIPT_BYTES)
-        return AETHER_NO_MEMORY;
-    assert(transcript_handles < 64);
-    return 2000 + transcript_handles++;
+    (void)size;
+    return AETHER_NO_MEMORY;
 }
 int64_t aether_map_any(aether_handle_t space, aether_handle_t memory,
                        uint64_t offset, size_t size, uint32_t protections) {
@@ -284,9 +241,8 @@ static void initialize(void) {
     memset(bindings, 0, sizeof(bindings));
     memset(queued, 0, sizeof(queued));
     memset(closed, 0, sizeof(closed));
-    memset(transcript_bytes, 0, sizeof(transcript_bytes));
     memset(memory_destinations, 0xa5, sizeof(memory_destinations));
-    transcript_handles = 0;
+    fail_growth = false;
     copy_error = AETHER_OK;
     mutations = 0;
     for (size_t index = 0; index < POSIX_FSCLIENT_SESSIONS; ++index) {
@@ -647,6 +603,52 @@ static void replay_preserves_multiple_reads(void) {
          "reuse");
 }
 
+static void direct_read(void) {
+    initialize();
+    worker = 2;
+    size_t actual = 0;
+    memory_copies = 0;
+    assert(posix_fsclient_begin(9001) == AETHER_OK);
+    assert(!posix_fsclient_read_cached(9001, FSCLIENT_TAG | 99, 0, 1000, 4,
+                                       &actual));
+    assert(fsclient_read(NULL, FSCLIENT_TAG | 99, 0, 1000, 0, 4, &actual) ==
+           AETHER_BUSY);
+    respond(client_index(9001), AETHER_OK, "data", 4);
+    assert(posix_fsclient_begin(9001) == AETHER_OK);
+    assert(current_client()->transcript[0].data == NULL);
+    assert(fsclient_read(NULL, FSCLIENT_TAG | 99, 0, 1000, 0, 4, &actual) ==
+           AETHER_OK);
+    assert(actual == 4 && memory_copies == 0);
+    assert(memcmp(memory_destinations[0], "data", 4) == 0);
+    posix_fsclient_finish();
+}
+
+static void growing_transcript(void) {
+    initialize();
+    worker = 2;
+    struct aether_fs_stat metadata = {.inode = 19};
+    fs_metadata_put(&metadata_cache, AETHER_FS_STAT, 19, NULL, AETHER_OK,
+                    &metadata);
+    assert(posix_fsclient_begin(9002) == AETHER_OK);
+    struct fsclient *client = current_client();
+    const struct fsclient_answer *answer;
+    for (size_t index = 0; index < 2049; ++index) {
+        if (index == 1) {
+            fail_growth = true;
+            assert(submit(client, AETHER_FS_STAT, 19, 0, NULL, sizeof(metadata),
+                          NULL, &answer) == AETHER_NO_MEMORY);
+            assert(client->transcript_count == 1);
+            fail_growth = false;
+        }
+        assert(submit(client, AETHER_FS_STAT, 19, 0, NULL, sizeof(metadata),
+                      NULL, &answer) == AETHER_OK);
+        assert(answer->reply.stat.inode == 19);
+    }
+    assert(client->transcript_count == 2049);
+    posix_fsclient_finish();
+    assert(client->transcript == NULL);
+}
+
 int main(void) {
     initramfs_does_not_wait_for_disk();
     parallel_and_backpressure();
@@ -657,6 +659,8 @@ int main(void) {
     reconnect_during_exec();
     memory_reads();
     replay_preserves_multiple_reads();
+    direct_read();
+    growing_transcript();
     fs_metadata_clear(&metadata_cache);
     return 0;
 }

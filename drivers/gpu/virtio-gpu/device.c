@@ -9,6 +9,9 @@
 #define VIRGL_PROBE_BYTES ((size_t)VIRGL_PROBE_SIDE * VIRGL_PROBE_SIDE * 4U)
 #define VIRGL_PROBE_FIRST 0x5aU
 #define VIRGL_PROBE_SECOND 0xa5U
+#define GPU_EVENTS_READ 0U
+#define GPU_EVENTS_CLEAR 4U
+#define GPU_EVENT_DISPLAY 1U
 
 struct exchange {
     bool done;
@@ -31,6 +34,8 @@ struct virtio_display {
         struct virtio_gpu_memory_entry entries[VIRTIO_GPU_BACKING_ENTRIES];
     } backing;
     struct display_device_info info;
+    struct display_mode *modes;
+    bool modes_valid;
 };
 static void log_text(enum aether_log_level level, const char *text,
                      size_t length) {
@@ -507,6 +512,7 @@ static bool device_pending(const void *opaque) {
 static void device_stop(void *opaque) {
     struct virtio_display *state = opaque;
     virtio_gpu_stop(&state->gpu);
+    ufree(state->modes);
     ufree(state);
 }
 
@@ -515,6 +521,17 @@ static int device_mode(void *opaque, uint32_t output,
     struct virtio_display *state = opaque;
     if (mode == NULL || output >= state->gpu.scanouts)
         return AETHER_INVALID;
+    struct virtio_transport *transport = &state->gpu.transport;
+    uint32_t events = transport->ops->config(transport, GPU_EVENTS_READ);
+    if ((events & GPU_EVENT_DISPLAY) != 0) {
+        state->modes_valid = false;
+        transport->ops->set_config(transport, GPU_EVENTS_CLEAR,
+                                   GPU_EVENT_DISPLAY);
+    }
+    if (state->modes_valid) {
+        *mode = state->modes[output];
+        return AETHER_OK;
+    }
     struct virtio_gpu_ctrl_hdr command = {.type =
                                               VIRTIO_GPU_CMD_GET_DISPLAY_INFO};
     int result = run_now(state, &command, sizeof(command),
@@ -525,9 +542,19 @@ static int device_mode(void *opaque, uint32_t output,
         return AETHER_FAULT;
     const struct virtio_gpu_resp_display_info *info =
         (const void *)state->exchange.response;
-    *mode = (struct display_mode){.enabled = info->modes[output].enabled != 0,
-                                  .width = info->modes[output].rect.width,
-                                  .height = info->modes[output].rect.height};
+    if (state->modes == NULL)
+        state->modes = ucalloc(state->gpu.scanouts, sizeof(*state->modes));
+    for (uint32_t index = 0; index < state->gpu.scanouts; ++index) {
+        struct display_mode current = {
+            .enabled = info->modes[index].enabled != 0,
+            .width = info->modes[index].rect.width,
+            .height = info->modes[index].rect.height};
+        if (state->modes != NULL)
+            state->modes[index] = current;
+        if (index == output)
+            *mode = current;
+    }
+    state->modes_valid = state->modes != NULL;
     return AETHER_OK;
 }
 

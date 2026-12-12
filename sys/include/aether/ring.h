@@ -1,6 +1,7 @@
 #ifndef AETHER_RING_H
 #define AETHER_RING_H
 
+#include <aether/cpu.h>
 #include <aether/ipc.h>
 #include <aether/syscall.h>
 #include <stdatomic.h>
@@ -9,7 +10,9 @@
 /* The ring of bytes a stream carries, as both ends of it see it. */
 
 /* What the header says it is. */
-#define AETHER_RING_VERSION 0x52494E33U
+#define AETHER_RING_VERSION 0x52494E34U
+#define AETHER_RING_WAITERS UINT32_C(0x80000000)
+#define AETHER_RING_SPINS 256U
 /* The most that is written in one piece. */
 #define AETHER_RING_ATOMIC_SIZE 4096U
 /* Which ways of a stream are over. */
@@ -68,6 +71,14 @@ static inline void aether_ring_lock(struct aether_ring *ring) {
                                                 memory_order_acquire,
                                                 memory_order_relaxed))
         return;
+    if (aether_online_cpus() > 1) {
+        for (unsigned int attempt = 0; attempt < AETHER_RING_SPINS; ++attempt) {
+            aether_cpu_relax();
+            if (atomic_load_explicit(&ring->lock, memory_order_relaxed) == 0 &&
+                aether_ring_try_lock(ring))
+                return;
+        }
+    }
     if (expected != 2)
         expected =
             atomic_exchange_explicit(&ring->lock, 2, memory_order_acquire);
@@ -85,11 +96,28 @@ static inline void aether_ring_unlock(struct aether_ring *ring) {
         (void)aether_futex_wake((const uint32_t *)&ring->lock, 1);
 }
 
-/* Say that a word has moved: bump it so that a waiter sleeping on the value it
- * read is not left sleeping, and then wake the waiters. */
+static inline uint64_t aether_ring_stamp(const _Atomic uint32_t *word) {
+    return (atomic_load_explicit(word, memory_order_acquire) &
+            ~AETHER_RING_WAITERS) +
+           1U;
+}
+
+static inline uint32_t aether_ring_arm(_Atomic uint32_t *word) {
+    return atomic_fetch_or_explicit(word, AETHER_RING_WAITERS,
+                                    memory_order_acq_rel) |
+           AETHER_RING_WAITERS;
+}
+
+/* Advance the generation and claim its waiters in one operation. A waiter
+ * arming the next generation must not lose its wake to this notification. */
 static inline void aether_ring_notify(_Atomic uint32_t *word) {
-    (void)atomic_fetch_add_explicit(word, 1, memory_order_release);
-    (void)aether_futex_wake((const uint32_t *)word, AETHER_RING_ALL);
+    uint32_t seen = atomic_load_explicit(word, memory_order_relaxed);
+    while (!atomic_compare_exchange_weak_explicit(
+        word, &seen, (seen + 1U) & ~AETHER_RING_WAITERS, memory_order_release,
+        memory_order_relaxed))
+        ;
+    if (seen & AETHER_RING_WAITERS)
+        (void)aether_futex_wake((const uint32_t *)word, AETHER_RING_ALL);
 }
 
 /* Say what the ends of a stream have come to, without taking the lock. */
@@ -109,7 +137,19 @@ static inline void aether_ring_publish(struct aether_ring *ring,
 /* Sleep until somebody says the word has moved, or until a signal asks for the
  * thread back. */
 static inline int aether_ring_wait(_Atomic uint32_t *word, uint32_t seen) {
-    return aether_futex_wait((const uint32_t *)word, seen, AETHER_WAIT_FOREVER);
+    if (aether_online_cpus() > 1) {
+        for (unsigned int attempt = 0; attempt < AETHER_RING_SPINS; ++attempt) {
+            aether_cpu_relax();
+            if (atomic_load_explicit(word, memory_order_acquire) != seen)
+                return AETHER_OK;
+        }
+    }
+    uint32_t armed = seen | AETHER_RING_WAITERS;
+    if (!atomic_compare_exchange_strong_explicit(
+            word, &seen, armed, memory_order_acq_rel, memory_order_acquire))
+        return AETHER_OK;
+    return aether_futex_wait((const uint32_t *)word, armed,
+                             AETHER_WAIT_FOREVER);
 }
 
 #endif

@@ -4,9 +4,6 @@
 #include <aether/syscall.h>
 #include <aether/string.h>
 
-/* Payloads up to this size are copied rather than mapped: a copy of a few pages
- * costs less than the page-table change and invalidation a mapping does. */
-#define NET_COPY_LIMIT (16U * 1024U)
 #define NET_WIFI_MULTICAST_LIMIT 64U
 
 static int queue_response(struct net_client *client,
@@ -135,6 +132,14 @@ void net_link_notify(struct net_service *service, struct netif *netif,
 
 void net_client_destroy(struct net_service *service,
                         struct net_client *client) {
+    if (service->transfer_owner == client) {
+        (void)aether_unmap(0, service->transfer_mapping,
+                           service->transfer_size);
+        service->transfer_owner = NULL;
+        service->transfer_mapping = 0;
+        service->transfer_size = 0;
+    }
+    ufree(client->transfer_bytes);
     if (service->wireless_client == client) {
         service->wireless_client = NULL;
         net_wifi_reset();
@@ -319,7 +324,6 @@ void net_process_request(struct net_service *service,
     size_t mapped_size = 0;
     void *bytes = NULL;
     size_t capacity = 0;
-    bool copied_receive = false;
     if (capability != 0) {
         if (completion->flags != AETHER_COMPLETION_MEMORY ||
             completion->length > AETHER_NET_TRANSFER_MAX ||
@@ -327,37 +331,42 @@ void net_process_request(struct net_service *service,
                 SIZE_MAX - completion->length - service->page_size)
             goto respond;
         capacity = (size_t)completion->length;
-        bool copied_send = control.operation == AETHER_NET_SEND &&
-                           control.length <= NET_COPY_LIMIT &&
-                           control.length <= capacity;
-        copied_receive = control.operation == AETHER_NET_RECEIVE &&
-                         socket != NULL && socket->protocol == AETHER_NET_TCP &&
-                         (control.flags & AETHER_NET_ERRQUEUE) == 0 &&
-                         socket->received_bytes != 0 &&
-                         socket->received_bytes <= NET_COPY_LIMIT &&
-                         control.length <= capacity;
-        if (copied_send || copied_receive) {
-            if (service->transfer_bytes == NULL)
-                service->transfer_bytes = umalloc(NET_COPY_LIMIT);
-            if (service->transfer_bytes != NULL) {
-                /* Small payloads avoid page-table changes and TLB shootdowns.
-                 */
-                if (copied_receive) {
-                    if (control.length > socket->received_bytes)
-                        control.length = (uint32_t)socket->received_bytes;
-                } else if (control.length != 0) {
-                    control.status = aether_memory_read(
-                        capability, completion->offset, service->transfer_bytes,
-                        control.length);
-                    if (control.status != AETHER_OK)
-                        goto respond;
+        if (socket != NULL && socket->protocol == AETHER_NET_TCP &&
+            control.length <= capacity) {
+            if (control.operation == AETHER_NET_SEND && socket->pair != NULL)
+                goto perform;
+            if (control.operation == AETHER_NET_RECEIVE &&
+                (control.flags & AETHER_NET_ERRQUEUE) == 0) {
+                const struct net_packet *head = socket->received_head;
+                if (head == NULL || head->buffer == NULL ||
+                    (head->next == NULL && head->buffer->next == NULL))
+                    goto perform;
+                if (control.length > socket->received_bytes)
+                    control.length = (uint32_t)socket->received_bytes;
+                capacity = control.length;
+                if (capacity == 0)
+                    goto perform;
+            }
+        }
+        if (control.operation == AETHER_NET_SEND && control.length != 0 &&
+            control.length <= service->page_size &&
+            control.length <= capacity) {
+            if (client->transfer_size < control.length) {
+                void *grown = urealloc(client->transfer_bytes, control.length);
+                if (grown != NULL) {
+                    client->transfer_bytes = grown;
+                    client->transfer_size = control.length;
                 }
-                bytes = service->transfer_bytes;
-                if (capacity > NET_COPY_LIMIT)
-                    capacity = NET_COPY_LIMIT;
+            }
+            if (client->transfer_size >= control.length) {
+                bytes = client->transfer_bytes;
+                capacity = control.length;
+                control.status = aether_memory_read(
+                    capability, completion->offset, bytes, capacity);
+                if (control.status != AETHER_OK)
+                    goto respond;
                 goto perform;
             }
-            copied_receive = false;
         }
         if (control.operation == AETHER_NET_RECEIVE && socket != NULL &&
             ((control.flags & AETHER_NET_ERRQUEUE) != 0
@@ -367,9 +376,8 @@ void net_process_request(struct net_service *service,
         uint64_t offset =
             completion->offset & ~((uint64_t)service->page_size - 1U);
         size_t within = (size_t)(completion->offset - offset);
-        mapped_size =
-            (within + (size_t)completion->length + service->page_size - 1U) &
-            ~((size_t)service->page_size - 1U);
+        mapped_size = (within + capacity + service->page_size - 1U) &
+                      ~((size_t)service->page_size - 1U);
         uint32_t protection = control.operation == AETHER_NET_SEND
                                   ? AETHER_PROT_READ
                                   : AETHER_PROT_READ | AETHER_PROT_WRITE;
@@ -395,6 +403,7 @@ void net_process_request(struct net_service *service,
                 }
                 service->transfer_mapping = 0;
                 service->transfer_size = 0;
+                service->transfer_owner = NULL;
             }
             result =
                 aether_map_any(0, capability, offset, mapped_size, protection);
@@ -402,13 +411,13 @@ void net_process_request(struct net_service *service,
                 mapping = (uintptr_t)result;
                 service->transfer_mapping = mapping;
                 service->transfer_size = mapped_size;
-                persistent = true;
             }
         }
         if (result < 0) {
             control.status = (int)result;
             goto respond;
         }
+        service->transfer_owner = client;
         bytes = (uint8_t *)mapping + within;
     } else if (completion->flags != 0 || completion->length != 0 ||
                completion->offset != 0)
@@ -460,7 +469,8 @@ perform:
             control.status = AETHER_OK;
         } else
             control.status =
-                net_socket_request(service, socket, &control, bytes, capacity);
+                net_socket_request(service, socket, &control, bytes, capacity,
+                                   capability, completion->offset);
         if ((control.operation == AETHER_NET_SEND ||
              control.operation == AETHER_NET_RECEIVE) &&
             socket != NULL && socket->protocol == AETHER_NET_TCP) {
@@ -471,11 +481,6 @@ perform:
         }
     }
 respond:
-    if (copied_receive && control.status == AETHER_OK && control.length != 0)
-        control.status = aether_memory_write(capability, completion->offset,
-                                             bytes, control.length);
-    if (mapping != 0 && mapping != service->transfer_mapping)
-        (void)aether_unmap(0, mapping, mapped_size);
     answer(service, client, &control, completion->cookie, 0);
 release:
     if (capability != 0)

@@ -19,6 +19,22 @@ config CONSOLE
 
 endmenu
 
+menu "Applications"
+
+config WINE
+	bool "Wine Windows compatibility layer"
+	depends on ARCH_X86_64 && BLOCKSERVER
+	help
+	  Install Wine and its runtime dependencies in the root filesystem.
+
+config OPENJDK25
+	bool "OpenJDK 25 development kit"
+	depends on ARCH_X86_64 && BLOCKSERVER
+	help
+	  Install the Java 25 runtime, compiler, and development tools.
+
+endmenu
+
 menu "Storage and network"
 
 config BLOCKSERVER

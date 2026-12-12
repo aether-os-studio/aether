@@ -8,7 +8,7 @@ if [ "${AETHER_ARCH:-$(uname -m)}" != riscv32 ]; then
     set -- 64BIT "$@"
 fi
 set -- EXPERT PRINTK PRINTK_TIME BUG KALLSYMS HIGH_RES_TIMERS MULTIUSER SYSFS \
-       CC_OPTIMIZE_FOR_SIZE "$@"
+       "${AETHER_LKL_OPTIMIZE:-CC_OPTIMIZE_FOR_SIZE}" "$@"
 mkdir -p "$out"
 fragment=$(cd "$out" && pwd)/driver.config
 printf 'CONFIG_%s=y\n' "$@" > "$fragment"

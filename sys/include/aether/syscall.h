@@ -9,11 +9,28 @@
 #define AETHER_SYS_LOG_PRINT 0x02
 #define AETHER_SYS_LOG_PANIC 0x03
 #define AETHER_SYS_SYSTEM_SHUTDOWN 0x04
-#define AETHER_SYS_LINUX_GATEWAY 0x05
+#define AETHER_SYS_SYSCALL_GATEWAY 0x05
+#define AETHER_SYS_SECCOMP 0x06
 
-/* x86 and RISC-V native instructions carry a tag, leaving untagged Linux
- * syscall numbers available to libc's userspace compatibility gateway. */
-#define AETHER_NATIVE_SYSCALL_TAG 0x10000
+#define AETHER_SECCOMP_INSTALL 0U
+#define AETHER_SECCOMP_GET_MODE 1U
+#define AETHER_SECCOMP_ACTION_AVAILABLE 2U
+#define AETHER_SECCOMP_SET_NO_NEW_PRIVS 3U
+#define AETHER_SECCOMP_EVALUATE 4U
+#define AETHER_SECCOMP_INHERIT 5U
+
+#define AETHER_SECCOMP_RET_KILL_THREAD 0x00000000U
+#define AETHER_SECCOMP_RET_TRAP 0x00030000U
+#define AETHER_SECCOMP_RET_ERRNO 0x00050000U
+#define AETHER_SECCOMP_RET_TRACE 0x7ff00000U
+#define AETHER_SECCOMP_RET_LOG 0x7ffc0000U
+#define AETHER_SECCOMP_RET_ALLOW 0x7fff0000U
+#define AETHER_SECCOMP_RET_KILL_PROCESS 0x80000000U
+
+#define AETHER_SECCOMP_ERRNO_MAX 4095U
+
+/* Native syscall numbers use bit 30 as a tag, with bits 0–29 for the number. */
+#define AETHER_NATIVE_SYSCALL_TAG 0x40000000
 
 /* Handle spaces and capabilities: 0x10-0x1f. */
 #define AETHER_SYS_HANDLE_SPACE_CREATE 0x10
@@ -54,6 +71,7 @@
 #define AETHER_SYS_CONTEXT_RESTORE 0x3c
 #define AETHER_SYS_YIELD 0x3d
 #define AETHER_SYS_THREAD_POINTER 0x3e
+#define AETHER_SYS_FAULT_CONFIGURE 0x3f
 
 /* Current-thread pointer registers. AUX is the user GS base on x86_64. */
 #define AETHER_THREAD_READ_TLS 0U
@@ -68,6 +86,7 @@
 #define AETHER_SYS_RESUME_PROGRAM 0x43
 #define AETHER_SYS_PROGRAM_THREAD 0x44
 #define AETHER_SYS_PROGRAM_INFO 0x45
+#define AETHER_SYS_PROGRAM_THREAD_AT 0x46
 
 /* IPC queues and channels: 0x50-0x5f. */
 #define AETHER_SYS_QUEUE_CREATE 0x50
@@ -103,6 +122,7 @@
 #define AETHER_SYS_DEVICE_GATHER 0x79
 #define AETHER_SYS_MEMORY_BUSY 0x7a
 #define AETHER_SYS_MEMORY_SAME 0x7b
+#define AETHER_SYS_DISCARD 0x7c
 
 /* Inline messages carry no capability. Send: channel, cookie, length, words[3].
  * Call: channel, queue, deadline, cookie, length, word. */
@@ -135,6 +155,7 @@ enum aether_log_level {
 #define AETHER_LOG_LIMIT 1024U
 
 #define AETHER_MAP_OPTIONS_VERSION 1U
+#define AETHER_MEMORY_SHARED (1U << 0)
 /* Place the mapping at exactly `hint`, or fail. */
 #define AETHER_MAP_FIXED (1U << 0)
 /* Allocate private zero-filled memory; memory and offset must be zero.
@@ -142,8 +163,8 @@ enum aether_log_level {
  * Permission changes preserve private backing and fork isolation; they do not
  * unseal transferable memory objects. */
 #define AETHER_MAP_ANONYMOUS (1U << 1)
-/* Private pages can be writable with a read-only backing handle. Unfaulted
- * pages retain their pager across a clone; writes affect only private pages. */
+/* Private pages can be writable with a read-only backing handle. Writes
+ * affect only private pages. */
 #define AETHER_MAP_PRIVATE (1U << 2)
 /* With FIXED, replace any mappings in the range without exposing a free hole
  * to concurrent address allocation. Without this flag FIXED rejects overlap. */
@@ -178,6 +199,7 @@ int64_t aether_clock(enum aether_clock clock);
 int64_t aether_handle_space_create(void);
 int64_t aether_address_space_create(void);
 int64_t aether_memory_create(size_t size, uint32_t protections);
+int64_t aether_memory_create_shared(size_t size, uint32_t protections);
 /* Whether another handle, mapping or in-flight operation retains the memory. */
 int aether_memory_busy(aether_handle_t memory);
 int aether_memory_same(aether_handle_t first, aether_handle_t second);
@@ -209,6 +231,7 @@ int aether_stop_program(aether_handle_t anchor, int64_t code);
 int aether_pause_program(aether_handle_t anchor);
 int aether_resume_program(aether_handle_t anchor);
 int64_t aether_program_thread(aether_handle_t anchor, uint64_t identifier);
+int64_t aether_program_thread_at(aether_handle_t anchor, uint64_t index);
 int aether_program_info(aether_handle_t anchor,
                         struct aether_program_info *info);
 uint64_t aether_thread_entry_stack(uint64_t top);
@@ -234,6 +257,7 @@ int aether_protect(aether_handle_t space, uint64_t address, size_t length,
  * caller's and is as long as the range is pages. */
 int aether_mincore(aether_handle_t space, uint64_t address, size_t length,
                    unsigned char *vector);
+int aether_discard(aether_handle_t space, uint64_t address, size_t length);
 int aether_get_registers(aether_handle_t thread,
                          struct aether_registers *registers);
 int aether_set_registers(aether_handle_t thread,

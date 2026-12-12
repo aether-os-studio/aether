@@ -1,5 +1,6 @@
 #include "netserver.h"
 #include <aether/format.h>
+#include <aether/net-link-ring.h>
 #include <aether/net-link.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
@@ -24,6 +25,8 @@ struct external_link {
     net_device_rx_callback received;
     void *context;
     struct tx *pending;
+    struct tx *shared_tx;
+    struct aether_link_ring ring;
     uint8_t *rx;
     size_t rx_capacity;
     uint8_t bytes[];
@@ -36,6 +39,20 @@ static int transmit(void *context, uint32_t length, net_device_fill fill,
         return AETHER_BUSY;
     if (length < 14 || length > link->info.max_frame)
         return AETHER_INVALID;
+    if (link->ring.local) {
+        if (!link->ring.peer)
+            return AETHER_BUSY;
+        uint8_t *bytes = aether_link_ring_reserve(&link->ring, length);
+        if (!bytes)
+            return AETHER_BUSY;
+        if (!fill(source, bytes, length))
+            return AETHER_FAULT;
+        link->shared_tx[link->ring.posted % AETHER_LINK_RING_PACKETS] =
+            (struct tx){
+                .length = length, .complete = complete, .context = target};
+        aether_link_ring_push(&link->ring, bytes, length, AETHER_LINK_TX);
+        return AETHER_OK;
+    }
     if (!fill(source, link->bytes, length))
         return AETHER_FAULT;
     struct tx *tx = umalloc(sizeof(*tx));
@@ -55,15 +72,72 @@ static int transmit(void *context, uint32_t length, net_device_fill fill,
     return r;
 }
 
+static bool reserve_rx(struct external_link *link, size_t length) {
+    if (length <= link->rx_capacity)
+        return true;
+    void *buffer = urealloc(link->rx, length);
+    if (!buffer)
+        return false;
+    link->rx = buffer;
+    link->rx_capacity = length;
+    return true;
+}
+
+static int receive_ring(struct external_link *link) {
+    struct aether_link_ring *ring = &link->ring;
+    int done = aether_link_ring_reap_count(ring);
+    int count = aether_link_ring_available(ring);
+    if (done < 0 || count < 0)
+        return AETHER_INVALID;
+    while (done-- > 0) {
+        struct tx *tx =
+            &link->shared_tx[ring->reaped % AETHER_LINK_RING_PACKETS];
+        int status = aether_link_ring_reap(ring) ? AETHER_FAULT : AETHER_OK;
+        tx->complete(tx->context, status, status ? 0 : tx->length);
+    }
+    while (count-- > 0) {
+        struct aether_link_packet packet;
+        if (aether_link_ring_peek(ring, 0, &packet))
+            return AETHER_INVALID;
+        const uint8_t *bytes = ring->peer->bytes + packet.offset;
+        if (packet.operation == AETHER_LINK_RX) {
+            if (packet.length < 14 || packet.length > link->info.max_frame)
+                return AETHER_INVALID;
+            if (link->received)
+                link->received(link->context, bytes, packet.length, 0);
+        } else if (packet.operation == AETHER_LINK_RX_VNET) {
+            if (packet.length > NET_RECEIVE_BUDGET ||
+                !reserve_rx(link, packet.length)) {
+                ++link->iface->rx_errors;
+            } else {
+                /* Offload decoding needs a private, writable snapshot. */
+                memcpy(link->rx, bytes, packet.length);
+                if (!net_link_receive_vnet(link->iface, link->rx, packet.length,
+                                           link->info.max_frame))
+                    ++link->iface->rx_errors;
+            }
+        } else {
+            return AETHER_INVALID;
+        }
+        aether_link_ring_complete(ring, AETHER_OK);
+    }
+    return AETHER_OK;
+}
+
 static int receive(struct external_link *link,
                    const struct aether_completion *c, aether_handle_t mem) {
     struct aether_link_message msg;
     if (c->sender_program != link->owner || aether_link_decode(c, &msg) ||
         c->offset)
         return AETHER_INVALID;
+    if (msg.operation == AETHER_LINK_BUFFER && !msg.status &&
+        link->ring.local) {
+        int r = aether_link_ring_map(&link->ring, c, mem);
+        return r ? r : aether_link_ring_offer(&link->ring, link->provider);
+    }
     if (msg.operation == AETHER_LINK_RX) {
-        if (c->flags != AETHER_COMPLETION_MEMORY || !mem || c->length < 14 ||
-            c->length > link->info.max_frame || msg.status)
+        if (link->ring.local || c->flags != AETHER_COMPLETION_MEMORY || !mem ||
+            c->length < 14 || c->length > link->info.max_frame || msg.status)
             return AETHER_INVALID;
         uint32_t n = (uint32_t)c->length;
         int r = aether_memory_read(mem, 0, link->bytes, n);
@@ -72,21 +146,14 @@ static int receive(struct external_link *link,
         return r;
     }
     if (msg.operation == AETHER_LINK_RX_VNET) {
-        if (c->flags != AETHER_COMPLETION_MEMORY || !mem || msg.status)
+        if (link->ring.local || c->flags != AETHER_COMPLETION_MEMORY || !mem ||
+            msg.status)
             return AETHER_INVALID;
         if (c->length < sizeof(struct aether_link_vnet_header) ||
-            c->length > NET_RECEIVE_BUDGET) {
+            c->length > NET_RECEIVE_BUDGET ||
+            !reserve_rx(link, (size_t)c->length)) {
             ++link->iface->rx_errors;
             return AETHER_OK;
-        }
-        if (c->length > link->rx_capacity) {
-            void *buffer = urealloc(link->rx, (size_t)c->length);
-            if (!buffer) {
-                ++link->iface->rx_errors;
-                return AETHER_OK;
-            }
-            link->rx = buffer;
-            link->rx_capacity = (size_t)c->length;
         }
         int result = aether_memory_read(mem, 0, link->rx, (size_t)c->length);
         if (!result &&
@@ -97,6 +164,8 @@ static int receive(struct external_link *link,
     }
     if (mem || c->flags || c->length)
         return AETHER_INVALID;
+    if (msg.operation == AETHER_LINK_KICK && link->ring.peer && !msg.status)
+        return AETHER_OK;
     if (msg.operation == AETHER_LINK_READY && !msg.status) {
         if (link->iface->awaiting_provider) {
             link->iface->awaiting_provider = false;
@@ -141,7 +210,7 @@ static int poll(void *context) {
         if (r)
             return r;
     }
-    return AETHER_OK;
+    return link->ring.peer ? receive_ring(link) : AETHER_OK;
 }
 
 static void set_rx(void *context, net_device_rx_callback callback, void *arg) {
@@ -154,7 +223,11 @@ static void get_info(void *context, struct net_device_info *info) {
     *info = ((struct external_link *)context)->info;
 }
 
-static void kick(void *context) { (void)context; }
+static void kick(void *context) {
+    struct external_link *link = context;
+    if (link->ring.peer)
+        (void)aether_link_ring_kick(&link->ring, link->provider);
+}
 static void release_rx(void *context, uint16_t slot) {
     (void)context;
     (void)slot;
@@ -174,6 +247,14 @@ static void stop(void *context) {
     if (link->provider)
         (void)aether_destroy_handle(link->provider);
     ufree(link->rx);
+    if (link->ring.local) {
+        for (uint32_t n = link->ring.reaped; n != link->ring.posted; ++n) {
+            struct tx *tx = &link->shared_tx[n % AETHER_LINK_RING_PACKETS];
+            tx->complete(tx->context, AETHER_CLOSED, 0);
+        }
+        aether_link_ring_close(&link->ring);
+    }
+    ufree(link->shared_tx);
     while (link->pending) {
         struct tx *tx = link->pending;
         link->pending = tx->next;
@@ -250,6 +331,13 @@ static int create(struct net_service *s, struct net_interface *iface,
     if (h < 0)
         return (int)h;
     link->session = (aether_handle_t)h;
+    if (msg->flags & AETHER_LINK_SHARED) {
+        link->shared_tx = ucalloc(AETHER_LINK_RING_PACKETS, sizeof(struct tx));
+        if (link->shared_tx && aether_link_ring_create(&link->ring)) {
+            ufree(link->shared_tx);
+            link->shared_tx = NULL;
+        }
+    }
     return AETHER_OK;
 }
 
@@ -278,6 +366,9 @@ void net_link_attach(struct net_service *s, const struct aether_completion *c,
         msg.index = netif_get_index(&iface->netif);
         net_netif_name(&iface->netif, msg.name);
         msg.flags |= AETHER_LINK_VNET;
+        msg.flags &= ~(AETHER_LINK_SHARED | AETHER_LINK_SHARED_REPLY);
+        if (link->ring.local)
+            msg.flags |= AETHER_LINK_SHARED_REPLY;
         msg.receive_pages = NET_RECEIVE_BUDGET / AETHER_PAGE_SIZE;
     }
     int sent = aether_link_send(provider, msg, c->cookie, r ? 0 : link->session,

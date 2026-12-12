@@ -5,10 +5,7 @@
 
 /* Watching names for what happens to them. */
 
-/* How many instances one system may have, and how many names may be watched
- * across all of them, is what its programs are doing rather than a number in
- * this file: both live in pools that grow as they run dry, so a supervisor
- * watching another unit is not a watch the binary did not leave room for. */
+size_t posix_inotify_watch_limit(void);
 
 /* What a request that made an instance is answered with. */
 int posix_inotify_create(struct posix_process *process, uint32_t status,

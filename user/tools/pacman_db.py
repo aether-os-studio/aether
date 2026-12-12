@@ -9,6 +9,9 @@ import stat
 from package_tree import DISTRO_TARGETS, METADATA_FILES, image_path, read_package_files
 
 
+# Wine falls back to wineserver synchronization when /dev/ntsync is absent.
+LINUX_MODULE_PACKAGES = {'ntsync-autoload'}
+
 ALPM_FIELDS = {
     'pkgbase': 'BASE',
     'pkgdesc': 'DESC',
@@ -94,6 +97,15 @@ def configure(root, architecture, protected):
 def prepare(root, distro, native_trees, architecture):
     if not image_path(root, 'usr/bin/pacman', follow_last=True).is_file():
         return
+    pacman_key = image_path(root, 'usr/bin/pacman-key', follow_last=True)
+    if pacman_key.is_file():
+        # Have GnuPG finish its current keyring update and exit when the
+        # invoking pacman-key shell dies.
+        script = pacman_key.read_text()
+        original = '\nGPG_PACMAN=(gpg --homedir '
+        if original in script:
+            pacman_key.write_text(script.replace(
+                original, '\nGPG_PACMAN=(setpriv --pdeathsig TERM -- gpg --homedir ', 1))
     records = read_package_files(distro) or {}
     paths = defaultdict(set)
     owners = {}
@@ -136,6 +148,13 @@ def prepare(root, distro, native_trees, architecture):
         entry.mkdir()
         metadata = record.get('alpm', {})
         desc = dict(metadata.get('desc', {}))
+        if record.get('adapted'):
+            protected.add(name)
+            desc['DEPENDS'] = [
+                dependency for dependency in desc.get('DEPENDS', [])
+                if re.split(r'[<>=]', dependency, maxsplit=1)[0]
+                not in LINUX_MODULE_PACKAGES
+            ]
         backup = [value for value in desc.pop('BACKUP', [])
                   if value.split('\t', 1)[0] in paths[name]]
         desc.update(NAME=[name], VERSION=[version],

@@ -55,7 +55,7 @@ import sys
 import tarfile
 import tempfile
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # The ELF reader this file shares with `mkimage.py`, which is a plain module
 # beside it rather than a package.
@@ -63,7 +63,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import elf  # noqa: E402
 from package_tree import (DISTRO_TARGETS, METADATA_FILES, PACKAGE_FILES,
                           image_path, read_ownership, read_package_files, write_ownership)
-from pacman_db import archive_metadata
+from pacman_db import LINUX_MODULE_PACKAGES, archive_metadata
 
 DEFAULT_REPOS = ("core", "extra")
 
@@ -94,11 +94,15 @@ def repository_url(options, repo, filename):
 # The distribution's C library, and the loader inside it. See the docstring.
 UNPACKED_ELSEWHERE = {"glibc"}
 
+LINUX_ONLY_PATHS = {
+    "usr/lib/wine/x86_64-unix/wine-preloader",
+}
+
 # A package's own bookkeeping, which belongs to the package manager that
 # installed it and not to the system root.
 SKIPPED_FILES = re.compile(r"^\.(PKGINFO|BUILDINFO|MTREE|INSTALL)$|^\.INSTALL/")
 FILES_FILE = PACKAGE_FILES
-PACKAGE_UNPACK_VERSION = 1
+PACKAGE_UNPACK_VERSION = 2
 
 
 
@@ -213,39 +217,37 @@ def fetch(url, cache, name, timeout):
 
 
 def read_repo(path, repo):
-    """The `desc` entries of a repository database, as a list of dicts.
+    """The entries of a repository database, as a list of dicts.
 
-    The database is a tar of one directory per package holding a `desc` file,
-    and the file is a sequence of `%FIELD%` headers over lines of values --
-    the same shape `pacman` reads.
+    Some repositories store dependency fields in a separate `depends` file.
     """
-    entries = []
+    packages = {}
     with tarfile.open(path, "r|gz") as archive:
         for member in archive:
-            if not member.isfile() or not member.name.endswith("/desc"):
+            package, _, filename = member.name.rpartition("/")
+            if not member.isfile() or filename not in ("desc", "depends"):
                 continue
             text = archive.extractfile(member).read().decode()
-            fields, current = {}, None
+            fields, current = packages.setdefault(package, {}), None
             for line in text.splitlines():
                 if line.startswith("%") and line.endswith("%"):
                     current = line.strip("%")
                     fields[current] = []
                 elif current is not None and line:
                     fields[current].append(line)
-            if fields.get("NAME"):
-                entries.append(
-                    {
-                        "name": fields["NAME"][0],
-                        "version": fields.get("VERSION", [""])[0],
-                        "filename": fields["FILENAME"][0],
-                        "sha256": fields.get("SHA256SUM", [None])[0],
-                        "depends": fields.get("DEPENDS", []),
-                        "optional": fields.get("OPTDEPENDS", []),
-                        "provides": fields.get("PROVIDES", []),
-                        "repo": repo,
-                    }
-                )
-    return entries
+    return [
+        {
+            "name": fields["NAME"][0],
+            "version": fields.get("VERSION", [""])[0],
+            "filename": fields["FILENAME"][0],
+            "sha256": fields.get("SHA256SUM", [None])[0],
+            "depends": fields.get("DEPENDS", []),
+            "optional": fields.get("OPTDEPENDS", []),
+            "provides": fields.get("PROVIDES", []),
+            "repo": repo,
+        }
+        for fields in packages.values() if fields.get("NAME")
+    ]
 
 
 def refresh_repositories(options, repos, cache):
@@ -366,6 +368,8 @@ def closure(wanted, by_name, dependencies):
     visiting = set()
 
     def visit(name, requested=False):
+        if not requested and name in LINUX_MODULE_PACKAGES:
+            return
         entry = (by_name.get(name) if requested else None) or dependencies.get(name)
         if entry is None:
             missing.add(name)
@@ -614,7 +618,10 @@ def unpack(path, root, written, ownership=None, directory_modes=None,
                 raise ValueError(f'package uses reserved metadata path: {member.name}')
             # The C library itself: `usr/lib/libc.so.6` and the symlink that
             # points at it, whatever either is called.
-            if member.name.startswith(("usr/lib/ld-", "usr/lib/libc.so", "usr/lib/libc-")):
+            # The static Wine preloader requires Linux syscalls before libc
+            # is available. Its caller falls back to the dynamic loader.
+            if (member.name in LINUX_ONLY_PATHS or
+                member.name.startswith(("usr/lib/ld-", "usr/lib/libc.so", "usr/lib/libc-"))):
                 skipped.append(member.name)
                 continue
             if member.issym() and (
@@ -731,10 +738,33 @@ def main():
     parser.add_argument('--packages-root', type=Path)
     parser.add_argument('--package-list', type=Path,
                         help='native packages providing libraries at runtime')
+    parser.add_argument('--extra-file', action='append', default=[],
+                        metavar='PACKAGE:SOURCE:DESTINATION',
+                        help='copy one file from a package without installing it')
     options = parser.parse_args()
+    try:
+        options.extra_files = [parse_extra_file(item)
+                               for item in options.extra_file]
+    except ValueError as error:
+        parser.error(str(error))
     if options.runtime_root is not None and options.runtime_root.resolve() == options.root.resolve():
         parser.error('--runtime-root must differ from the build sysroot')
+    if options.extra_files and options.runtime_root is None:
+        parser.error('--extra-file requires --runtime-root')
     return install(options)
+
+
+def parse_extra_file(value):
+    parts = value.split(':')
+    if len(parts) != 3 or not parts[0]:
+        raise ValueError(f'invalid extra package file: {value!r}')
+    source = PurePosixPath(parts[1])
+    destination = PurePosixPath(parts[2])
+    if (source.is_absolute() or destination.is_absolute() or
+            '..' in source.parts or '..' in destination.parts or
+            not source.parts or not destination.parts):
+        raise ValueError(f'invalid extra package file path: {value!r}')
+    return parts[0], source.as_posix(), destination.as_posix()
 
 
 def install(options):
@@ -931,13 +961,15 @@ def install_snapshot(options, root, cache, repos, entries, fetch_package,
             modes = {}
             ids = {}
             alpm = {} if record_alpm else None
-            unpack(path, runtime, written, ids, modes,
-                   package_files=files, alpm=alpm)
+            skipped = unpack(path, runtime, written, ids, modes,
+                             package_files=files, alpm=alpm)
             needed = package_needed(runtime, files, options.arch)
             records[name] = dict(identity, files=sorted(files), needed=needed,
                                  needed_arch=options.arch,
                                  modes=modes, ownership=ids,
                                  unpack_version=PACKAGE_UNPACK_VERSION)
+            if LINUX_ONLY_PATHS.intersection(skipped):
+                records[name]['adapted'] = True
             if alpm is not None:
                 records[name]['alpm'] = alpm
             directory_modes.update(modes)
@@ -1011,6 +1043,35 @@ def install_snapshot(options, root, cache, repos, entries, fetch_package,
         for entry in following:
             if not install_entry(entry):
                 return 1
+
+    for package_name, source_name, destination_name in options.extra_files:
+        entry = by_name.get(package_name)
+        if entry is None:
+            print(f'fetch-distro: no package named {package_name} provides an extra file',
+                  file=sys.stderr)
+            return 1
+        path = verified_archive(entry)
+        if path is None:
+            return 1
+        with package_archive(path) as archive:
+            member = next((candidate for candidate in safe_members(archive)
+                           if Path(candidate.name).as_posix().removeprefix('./') ==
+                           source_name), None)
+            if member is None or not member.isfile():
+                print(f'fetch-distro: {package_name} does not contain {source_name}',
+                      file=sys.stderr)
+                return 1
+            target = image_path(runtime, destination_name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+            elif target.exists():
+                print(f'fetch-distro: extra file destination is not a file: '
+                      f'{destination_name}', file=sys.stderr)
+                return 1
+            with archive.extractfile(member) as source, target.open('wb') as output:
+                shutil.copyfileobj(source, output)
+            target.chmod(member.mode & 0o7777)
 
     if runtime is not None:
         owners = {image_path(runtime, filename): name for name in unpacked for filename in records[name]['files']

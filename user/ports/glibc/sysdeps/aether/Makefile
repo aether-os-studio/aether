@@ -447,7 +447,7 @@ sysdep_routines += lowlevel thread-exit aether-posix aether-stream aether-poll a
 	event-local signal-session signal-stack epoll eventfd timerfd inotify signalfd \
 	aether-terminal aether-console capability unshare setns adjtimex \
 	name_to_handle_at \
-	splice personality mount-api quota klog sysinfo clone fallocate mincore \
+	splice personality mount-api quota klog sysinfo clone fallocate mincore madvise \
 	prlimit memfd_create process_vm_readv process_vm_writev \
 	xstat-compat
 # `memfd_create` is the second of the two names nothing else asks for: glibc's
@@ -631,6 +631,14 @@ endif
 # `libc.so.6`, defined in `ld.so`, and in the `ld` node of `Versions`.
 ifeq ($(subdir),elf)
 sysdep-dl-routines += dl-rseq-symbols aether-posix-state
+endif
+
+ifneq ($(filter aarch64 x86_64,$(config-machine)),)
+# LLD can drop section-symbol relocations during partial links.
+LDFLAGS-c_pic.os += -fuse-ld=bfd
+ifeq ($(subdir),elf)
+$(objpfx)dl-allobjs.os $(objpfx)librtld.os: private LINK.o += -fuse-ld=bfd
+endif
 endif
 
 # `writev` is glibc's `sysdeps/posix/writev.c` here and not the assembly stub

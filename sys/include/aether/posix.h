@@ -135,6 +135,7 @@ enum aether_posix_vt_release {
 #define AETHER_POSIX_PATH 16384U
 /* This open description holds one driver-backed character file. */
 #define AETHER_POSIX_CDEV 32768U
+#define AETHER_POSIX_STREAM_SOCKET 65536U
 
 #define AETHER_POSIX_POLL_READABLE 1U
 #define AETHER_POSIX_POLL_WRITABLE 2U
@@ -287,6 +288,9 @@ enum aether_posix_error {
     AETHER_POSIX_RANGE,
     AETHER_POSIX_DEVICE_REVOKED
 };
+
+/* A seccomp ERRNO response carries the policy's errno verbatim. */
+#define AETHER_POSIX_SECCOMP_ERRNO_BASE 0x1000
 
 /* Which direction a connected socket is to stop using. */
 #define AETHER_POSIX_SHUT_READ 0U
@@ -481,6 +485,8 @@ enum aether_posix_capability {
 enum aether_posix_prctl {
     AETHER_POSIX_PR_SET_PDEATHSIG = 1,
     AETHER_POSIX_PR_GET_PDEATHSIG = 2,
+    AETHER_POSIX_PR_GET_DUMPABLE = 3,
+    AETHER_POSIX_PR_SET_DUMPABLE = 4,
     AETHER_POSIX_PR_GET_KEEPCAPS = 7,
     AETHER_POSIX_PR_SET_KEEPCAPS = 8,
     AETHER_POSIX_PR_CAPBSET_READ = 23,
@@ -740,6 +746,7 @@ enum aether_posix_terminal_operation {
 #define AETHER_POSIX_CLONE_ARGS_MAX_SIZE 4096U
 #define AETHER_POSIX_CLONE_PIDFD UINT64_C(0x00001000)
 #define AETHER_POSIX_CLONE_VFORK UINT64_C(0x00004000)
+#define AETHER_POSIX_CLONE_FS UINT64_C(0x00000200)
 #define AETHER_POSIX_CLONE_PARENT_SETTID UINT64_C(0x00100000)
 #define AETHER_POSIX_CLONE_CHILD_SETTID UINT64_C(0x01000000)
 #define AETHER_POSIX_CLONE_CLEAR_SIGHAND UINT64_C(0x100000000)

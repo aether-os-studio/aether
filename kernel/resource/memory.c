@@ -215,7 +215,7 @@ void memory_mapping_release(struct memory *memory, unsigned int pages,
 }
 
 /* An object may be both writable and executable: a JIT writes code through one
- * shared mapping and runs it through another, as Linux allows. */
+ * shared mapping and runs it through another. */
 bool memory_protections_valid(uint32_t protections) {
     const uint32_t valid =
         AETHER_PROT_READ | AETHER_PROT_WRITE | AETHER_PROT_EXECUTE;
@@ -262,14 +262,15 @@ struct memory *memory_create_anonymous(size_t size) {
 
 struct memory *memory_private(struct memory *source) {
     if (source == NULL || source->kind != MEMORY_PAGED ||
-        (source->pager == NULL && !source->cow &&
+        (source->pager == NULL && !source->cow && !source->clone_shared &&
          (source->protections & AETHER_PROT_WRITE) != 0))
         return NULL;
     if (source->cow && source->pager == NULL &&
         (source->protections & AETHER_PROT_WRITE) != 0)
         return memory_snapshot(source);
-    /* Writes to a private view allocate new pages. The pager can supply the
-     * original data from a read-only object shared by all private views. */
+    /* Borrow backing pages until the private view writes to them. Shared
+     * memory keeps those pages across forks, and pager objects supply them
+     * on demand. */
     struct memory *memory =
         memory_create(source->size, source->protections | AETHER_PROT_WRITE);
     if (memory == NULL)
@@ -569,6 +570,21 @@ void *memory_page_read(struct memory *memory, size_t index) {
         return memory_page_read(memory->backing, index);
     }
     return memory_page(memory, index);
+}
+
+void *memory_take_private_page(struct memory *memory, size_t index) {
+    uint64_t flags = spin_lock_irqsave(&memory->lock);
+    void *page = NULL;
+    if (memory->private_anonymous ||
+        (!memory->clone_shared && memory->cow && memory->backing != NULL)) {
+        void **slot = page_slot(memory, index, false);
+        if (slot != NULL) {
+            page = *slot;
+            *slot = NULL;
+        }
+    }
+    spin_unlock_irqrestore(&memory->lock, flags);
+    return page;
 }
 
 void *memory_page(struct memory *memory, size_t index) {

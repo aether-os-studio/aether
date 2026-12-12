@@ -53,6 +53,18 @@ static int copy_out(uint64_t destination, const void *source, size_t size) {
                                destination, source, size);
 }
 
+struct seccomp_filter_program {
+    uint16_t length;
+    uintptr_t filter;
+};
+
+struct seccomp_instruction {
+    uint16_t code;
+    uint8_t jump_true;
+    uint8_t jump_false;
+    uint32_t value;
+};
+
 static void inline_message(struct aether_message *message, uint64_t cookie,
                            uint32_t length, const uint64_t *control) {
     message->capability = AETHER_INVALID_HANDLE;
@@ -125,7 +137,15 @@ static int64_t create_thread(uint64_t pointer) {
         resource_put(handles);
     }
     resource_put(space);
-    return thread != NULL ? install(&thread->resource) : result;
+    if (thread == NULL)
+        return result;
+    result = program_seccomp_inherit(creator, thread);
+    if (result != AETHER_OK) {
+        thread_stop(thread, AETHER_EXIT_NORMAL, 0);
+        resource_put(&thread->resource);
+        return result;
+    }
+    return install(&thread->resource);
 }
 
 static int64_t duplicate(const uint64_t arguments[6]) {
@@ -238,6 +258,13 @@ static int64_t mapping(uint64_t number, const uint64_t arguments[6]) {
     } else if (number == AETHER_SYS_UNMAP) {
         result = address_space_unmap((struct address_space *)space,
                                      arguments[1], (size_t)arguments[2]);
+    } else if (number == AETHER_SYS_DISCARD) {
+        result =
+            arguments[2] > SIZE_MAX || arguments[3] != 0 || arguments[4] != 0 ||
+                    arguments[5] != 0
+                ? AETHER_INVALID
+                : address_space_discard((struct address_space *)space,
+                                        arguments[1], (size_t)arguments[2]);
     } else if (number == AETHER_SYS_PROTECT) {
         result =
             arguments[3] > UINT32_MAX || arguments[4] != 0 || arguments[5] != 0
@@ -270,6 +297,7 @@ static int64_t mapping(uint64_t number, const uint64_t arguments[6]) {
             if ((options.flags & AETHER_MAP_PRIVATE) != 0) {
                 if (mapped->kind != MEMORY_PAGED ||
                     (mapped->pager == NULL && !mapped->cow &&
+                     !mapped->clone_shared &&
                      (mapped->protections & AETHER_PROT_WRITE) != 0))
                     result = AETHER_NOT_SUPPORTED;
                 else {
@@ -380,7 +408,8 @@ static int64_t control_program(uint64_t number, const uint64_t arguments[6]) {
     uint32_t rights = AETHER_RIGHT_MANAGE | AETHER_RIGHT_GROUP;
     if (number == AETHER_SYS_PROGRAM_INFO)
         rights = AETHER_RIGHT_GROUP | AETHER_RIGHT_INSPECT;
-    if (number == AETHER_SYS_PROGRAM_THREAD)
+    if (number == AETHER_SYS_PROGRAM_THREAD ||
+        number == AETHER_SYS_PROGRAM_THREAD_AT)
         rights |= AETHER_RIGHT_INSPECT | AETHER_RIGHT_DUPLICATE |
                   AETHER_RIGHT_TRANSFER;
     int result;
@@ -408,8 +437,11 @@ static int64_t control_program(uint64_t number, const uint64_t arguments[6]) {
         if (result == AETHER_OK)
             result = copy_out(arguments[1], &info, sizeof(info));
     } else {
-        struct thread *thread =
-            program_thread((struct thread *)anchor, arguments[1], &result);
+        struct thread *thread = number == AETHER_SYS_PROGRAM_THREAD_AT
+                                    ? program_thread_at((struct thread *)anchor,
+                                                        arguments[1], &result)
+                                    : program_thread((struct thread *)anchor,
+                                                     arguments[1], &result);
         if (thread != NULL) {
             result = handle_install(
                 thread_handle_space(thread_current()), &thread->resource,
@@ -922,8 +954,118 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
         }
         return result;
     }
-    case AETHER_SYS_LINUX_GATEWAY:
-        return program_set_linux_gateway(thread_current(), arguments[0]);
+    case AETHER_SYS_SYSCALL_GATEWAY:
+        return program_set_syscall_gateway(thread_current(), arguments[0]);
+    case AETHER_SYS_SECCOMP:
+        if ((arguments[0] != AETHER_SECCOMP_EVALUATE &&
+             (arguments[3] != 0 || arguments[4] != 0)) ||
+            arguments[5] != 0)
+            return AETHER_INVALID;
+        switch (arguments[0]) {
+        case AETHER_SECCOMP_INSTALL: {
+            if ((arguments[1] & ~UINT64_C(1)) != 0)
+                return AETHER_INVALID;
+            /* Seccomp callers probe supported flags with a null program. */
+            if (arguments[2] == 0)
+                return AETHER_FAULT;
+            struct seccomp_filter_program program;
+            int result = copy_in(&program, arguments[2], sizeof(program));
+            if (result != AETHER_OK)
+                return result;
+            if (program.length == 0 || program.length > 4096 ||
+                program.filter == 0)
+                return AETHER_INVALID;
+            size_t size =
+                (size_t)program.length * sizeof(struct seccomp_instruction);
+            struct seccomp_instruction *instructions = heap_alloc(size);
+            if (instructions == NULL)
+                return AETHER_NO_MEMORY;
+            result = copy_in(instructions, program.filter, size);
+            if (result == AETHER_OK)
+                result = program_seccomp_install(thread_current(), instructions,
+                                                 program.length);
+            (void)heap_free(instructions);
+            return result;
+        }
+        case AETHER_SECCOMP_GET_MODE: {
+            if (arguments[2] == 0)
+                return AETHER_INVALID;
+            struct resource *target = NULL;
+            if (arguments[1] != 0) {
+                int result = lookup(arguments[1], AETHER_THREAD,
+                                    AETHER_RIGHT_INSPECT, &target);
+                if (result != AETHER_OK)
+                    return result;
+            }
+            int mode = program_seccomp_mode(
+                target != NULL ? (struct thread *)target : thread_current());
+            if (target != NULL)
+                resource_put(target);
+            return copy_out(arguments[2], &mode, sizeof(mode));
+        }
+        case AETHER_SECCOMP_EVALUATE: {
+            if (arguments[3] > UINT32_MAX || arguments[4] > UINT32_MAX)
+                return AETHER_INVALID;
+            struct resource *target;
+            int result = lookup(arguments[1], AETHER_THREAD,
+                                AETHER_RIGHT_INSPECT, &target);
+            if (result != AETHER_OK)
+                return result;
+            uint64_t syscall_arguments[6];
+            result = copy_in(syscall_arguments, arguments[2],
+                             sizeof(syscall_arguments));
+            int64_t action = result;
+            if (result == AETHER_OK)
+                action = program_seccomp(
+                    (struct thread *)target, (uint32_t)arguments[3],
+                    syscall_arguments, (uint32_t)arguments[4], 0);
+            resource_put(target);
+            return action;
+        }
+        case AETHER_SECCOMP_INHERIT: {
+            struct resource *source;
+            int result = lookup(arguments[1], AETHER_THREAD,
+                                AETHER_RIGHT_INSPECT, &source);
+            if (result != AETHER_OK)
+                return result;
+            struct resource *target;
+            result = lookup(arguments[2], AETHER_THREAD, AETHER_RIGHT_MANAGE,
+                            &target);
+            if (result == AETHER_OK) {
+                result = program_seccomp_inherit((struct thread *)source,
+                                                 (struct thread *)target);
+                resource_put(target);
+            }
+            resource_put(source);
+            return result;
+        }
+        case AETHER_SECCOMP_ACTION_AVAILABLE: {
+            if (arguments[1] != 0 || arguments[2] == 0)
+                return AETHER_INVALID;
+            uint32_t action;
+            int result = copy_in(&action, arguments[2], sizeof(action));
+            if (result != AETHER_OK)
+                return result;
+            switch (action) {
+            case AETHER_SECCOMP_RET_KILL_PROCESS:
+            case AETHER_SECCOMP_RET_KILL_THREAD:
+            case AETHER_SECCOMP_RET_TRAP:
+            case AETHER_SECCOMP_RET_ERRNO:
+            case AETHER_SECCOMP_RET_TRACE:
+            case AETHER_SECCOMP_RET_LOG:
+            case AETHER_SECCOMP_RET_ALLOW:
+                return AETHER_OK;
+            default:
+                return AETHER_NOT_SUPPORTED;
+            }
+        }
+        case AETHER_SECCOMP_SET_NO_NEW_PRIVS:
+            if (arguments[1] != 0 || arguments[2] != 0)
+                return AETHER_INVALID;
+            return program_seccomp_set_no_new_privs(thread_current());
+        default:
+            return AETHER_INVALID;
+        }
     case AETHER_SYS_CLOCK:
         if (arguments[0] == AETHER_CLOCK_MONOTONIC)
             return (int64_t)arch_time_ns();
@@ -948,10 +1090,13 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
     case AETHER_SYS_MEMORY_CREATE: {
         if (arguments[1] > UINT32_MAX || arguments[0] == 0 ||
             arguments[0] > USER_LIMIT ||
+            (arguments[2] & ~(uint64_t)AETHER_MEMORY_SHARED) != 0 ||
             !memory_protections_valid((uint32_t)arguments[1]))
             return AETHER_INVALID;
         struct memory *memory =
             memory_create((size_t)arguments[0], (uint32_t)arguments[1]);
+        if (memory != NULL)
+            memory->clone_shared = (arguments[2] & AETHER_MEMORY_SHARED) != 0;
         return install(memory != NULL ? &memory->resource : NULL);
     }
     case AETHER_SYS_MEMORY_SEAL: {
@@ -1114,6 +1259,7 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
         return create_thread(arguments[0]);
     case AETHER_SYS_STOP_PROGRAM:
     case AETHER_SYS_PROGRAM_THREAD:
+    case AETHER_SYS_PROGRAM_THREAD_AT:
     case AETHER_SYS_PROGRAM_INFO:
     case AETHER_SYS_PAUSE_PROGRAM:
     case AETHER_SYS_RESUME_PROGRAM:
@@ -1127,6 +1273,7 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
         return duplicate(arguments);
     case AETHER_SYS_MAP:
     case AETHER_SYS_UNMAP:
+    case AETHER_SYS_DISCARD:
     case AETHER_SYS_PROTECT:
     case AETHER_SYS_REMAP:
         return mapping(number, arguments);
@@ -1154,6 +1301,12 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
             return AETHER_INVALID;
         return arch_thread_pointer(thread_current(), (uint32_t)arguments[0],
                                    arguments[1]);
+#if defined(__x86_64__)
+    case AETHER_SYS_FAULT_CONFIGURE:
+        if (arguments[3] != 0 || arguments[4] != 0 || arguments[5] != 0)
+            return AETHER_INVALID;
+        return thread_fault_configure(arguments[0], arguments[1], arguments[2]);
+#endif
     case AETHER_SYS_INTERRUPT_CONFIGURE:
         if (arguments[2] != 0 || arguments[3] != 0 || arguments[4] != 0 ||
             arguments[5] != 0)

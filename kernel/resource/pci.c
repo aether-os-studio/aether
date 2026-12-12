@@ -149,8 +149,8 @@ static const struct device_ops pci_ops = {.present = pci_present,
                                           .config_read = pci_config,
                                           .config_write = pci_config_store};
 
-static const struct device_ops pci_bridge_ops = {.present = pci_present,
-                                                 .config_read = pci_config};
+static const struct device_ops pci_function_ops = {.present = pci_present,
+                                                   .config_read = pci_config};
 
 /* No IOMMU: a device sees physical addresses, coherently with the caches. */
 static int direct_dma_map(void *context, uint64_t physical, size_t size,
@@ -322,22 +322,23 @@ static int publish_bar(struct pci_scan *scan, struct pci_location at,
     return device_register(&descriptor);
 }
 
-/* A bridge has no independently mapped BAR here. Its PCI configuration is
- * exposed through device_config_read so a compatibility host can reconstruct
- * the upstream topology without gaining write access to bridge registers. */
-static int publish_bridge(struct pci_scan *scan, struct pci_location at,
-                          uint32_t identity) {
+/* Configuration belongs to the function, including devices without MMIO. */
+static int publish_function(struct pci_scan *scan, struct pci_location at,
+                            uint32_t identity, uint32_t subsystem,
+                            uint32_t kind) {
     const struct device_descriptor descriptor = {
         .info = {.size = PCI_CONFIG_SIZE,
-                 .kind = AETHER_DEVICE_PCI_BRIDGE,
+                 .kind = kind,
                  .resource = AETHER_DEVICE_RESOURCE_PCI_FUNCTION_CONFIG,
                  .pci_segment = scan->controller->segment,
                  .pci_bus = at.bus,
                  .pci_slot = at.slot,
                  .pci_function = at.function,
                  .pci_vendor = (uint16_t)identity,
-                 .pci_device = (uint16_t)(identity >> 16)},
-        .ops = &pci_bridge_ops,
+                 .pci_device = (uint16_t)(identity >> 16),
+                 .pci_subsystem_vendor = (uint16_t)subsystem,
+                 .pci_subsystem_device = (uint16_t)(subsystem >> 16)},
+        .ops = &pci_function_ops,
         .context = scan->controller,
         .protections = AETHER_PROT_READ};
     return device_register(&descriptor);
@@ -381,7 +382,8 @@ static int endpoint(struct pci_scan *scan, struct pci_location at,
         if (result != AETHER_OK)
             return result;
     }
-    return AETHER_OK;
+    return publish_function(scan, at, identity, subsystem,
+                            AETHER_DEVICE_PCI_FUNCTION);
 }
 
 /* Below a PCIe root or downstream port there is only ever device 0. */
@@ -456,11 +458,15 @@ static int assign_bus(struct pci_scan *scan, uint8_t bus, bool only_one) {
             uint8_t header = read8(controller, at, PCI_HEADER_TYPE);
             int result = AETHER_OK;
             if ((header & 0x7fU) == PCI_HEADER_BRIDGE) {
-                result = publish_bridge(scan, at, identity);
+                result = publish_function(scan, at, identity, 0,
+                                          AETHER_DEVICE_PCI_BRIDGE);
                 if (result == AETHER_OK)
                     result = bridge(scan, at);
             } else if ((header & 0x7fU) == 0) {
                 result = endpoint(scan, at, identity);
+            } else {
+                result = publish_function(scan, at, identity, 0,
+                                          AETHER_DEVICE_PCI_FUNCTION);
             }
             if (result != AETHER_OK)
                 return result;
@@ -478,18 +484,18 @@ static int probe_bus(struct pci_scan *scan, uint8_t bus) {
         for (uint8_t function = 0; function < 8; ++function) {
             struct pci_location at = {bus, slot, function};
             uint32_t identity = read32(controller, at, PCI_VENDOR);
-            if ((uint16_t)identity == PCI_VENDOR_NONE)
+            if ((uint16_t)identity == PCI_VENDOR_NONE ||
+                (uint16_t)identity == 0)
                 continue;
             uint8_t header = read8(controller, at, PCI_HEADER_TYPE);
-            if ((header & 0x7fU) == 0) {
-                int result = endpoint(scan, at, identity);
-                if (result != AETHER_OK)
-                    return result;
-            } else if ((header & 0x7fU) == PCI_HEADER_BRIDGE) {
-                int result = publish_bridge(scan, at, identity);
-                if (result != AETHER_OK)
-                    return result;
-            }
+            uint32_t kind = (header & 0x7fU) == PCI_HEADER_BRIDGE
+                                ? AETHER_DEVICE_PCI_BRIDGE
+                                : AETHER_DEVICE_PCI_FUNCTION;
+            int result = (header & 0x7fU) == 0
+                             ? endpoint(scan, at, identity)
+                             : publish_function(scan, at, identity, 0, kind);
+            if (result != AETHER_OK)
+                return result;
             if (function == 0 && (header & PCI_HEADER_MULTIFUNCTION) == 0)
                 break;
         }

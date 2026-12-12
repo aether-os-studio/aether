@@ -10,6 +10,7 @@
 
 #include <aether/display.h>
 #include <aether/format.h>
+#include <aether/info.h>
 #include <aether/input.h>
 #include <aether/posix.h>
 #include <aether/string.h>
@@ -71,6 +72,8 @@ enum sysfs_static {
     SYSFS_BUS_USB_DEVICES,
     SYSFS_DEVICES_AETHER,
     SYSFS_CLASS_IEEE80211,
+    SYSFS_DEVICES_SYSTEM,
+    SYSFS_DEVICES_SYSTEM_CPU,
     SYSFS_STATIC_COUNT
 };
 
@@ -99,7 +102,9 @@ static const char *const sysfs_static[SYSFS_STATIC_COUNT] = {
     "bus/usb",
     "bus/usb/devices",
     "devices/platform/aether",
-    "class/ieee80211"};
+    "class/ieee80211",
+    "devices/system",
+    "devices/system/cpu"};
 
 /* The three names one device answers to, under its class: the device itself,
  * the text that says what device it is, and the link back to the class it is
@@ -417,6 +422,19 @@ static void sysfs_pci_address(const struct aether_display_identity *identity,
     address[used] = 0;
 }
 
+static bool sysfs_pci_directory(const char *address, char *directory) {
+    char path[SYSFS_NAME_MAX];
+    if (!sysfs_join(path, "bus/pci/devices/", address))
+        return false;
+    struct aether_archive_entry entry;
+    static const char root[] = "/sys/";
+    return posix_hotplug_lookup(path, &entry) == AETHER_OK && entry.data &&
+           entry.size >= sizeof(root) - 1 &&
+           memcmp(entry.data, root, sizeof(root) - 1) == 0 &&
+           sysfs_join(directory, "",
+                      (const char *)entry.data + sizeof(root) - 1);
+}
+
 /* Where the device behind a card is filed, which is the one thing the two buses
  * this tree can describe do not agree on. */
 static bool sysfs_bus_directory(const struct aether_display_identity *identity,
@@ -426,17 +444,8 @@ static bool sysfs_bus_directory(const struct aether_display_identity *identity,
         char address[SYSFS_PCI_ADDRESS_MAX];
         sysfs_pci_address(identity, address);
         name[0] = 0;
-        char link[SYSFS_NAME_MAX];
-        if (!sysfs_join(link, "bus/pci/devices/", address))
-            return false;
-        struct aether_archive_entry entry;
-        static const char root[] = "/sys/";
-        if (posix_hotplug_lookup(link, &entry) == AETHER_OK && entry.data &&
-            entry.size >= sizeof(root) - 1 &&
-            memcmp(entry.data, root, sizeof(root) - 1) == 0)
-            return sysfs_join(directory, "",
-                              (const char *)entry.data + sizeof(root) - 1);
-        return sysfs_join(directory, "", link);
+        return sysfs_pci_directory(address, directory) ||
+               sysfs_join(directory, "bus/pci/devices/", address);
     }
     size_t used = 0;
     while (used < AETHER_DISPLAY_NAME_MAX - 1U && identity->name[used] != 0)
@@ -747,6 +756,23 @@ static void sysfs_names_build(void) {
     for (size_t index = 0; index < SYSFS_STATIC_COUNT; ++index)
         (void)sysfs_name_add_(SYSFS_DIRECTORY, sysfs_static[index], 0040755U,
                               SYSFS_CLASS_NONE, 0, NULL, NULL);
+    struct aether_kernel_info system;
+    if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &system, sizeof(system)) ==
+            sizeof(system) &&
+        system.cpu_count != 0) {
+        char list[sizeof("0-4294967295\n")];
+        if (system.cpu_count == 1)
+            memcpy(list, "0\n", sizeof("0\n"));
+        else
+            usnprintf(list, sizeof(list), "0-%u\n", system.cpu_count - 1);
+        (void)sysfs_name_add_(SYSFS_ATTRIBUTE, "devices/system/cpu/possible",
+                              0100444U, SYSFS_CLASS_NONE, 0, NULL, list);
+        (void)sysfs_name_add_(SYSFS_ATTRIBUTE, "devices/system/cpu/present",
+                              0100444U, SYSFS_CLASS_NONE, 0, NULL, list);
+        usnprintf(list, sizeof(list), "%u\n", system.cpu_count - 1);
+        (void)sysfs_name_add_(SYSFS_ATTRIBUTE, "devices/system/cpu/kernel_max",
+                              0100444U, SYSFS_CLASS_NONE, 0, NULL, list);
+    }
     for (uint8_t owner = SYSFS_CLASS_FIRST; owner < SYSFS_CLASS_COUNT;
          ++owner) {
         size_t count =
@@ -822,16 +848,11 @@ static void sysfs_network_build(void) {
                 .function = iface->device.pci_function};
             char address[SYSFS_PCI_ADDRESS_MAX];
             sysfs_pci_address(&identity, address);
-            (void)sysfs_join(parent, "devices/", address);
-            (void)sysfs_name_add_(SYSFS_DIRECTORY, parent, 0040755U, 0, 0, NULL,
-                                  NULL);
-            (void)sysfs_join(path, parent, "/subsystem");
-            (void)sysfs_name_add_(SYSFS_LINK, path, 0120777U, 0, 0, NULL,
-                                  "/sys/bus/pci");
-            (void)sysfs_join(path, "bus/pci/devices/", address);
-            (void)sysfs_join(target, "/sys/", parent);
-            (void)sysfs_name_add_(SYSFS_LINK, path, 0120777U, 0, 0, NULL,
-                                  target);
+            if (!sysfs_pci_directory(address, parent)) {
+                (void)sysfs_join(parent, "devices/", address);
+                (void)sysfs_name_add_(SYSFS_DIRECTORY, parent, 0040755U, 0, 0,
+                                      NULL, NULL);
+            }
         } else {
             (void)sysfs_join(parent, "devices/platform/", iface->name);
             (void)sysfs_name_add_(SYSFS_DIRECTORY, parent, 0040755U, 0, 0, NULL,

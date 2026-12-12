@@ -748,9 +748,10 @@ void thread_fault_current(uint64_t syndrome, uint64_t address, uint64_t pc,
                    "fault: thread %lu failed to allocate with %lu free pages\n",
                    (unsigned long)thread->identifier,
                    (unsigned long)page_available());
-    /* Linux callers share process state and may hold locks on the faulting
-     * thread. End the process so its supervisor can reap and restart it. */
-    if (program_linux_gateway(thread) != 0)
+    /* Programs using the syscall gateway share process state and may hold
+     * locks on the faulting thread. End the program so its supervisor can
+     * reap and restart it. */
+    if (program_syscall_gateway(thread) != 0)
         program_exit_current(AETHER_EXIT_FAULT, status);
     else
         thread_stop(thread, AETHER_EXIT_FAULT, status);

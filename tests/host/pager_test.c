@@ -17,6 +17,10 @@ static bool creating_file_mapping;
 static bool writable_mapping;
 static size_t file_mappings;
 const struct posix_filesystem posix_fsclient_filesystem = {0};
+uint32_t posix_vfs_held_mount_flags(const void *hold) {
+    (void)hold;
+    return 0;
+}
 bool posix_fsclient_frozen(void) { return provider_frozen; }
 bool posix_fsclient_data_generation(uint64_t *generation) {
     *generation = file_generation;

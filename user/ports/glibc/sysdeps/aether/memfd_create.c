@@ -39,14 +39,9 @@ static int create(const char *name, uint64_t flags) {
 }
 
 int memfd_create(const char *name, unsigned int flags) {
-    /* Linux's two flags and no others. A flag this does not know is refused
-       rather than dropped, because answering as though it had been honoured
-       would be a lie about what the caller is holding -- and the refusal is
-       `EINVAL`, which is Linux's own for a flag it does not know and the one
-       callers are written for. weston is the one that shows it: it asks for
-       `MFD_NOEXEC_SEAL` beside the two, and an `EINVAL` makes it ask again
-       without it, while an `ENOSYS` sent it to a temporary file instead. */
-    if ((flags & ~(unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING)) != 0)
+    /* The backing of an ordinary memfd already permits executable mappings. */
+    if ((flags & ~(unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC)) !=
+        0)
         return __aether_finish(EINVAL);
     return create(name,
                   ((flags & MFD_CLOEXEC) != 0 ? AETHER_POSIX_MFD_CLOEXEC : 0) |

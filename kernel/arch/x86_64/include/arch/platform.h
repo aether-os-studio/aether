@@ -11,6 +11,7 @@
 #define DEVICE_LIMIT (UINT64_C(1) << 52)
 #define USER_LIMIT (UINT64_C(1) << 47)
 #define ARCH_IDLE_POLL_NS UINT64_C(8000)
+#define ARCH_TIMER_WAIT_DEADLINE 1
 
 struct arch_frame {
     uint64_t swapgs;
@@ -80,6 +81,8 @@ void arch_console_putc(char character);
 bool arch_interrupt_init(const struct boot_info *info);
 bool arch_timer_init(const struct boot_info *info);
 void arch_timer_rearm(void);
+void arch_timer_interrupt(void);
+void arch_timer_wait_deadline(uint64_t deadline);
 uint32_t arch_interrupt_ack(void);
 void arch_interrupt_end(uint32_t interrupt);
 void arch_interrupt_disable(uint32_t interrupt);

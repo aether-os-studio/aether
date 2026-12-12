@@ -318,6 +318,13 @@ struct posix_timer_named {
     bool live;
 };
 
+struct posix_fs_context {
+    _Atomic uint32_t references;
+    _Atomic uint32_t umask;
+    char cwd[AETHER_POSIX_PATH_MAX];
+    char root[AETHER_POSIX_PATH_MAX];
+};
+
 struct posix_process {
     /* The pool a process lives in links it through here, which is why it comes
      * first: a link is a process, so the pointer the pool hands back is used as
@@ -342,6 +349,7 @@ struct posix_process {
     uint32_t sgid;
     uint32_t groups[AETHER_POSIX_GROUPS_LIMIT];
     uint32_t group_count;
+    int32_t dumpable;
     struct posix_capabilities capabilities;
     struct ulock capability_lock;
     uint32_t wait_status;
@@ -433,10 +441,11 @@ struct posix_process {
      * down to tell *a* program something and the child is not the one that
      * asked. */
     struct posix_timer_named named_timers[POSIX_NAMED_TIMER_LIMIT];
-    char cwd[AETHER_POSIX_PATH_MAX];
+    struct posix_fs_context *fs;
+    char *cwd;
     /* The top of the filesystem as this process sees it, which is what `chroot`
      * sets and what every path it gives is resolved below. */
-    char root[AETHER_POSIX_PATH_MAX];
+    char *root;
     /* What this process may use, a pair per resource -- see `limits.c`, which
      * is where the pair is set, inherited and answered. */
     uint64_t rlimit_soft[AETHER_POSIX_RLIMIT_COUNT];
@@ -444,7 +453,8 @@ struct posix_process {
     /* What this process asked to be scored as when the machine runs out of
      * memory, which is what /proc/<pid>/oom_score_adj reads and writes -- see
      * `procfs.c`. */
-    int64_t oom_score_adjust;
+    _Atomic int oom_score_adjust;
+    int oom_score_adjust_min;
     /* What this process is called, which is the last part of the path the
      * program it is running was started from -- the same answer Linux gives,
      * and for the same reason: the name belongs to the program rather than
@@ -545,6 +555,9 @@ struct posix_process *posix_find_sender(uint64_t identifier);
 void posix_publish(struct posix_process *process);
 uint32_t posix_umask(const struct posix_process *process);
 uint32_t posix_set_umask(struct posix_process *process, uint32_t mask);
+void posix_fs_share(struct posix_process *process,
+                    struct posix_process *parent);
+void posix_fs_release(struct posix_process *process);
 /* A mount has moved from one name to another, so every name a process has
  * written down below the first is written down again below the second -- see
  * the note where it is defined, which is where the reason it is needed is. */

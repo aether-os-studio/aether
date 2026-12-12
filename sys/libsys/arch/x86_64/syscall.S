@@ -1,9 +1,11 @@
+#include <aether/syscall.h>
+
 .section .text, "ax"
 .global aether_call6
 .type aether_call6, @function
 aether_call6:
     movq %rdi, %rax
-    orq $0x10000, %rax
+    orq $AETHER_NATIVE_SYSCALL_TAG, %rax
     movq %rsi, %rdi
     movq %rdx, %rsi
     movq %rcx, %rdx

@@ -48,7 +48,7 @@ void posix_pci_publish(aether_handle_t authority) {
          aether_get_kernel_info(AETHER_INFO_DEVICES, offset, &info,
                                 sizeof(info)) == sizeof(info);
          offset += sizeof(info)) {
-        if (info.kind != AETHER_DEVICE_PCI_BAR)
+        if (info.resource != AETHER_DEVICE_RESOURCE_PCI_FUNCTION_CONFIG)
             continue;
         char slot[POSIX_PCI_SLOT_SIZE], alias[POSIX_PCI_ALIAS_SIZE];
         int64_t revision = posix_pci_describe(authority, &info, slot, alias);
@@ -59,6 +59,18 @@ void posix_pci_publish(aether_handle_t authority) {
         struct aether_archive_entry existing;
         if (posix_hotplug_lookup(path, &existing) == AETHER_OK)
             continue;
+        /* The common header is safe to expose to unprivileged readers. */
+        char config[64];
+        size_t config_size = 0;
+        for (; config_size < sizeof(config); config_size += 4) {
+            int64_t word = aether_device_config(authority, info.index,
+                                                (uint32_t)config_size, 4);
+            if (word < 0)
+                break;
+            for (size_t byte = 0; byte < 4; ++byte)
+                config[config_size + byte] =
+                    (char)((uint64_t)word >> (8 * byte));
+        }
         char vendor[sizeof("0xffff")], device[sizeof(vendor)],
             subsystem_vendor[sizeof(vendor)], subsystem_device[sizeof(vendor)],
             rev[sizeof("0xff")], class[sizeof("0xffffff")];
@@ -81,15 +93,17 @@ void posix_pci_publish(aether_handle_t authority) {
                   info.pci_subsystem_vendor, info.pci_subsystem_device, slot,
                   alias);
         const struct hotplug_attribute attrs[] = {
-            {"vendor", vendor},
-            {"device", device},
-            {"subsystem_vendor", subsystem_vendor},
-            {"subsystem_device", subsystem_device},
-            {"revision", rev},
-            {"class", class},
-            {"modalias", alias},
+            {.name = "vendor", .value = vendor},
+            {.name = "device", .value = device},
+            {.name = "subsystem_vendor", .value = subsystem_vendor},
+            {.name = "subsystem_device", .value = subsystem_device},
+            {.name = "revision", .value = rev},
+            {.name = "class", .value = class},
+            {.name = "modalias", .value = alias},
+            {.name = "config", .value = config, .length = config_size},
         };
+        size_t count = sizeof(attrs) / sizeof(attrs[0]);
         (void)posix_hotplug_add("pci", slot, properties, attrs,
-                                sizeof(attrs) / sizeof(attrs[0]));
+                                config_size != 0 ? count : count - 1);
     }
 }

@@ -20,6 +20,6 @@ int __aether_linux_gateway_init(void) {
                      : "a"(0x0d), "c"(0));
     __aether_linux_xsave_size = b;
 register_gateway:
-    return aether_call6(AETHER_SYS_LINUX_GATEWAY,
+    return aether_call6(AETHER_SYS_SYSCALL_GATEWAY,
                         (uintptr_t)__aether_linux_gateway, 0, 0, 0, 0, 0);
 }

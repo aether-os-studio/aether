@@ -71,6 +71,8 @@ three arguments instead of one.  */
 #define SA_RESETHAND 0x80000000 /* Reset to SIG_DFL on entry to handler.  */
 #endif
 #ifdef __USE_MISC
+#define SA_EXPOSE_TAGBITS                                                      \
+    0x00000800                  /* Preserve tag bits in signal addresses. */
 #define SA_INTERRUPT 0x20000000 /* Historical no-op.  */
 
 /* Some aliases for the SA_ constants.  */

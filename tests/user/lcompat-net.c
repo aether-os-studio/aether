@@ -4,12 +4,15 @@
 #include <dirent.h>
 #include <net/if.h>
 #include <linux/if_packet.h>
+#include <poll.h>
+#include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "lcompat-net.h"
@@ -49,6 +52,50 @@ static int wait_interface(const unsigned char *mac, int present) {
     return -ETIMEDOUT;
 }
 
+static int transfer_burst(int fd, const struct sockaddr_ll *address,
+                          const unsigned char *header) {
+    unsigned char frame[TEST_BURST_FRAME_SIZE], received[sizeof(frame)];
+    memcpy(frame, header, ETH_HLEN);
+    for (size_t n = ETH_HLEN; n < sizeof(frame); ++n)
+        frame[n] = (unsigned char)n;
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (uint32_t first = 0; first < TEST_BURST_FRAMES;
+         first += TEST_BURST_WINDOW) {
+        for (uint32_t n = first; n < first + TEST_BURST_WINDOW; ++n) {
+            memcpy(frame + ETH_HLEN, &n, sizeof(n));
+            ssize_t size =
+                sendto(fd, frame, sizeof(frame), 0,
+                       (const struct sockaddr *)address, sizeof(*address));
+            if (size != sizeof(frame))
+                return size < 0 ? -errno : -EIO;
+        }
+        for (uint32_t n = first; n < first + TEST_BURST_WINDOW;) {
+            ssize_t size = recv(fd, received, sizeof(received), MSG_DONTWAIT);
+            if (size < 0 && errno == EAGAIN) {
+                struct pollfd wait = {.fd = fd, .events = POLLIN};
+                int ready = poll(&wait, 1, 2000);
+                if (ready <= 0) {
+                    fprintf(stderr, "lcompat-net: burst stopped at %u\n", n);
+                    return ready ? -errno : -ETIMEDOUT;
+                }
+                continue;
+            }
+            memcpy(frame + ETH_HLEN, &n, sizeof(n));
+            if (size != sizeof(frame) || memcmp(frame, received, sizeof(frame)))
+                return -EIO;
+            ++n;
+        }
+    }
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    double elapsed = (double)(end.tv_sec - start.tv_sec) +
+                     (end.tv_nsec - start.tv_nsec) * 1e-9;
+    printf("lcompat-net: %u full frames in each direction, %.1f Mbit/s total\n",
+           TEST_BURST_FRAMES,
+           (2.0 * TEST_BURST_FRAMES * sizeof(frame) * 8) / elapsed / 1e6);
+    return 0;
+}
+
 static int transfer(int index, const unsigned char *mac) {
     int fd = socket(AF_PACKET, SOCK_RAW | SOCK_NONBLOCK, htons(TEST_ETHERTYPE));
     if (fd < 0)
@@ -78,6 +125,9 @@ static int transfer(int index, const unsigned char *mac) {
     for (int i = 0; i < 200; ++i) {
         ssize_t n = recv(fd, received, sizeof(received), MSG_DONTWAIT);
         if (n == sizeof(frame) && !memcmp(received, frame, sizeof(frame))) {
+            result = transfer_burst(fd, &addr, frame);
+            if (result)
+                break;
             frame[ETH_HLEN] =
                 0; /* Received. The provider may close this tap. */
             sent = sendto(fd, frame, sizeof(frame), 0, (struct sockaddr *)&addr,

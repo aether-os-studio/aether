@@ -84,6 +84,14 @@ static int prctl_locked(struct posix_process *process,
     if (option != AETHER_POSIX_PR_CAP_AMBIENT && arguments[2] != 0)
         return AETHER_INVALID;
     switch (option) {
+    case AETHER_POSIX_PR_GET_DUMPABLE:
+        arguments[0] = (uint64_t)process->dumpable;
+        return AETHER_OK;
+    case AETHER_POSIX_PR_SET_DUMPABLE:
+        if (value > 2)
+            return AETHER_INVALID;
+        process->dumpable = (int32_t)value;
+        break;
     case AETHER_POSIX_PR_GET_PDEATHSIG:
         arguments[0] = process->death_signal;
         return AETHER_OK;

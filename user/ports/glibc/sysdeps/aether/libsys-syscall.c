@@ -136,6 +136,10 @@ int64_t aether_program_thread(aether_handle_t anchor, uint64_t identifier) {
     return aether_call6(AETHER_SYS_PROGRAM_THREAD, anchor, identifier, 0, 0, 0,
                         0);
 }
+int64_t aether_program_thread_at(aether_handle_t anchor, uint64_t index) {
+    return aether_call6(AETHER_SYS_PROGRAM_THREAD_AT, anchor, index, 0, 0, 0,
+                        0);
+}
 int aether_pause_program(aether_handle_t anchor) {
     return (int)aether_call6(AETHER_SYS_PAUSE_PROGRAM, anchor, 0, 0, 0, 0, 0);
 }

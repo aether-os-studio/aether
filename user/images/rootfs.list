@@ -5,6 +5,8 @@ tree / @repo/user/images/rootfs-root 0755
 # Native loader aliases required by Aether and existing Linux binaries.
 link /usr/lib/ld.so {loader}
 link /usr/bin/sh bash
+config OPENJDK25 link /usr/lib/jvm/default java-25-openjdk
+config OPENJDK25 link /usr/lib/jvm/default-runtime java-25-openjdk
 
 # Identities and writable/mount locations used by the boot and session.
 file /etc/passwd @repo/user/images/initramfs-root/etc/passwd 0644

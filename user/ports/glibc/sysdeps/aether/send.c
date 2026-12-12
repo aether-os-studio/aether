@@ -1,9 +1,4 @@
-/* `send`, which is `sendmsg` with one part and one message.
-
-   The bytes go through the message path rather than the file path because a
-   socket's bytes are messages: the server holds the ring, and a stream that
-   took them as a file's would be the wrong shape for the socket it arrived
-   on. */
+/* `send`, which is `sendmsg` with one part and one message. */
 
 #include <errno.h>
 #include <sys/socket.h>

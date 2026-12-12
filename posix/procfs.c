@@ -2,6 +2,7 @@
 #include "cgroupfs.h"
 #include "credential.h"
 #include "files.h"
+#include "inotify.h"
 #include "state.h"
 #include <aether/format.h>
 #include <aether/info.h>
@@ -26,11 +27,18 @@ enum posix_proc_kind {
     POSIX_PROC_OOM_SCORE_ADJ,
     POSIX_PROC_NR_OPEN,
     POSIX_PROC_FILE_MAX,
+    POSIX_PROC_INOTIFY_WATCH_LIMIT,
+    POSIX_PROC_CPUINFO,
     POSIX_PROC_STAT,
     POSIX_PROC_HOSTNAME,
     POSIX_PROC_MEMINFO,
     POSIX_PROC_EXE,
     POSIX_PROC_STATUS,
+    POSIX_PROC_TASK_DIRECTORY,
+    POSIX_PROC_TASK_CHILDREN,
+    POSIX_PROC_TASK_COMM,
+    POSIX_PROC_TASK_STAT,
+    POSIX_PROC_TASK_STATUS,
 };
 
 /* Where /proc/mounts points. */
@@ -50,7 +58,7 @@ static const struct posix_proc_entry proc_entries[] = {
     {.path = "cmdline", .mode = 0100444U, .kind = POSIX_PROC_CMDLINE},
     /* What the machine's memory is doing. */
     {.path = "meminfo", .mode = 0100444U, .kind = POSIX_PROC_MEMINFO},
-    /* The one tunable under /proc/sys that this system can answer for. */
+    {.path = "cpuinfo", .mode = 0100444U, .kind = POSIX_PROC_CPUINFO},
     {.path = "sys", .mode = 0040755U, .kind = POSIX_PROC_DIRECTORY},
     {.path = "sys/kernel", .mode = 0040755U, .kind = POSIX_PROC_DIRECTORY},
     {.path = "sys/kernel/cap_last_cap",
@@ -72,6 +80,10 @@ static const struct posix_proc_entry proc_entries[] = {
        `nr_open` is the most a *single* process may have open, and this is the
        most the machine will have open across every process. */
     {.path = "sys/fs/file-max", .mode = 0100444U, .kind = POSIX_PROC_FILE_MAX},
+    {.path = "sys/fs/inotify", .mode = 0040755U, .kind = POSIX_PROC_DIRECTORY},
+    {.path = "sys/fs/inotify/max_user_watches",
+     .mode = 0100444U,
+     .kind = POSIX_PROC_INOTIFY_WATCH_LIMIT},
     /* What this machine is called, which is a file a program opens rather than
        a call it makes: the name is read once at startup and watched afterwards,
        and the watching is the point -- a program that keeps a record of what
@@ -106,8 +118,9 @@ enum posix_proc_process_entry {
     POSIX_PROC_PROCESS_STAT,
     POSIX_PROC_PROCESS_EXE,
     POSIX_PROC_PROCESS_STATUS,
+    POSIX_PROC_PROCESS_TASK,
 };
-#define PROC_PROCESS_ENTRY_COUNT 10
+#define PROC_PROCESS_ENTRY_COUNT 11
 /* What a process's directory holds, in the order it is listed. The directory
  * itself is not one of its own entries, which is why this starts after it. */
 #define PROC_PROCESS_FIRST_ENTRY 1
@@ -115,13 +128,31 @@ enum posix_proc_process_entry {
     (PROC_PROCESS_ENTRY_COUNT - PROC_PROCESS_FIRST_ENTRY)
 
 static const enum posix_proc_kind proc_process_kinds[] = {
-    POSIX_PROC_DIRECTORY,     POSIX_PROC_MOUNTS,    POSIX_PROC_MOUNTINFO,
-    POSIX_PROC_DIRECTORY,     POSIX_PROC_DIRECTORY, POSIX_PROC_CGROUP,
-    POSIX_PROC_OOM_SCORE_ADJ, POSIX_PROC_STAT,      POSIX_PROC_EXE,
-    POSIX_PROC_STATUS};
+    POSIX_PROC_DIRECTORY,     POSIX_PROC_MOUNTS,        POSIX_PROC_MOUNTINFO,
+    POSIX_PROC_DIRECTORY,     POSIX_PROC_DIRECTORY,     POSIX_PROC_CGROUP,
+    POSIX_PROC_OOM_SCORE_ADJ, POSIX_PROC_STAT,          POSIX_PROC_EXE,
+    POSIX_PROC_STATUS,        POSIX_PROC_TASK_DIRECTORY};
 static const char *const proc_process_names[] = {
-    "",       "mounts",        "mountinfo", "fd",  "fdinfo",
-    "cgroup", "oom_score_adj", "stat",      "exe", "status"};
+    "",     "mounts", "mountinfo", "fd",  "fdinfo", "cgroup", "oom_score_adj",
+    "stat", "exe",    "status",    "task"};
+
+enum posix_proc_task_entry {
+    POSIX_PROC_TASK_ENTRY_DIRECTORY,
+    POSIX_PROC_TASK_ENTRY_CHILDREN,
+    POSIX_PROC_TASK_ENTRY_COMM,
+    POSIX_PROC_TASK_ENTRY_STAT,
+    POSIX_PROC_TASK_ENTRY_STATUS,
+    POSIX_PROC_TASK_ENTRY_COUNT,
+};
+
+#define POSIX_PROC_TASK_BASE (UINT64_C(1) << 60)
+#define POSIX_PROC_TASK_STRIDE UINT64_C(16)
+
+static const enum posix_proc_kind proc_task_kinds[] = {
+    POSIX_PROC_TASK_DIRECTORY, POSIX_PROC_TASK_CHILDREN, POSIX_PROC_TASK_COMM,
+    POSIX_PROC_TASK_STAT, POSIX_PROC_TASK_STATUS};
+static const char *const proc_task_names[] = {"", "children", "comm", "stat",
+                                              "status"};
 
 /* Whether one of a process's entries is one of the things a process has. */
 static bool proc_process_listed(unsigned int entry) {
@@ -162,6 +193,61 @@ static bool proc_process_live(uint32_t pid) {
     return proc_process_for(pid) != NULL;
 }
 
+static uint64_t proc_task_identifier(uint32_t tid, unsigned int entry) {
+    return POSIX_PROC_TASK_BASE + (uint64_t)tid * POSIX_PROC_TASK_STRIDE +
+           entry;
+}
+
+static bool proc_is_task(uint64_t identifier, uint32_t *tid,
+                         unsigned int *entry) {
+    if (identifier < POSIX_PROC_TASK_BASE)
+        return false;
+    uint64_t offset = identifier - POSIX_PROC_TASK_BASE;
+    uint64_t thread = offset / POSIX_PROC_TASK_STRIDE;
+    unsigned int which = (unsigned int)(offset % POSIX_PROC_TASK_STRIDE);
+    if (thread == 0 || thread > UINT32_MAX ||
+        which >= (unsigned int)POSIX_PROC_TASK_ENTRY_COUNT)
+        return false;
+    *tid = (uint32_t)thread;
+    *entry = which;
+    return true;
+}
+
+static int proc_task_info(const struct posix_process *process, uint32_t tid,
+                          struct aether_thread_info *info) {
+    int64_t handle = aether_program_thread(process->thread, tid);
+    if (handle < 0)
+        return (int)handle;
+    struct aether_thread_info ignored;
+    int result = aether_thread_info((aether_handle_t)handle,
+                                    info != NULL ? info : &ignored);
+    int closed = aether_destroy_handle((aether_handle_t)handle);
+    return result == AETHER_OK ? closed : result;
+}
+
+static int proc_task_info_at(const struct posix_process *process, size_t index,
+                             struct aether_thread_info *info) {
+    int64_t handle = aether_program_thread_at(process->thread, index);
+    if (handle < 0)
+        return (int)handle;
+    int result = aether_thread_info((aether_handle_t)handle, info);
+    int closed = aether_destroy_handle((aether_handle_t)handle);
+    if (result != AETHER_OK)
+        return result;
+    return closed;
+}
+
+static struct posix_process *
+proc_task_process_for(uint32_t tid, struct aether_thread_info *info) {
+    for (size_t index = 0; index < posix_process_capacity; ++index) {
+        struct posix_process *process = posix_processes[index];
+        if (process != NULL && process->pid != 0 &&
+            proc_task_info(process, tid, info) == AETHER_OK)
+            return process;
+    }
+    return NULL;
+}
+
 /* One of a process's open descriptors, as a name: /proc/<pid>/fd/<n>. */
 static uint64_t proc_fd_identifier(uint32_t pid, uint32_t descriptor) {
     return POSIX_PROC_FD_BASE + (uint64_t)pid * POSIX_PROC_FD_STRIDE +
@@ -182,9 +268,8 @@ static bool proc_is_fd(uint64_t identifier, uint32_t *pid,
            proc_process_live(*pid);
 }
 
-int posix_procfs_reopen(const struct posix_process *requester,
-                        uint64_t identifier, bool socket,
-                        struct posix_description **file) {
+int posix_procfs_self_fd(const struct posix_process *requester,
+                         uint64_t identifier, struct posix_description **file) {
     *file = NULL;
     uint32_t pid, descriptor;
     if (!proc_is_fd(identifier, &pid, &descriptor) || pid != requester->pid)
@@ -192,10 +277,18 @@ int posix_procfs_reopen(const struct posix_process *requester,
     /* The caller's descriptor table is stable for the duration of its
      * request. Reopening another process's table needs an additional lifetime
      * protocol; those links retain their existing path resolution. */
-    struct posix_description *description =
-        requester->descriptors[descriptor].description;
-    if (description == NULL)
-        return AETHER_NOT_FOUND;
+    *file = requester->descriptors[descriptor].description;
+    return *file != NULL ? AETHER_OK : AETHER_NOT_FOUND;
+}
+
+int posix_procfs_reopen(const struct posix_process *requester,
+                        uint64_t identifier, bool socket,
+                        struct posix_description **file) {
+    struct posix_description *description;
+    int result = posix_procfs_self_fd(requester, identifier, &description);
+    *file = NULL;
+    if (result != AETHER_OK || description == NULL)
+        return result;
     bool eligible = socket
                         ? (description->status & AETHER_POSIX_PATH) != 0 &&
                               (description->entry.mode & 0170000U) == 0140000U
@@ -376,20 +469,59 @@ static int proc_boot_id(void) {
 
 /* How many files a process may have open at once, as /proc/sys/fs/nr_open shows
  * it. */
-static size_t proc_nr_open(char *bytes, size_t capacity, size_t offset) {
-    char text[16];
-    size_t total = proc_number(text, (uint64_t)AETHER_POSIX_FD_LIMIT, false);
+static size_t proc_limit(enum posix_proc_kind kind, char *bytes,
+                         size_t capacity, size_t offset) {
+    uint64_t limit = AETHER_POSIX_FD_LIMIT;
+    if (kind == POSIX_PROC_FILE_MAX)
+        limit *= POSIX_PROCESS_LIMIT;
+    else if (kind == POSIX_PROC_INOTIFY_WATCH_LIMIT)
+        limit = posix_inotify_watch_limit();
+    char text[24];
+    size_t total = proc_number(text, limit, false);
     return proc_window(text, total, bytes, capacity, offset);
 }
 
-/* How many files the machine may have open at once, as /proc/sys/fs/file-max
- * shows it. */
-static size_t proc_file_max(char *bytes, size_t capacity, size_t offset) {
-    char text[24];
-    size_t total = proc_number(
-        text, (uint64_t)AETHER_POSIX_FD_LIMIT * (uint64_t)POSIX_PROCESS_LIMIT,
-        false);
-    return proc_window(text, total, bytes, capacity, offset);
+static char *cpuinfo_text;
+static size_t cpuinfo_size;
+
+int posix_procfs_init(uint32_t cpu_count) {
+#if defined(__x86_64__)
+    const char format[] = "processor\t: %u\napicid\t\t: %llu\n\n";
+#elif defined(__aarch64__)
+    const char format[] = "processor\t: %u\nCPU implementer\t: 0x%02x\n"
+                          "CPU architecture: 8\nCPU variant\t: 0x%x\n"
+                          "CPU part\t: 0x%03x\nCPU revision\t: %u\n\n";
+#else
+    const char format[] = "processor\t: %u\n\n";
+#endif
+    size_t record_size = sizeof(format) + 32;
+    if (cpu_count > SIZE_MAX / record_size)
+        return AETHER_LIMIT;
+    cpuinfo_text = umalloc(cpu_count * record_size);
+    if (cpuinfo_text == NULL)
+        return AETHER_NO_MEMORY;
+    for (uint32_t index = 0; index < cpu_count; ++index) {
+        struct aether_cpu_info info;
+        if (aether_get_kernel_info(AETHER_INFO_CPU,
+                                   (uint64_t)index * sizeof(info), &info,
+                                   sizeof(info)) != sizeof(info) ||
+            (info.flags & AETHER_CPU_ONLINE) == 0)
+            continue;
+        int length =
+            usnprintf(cpuinfo_text + cpuinfo_size, record_size, format, index
+#if defined(__x86_64__)
+                      ,
+                      (unsigned long long)info.hardware_id
+#elif defined(__aarch64__)
+                      ,
+                      info.signature >> 24, (info.signature >> 20) & 0xfU,
+                      (info.signature >> 4) & 0xfffU, info.signature & 0xfU
+#endif
+            );
+        if (length > 0 && (size_t)length < record_size)
+            cpuinfo_size += (size_t)length;
+    }
+    return AETHER_OK;
 }
 
 /* What the machine's memory is doing, as /proc/meminfo describes it. */
@@ -519,13 +651,67 @@ static size_t proc_status(char *bytes, size_t capacity, size_t offset,
     if (process == NULL)
         return 0;
     struct posix_identity id = posix_credential_save(process);
+    int seccomp = 0;
+    if (process->thread != 0)
+        (void)aether_call6(AETHER_SYS_SECCOMP, AETHER_SECCOMP_GET_MODE,
+                           process->thread, (uintptr_t)&seccomp, 0, 0, 0);
     char text[192];
     int length = usnprintf(text, sizeof(text),
                            "Tgid:\t%u\nPid:\t%u\nPPid:\t%u\n"
-                           "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n",
+                           "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n"
+                           "NoNewPrivs:\t%u\nSeccomp:\t%u\n",
                            pid, pid, process->ppid, id.uid, id.euid, id.suid,
-                           id.euid, id.gid, id.egid, id.sgid, id.egid);
+                           id.euid, id.gid, id.egid, id.sgid, id.egid,
+                           (unsigned int)id.capabilities.no_new_privs,
+                           (unsigned int)seccomp);
     return proc_window(text, (size_t)length, bytes, capacity, offset);
+}
+
+static size_t proc_task_text(char *bytes, size_t capacity, size_t offset,
+                             uint32_t tid, enum posix_proc_kind kind) {
+    struct aether_thread_info info;
+    struct posix_process *process = proc_task_process_for(tid, &info);
+    if (process == NULL)
+        return 0;
+    if (kind == POSIX_PROC_TASK_CHILDREN)
+        return proc_window("\n", 1, bytes, capacity, offset);
+    if (kind == POSIX_PROC_TASK_COMM) {
+        char text[POSIX_COMM_LENGTH + 1];
+        size_t length = strlen(process->comm);
+        if (length > sizeof(text) - 1)
+            length = sizeof(text) - 1;
+        memcpy(text, process->comm, length);
+        text[length++] = '\n';
+        return proc_window(text, length, bytes, capacity, offset);
+    }
+    if (kind == POSIX_PROC_TASK_STATUS) {
+        struct posix_identity identity = posix_credential_save(process);
+        char text[256 + POSIX_COMM_LENGTH];
+        int length = usnprintf(text, sizeof(text),
+                               "Name:\t%s\nTgid:\t%u\nPid:\t%u\nPPid:\t%u\n"
+                               "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n",
+                               process->comm, process->pid, tid, process->ppid,
+                               identity.uid, identity.euid, identity.suid,
+                               identity.euid, identity.gid, identity.egid,
+                               identity.sgid, identity.egid);
+        return proc_window(text, (size_t)length, bytes, capacity, offset);
+    }
+    if (kind == POSIX_PROC_TASK_STAT) {
+        char text[256 + POSIX_COMM_LENGTH];
+        char state = info.state == AETHER_THREAD_RUNNING ||
+                             info.state == AETHER_THREAD_READY
+                         ? 'R'
+                         : 'S';
+        int length = usnprintf(
+            text, sizeof(text),
+            "%u (%s) %c %u %u %u 0 0 0 0 0 0 0 %lu 0 0 0 20 0 "
+            "0 0 %lu\n",
+            tid, process->comm, state, process->ppid, process->pgid,
+            process->sid, (unsigned long)(info.runtime_ns / UINT64_C(10000000)),
+            (unsigned long)process->start_ticks);
+        return proc_window(text, (size_t)length, bytes, capacity, offset);
+    }
+    return 0;
 }
 
 /* What a process has asked to be scored as when the machine runs out of memory,
@@ -534,7 +720,10 @@ static size_t proc_status(char *bytes, size_t capacity, size_t offset,
 static size_t proc_oom_score_adj(char *bytes, size_t capacity, size_t offset,
                                  uint32_t pid) {
     const struct posix_process *process = posix_find(pid);
-    int64_t value = process != NULL ? process->oom_score_adjust : 0;
+    int64_t value = process != NULL
+                        ? atomic_load_explicit(&process->oom_score_adjust,
+                                               memory_order_relaxed)
+                        : 0;
     char text[24];
     uint64_t magnitude = 0;
     if (value < 0)
@@ -680,10 +869,11 @@ static size_t proc_size(uint64_t identifier, enum posix_proc_kind kind) {
         return proc_cap_last_cap(NULL, 0, 0);
     if (kind == POSIX_PROC_OVERFLOW_ID)
         return proc_overflow_id(NULL, 0, 0);
-    if (kind == POSIX_PROC_NR_OPEN)
-        return proc_nr_open(NULL, 0, 0);
-    if (kind == POSIX_PROC_FILE_MAX)
-        return proc_file_max(NULL, 0, 0);
+    if (kind == POSIX_PROC_NR_OPEN || kind == POSIX_PROC_FILE_MAX ||
+        kind == POSIX_PROC_INOTIFY_WATCH_LIMIT)
+        return proc_limit(kind, NULL, 0, 0);
+    if (kind == POSIX_PROC_CPUINFO)
+        return cpuinfo_size;
     if (kind == POSIX_PROC_HOSTNAME)
         return proc_hostname(NULL, 0, 0);
     /* A constant, and deliberately not measured: every field of this file is
@@ -705,6 +895,14 @@ static size_t proc_size(uint64_t identifier, enum posix_proc_kind kind) {
             return proc_status(NULL, 0, 0, pid);
         return proc_stat_line(NULL, 0, 0, pid);
     }
+    if (kind == POSIX_PROC_TASK_CHILDREN || kind == POSIX_PROC_TASK_COMM ||
+        kind == POSIX_PROC_TASK_STAT || kind == POSIX_PROC_TASK_STATUS) {
+        uint32_t tid = 0;
+        unsigned int which = 0;
+        if (!proc_is_task(identifier, &tid, &which))
+            return 0;
+        return proc_task_text(NULL, 0, 0, tid, kind);
+    }
     return 0;
 }
 
@@ -719,8 +917,8 @@ static uint32_t proc_links(bool directory, size_t children) {
 static uint32_t proc_process_mode(enum posix_proc_kind kind) {
     if (kind == POSIX_PROC_EXE)
         return 0120777U;
-    if (kind == POSIX_PROC_DIRECTORY)
-        return 0040755U;
+    if (kind == POSIX_PROC_DIRECTORY || kind == POSIX_PROC_TASK_DIRECTORY)
+        return 0040555U;
     if (kind == POSIX_PROC_OOM_SCORE_ADJ)
         return 0100644U;
     return 0100444U;
@@ -823,22 +1021,48 @@ static int proc_entry_of(uint64_t identifier,
             .device = 0};
         return AETHER_OK;
     }
+    if (proc_is_task(identifier, &pid, &which)) {
+        struct aether_thread_info info;
+        const struct posix_process *process = proc_task_process_for(pid, &info);
+        if (process == NULL)
+            return AETHER_NOT_FOUND;
+        enum posix_proc_kind kind = proc_task_kinds[which];
+        bool directory = kind == POSIX_PROC_TASK_DIRECTORY;
+        *entry = (struct aether_archive_entry){
+            .name = NULL,
+            .data = NULL,
+            .size = directory ? 0 : proc_size(identifier, kind),
+            .mode = directory ? 0040555U : 0100444U,
+            .uid = process->euid,
+            .gid = process->egid,
+            .links = proc_links(directory, 0),
+            .modified = 0,
+            .identifier = identifier,
+            .device = 0};
+        return AETHER_OK;
+    }
     if (proc_is_process(identifier, &pid, &which)) {
-        if (!proc_process_live(pid))
+        const struct posix_process *process = proc_process_for(pid);
+        if (process == NULL)
             return AETHER_NOT_FOUND;
         enum posix_proc_kind kind = proc_process_kinds[which];
         /* The number names the process's own directory and nothing else: the
          * files are inside it, and what they are is what the entry below says.
          */
-        bool directory = kind == POSIX_PROC_DIRECTORY;
+        bool directory =
+            kind == POSIX_PROC_DIRECTORY || kind == POSIX_PROC_TASK_DIRECTORY;
+        bool owned_by_process = directory || kind == POSIX_PROC_OOM_SCORE_ADJ;
+        struct aether_program_info program = {0};
+        if (kind == POSIX_PROC_TASK_DIRECTORY)
+            (void)aether_program_info(process->thread, &program);
         *entry = (struct aether_archive_entry){
             .name = NULL,
             .data = NULL,
             .size = directory ? 0 : proc_size(identifier, kind),
             .mode = proc_process_mode(kind),
-            .uid = 0,
-            .gid = 0,
-            .links = proc_links(directory, 0),
+            .uid = owned_by_process ? process->euid : 0,
+            .gid = owned_by_process ? process->egid : 0,
+            .links = proc_links(directory, (size_t)program.members),
             .modified = 0,
             .identifier = identifier,
             .device = 0};
@@ -985,9 +1209,9 @@ static int proc_lookup(void *context, const char *path,
         return AETHER_NOT_FOUND;
     if (!proc_process_live(pid))
         return AETHER_NOT_FOUND;
-    uint64_t process = proc_identifier(pid, 0);
+    uint64_t process_identifier = proc_identifier(pid, 0);
     if (rest[digits] == 0)
-        return proc_entry_of(process, entry);
+        return proc_entry_of(process_identifier, entry);
     const char *leaf = rest + digits + 1;
     for (unsigned int index = PROC_PROCESS_FIRST_ENTRY;
          index < PROC_PROCESS_ENTRY_COUNT; ++index) {
@@ -1000,9 +1224,45 @@ static int proc_lookup(void *context, const char *path,
             continue;
         if (leaf[length] == 0)
             return proc_entry_of(proc_identifier(pid, index), entry);
-        /* Two of the entries under a process have names under them of their
-         * own: the descriptors, which are numbered by the process rather than
-         * by this filesystem. */
+        if (index == (unsigned int)POSIX_PROC_PROCESS_TASK) {
+            if (leaf[length + 1] == 0)
+                return proc_entry_of(proc_identifier(pid, index), entry);
+            const char *number = leaf + length + 1;
+            uint32_t tid = 0;
+            unsigned int size = 0;
+            while (size < 10 && number[size] >= '0' && number[size] <= '9') {
+                uint32_t digit = (uint32_t)(number[size] - '0');
+                if (tid > (UINT32_MAX - digit) / 10U)
+                    return AETHER_NOT_FOUND;
+                tid = tid * 10U + digit;
+                ++size;
+            }
+            if (size == 0 || (number[size] != 0 && number[size] != '/') ||
+                tid == 0)
+                return AETHER_NOT_FOUND;
+            const struct posix_process *process = proc_process_for(pid);
+            if (process == NULL ||
+                proc_task_info(process, tid, NULL) != AETHER_OK)
+                return AETHER_NOT_FOUND;
+            if (number[size] == 0 || number[size + 1] == 0)
+                return proc_entry_of(
+                    proc_task_identifier(tid, POSIX_PROC_TASK_ENTRY_DIRECTORY),
+                    entry);
+            const char *task_leaf = number + size + 1;
+            for (unsigned int task_entry = 1;
+                 task_entry < (unsigned int)POSIX_PROC_TASK_ENTRY_COUNT;
+                 ++task_entry) {
+                const char *task_name = proc_task_names[task_entry];
+                size_t task_length = strlen(task_name);
+                if (strlen(task_leaf) == task_length &&
+                    memcmp(task_leaf, task_name, task_length) == 0)
+                    return proc_entry_of(proc_task_identifier(tid, task_entry),
+                                         entry);
+            }
+            return AETHER_NOT_FOUND;
+        }
+        /* The descriptors are numbered by the process rather than by this
+         * filesystem. */
         if (index != (unsigned int)POSIX_PROC_PROCESS_FD &&
             index != (unsigned int)POSIX_PROC_PROCESS_FDINFO)
             return AETHER_NOT_FOUND;
@@ -1035,8 +1295,24 @@ static int proc_next(void *context, const char *path, uint64_t *position,
     if ((directory.mode & 0170000U) != 0040000U)
         return AETHER_POSIX_NOT_DIRECTORY;
     uint32_t pid = 0;
+    uint32_t tid = 0;
     unsigned int which = 0;
     size_t cursor = (size_t)*position;
+    if (proc_is_task(directory.identifier, &tid, &which)) {
+        unsigned int index =
+            (unsigned int)cursor + (unsigned int)POSIX_PROC_TASK_ENTRY_CHILDREN;
+        if (which != (unsigned int)POSIX_PROC_TASK_ENTRY_DIRECTORY ||
+            index >= (unsigned int)POSIX_PROC_TASK_ENTRY_COUNT) {
+            *position = POSIX_PROC_TASK_ENTRY_COUNT - 1U;
+            return AETHER_NOT_FOUND;
+        }
+        size_t length = strlen(proc_task_names[index]);
+        if (length >= AETHER_POSIX_NAME_MAX)
+            return AETHER_POSIX_NAME_TOO_LONG;
+        memcpy(name, proc_task_names[index], length + 1);
+        *position = cursor + 1;
+        return proc_entry_of(proc_task_identifier(tid, index), entry);
+    }
     if (proc_is_process(directory.identifier, &pid, &which)) {
         if (which == (unsigned int)POSIX_PROC_PROCESS_FD ||
             which == (unsigned int)POSIX_PROC_PROCESS_FDINFO) {
@@ -1062,6 +1338,29 @@ static int proc_next(void *context, const char *path, uint64_t *position,
             }
             *position = listed;
             return AETHER_NOT_FOUND;
+        }
+        if (which == (unsigned int)POSIX_PROC_PROCESS_TASK) {
+            const struct posix_process *process = proc_process_for(pid);
+            if (process == NULL)
+                return AETHER_NOT_FOUND;
+            struct aether_thread_info info;
+            int thread_result = proc_task_info_at(process, cursor, &info);
+            if (thread_result == AETHER_NOT_FOUND ||
+                thread_result == AETHER_CLOSED) {
+                *position = cursor;
+                return AETHER_NOT_FOUND;
+            }
+            if (thread_result != AETHER_OK)
+                return thread_result;
+            if (info.identifier == 0 || info.identifier > UINT32_MAX)
+                return AETHER_LIMIT;
+            tid = (uint32_t)info.identifier;
+            if (proc_decimal(tid, name, AETHER_POSIX_NAME_MAX) == 0)
+                return AETHER_LIMIT;
+            *position = cursor + 1;
+            return proc_entry_of(
+                proc_task_identifier(tid, POSIX_PROC_TASK_ENTRY_DIRECTORY),
+                entry);
         }
         /* The cursor counts from the first name in it rather than from the
          * directory, so that a listing starts at "mounts" and stops after the
@@ -1137,6 +1436,8 @@ static bool proc_owns(void *context, uint64_t identifier) {
         return true;
     if (proc_is_fdinfo(identifier, &pid, &descriptor))
         return true;
+    if (proc_is_task(identifier, &pid, &which))
+        return proc_task_process_for(pid, NULL) != NULL;
     return identifier >= POSIX_PROC_IDENTIFIER_BASE &&
            identifier - POSIX_PROC_IDENTIFIER_BASE < PROC_ENTRY_COUNT;
 }
@@ -1160,6 +1461,22 @@ static int proc_path(void *context, uint64_t identifier, char *path,
                          proc_process_names[POSIX_PROC_PROCESS_FD]) ||
             proc_decimal(descriptor, number, sizeof(number)) == 0 ||
             !proc_append(relative, &counted, sizeof(relative), number))
+            return AETHER_POSIX_NAME_TOO_LONG;
+    } else if (proc_is_task(identifier, &pid, &which)) {
+        const struct posix_process *process = proc_task_process_for(pid, NULL);
+        if (process == NULL)
+            return AETHER_NOT_FOUND;
+        char thread[16];
+        counted = proc_decimal(process->pid, relative, sizeof(relative));
+        if (counted == 0 ||
+            !proc_append(relative, &counted, sizeof(relative),
+                         proc_process_names[POSIX_PROC_PROCESS_TASK]) ||
+            proc_decimal(pid, thread, sizeof(thread)) == 0 ||
+            !proc_append(relative, &counted, sizeof(relative), thread))
+            return AETHER_POSIX_NAME_TOO_LONG;
+        if (which != (unsigned int)POSIX_PROC_TASK_ENTRY_DIRECTORY &&
+            !proc_append(relative, &counted, sizeof(relative),
+                         proc_task_names[which]))
             return AETHER_POSIX_NAME_TOO_LONG;
     } else if (proc_is_process(identifier, &pid, &which)) {
         if (!proc_process_live(pid))
@@ -1233,7 +1550,9 @@ static int proc_read_bytes(void *context, uint64_t identifier, uint64_t offset,
         *actual = available < length ? available : length;
         return AETHER_OK;
     }
-    if (proc_is_process(identifier, &pid, &which))
+    if (proc_is_task(identifier, &pid, &which))
+        kind = proc_task_kinds[which];
+    else if (proc_is_process(identifier, &pid, &which))
         kind = proc_process_kinds[which];
     else
         kind = proc_entries[identifier - POSIX_PROC_IDENTIFIER_BASE].kind;
@@ -1258,10 +1577,12 @@ static int proc_read_bytes(void *context, uint64_t identifier, uint64_t offset,
         size = proc_cap_last_cap((char *)bytes, length, (size_t)offset);
     else if (kind == POSIX_PROC_OVERFLOW_ID)
         size = proc_overflow_id((char *)bytes, length, (size_t)offset);
-    else if (kind == POSIX_PROC_NR_OPEN)
-        size = proc_nr_open((char *)bytes, length, (size_t)offset);
-    else if (kind == POSIX_PROC_FILE_MAX)
-        size = proc_file_max((char *)bytes, length, (size_t)offset);
+    else if (kind == POSIX_PROC_NR_OPEN || kind == POSIX_PROC_FILE_MAX ||
+             kind == POSIX_PROC_INOTIFY_WATCH_LIMIT)
+        size = proc_limit(kind, (char *)bytes, length, (size_t)offset);
+    else if (kind == POSIX_PROC_CPUINFO)
+        size = proc_window(cpuinfo_text, cpuinfo_size, (char *)bytes, length,
+                           (size_t)offset);
     else if (kind == POSIX_PROC_HOSTNAME)
         size = proc_hostname((char *)bytes, length, (size_t)offset);
     else if (kind == POSIX_PROC_MEMINFO) {
@@ -1283,7 +1604,14 @@ static int proc_read_bytes(void *context, uint64_t identifier, uint64_t offset,
         size = proc_stat_line((char *)bytes, length, (size_t)offset, pid);
     else if (kind == POSIX_PROC_STATUS)
         size = proc_status((char *)bytes, length, (size_t)offset, pid);
-    else if (kind == POSIX_PROC_MOUNTINFO)
+    else if (kind == POSIX_PROC_TASK_CHILDREN || kind == POSIX_PROC_TASK_COMM ||
+             kind == POSIX_PROC_TASK_STAT || kind == POSIX_PROC_TASK_STATUS) {
+        uint32_t tid = 0;
+        unsigned int task_entry = 0;
+        if (!proc_is_task(identifier, &tid, &task_entry))
+            return AETHER_NOT_FOUND;
+        size = proc_task_text((char *)bytes, length, (size_t)offset, tid, kind);
+    } else if (kind == POSIX_PROC_MOUNTINFO)
         size = posix_vfs_mountinfo((char *)bytes, length, (size_t)offset);
     else
         size = posix_vfs_mounts((char *)bytes, length, (size_t)offset);
@@ -1294,18 +1622,15 @@ static int proc_read_bytes(void *context, uint64_t identifier, uint64_t offset,
 }
 
 /* The one file here that takes bytes. */
-static int proc_write_bytes(void *context, uint64_t identifier, uint64_t offset,
+static int proc_write_bytes(const struct posix_process *writer,
+                            uint64_t identifier, uint64_t offset,
                             const uint8_t *bytes, size_t length,
                             size_t *actual) {
-    (void)context;
     uint32_t pid = 0;
     unsigned int which = 0;
     if (!proc_is_process(identifier, &pid, &which) ||
         proc_process_kinds[which] != POSIX_PROC_OOM_SCORE_ADJ)
         return AETHER_POSIX_READ_ONLY;
-    struct posix_process *process = posix_find(pid);
-    if (process == NULL)
-        return AETHER_POSIX_NO_PROCESS;
     /* The number is one number, so it is written from the start or not at all:
      * a write that landed anywhere else would leave two halves of two different
      * numbers in the same file. */
@@ -1342,9 +1667,26 @@ static int proc_write_bytes(void *context, uint64_t identifier, uint64_t offset,
     int64_t value = negative ? -(int64_t)magnitude : (int64_t)magnitude;
     if (value < PROC_OOM_SCORE_ADJ_MIN || value > PROC_OOM_SCORE_ADJ_MAX)
         return AETHER_INVALID;
-    process->oom_score_adjust = value;
-    *actual = length;
-    return AETHER_OK;
+    bool privileged =
+        writer != NULL && posix_capable(writer, AETHER_POSIX_CAP_SYS_RESOURCE);
+    ulock_lock(&posix_process_pool.lock);
+    struct posix_process *process = posix_find(pid);
+    int result = AETHER_POSIX_NO_PROCESS;
+    if (process != NULL) {
+        result = AETHER_POSIX_PERMISSION;
+        bool same_owner = writer != NULL && writer->euid == process->euid;
+        if (privileged ||
+            (same_owner && value >= process->oom_score_adjust_min)) {
+            atomic_store_explicit(&process->oom_score_adjust, (int)value,
+                                  memory_order_relaxed);
+            if (privileged)
+                process->oom_score_adjust_min = (int)value;
+            *actual = length;
+            result = AETHER_OK;
+        }
+    }
+    ulock_unlock(&posix_process_pool.lock);
+    return result;
 }
 
 static int proc_read(void *context, uint64_t identifier, uint64_t offset,
@@ -1365,7 +1707,7 @@ static int proc_write(void *context, const struct posix_process *process,
                       uint64_t identifier, uint64_t offset,
                       aether_handle_t memory, uint64_t memory_offset,
                       size_t length, size_t *actual) {
-    (void)process;
+    (void)context;
     uint8_t *bytes = umalloc(length == 0 ? 1 : length);
     if (bytes == NULL)
         return AETHER_NO_MEMORY;
@@ -1373,10 +1715,26 @@ static int proc_write(void *context, const struct posix_process *process,
                      ? AETHER_OK
                      : aether_memory_read(memory, memory_offset, bytes, length);
     if (result == AETHER_OK)
-        result = proc_write_bytes(context, identifier, offset, bytes, length,
+        result = proc_write_bytes(process, identifier, offset, bytes, length,
                                   actual);
     ufree(bytes);
     return result;
+}
+
+/* Truncating this generated number does not replace its computed bytes, and
+ * Linux accepts every representable length as a no-op. */
+static int proc_truncate(void *context, uint64_t identifier, uint64_t length) {
+    (void)context;
+    if (length > (uint64_t)INT64_MAX)
+        return AETHER_INVALID;
+    uint32_t pid = 0;
+    unsigned int which = 0;
+    if (!proc_is_process(identifier, &pid, &which) ||
+        proc_process_kinds[which] != POSIX_PROC_OOM_SCORE_ADJ)
+        return AETHER_POSIX_READ_ONLY;
+    if (proc_process_for(pid) != NULL)
+        return AETHER_OK;
+    return AETHER_POSIX_NO_PROCESS;
 }
 
 /* A procfs has no room to report, and that is what it says. */
@@ -1434,6 +1792,7 @@ static const struct posix_filesystem procfs_filesystem = {
     .stat = proc_stat,
     .read = proc_read,
     .write = proc_write,
+    .truncate = proc_truncate,
     .stats = proc_stats,
     .path = proc_path,
     .link_target = proc_link_target,

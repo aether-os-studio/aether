@@ -14,6 +14,7 @@
 /* The handler wants the three-argument form. */
 #define AETHER_SIGNAL_SIGINFO 16U
 #define AETHER_SIGNAL_ONSTACK 32U
+#define AETHER_SIGNAL_EXPOSE_TAGBITS 64U
 #define AETHER_SIGNAL_INHERIT 1U
 /* Public Linux TID equal to the process PID names its initial thread. Native
  * NPTL identifiers continue to use the ordinary SEND identifier field. */

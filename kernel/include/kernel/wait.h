@@ -33,6 +33,7 @@ bool wait_cancel_locked(struct thread *thread);
 void wait_interrupt_locked(struct thread *thread);
 void wait_notify(struct wait_source *source);
 void wait_expire(uint64_t now);
+uint64_t wait_next_deadline(void);
 int wait_current(const struct wait_target *targets, size_t count,
                  uint64_t deadline);
 int wait_current_preserving(const struct wait_target *targets, size_t count,

@@ -15,6 +15,7 @@
    0, never -1 with `errno` set. */
 
 #include <errno.h>
+#include <sched.h>
 #include <signal.h>
 #include <sigsetops.h>
 #include <stdarg.h>
@@ -25,6 +26,7 @@
 
 #include <aether/posix.h>
 #include <aether/syscall.h>
+#include <aether/thread.h>
 #include <aether/types.h>
 
 #include "aether-libc.h"
@@ -306,6 +308,38 @@ int __aether_sched_setscheduler(int thread, int policy,
     (void)policy;
     (void)parameters;
     return -ENOSYS;
+}
+
+static int scheduler_thread(int identifier) {
+    if (identifier < 0)
+        return -EINVAL;
+    /* The process ID also names the initial thread in the Linux ABI. */
+    if (identifier == 0 || identifier == __aether_gettid() ||
+        identifier == __getpid())
+        return 0;
+    int64_t thread = aether_program_thread(AETHER_CURRENT_THREAD,
+                                           (uint64_t)(uint32_t)identifier);
+    if (thread == AETHER_NOT_FOUND || thread == AETHER_CLOSED)
+        return -ESRCH;
+    if (thread < 0)
+        return -__aether_errno((int)thread);
+    int result = aether_destroy_handle((aether_handle_t)thread);
+    return result == AETHER_OK ? 0 : -__aether_errno(result);
+}
+
+int __aether_sched_getparam(int identifier, struct sched_param *parameters) {
+    if (parameters == NULL)
+        return -EFAULT;
+    int result = scheduler_thread(identifier);
+    if (result != 0)
+        return result;
+    parameters->sched_priority = 0;
+    return 0;
+}
+
+int __aether_sched_getscheduler(int identifier) {
+    int result = scheduler_thread(identifier);
+    return result == 0 ? SCHED_OTHER : result;
 }
 
 int __aether_sched_yield(void) { return -__aether_errno(aether_yield()); }

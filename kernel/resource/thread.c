@@ -121,8 +121,10 @@ struct thread *thread_clone(struct thread *source, int *error) {
     if (*error == AETHER_OK)
         *error = program_attach(thread, space, handles);
     if (*error == AETHER_OK)
-        *error =
-            program_set_linux_gateway(thread, program_linux_gateway(source));
+        *error = program_set_syscall_gateway(thread,
+                                             program_syscall_gateway(source));
+    if (*error == AETHER_OK)
+        *error = program_seccomp_inherit(source, thread);
     if (*error == AETHER_OK)
         scheduler_place_thread(thread);
     program_snapshot_end(&snapshot);

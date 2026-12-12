@@ -358,8 +358,8 @@ static struct posix_name *name_of(const struct posix_node *directory,
 }
 
 static int block_alloc(aether_handle_t *result) {
-    int64_t memory = aether_memory_create(POSIX_NODE_BLOCK,
-                                          AETHER_PROT_READ | AETHER_PROT_WRITE);
+    int64_t memory = aether_memory_create_shared(
+        POSIX_NODE_BLOCK, AETHER_PROT_READ | AETHER_PROT_WRITE);
     if (memory < 0)
         return (int)memory;
     atomic_fetch_add_explicit(&blocks_used, 1, memory_order_relaxed);

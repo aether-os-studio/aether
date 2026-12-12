@@ -160,7 +160,8 @@ static void radio_event(const struct aether_net_control *control) {
     char label[sizeof("phy4294967295")], text[sizeof("4294967295")];
     usnprintf(label, sizeof(label), "phy%u", phy);
     usnprintf(text, sizeof(text), "%u", phy);
-    const struct hotplug_attribute attrs[] = {{"index", text}, {"name", label}};
+    const struct hotplug_attribute attrs[] = {{.name = "index", .value = text},
+                                              {.name = "name", .value = label}};
     link->node = posix_hotplug_class("ieee80211", label, attrs,
                                      sizeof(attrs) / sizeof(*attrs));
     link->phy = phy;
@@ -1548,18 +1549,18 @@ int posix_inet_message(struct posix_process *process,
         control->arguments[0] = net.length;
         control->flags = 0;
         if (!send && net.address.family != 0) {
-            if (completion->length >=
-                payload + AETHER_POSIX_MESSAGE_SOURCE_MAX) {
+            if (completion->length >= payload + descriptors * sizeof(int32_t) +
+                                          ancillary +
+                                          AETHER_POSIX_MESSAGE_SOURCE_MAX) {
                 size_t length = encode(&net.address,
                                        (uint8_t *)window + completion->length -
                                            AETHER_POSIX_MESSAGE_SOURCE_MAX);
                 control->arguments[3] = AETHER_POSIX_MESSAGE_ADDRESS;
                 control->arguments[5] = length;
-                if ((net.flags & AETHER_NET_TRUNCATED) != 0)
-                    control->arguments[3] |=
-                        AETHER_POSIX_MESSAGE_PAYLOAD_TRUNCATED;
-                control->arguments[0] = net.value;
             }
+            if ((net.flags & AETHER_NET_TRUNCATED) != 0)
+                control->arguments[3] |= AETHER_POSIX_MESSAGE_PAYLOAD_TRUNCATED;
+            control->arguments[0] = net.value;
         }
         if (!send && description->socket->domain != 17 &&
             description->socket->type == POSIX_SOCKET_DGRAM) {
@@ -1678,6 +1679,22 @@ static int linux_error(int error) {
         return 5;
     }
 }
+static int tcp_keepalive_option(struct posix_socket *socket, uint32_t option,
+                                int32_t *value, bool set) {
+    if (socket->type != POSIX_SOCKET_STREAM)
+        return AETHER_POSIX_NO_OPTION;
+    struct aether_net_control control = {
+        .operation = set ? AETHER_NET_OPTION : AETHER_NET_GET_OPTION,
+        .value = AETHER_NET_TCP_KEEPIDLE + (option - 4),
+        .flags = set ? (uint32_t)*value : 0};
+    ulock_lock(&lock);
+    int result = request(socket->inet, &control, 0, 0, 0);
+    ulock_unlock(&lock);
+    if (result == AETHER_OK && !set)
+        *value = (int32_t)control.flags;
+    return result;
+}
+
 int posix_inet_setsockopt(struct posix_socket *socket, uint32_t level,
                           uint32_t option, const void *value, size_t length) {
     if (socket->inet->route) {
@@ -1745,6 +1762,8 @@ int posix_inet_setsockopt(struct posix_socket *socket, uint32_t level,
         return AETHER_INVALID;
     int32_t number;
     memcpy(&number, value, sizeof(number));
+    if (level == 6 && option >= 4 && option <= 6)
+        return tcp_keepalive_option(socket, option, &number, true);
     /* AF_INET6 sockets own IPv6 PCBs, so this is their existing behavior. */
     if (level == 41 && option == 26) {
         if (socket->domain != 10)
@@ -1891,8 +1910,16 @@ int posix_inet_getsockopt(struct posix_socket *socket, uint32_t level,
                                option == 2);
     if (capacity < sizeof(int32_t))
         return AETHER_INVALID;
-    ulock_lock(&lock);
     int32_t number;
+    if (level == 6 && option >= 4 && option <= 6) {
+        int result = tcp_keepalive_option(socket, option, &number, false);
+        if (result == AETHER_OK) {
+            memcpy(value, &number, sizeof(number));
+            *length = sizeof(number);
+        }
+        return result;
+    }
+    ulock_lock(&lock);
     if (level == 41 && option == 26) {
         if (socket->domain != 10) {
             ulock_unlock(&lock);

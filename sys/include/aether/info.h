@@ -22,7 +22,9 @@ enum aether_info_selector {
     /* Whether the log has a record at or after a sequence -- the question a
        readiness probe asks, and a call of its own for two reasons. */
     AETHER_INFO_KMSG_PENDING,
-    AETHER_INFO_FRAMEBUFFER
+    AETHER_INFO_FRAMEBUFFER,
+    /* One aether_cpu_info at a time, at index * sizeof(aether_cpu_info). */
+    AETHER_INFO_CPU
 };
 
 /* The largest record the log hands back, so that a reader can size its buffer
@@ -49,6 +51,14 @@ struct aether_kernel_info {
      * `page_size`. */
     uint64_t total_pages;
     uint64_t available_pages;
+};
+
+#define AETHER_CPU_ONLINE 1U
+
+struct aether_cpu_info {
+    uint64_t hardware_id;
+    uint32_t flags;
+    uint32_t signature;
 };
 
 int64_t aether_get_kernel_info(uint64_t selector, uint64_t offset, void *buffer,

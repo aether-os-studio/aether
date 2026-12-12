@@ -15,6 +15,9 @@ void *ucalloc(size_t count, size_t size) {
     ++allocated;
     return result;
 }
+void *umalloc(size_t size) { return ucalloc(1, size); }
+void aether_cpu_relax(void) { abort(); }
+uint32_t aether_online_cpus(void) { return 1; }
 void ufree(void *pointer) {
     if (pointer != NULL) {
         assert(allocated != 0);
@@ -51,8 +54,25 @@ static int boot_access(void *state, bool enable) {
     boot_enabled = enable;
     return AETHER_OK;
 }
-static const struct display_device_ops ops = {
-    .create_3d = create, .destroy = destroy, .boot_access = boot_access};
+static unsigned int contexts;
+static int context_create(void *state, uint32_t context) {
+    (void)state;
+    assert(context > CONTEXT_FIRST);
+    ++contexts;
+    return AETHER_OK;
+}
+static int context_destroy(void *state, uint32_t context) {
+    (void)state;
+    assert(context > CONTEXT_FIRST && contexts != 0);
+    --contexts;
+    return AETHER_OK;
+}
+static const struct display_device_ops ops = {.create_3d = create,
+                                              .destroy = destroy,
+                                              .boot_access = boot_access,
+                                              .context_create = context_create,
+                                              .context_destroy =
+                                                  context_destroy};
 int virtio_display_open(struct display_device *device,
                         aether_handle_t authority,
                         const struct aether_device_info *info) {
@@ -211,12 +231,18 @@ static void finish(int result) {
     complete(argument, result);
     in_callback = false;
 }
+static struct connection *new_connection(void) {
+    struct connection *connection = ucalloc(1, sizeof(*connection));
+    connection->next = display.connections;
+    display.connections = connection;
+    return connection;
+}
+
 static void reset(void) {
     collect_buffers();
-    for (unsigned int index = 0; index < CONNECTION_LIMIT; ++index) {
-        struct connection *connection = &display.connections[index];
-        assert(connection->references == NULL);
-        uhashmap_destroy(&connection->buffers);
+    while (display.connections != NULL) {
+        assert(display.connections->references == NULL);
+        remove_connection(&display.connections);
     }
     uhashmap_destroy(&display.identifiers);
     uhashmap_destroy(&display.addresses);
@@ -226,8 +252,8 @@ static void reset(void) {
 static const struct aether_display_resource settings = {.width = 16,
                                                         .height = 16};
 static void test_creation(int result) {
-    struct connection *owner = &display.connections[0];
-    struct connection *other = &display.connections[1];
+    struct connection *owner = new_connection();
+    struct connection *other = new_connection();
     struct buffer *buffer = new_buffer(owner);
     uint32_t identifier = buffer->resource;
     assert(create_resource_3d(owner, buffer, 1, &settings) == AETHER_OK);
@@ -245,8 +271,8 @@ static void test_creation(int result) {
     assert(destroyed == old_destroyed + (result == AETHER_OK ? 2 : 1));
 }
 static void test_import_failure(void) {
-    struct connection *owner = &display.connections[0];
-    struct connection *importer = &display.connections[1];
+    struct connection *owner = new_connection();
+    struct connection *importer = new_connection();
     struct buffer *buffer = new_buffer(owner);
     buffer->resource3d = next_resource++;
     assert(retain_buffer(importer, buffer) == AETHER_OK);
@@ -261,22 +287,22 @@ static void test_import_failure(void) {
     reset();
 }
 static void test_backpressure(void) {
-    struct connection *owner = &display.connections[0];
-    owner->active = true;
+    struct connection *owner = new_connection();
     struct buffer *buffer = new_buffer(owner);
     assert(create_resource_3d(owner, buffer, 1, &settings) == AETHER_OK);
     finish(AETHER_OK);
     assert(create_resource_3d(owner, buffer, 1, &settings) == AETHER_INVALID);
     blocked = true;
-    assert(!flush_response(owner) && owner->active &&
+    assert(flush_response(owner) && owner->responding &&
            owner->references != NULL);
     blocked = false;
-    assert(!flush_response(owner) && !owner->active);
+    assert(!flush_response(owner));
+    remove_connection(&display.connections);
     reset();
 }
 static void test_resource_owner(void) {
-    struct connection *owner = &display.connections[0];
-    struct connection *other = &display.connections[1];
+    struct connection *owner = new_connection();
+    struct connection *other = new_connection();
     struct buffer *buffer = new_buffer(owner);
     display.renderer.present = true;
     struct aether_display_resource request = settings;
@@ -290,19 +316,20 @@ static void test_resource_owner(void) {
     serve(other, &message);
     assert(other->last_status == AETHER_NOT_FOUND && completion == NULL);
     assert(buffer->references == 1);
-    owner->context = 1;
+    struct program_context program = {.context = 1};
+    owner->program = &program;
     serve(owner, &message);
     assert(owner->stage == STAGE_RESOURCE && completion != NULL);
     poll_connection(owner);
     assert(owner->stage == STAGE_RESOURCE);
     finish(AETHER_OK);
-    owner->context = 0;
+    owner->program = NULL;
     release_buffer(owner, owner->references);
     reset();
 }
 
 static void test_cpu_buffers(void) {
-    struct connection *owner = &display.connections[0];
+    struct connection *owner = new_connection();
     struct buffer *dma = new_buffer(owner);
     struct buffer *cpu[2];
     for (size_t index = 0; index < 2; ++index) {
@@ -329,8 +356,8 @@ static void test_cpu_buffers(void) {
 }
 
 static void test_boot_access(void) {
-    struct connection *first = &display.connections[0];
-    struct connection *second = &display.connections[1];
+    struct connection *second = new_connection();
+    struct connection *first = new_connection();
     struct aether_display_control control = {.version = AETHER_DISPLAY_VERSION,
                                              .operation =
                                                  AETHER_DISPLAY_BOOT_ACCESS};
@@ -349,11 +376,12 @@ static void test_boot_access(void) {
     serve(first, &message);
     serve(second, &message);
     assert(display.boot_holds == 2 && boot_changes == 1);
-    close_connection(first);
+    remove_connection(&display.connections);
     assert(display.boot_holds == 1 && !boot_enabled);
-    close_connection(second);
+    remove_connection(&display.connections);
     assert(display.boot_holds == 0 && boot_enabled && boot_changes == 2);
     control.arguments[0] = 2;
+    first = new_connection();
     memcpy(message.control, &control, sizeof(control));
     serve(first, &message);
     assert(first->last_status == AETHER_INVALID && boot_changes == 2);
@@ -363,19 +391,40 @@ static void test_boot_access(void) {
     assert(set_boot_access(first, false) == AETHER_OK);
     display.retiring = true;
     assert(set_boot_access(first, true) == AETHER_CLOSED);
-    close_connection(first);
+    remove_connection(&display.connections);
     assert(display.boot_holds == 0 && !boot_enabled && boot_changes == 5);
     reset();
 }
 
+static void test_context_lifetime(void) {
+    for (unsigned int identity = 1; identity <= 32; ++identity) {
+        struct connection *owner = new_connection();
+        owner->identity = identity;
+        assert(ensure_context(owner) == CONTEXT_FIRST + identity);
+    }
+    struct connection *owner = display.connections->next;
+    struct connection *alias = new_connection();
+    alias->identity = owner->identity;
+    uint32_t shared = ensure_context(owner);
+    assert(ensure_context(alias) == shared && contexts == 32);
+    remove_connection(&display.connections->next->next);
+    assert(ensure_context(alias) == shared && contexts == 32);
+    remove_connection(&display.connections);
+    assert(contexts == 31);
+    assert(ensure_context(new_connection()) == shared && contexts == 32);
+    reset();
+    assert(contexts == 0);
+}
+
 int main(void) {
     display.device.ops = &ops;
+    test_context_lifetime();
     test_creation(AETHER_OK);
     test_creation(AETHER_FAULT);
     test_import_failure();
     test_backpressure();
     test_resource_owner();
-    struct connection *owner = &display.connections[0];
+    struct connection *owner = new_connection();
     struct buffer *buffer = new_buffer(owner);
     submit_result = AETHER_BUSY;
     assert(create_resource_3d(owner, buffer, 1, &settings) == AETHER_BUSY);

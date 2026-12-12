@@ -586,6 +586,7 @@ libc {
     aether_program_exit;
     aether_program_info;
     aether_program_thread;
+    aether_program_thread_at;
     aether_protect;
     aether_queue_claim;
     aether_queue_create;

@@ -42,16 +42,23 @@ static int setup_tap(const unsigned char *mac) {
 
 static int exchange(int fd) {
     bool replied = false;
-    for (int retry = 0; retry < 1500; ++retry) {
-        unsigned char frame[2048];
+    unsigned echoed = 0;
+    for (;;) {
+        unsigned char frame[TEST_BURST_FRAME_SIZE];
         long size =
             lkl_sys_read((unsigned int)fd, (char *)frame, sizeof(frame));
-        if (size == TEST_FRAME_SIZE &&
+        if ((size == TEST_FRAME_SIZE || size == TEST_BURST_FRAME_SIZE) &&
             frame[12] == (unsigned char)(TEST_ETHERTYPE >> 8) &&
             frame[13] == (unsigned char)TEST_ETHERTYPE) {
-            if (replied && !frame[ETH_HLEN])
-                return 0;
-            if (!memcmp(frame + ETH_HLEN, "frame from stack!", 17)) {
+            if (size == TEST_BURST_FRAME_SIZE && replied) {
+                ++echoed;
+                if (lkl_sys_write((unsigned int)fd, (const char *)frame,
+                                  (size_t)size) != size)
+                    return -LKL_EIO;
+            } else if (size == TEST_FRAME_SIZE && replied && !frame[ETH_HLEN]) {
+                return echoed == TEST_BURST_FRAMES ? 0 : -LKL_EIO;
+            } else if (size == TEST_FRAME_SIZE &&
+                       !memcmp(frame + ETH_HLEN, "frame from stack!", 17)) {
                 memcpy(frame + ETH_HLEN, "frame from device", 17);
                 if (lkl_sys_write((unsigned int)fd, (const char *)frame,
                                   (size_t)size) != size)
@@ -59,11 +66,17 @@ static int exchange(int fd) {
                 replied = true;
             }
         }
-        if (size < 0 && size != -LKL_EAGAIN && size != -LKL_EINTR)
+        if (size == -LKL_EAGAIN) {
+            struct lkl_pollfd wait = {.fd = fd, .events = LKL_POLLIN};
+            long ready = lkl_sys_poll(&wait, 1, 15000);
+            if (!ready)
+                return -LKL_ETIMEDOUT;
+            if (ready < 0 && ready != -LKL_EINTR)
+                return (int)ready;
+        } else if (size < 0 && size != -LKL_EINTR) {
             return (int)size;
-        lcompat_delay(UINT64_C(10000000));
+        }
     }
-    return -LKL_ETIMEDOUT;
 }
 
 int aether_main(const struct aether_bootstrap *boot) {

@@ -3,6 +3,7 @@
 #include "native.h"
 #include "genl.h"
 #include "host-thread.h"
+#include <aether/net-link-ring.h>
 #include <aether/net-link.h>
 #include <aether/ambus.h>
 #include <aether/syscall.h>
@@ -17,7 +18,10 @@
 #include <lkl.h>
 
 #define RETRY_NS UINT64_C(1000000)
+#define TX_RETRY_NS UINT64_C(250000)
 #define SCAN_NS UINT64_C(250000000)
+#define PACKET_BATCH 16
+#define PACKET_TX_BATCH 32
 
 struct interface {
     struct interface *next;
@@ -31,6 +35,10 @@ struct interface {
     uint32_t host_index;
     size_t capacity, rx_capacity, header_size;
     uint8_t *rx;
+    struct aether_link_ring ring;
+    uint32_t rx_lengths[PACKET_BATCH];
+    unsigned rx_next, rx_count;
+    bool tx_blocked;
     uint32_t rx_size, tx_size;
     uint64_t tx_cookie;
     int tx_status;
@@ -182,8 +190,52 @@ static void close_link(struct interface *i) {
         (void)aether_destroy_handle(i->session);
     if (i->packet >= 0)
         lkl_sys_close((unsigned int)i->packet);
+    aether_link_ring_close(&i->ring);
     ufree(i->rx);
     ufree(i);
+}
+
+static int receive_link(struct interface *i, struct aether_completion *c,
+                        aether_handle_t *object, uint64_t deadline) {
+    for (;;) {
+        int r = aether_queue_receive(i->queue, i->mapping, c, object);
+        if (r != AETHER_BUSY)
+            return r;
+        if ((uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) >= deadline)
+            return AETHER_TIMED_OUT;
+        r = aether_queue_wait(i->queue, i->mapping, deadline);
+        if (r && r != AETHER_INTERRUPTED)
+            return r;
+    }
+}
+
+static int connect_ring(struct interface *i, uint64_t owner,
+                        uint64_t deadline) {
+    int r = aether_link_ring_create(&i->ring);
+    if (r)
+        return lcompat_errno(r);
+    r = aether_link_ring_offer(&i->ring, i->session);
+    if (r)
+        return lcompat_errno(r);
+    for (;;) {
+        struct aether_completion c;
+        struct aether_link_message msg;
+        aether_handle_t memory = 0;
+        r = receive_link(i, &c, &memory, deadline);
+        if (r || aether_link_decode(&c, &msg) || msg.status ||
+            c.sender_program != owner)
+            r = AETHER_INVALID;
+        else if (msg.operation == AETHER_LINK_BUFFER)
+            r = aether_link_ring_map(&i->ring, &c, memory);
+        else if (msg.operation == AETHER_LINK_KICK && !c.flags && !memory &&
+                 !c.length && !c.offset)
+            continue; /* The inline kick may overtake the capability. */
+        else
+            r = AETHER_INVALID;
+        if (memory)
+            (void)aether_destroy_handle(memory);
+        return lcompat_errno(r);
+    }
 }
 
 /* Only the factory knows the reply endpoint during this handshake. */
@@ -200,19 +252,16 @@ static int connect_link(struct interface *i, aether_handle_t factory) {
     if (h < 0)
         return -ENOMEM;
     i->endpoint = (aether_handle_t)h;
-    int r = aether_link_send(factory, i->identity, 1, i->endpoint,
+    struct aether_link_message request = i->identity;
+    request.flags |= AETHER_LINK_SHARED;
+    int r = aether_link_send(factory, request, 1, i->endpoint,
                              AETHER_RIGHT_WRITE, 0);
     if (r)
         return -EAGAIN;
     uint64_t deadline =
         (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + UINT64_C(500000000);
     struct aether_completion c;
-    do {
-        r = aether_queue_receive(i->queue, i->mapping, &c, &i->session);
-        if (r == AETHER_BUSY)
-            (void)aether_queue_wait(i->queue, i->mapping, deadline);
-    } while (r == AETHER_BUSY &&
-             (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) < deadline);
+    r = receive_link(i, &c, &i->session, deadline);
     struct aether_link_message ack;
     if (r || aether_link_decode(&c, &ack) || c.cookie != 1 ||
         ack.operation != AETHER_LINK_ATTACH || ack.status ||
@@ -234,7 +283,16 @@ static int connect_link(struct interface *i, aether_handle_t factory) {
         if (r < 0)
             return r;
     }
-    i->rx = umalloc(i->rx_capacity);
+    unsigned slots = 1;
+    if (ack.flags & AETHER_LINK_SHARED_REPLY) {
+        if (i->rx_capacity > AETHER_LINK_RING_BYTES / 2)
+            return -EPROTO;
+        r = connect_ring(i, c.sender_program, deadline);
+        if (r)
+            return r;
+        slots = PACKET_BATCH;
+    }
+    i->rx = umalloc(i->rx_capacity * slots);
     return i->rx ? 0 : -ENOMEM;
 }
 
@@ -264,6 +322,11 @@ static int open_link(struct lcompat_net *net,
                                 (char *)&yes, sizeof(yes));
     if (r < 0)
         goto out;
+    /* Air aggregates can arrive faster than the bridge can be scheduled.
+     * Linux charges skb overhead as well as payload to the socket buffer. */
+    int receive_buffer = AETHER_LINK_RING_BYTES;
+    (void)lkl_sys_setsockopt(i->packet, SOL_SOCKET, SO_RCVBUFFORCE,
+                             (char *)&receive_buffer, sizeof(receive_buffer));
     struct sockaddr_ll addr = {.sll_family = AF_PACKET,
                                .sll_protocol = __builtin_bswap16(ETH_P_ALL),
                                .sll_ifindex = (int)id->index};
@@ -401,6 +464,138 @@ static int pull_tx(struct interface *i) {
     return r;
 }
 
+static bool tx_retry(long result) {
+    return result == -LKL_EAGAIN || result == -LKL_EINTR ||
+           result == -LKL_ENOBUFS;
+}
+
+static int send_batch(struct interface *i, unsigned count) {
+    struct aether_link_ring *ring = &i->ring;
+    struct lkl_mmsghdr messages[PACKET_TX_BATCH] = {0};
+    struct lkl_iovec vectors[PACKET_TX_BATCH][2];
+    struct aether_link_vnet_header zero = {0};
+    if (count > PACKET_TX_BATCH)
+        count = PACKET_TX_BATCH;
+    for (unsigned n = 0; n < count; ++n) {
+        struct aether_link_packet packet;
+        if (aether_link_ring_peek(ring, n, &packet) ||
+            packet.operation != AETHER_LINK_TX || packet.length < ETH_HLEN ||
+            packet.length > i->capacity)
+            return -EPROTO;
+        vectors[n][0] = (struct lkl_iovec){&zero, i->header_size};
+        vectors[n][1] = (struct lkl_iovec){
+            (void *)(ring->peer->bytes + packet.offset), packet.length};
+        messages[n].msg_hdr.msg_iov = vectors[n] + !i->header_size;
+        messages[n].msg_hdr.msg_iovlen = i->header_size ? 2 : 1;
+    }
+    long sent = lkl_sys_sendmmsg(i->packet, messages, count, MSG_DONTWAIT);
+    i->tx_blocked = tx_retry(sent);
+    if (i->tx_blocked)
+        return 0;
+    if (sent <= 0) {
+        /* The first frame failed. Leave later frames queued in order. */
+        aether_link_ring_complete(ring, AETHER_FAULT);
+    } else {
+        for (long n = 0; n < sent; ++n) {
+            size_t length = vectors[n][1].iov_len + i->header_size;
+            aether_link_ring_complete(
+                ring, messages[n].msg_len == length ? AETHER_OK : AETHER_FAULT);
+        }
+    }
+    return 1;
+}
+
+static int read_batch(struct interface *i) {
+    struct lkl_mmsghdr messages[PACKET_BATCH] = {0};
+    struct lkl_iovec vectors[PACKET_BATCH];
+    for (unsigned n = 0; n < PACKET_BATCH; ++n) {
+        vectors[n] =
+            (struct lkl_iovec){i->rx + n * i->rx_capacity, i->rx_capacity};
+        messages[n].msg_hdr.msg_iov = &vectors[n];
+        messages[n].msg_hdr.msg_iovlen = 1;
+    }
+    long received = lkl_sys_recvmmsg(i->packet, messages, PACKET_BATCH,
+                                     MSG_DONTWAIT | MSG_TRUNC, NULL);
+    if (received == -LKL_EAGAIN || received == -LKL_ENETDOWN || !received) {
+        i->rx_ready = false;
+        return 0;
+    }
+    /* AF_PACKET consumes frames whose offload cannot be encoded. */
+    if (received == -LKL_EINTR || (received == -LKL_EINVAL && i->header_size))
+        return 1;
+    if (received < 0)
+        return (int)received;
+    i->rx_next = 0;
+    i->rx_count = (unsigned)received;
+    for (unsigned n = 0; n < i->rx_count; ++n)
+        i->rx_lengths[n] = messages[n].msg_len;
+    return 1;
+}
+
+static size_t rx_skip(const struct interface *i, const uint8_t *bytes) {
+    const struct aether_link_vnet_header *header = (const void *)bytes;
+    bool offload =
+        i->header_size &&
+        (header->type || (header->flags & AETHER_LINK_VNET_NEEDS_CSUM));
+    return offload ? 0 : i->header_size;
+}
+
+static int forward_ring(struct interface *i) {
+    /* Drain notices before sampling the rings. A kick can be coalesced with
+     * any pending notice when the queue is full. */
+    for (unsigned n = 0; n < i->mapping->capacity; ++n) {
+        struct aether_completion c;
+        struct aether_link_message msg;
+        aether_handle_t object = 0;
+        int r = aether_queue_receive(i->queue, i->mapping, &c, &object);
+        if (r == AETHER_BUSY)
+            break;
+        if (object)
+            (void)aether_destroy_handle(object);
+        if (r || object || c.length || c.offset || c.flags ||
+            aether_link_decode(&c, &msg) || msg.operation != AETHER_LINK_KICK ||
+            msg.status)
+            return -EPROTO;
+    }
+    struct aether_link_ring *ring = &i->ring;
+    int done = aether_link_ring_reap_count(ring);
+    int count = aether_link_ring_available(ring);
+    if (done < 0 || count < 0)
+        return -EPROTO;
+    while (done-- > 0)
+        (void)aether_link_ring_reap(ring);
+    int work = count ? send_batch(i, (unsigned)count) : 0;
+    if (work < 0)
+        return work;
+    if (i->rx_next == i->rx_count && i->rx_ready) {
+        int r = read_batch(i);
+        if (r < 0)
+            return r;
+        work |= r;
+    }
+    while (i->rx_next < i->rx_count) {
+        const uint8_t *bytes = i->rx + i->rx_next * i->rx_capacity;
+        uint32_t length = i->rx_lengths[i->rx_next];
+        if (length >= ETH_HLEN + i->header_size && length <= i->rx_capacity) {
+            size_t skip = rx_skip(i, bytes);
+            uint32_t operation =
+                i->header_size && !skip ? AETHER_LINK_RX_VNET : AETHER_LINK_RX;
+            length -= (uint32_t)skip;
+            if (operation == AETHER_LINK_RX_VNET || length <= i->capacity) {
+                uint8_t *destination = aether_link_ring_reserve(ring, length);
+                if (!destination)
+                    break;
+                memcpy(destination, bytes + skip, length);
+                aether_link_ring_push(ring, destination, length, operation);
+            }
+        }
+        ++i->rx_next;
+        work = 1;
+    }
+    int r = aether_link_ring_kick(ring, i->session);
+    return r ? lcompat_errno(r) : work;
+}
+
 static int forward(struct interface *i) {
     if (i->publish) {
         int r = aether_link_send(
@@ -422,6 +617,8 @@ static int forward(struct interface *i) {
         else if (r != AETHER_BUSY)
             return -ENOTCONN;
     }
+    if (i->ring.peer)
+        return forward_ring(i);
     int work = 0;
     if (!i->tx_size && !i->tx_ack) {
         work = pull_tx(i);
@@ -431,7 +628,7 @@ static int forward(struct interface *i) {
     if (i->tx_size) {
         size_t length = i->tx_size + i->header_size;
         long n = lkl_sys_send(i->packet, i->tx, length, MSG_DONTWAIT);
-        if (n != -LKL_EAGAIN && n != -LKL_EINTR && n != -LKL_ENOBUFS) {
+        if (!tx_retry(n)) {
             i->tx_status = n == (long)length ? AETHER_OK : AETHER_FAULT;
             i->tx_size = 0;
             i->tx_ack = true;
@@ -465,11 +662,8 @@ static int forward(struct interface *i) {
     }
     if (!i->rx_size)
         return work;
-    const struct aether_link_vnet_header *header = (const void *)i->rx;
-    bool offload =
-        i->header_size &&
-        (header->type || (header->flags & AETHER_LINK_VNET_NEEDS_CSUM));
-    size_t skip = offload ? 0 : i->header_size;
+    size_t skip = rx_skip(i, i->rx);
+    bool offload = i->header_size && !skip;
     if (!offload && i->rx_size - skip > i->capacity) {
         i->rx_size = 0;
         return 1;
@@ -552,6 +746,8 @@ static void run(void *arg) {
                     retry = true;
                 bool carrier = (i->identity.flags & AETHER_LINK_CARRIER) != 0;
                 retry |= i->rx_size || i->publish || i->carrier != carrier;
+                if (i->tx_blocked && now + TX_RETRY_NS < deadline)
+                    deadline = now + TX_RETRY_NS;
             }
             if (retry && now + RETRY_NS < deadline)
                 deadline = now + RETRY_NS;

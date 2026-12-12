@@ -2,6 +2,7 @@
 #define ARCH_THREAD_H
 
 #include <arch/platform.h>
+#include <arch/segments.h>
 #include <aether/thread.h>
 
 #define ARCH_IO_PERMISSION_LIMIT 8
@@ -28,6 +29,8 @@ struct arch_thread {
     struct arch_context context;
     uintptr_t stack_top;
     void *stack_allocation;
+    uint64_t tls_descriptors[X86_TLS_COUNT];
+    uint64_t interrupt_tls;
 };
 
 bool arch_registers_valid(const struct aether_registers *registers);
@@ -45,6 +48,9 @@ void arch_context_switch(struct arch_context *previous,
 void arch_thread_state_save(struct thread *thread);
 void arch_thread_state_restore(struct thread *thread);
 void arch_thread_fp_load(struct thread *thread);
+void arch_thread_interrupt_segment(const struct thread *thread,
+                                   struct aether_registers *registers);
+int arch_thread_set_area(struct thread *thread, uintptr_t address);
 void arch_thread_frame_load(const struct thread *thread,
                             struct aether_registers *registers);
 void arch_thread_frame_store(struct thread *thread,

@@ -67,6 +67,9 @@ struct thread {
     atomic_bool interrupt_pending;
     uint64_t interrupt_entry;
     uint64_t interrupt_gate;
+    uint64_t fault_entry;
+    uint64_t fault_stack;
+    uint64_t fault_stack_size;
     struct arch_thread arch;
     int wait_result;
 };
@@ -89,6 +92,7 @@ int thread_block(struct thread *thread);
 int thread_unblock(struct thread *thread);
 int thread_interrupt(struct thread *thread);
 int thread_interrupt_configure(uint64_t entry, uint64_t gate);
+int thread_fault_configure(uint64_t entry, uint64_t stack, uint64_t size);
 int thread_context_restore(const struct aether_registers *registers);
 bool thread_interrupt_prepare(struct thread *thread);
 void thread_stop(struct thread *thread, enum aether_exit_reason reason,
@@ -105,13 +109,26 @@ int program_stop(struct thread *anchor, enum aether_exit_reason reason,
 int program_get_info(struct thread *anchor, struct aether_program_info *info);
 uint64_t thread_program_identifier(const struct thread *thread);
 bool program_paused(const struct thread *thread);
-uint64_t program_linux_gateway(const struct thread *thread);
-int program_set_linux_gateway(struct thread *thread, uint64_t entry);
+uint64_t program_syscall_gateway(const struct thread *thread);
+int program_set_syscall_gateway(struct thread *thread, uint64_t entry);
+int program_seccomp_install(struct thread *thread, const void *instructions,
+                            size_t length);
+int program_seccomp_inherit(struct thread *source, struct thread *destination);
+int program_seccomp_set_no_new_privs(struct thread *thread);
+uint32_t program_seccomp(struct thread *thread, uint32_t number,
+                         const uint64_t arguments[6], uint32_t audit_arch,
+                         uint64_t instruction_pointer);
+bool program_seccomp_apply(struct thread *thread, uint32_t number,
+                           const uint64_t arguments[6], uint32_t audit_arch,
+                           uint64_t instruction_pointer, int64_t *result);
+int program_seccomp_mode(struct thread *thread);
 void program_mark_bootstrap(struct thread *thread);
 bool program_is_bootstrap(const struct thread *thread);
 int program_set_paused(struct thread *anchor, bool paused);
 struct thread *program_thread(struct thread *anchor, uint64_t identifier,
                               int *error);
+struct thread *program_thread_at(struct thread *anchor, uint64_t index,
+                                 int *error);
 struct address_space *thread_address_space(const struct thread *thread);
 struct handle_space *thread_handle_space(const struct thread *thread);
 int program_attach(struct thread *thread, struct address_space *space,

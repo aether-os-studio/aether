@@ -377,8 +377,12 @@ void wait_notify(struct wait_source *source) {
     wait_unlock(flags);
 }
 
+uint64_t wait_next_deadline(void) {
+    return atomic_load_explicit(&next_deadline, memory_order_acquire);
+}
+
 void wait_expire(uint64_t now) {
-    if (now < atomic_load_explicit(&next_deadline, memory_order_acquire))
+    if (now < wait_next_deadline())
         return;
     uint64_t flags = wait_lock();
     while (first_deadline != NULL && first_deadline->deadline <= now)
@@ -408,6 +412,9 @@ static void insert_deadline(struct wait_group *group, bool keeps_registers) {
     if (first_deadline == NULL || group->deadline < first_deadline->deadline)
         first_deadline = group;
     update_deadline();
+#ifdef ARCH_TIMER_WAIT_DEADLINE
+    arch_timer_wait_deadline(group->deadline);
+#endif
 }
 
 static bool target_ready(const struct wait_target *target) {

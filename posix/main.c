@@ -1017,6 +1017,75 @@ static int mount_request(struct posix_process *process,
     return result;
 }
 
+/* These IPC requests carry the scalar arguments needed to apply the same
+ * policy to a libc call as to a Linux syscall instruction. */
+static bool seccomp_denied(struct posix_process *process,
+                           const struct aether_posix_control *control,
+                           int *result) {
+#if defined(__x86_64__)
+    const uint32_t architecture = 0xc000003eU;
+    const uint32_t fchmod_number = 91, socket_number = 41,
+                   socketpair_number = 53;
+#elif defined(__aarch64__)
+    const uint32_t architecture = 0xc00000b7U;
+    const uint32_t fchmod_number = 52, socket_number = 198,
+                   socketpair_number = 199;
+#elif defined(__riscv)
+    const uint32_t architecture =
+        __riscv_xlen == 64 ? 0xc00000f3U : 0x400000f3U;
+    const uint32_t fchmod_number = 52, socket_number = 198,
+                   socketpair_number = 199;
+#endif
+    const uint64_t *arguments = control->arguments;
+    uint64_t linux_arguments[6] = {0};
+    uint32_t number;
+    switch (control->operation) {
+    case AETHER_POSIX_FCHMOD:
+        number = fchmod_number;
+        linux_arguments[0] = (uint32_t)arguments[0];
+        linux_arguments[1] = (uint32_t)arguments[1];
+        break;
+    case AETHER_POSIX_SOCKET:
+    case AETHER_POSIX_SOCKETPAIR:
+        number = control->operation == AETHER_POSIX_SOCKET ? socket_number
+                                                           : socketpair_number;
+        linux_arguments[0] = (uint32_t)arguments[2];
+        linux_arguments[1] = (uint32_t)arguments[3];
+        if ((arguments[0] & AETHER_POSIX_NONBLOCK) != 0)
+            linux_arguments[1] |= 00004000U;
+        if ((arguments[1] & AETHER_POSIX_FD_CLOEXEC) != 0)
+            linux_arguments[1] |= 02000000U;
+        linux_arguments[2] = (uint32_t)arguments[4];
+        break;
+    default:
+        return false;
+    }
+    int64_t action = aether_call6(AETHER_SYS_SECCOMP, AETHER_SECCOMP_EVALUATE,
+                                  process->thread, (uintptr_t)linux_arguments,
+                                  number, architecture, 0);
+    if (action < 0) {
+        *result = (int)action;
+        return true;
+    }
+    switch ((uint32_t)action & 0xffff0000U) {
+    case AETHER_SECCOMP_RET_ALLOW:
+    case AETHER_SECCOMP_RET_LOG:
+        return false;
+    case AETHER_SECCOMP_RET_ERRNO: {
+        uint32_t error = (uint32_t)action & 0xffffU;
+        if (error > AETHER_SECCOMP_ERRNO_MAX)
+            error = AETHER_SECCOMP_ERRNO_MAX;
+        *result = error != 0 ? -AETHER_POSIX_SECCOMP_ERRNO_BASE - (int)error
+                             : AETHER_OK;
+        break;
+    }
+    default:
+        *result = AETHER_POSIX_PERMISSION;
+        break;
+    }
+    return true;
+}
+
 static void dispatch(struct posix_request *request,
                      const struct aether_completion *completion,
                      aether_handle_t capability) {
@@ -1333,6 +1402,8 @@ static void dispatch(struct posix_request *request,
                    control.operation == AETHER_POSIX_WIFI_REGISTER;
     if (completion->control_length != sizeof(control) ||
         !arguments_valid(&control, used) || (!carries && capability != 0))
+        goto finish;
+    if (seccomp_denied(process, &control, &result))
         goto finish;
     if (control.operation == AETHER_POSIX_BIND) {
         if (completion->flags != AETHER_COMPLETION_CHANNEL ||
@@ -2602,10 +2673,29 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
      * the programs that read it are the ones that mount things: by the time
      * mount(8) runs it may already want to see what is mounted, and findmnt(1)
      * exists for nothing else. */
+    result = posix_procfs_init(info.cpu_count);
+    if (result != AETHER_OK)
+        return result;
     result = posix_procfs_mount("/proc", &(struct posix_mount_origin){
                                              .source = "proc", .type = "proc"});
     if (result != AETHER_OK)
         return result;
+    static const char *const descriptor_links[][2] = {
+        {"/dev/fd", "/proc/self/fd"},
+        {"/dev/stdin", "/proc/self/fd/0"},
+        {"/dev/stdout", "/proc/self/fd/1"},
+        {"/dev/stderr", "/proc/self/fd/2"},
+    };
+    for (size_t index = 0;
+         index < sizeof(descriptor_links) / sizeof(descriptor_links[0]);
+         ++index) {
+        struct aether_archive_entry entry;
+        result = posix_vfs_symlink(descriptor_links[index][0],
+                                   descriptor_links[index][1],
+                                   (struct posix_owner){0, 0}, &entry);
+        if (result != AETHER_OK)
+            return result;
+    }
     /* And the machine's own description of itself, for the same reason and one
      * more: a program that reads /sys is asking what hardware there is before
      * it has anything to do with the hardware, which is exactly the question

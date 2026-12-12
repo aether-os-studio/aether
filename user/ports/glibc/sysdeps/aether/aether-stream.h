@@ -9,6 +9,7 @@
 #ifndef _AETHER_STREAM_H
 #define _AETHER_STREAM_H 1
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -19,6 +20,10 @@ int __aether_stream_read(int descriptor, void *buffer, size_t size,
                          ssize_t *actual) attribute_hidden;
 int __aether_stream_write(int descriptor, const void *buffer, size_t size,
                           ssize_t *actual) attribute_hidden;
+struct msghdr;
+int __aether_stream_message(int descriptor, const struct msghdr *message,
+                            int flags, bool writing,
+                            ssize_t *actual) attribute_hidden;
 
 /* Readiness from a shared ring, mapped on first use; -1 requests a server
    probe. direction is AETHER_POSIX_STREAM_RING_READ or

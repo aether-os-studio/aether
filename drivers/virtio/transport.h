@@ -26,6 +26,8 @@ struct virtio_transport_ops {
                  uint64_t used);
     void (*notify)(struct virtio_transport *transport, uint16_t index);
     uint32_t (*config)(struct virtio_transport *transport, uint32_t offset);
+    void (*set_config)(struct virtio_transport *transport, uint32_t offset,
+                       uint32_t value);
     uint32_t (*generation)(struct virtio_transport *transport);
     uint32_t (*acknowledge)(struct virtio_transport *transport);
 };

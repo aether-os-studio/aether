@@ -62,7 +62,7 @@ int posix_memfd_create(struct posix_process *process,
     if (unmapped != AETHER_OK)
         return unmapped;
     /* Executable too: a JIT maps a memfd twice, to write and to run. */
-    int64_t object = aether_memory_create(
+    int64_t object = aether_memory_create_shared(
         MEMFD_CAPACITY_MINIMUM * (size_t)page_size,
         AETHER_PROT_READ | AETHER_PROT_WRITE | AETHER_PROT_EXECUTE);
     if (object < 0)

@@ -33,6 +33,7 @@ bool cpu_init(const struct boot_info *info) {
         struct cpu *cpu = &processors[index];
         cpu->index = index;
         cpu->hardware_id = info->cpu_ids[index];
+        cpu->signature = 0;
         atomic_init(&cpu->state, CPU_OFFLINE);
         atomic_init(&cpu->timer_ticks, 0);
         atomic_init(&cpu->notifications, 0);

@@ -28,11 +28,6 @@ struct posix_poll_member {
     uint32_t events;
     uint32_t index;
     uint32_t ready;
-    /* How many times each direction has become ready, which is what an
-     * edge-triggered watcher compares against what it has been told. */
-    uint32_t read_edge;
-    uint32_t write_edge;
-    uint32_t priority_edge;
     bool listed;
     /* The state whose readiness this member follows, and the link into it. */
     struct posix_poll_state *poll;
@@ -110,20 +105,15 @@ static bool invalid(struct posix_process *process, uint32_t descriptor) {
            process->descriptors[descriptor].description == NULL;
 }
 
-/* What one descriptor is ready for now.
- *
- * The readiness of a descriptor the server watches is the readiness the server
- * has already published for it: the network server says what is ready about a
- * socket, the server publishes that, and this reads the published answer.
- * Asking the descriptor again would be a question about something that has
- * been answered already -- and a question that takes a lock the publishing
- * side holds, which is how a wait and a publication end up waiting for each
- * other. */
-static uint32_t evaluate(struct posix_process *process, uint32_t descriptor) {
-    struct posix_poll_state *state = source(process, descriptor);
-    if (state == NULL)
-        return 0;
-    return __atomic_load_n(&state->events, __ATOMIC_RELAXED);
+static void update_edges(struct posix_poll_state *state, uint32_t events) {
+    uint32_t rising = events & ~state->watch_events;
+    if ((rising & AETHER_POSIX_POLL_READABLE) != 0)
+        ++state->read_edge;
+    if ((rising & AETHER_POSIX_POLL_WRITABLE) != 0)
+        ++state->write_edge;
+    if ((rising & AETHER_POSIX_POLL_PRIORITY) != 0)
+        ++state->priority_edge;
+    state->watch_events = events;
 }
 
 /* Put a member into the ready list, or take it out. */
@@ -161,9 +151,10 @@ static void publish(struct posix_poll_watch *watch) {
         ready[index] = (struct aether_posix_poll_ready){
             .descriptor = member->descriptor,
             .events = reportable(member->ready, member->events),
-            .read_edge = member->read_edge,
-            .write_edge = member->write_edge,
-            .priority_edge = member->priority_edge,
+            .read_edge = member->poll != NULL ? member->poll->read_edge : 0,
+            .write_edge = member->poll != NULL ? member->poll->write_edge : 0,
+            .priority_edge =
+                member->poll != NULL ? member->poll->priority_edge : 0,
             .index = member->index};
     }
     __atomic_store_n(&watch->area->ready_count, watch->ready_count,
@@ -312,24 +303,19 @@ int posix_poll_watch_set(struct posix_process *process,
                                        .index = given[index].index};
         member->poll = source(process, member->descriptor);
         if (member->poll != NULL) {
+            if (member->poll->links == NULL)
+                update_edges(
+                    member->poll,
+                    __atomic_load_n(&member->poll->events, __ATOMIC_RELAXED));
+            member->ready = member->poll->watch_events;
             member->link = (struct posix_poll_link){
                 .next = member->poll->links, .watch = watch, .member = index};
             member->poll->links = &member->link;
         } else {
             stale = true;
         }
-        member->ready = evaluate(process, member->descriptor);
         if (invalid(process, member->descriptor))
             member->ready |= AETHER_POSIX_POLL_INVALID;
-        /* The edges of a member that is ready when it is added are counted from
-           nothing: the caller is being told about this readiness now, and there
-           is no earlier one it could have been told about. */
-        if ((member->ready & AETHER_POSIX_POLL_READABLE) != 0)
-            ++member->read_edge;
-        if ((member->ready & AETHER_POSIX_POLL_WRITABLE) != 0)
-            ++member->write_edge;
-        if ((member->ready & AETHER_POSIX_POLL_PRIORITY) != 0)
-            ++member->priority_edge;
         list(watch, member, reportable(member->ready, member->events) != 0);
     }
     __atomic_store_n(&watch->area->stale, stale ? 1 : 0, __ATOMIC_RELEASE);
@@ -340,6 +326,7 @@ int posix_poll_watch_set(struct posix_process *process,
 
 void posix_poll_watch_publish(struct posix_poll_state *state, uint32_t events) {
     ulock_lock(&lock);
+    update_edges(state, events);
     for (struct posix_poll_link *link = state->links; link != NULL;
          link = link->next) {
         struct posix_poll_watch *watch = link->watch;
@@ -348,17 +335,6 @@ void posix_poll_watch_publish(struct posix_poll_state *state, uint32_t events) {
         struct posix_poll_member *member = &watch->members[link->member];
         if (member->ready == events)
             continue;
-        /* Each direction is counted on its own rising edge, so that a socket
-           that stays writable still reports an incoming message. */
-        if ((events & AETHER_POSIX_POLL_READABLE) != 0 &&
-            (member->ready & AETHER_POSIX_POLL_READABLE) == 0)
-            ++member->read_edge;
-        if ((events & AETHER_POSIX_POLL_WRITABLE) != 0 &&
-            (member->ready & AETHER_POSIX_POLL_WRITABLE) == 0)
-            ++member->write_edge;
-        if ((events & AETHER_POSIX_POLL_PRIORITY) != 0 &&
-            (member->ready & AETHER_POSIX_POLL_PRIORITY) == 0)
-            ++member->priority_edge;
         member->ready = events;
         list(watch, member, reportable(events, member->events) != 0);
         publish(watch);

@@ -664,6 +664,10 @@ int posix_map_file(struct posix_process *process,
         description->kind == POSIX_DESCRIPTION_MEMFD ||
         description->pipe != NULL || description->entry.device != 0)
         return AETHER_NOT_SUPPORTED;
+    if ((protections & AETHER_PROT_EXECUTE) != 0 &&
+        (posix_vfs_held_mount_flags(description->filesystem_hold) &
+         AETHER_POSIX_MOUNT_NOEXEC) != 0)
+        return AETHER_POSIX_ACCESS;
     bool shared = (flags & AETHER_POSIX_MAP_FILE_SHARED) != 0;
     if (shared && ((description->status & AETHER_POSIX_READ) == 0 ||
                    ((protections & AETHER_PROT_WRITE) != 0 &&

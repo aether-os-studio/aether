@@ -7,6 +7,47 @@
 #include <lwip/priv/tcp_priv.h>
 
 static void install_callbacks(struct net_socket *socket);
+
+static void apply_keepalive(struct net_socket *socket) {
+    if (socket->tcp != NULL && !socket->listening) {
+        socket->tcp->keep_idle = socket->keepalive.idle * 1000U;
+        socket->tcp->keep_intvl = socket->keepalive.interval * 1000U;
+        socket->tcp->keep_cnt = socket->keepalive.count;
+    }
+}
+
+static int tcp_keepalive_option(struct net_socket *socket,
+                                struct aether_net_control *control) {
+    if (socket->protocol != AETHER_NET_TCP)
+        return AETHER_NOT_SUPPORTED;
+    uint32_t *value, maximum;
+    switch (control->value) {
+    case AETHER_NET_TCP_KEEPIDLE:
+        value = &socket->keepalive.idle;
+        maximum = 32767;
+        break;
+    case AETHER_NET_TCP_KEEPINTVL:
+        value = &socket->keepalive.interval;
+        maximum = 32767;
+        break;
+    case AETHER_NET_TCP_KEEPCNT:
+        value = &socket->keepalive.count;
+        maximum = 127;
+        break;
+    default:
+        return AETHER_NOT_SUPPORTED;
+    }
+    if (control->operation == AETHER_NET_GET_OPTION) {
+        control->flags = *value;
+        return AETHER_OK;
+    }
+    if (control->flags == 0 || control->flags > maximum)
+        return AETHER_INVALID;
+    *value = control->flags;
+    apply_keepalive(socket);
+    return AETHER_OK;
+}
+
 static int tcp_info(const struct net_socket *socket,
                     struct aether_net_control *control, void *bytes,
                     size_t capacity) {
@@ -102,6 +143,9 @@ static struct net_socket *allocate_socket(struct net_service *service,
     socket->id = service->next_socket++;
     socket->protocol = protocol;
     socket->family = family;
+    socket->keepalive = (struct net_tcp_keepalive){
+        TCP_KEEPIDLE_DEFAULT / 1000U, TCP_KEEPINTVL_DEFAULT / 1000U,
+        TCP_KEEPCNT_DEFAULT};
     socket->backlog = 128;
     socket->next = client->sockets;
     if (socket->next != NULL)
@@ -126,7 +170,7 @@ static err_t receive_tcp(void *context, struct tcp_pcb *pcb,
         pbuf_free(packet);
         return ERR_OK;
     }
-    if (packet->tot_len > NET_RECEIVE_BUDGET - socket->received_bytes)
+    if (packet->tot_len > TCP_WND - socket->received_bytes)
         return ERR_MEM; /* lwIP retains refused data and applies receive
                            pressure. */
     struct net_packet *received = ucalloc(1, sizeof(*received));
@@ -195,6 +239,8 @@ static err_t accept_tcp(void *context, struct tcp_pcb *pcb, err_t error) {
         return ERR_ABRT;
     }
     socket->tcp = pcb;
+    socket->keepalive = listener->keepalive;
+    apply_keepalive(socket);
     socket->connected = true;
     socket->listener = listener;
     install_callbacks(socket);
@@ -371,7 +417,8 @@ static void free_received(struct net_socket *socket) {
     while (socket->received_head != NULL) {
         struct net_packet *packet = socket->received_head;
         socket->received_head = packet->next;
-        pbuf_free(packet->buffer);
+        if (packet->buffer != NULL)
+            pbuf_free(packet->buffer);
         ufree(packet);
     }
     socket->received_tail = NULL;
@@ -547,6 +594,7 @@ static int pair_connect(struct net_service *service, struct net_socket *socket,
     socket->remote_address = *destination;
     peer->local_address = *destination;
     peer->remote_address = local;
+    peer->keepalive = listener->keepalive;
     socket->pair = peer;
     peer->pair = socket;
     socket->connected = true;
@@ -570,29 +618,28 @@ static int pair_connect(struct net_service *service, struct net_socket *socket,
 }
 
 static int pair_send(struct net_service *service, struct net_socket *socket,
-                     struct aether_net_control *control, const void *bytes) {
+                     struct aether_net_control *control, aether_handle_t memory,
+                     uint64_t offset) {
     struct net_socket *peer = socket->pair;
     if (peer->shut_read) /* Read-shut peers discard, as a stack would. */
         return AETHER_OK;
     size_t room = peer->received_bytes < NET_RECEIVE_BUDGET
                       ? NET_RECEIVE_BUDGET - peer->received_bytes
                       : 0;
-    uint32_t amount = control->length < room && control->length <= UINT16_MAX
-                          ? control->length
-                          : (uint32_t)(room < UINT16_MAX ? room : UINT16_MAX);
+    uint32_t amount = control->length < room ? control->length : (uint32_t)room;
     if (amount == 0 && control->length != 0)
         return AETHER_BUSY;
     if (amount != 0) {
-        struct pbuf *buffer = pbuf_alloc(PBUF_RAW, (uint16_t)amount, PBUF_RAM);
-        struct net_packet *received =
-            buffer != NULL ? ucalloc(1, sizeof(*received)) : NULL;
-        if (received == NULL) {
-            if (buffer != NULL)
-                pbuf_free(buffer);
+        struct net_packet *received = umalloc(sizeof(*received) + amount);
+        if (received == NULL)
             return AETHER_NO_MEMORY;
+        *received = (struct net_packet){.length = amount};
+        int result =
+            aether_memory_read(memory, offset, received->payload, amount);
+        if (result != AETHER_OK) {
+            ufree(received);
+            return result;
         }
-        memcpy(buffer->payload, bytes, amount);
-        received->buffer = buffer;
         if (peer->received_tail != NULL)
             peer->received_tail->next = received;
         else
@@ -629,7 +676,8 @@ static int take_accepted(struct net_socket *listener,
 
 static int receive_bytes(struct net_socket *socket,
                          struct aether_net_control *control, void *bytes,
-                         size_t capacity) {
+                         size_t capacity, aether_handle_t memory,
+                         uint64_t offset) {
     if (control->length > capacity)
         return AETHER_INVALID;
     if (control->length == 0 && socket->protocol == AETHER_NET_TCP)
@@ -660,14 +708,36 @@ static int receive_bytes(struct net_socket *socket,
     bool peek = (control->flags & AETHER_NET_PEEK) != 0;
     struct net_packet *packet = *head;
     while (packet != NULL) {
-        size_t available = packet->buffer->tot_len - packet->offset;
+        size_t available = (packet->buffer != NULL ? packet->buffer->tot_len
+                                                   : packet->length) -
+                           packet->offset;
         size_t amount = control->length - copied;
         if (amount > available)
             amount = available;
-        if (amount != 0 &&
-            pbuf_copy_partial(packet->buffer, (uint8_t *)bytes + copied,
-                              (uint16_t)amount, packet->offset) != amount)
-            return AETHER_FAULT;
+        if (amount != 0) {
+            if (bytes == NULL) {
+                if (packet->buffer != NULL &&
+                    packet->offset + amount > packet->buffer->len)
+                    return AETHER_FAULT;
+                const uint8_t *source = packet->buffer != NULL
+                                            ? packet->buffer->payload
+                                            : packet->payload;
+                int result = aether_memory_write(
+                    memory, offset + copied, source + packet->offset, amount);
+                if (result != AETHER_OK) {
+                    if (copied == 0)
+                        return result;
+                    break;
+                }
+            } else if (packet->buffer == NULL) {
+                memcpy((uint8_t *)bytes + copied,
+                       packet->payload + packet->offset, amount);
+            } else if (pbuf_copy_partial(packet->buffer,
+                                         (uint8_t *)bytes + copied,
+                                         (uint16_t)amount,
+                                         (uint16_t)packet->offset) != amount)
+                return AETHER_FAULT;
+        }
         copied += amount;
         if (socket->protocol != AETHER_NET_TCP) {
             if (socket->family == 17)
@@ -696,10 +766,11 @@ static int receive_bytes(struct net_socket *socket,
                 socket->received_bytes -=
                     socket->protocol != AETHER_NET_TCP ? available : amount;
                 --socket->received_packets;
-                pbuf_free(packet->buffer);
+                if (packet->buffer != NULL)
+                    pbuf_free(packet->buffer);
                 ufree(packet);
             } else {
-                packet->offset = (uint16_t)(packet->offset + amount);
+                packet->offset += (uint32_t)amount;
                 socket->received_bytes -= amount;
             }
             if (socket->tcp != NULL && amount != 0)
@@ -727,7 +798,8 @@ static int receive_bytes(struct net_socket *socket,
 
 int net_socket_request(struct net_service *service, struct net_socket *socket,
                        struct aether_net_control *control, void *bytes,
-                       size_t capacity) {
+                       size_t capacity, aether_handle_t memory,
+                       uint64_t offset) {
     if (control->operation == AETHER_NET_PENDING) {
         if (socket->listening)
             return AETHER_INVALID;
@@ -757,6 +829,8 @@ int net_socket_request(struct net_service *service, struct net_socket *socket,
     switch (control->operation) {
     case AETHER_NET_TCP_INFO:
         return tcp_info(socket, control, bytes, capacity);
+    case AETHER_NET_GET_OPTION:
+        return tcp_keepalive_option(socket, control);
     case AETHER_NET_BIND:
         if (decode_address(socket, &control->address, &ip, &port) != AETHER_OK)
             return AETHER_INVALID;
@@ -870,32 +944,40 @@ int net_socket_request(struct net_service *service, struct net_socket *socket,
             pbuf_free(packet);
         } else {
             if (socket->pair != NULL)
-                return pair_send(service, socket, control, bytes);
+                return pair_send(service, socket, control, memory, offset);
             if (socket->error != 0)
                 return socket->error;
             if (!socket->connected || socket->tcp == NULL)
                 return AETHER_POSIX_NOT_CONNECTED;
             uint32_t amount = control->length;
-            if (amount > UINT16_MAX)
-                amount = UINT16_MAX;
             if (amount > tcp_sndbuf(socket->tcp))
                 amount = tcp_sndbuf(socket->tcp);
             if (amount == 0 && control->length != 0)
                 return AETHER_BUSY;
             /* POSIX send may return before ACK. */
-            error = tcp_write(socket->tcp, bytes, (uint16_t)amount,
-                              TCP_WRITE_FLAG_COPY);
-            if (error == ERR_MEM)
-                return AETHER_BUSY;
-            if (error == ERR_OK) {
-                control->length = amount;
-                (void)tcp_output(socket->tcp);
+            uint32_t queued = 0;
+            error = ERR_OK;
+            while (queued < amount) {
+                uint32_t remaining = amount - queued;
+                uint16_t part =
+                    remaining > UINT16_MAX ? UINT16_MAX : (uint16_t)remaining;
+                error = tcp_write(socket->tcp, (uint8_t *)bytes + queued, part,
+                                  TCP_WRITE_FLAG_COPY);
+                if (error != ERR_OK)
+                    break;
+                queued += part;
             }
+            if (queued != 0) {
+                control->length = queued;
+                (void)tcp_output(socket->tcp);
+                error = ERR_OK;
+            } else if (error == ERR_MEM)
+                return AETHER_BUSY;
         }
         net_socket_changed(service, socket);
         return net_error(error);
     case AETHER_NET_RECEIVE:
-        return receive_bytes(socket, control, bytes, capacity);
+        return receive_bytes(socket, control, bytes, capacity, memory, offset);
     case AETHER_NET_STATUS: {
         bool consume = control->flags == 1;
         control->flags = net_socket_ready(socket);
@@ -966,6 +1048,9 @@ int net_socket_request(struct net_service *service, struct net_socket *socket,
         net_socket_changed(service, socket);
         return AETHER_OK;
     case AETHER_NET_OPTION:
+        if (control->value >= AETHER_NET_TCP_KEEPIDLE &&
+            control->value <= AETHER_NET_TCP_KEEPCNT)
+            return tcp_keepalive_option(socket, control);
         if (control->value == 62) { /* SO_BINDTOIFINDEX */
             struct netif *netif = NULL, *candidate;
             NETIF_FOREACH(candidate)
@@ -1041,14 +1126,15 @@ int net_socket_request(struct net_service *service, struct net_socket *socket,
         }
         if (socket->pair != NULL)
             return AETHER_OK; /* a local pair has no stack state to tune */
-        if (socket->tcp == NULL || socket->listening)
+        if (socket->tcp == NULL)
             return AETHER_NOT_SUPPORTED;
         if (control->value == 9) { /* SO_KEEPALIVE */
             if (control->flags != 0)
                 ip_set_option(socket->tcp, SOF_KEEPALIVE);
             else
                 ip_reset_option(socket->tcp, SOF_KEEPALIVE);
-        } else if (control->value == 0x10001U) { /* TCP_NODELAY */
+        } else if (control->value == 0x10001U &&
+                   !socket->listening) { /* TCP_NODELAY */
             if (control->flags != 0)
                 tcp_nagle_disable(socket->tcp);
             else

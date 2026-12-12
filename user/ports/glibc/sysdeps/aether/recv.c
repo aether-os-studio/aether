@@ -1,9 +1,4 @@
-/* `recv`, which is `recvmsg` with one part and no control data.
-
-   A read of a socket and a `recv` are the same call here, which is why the two
-   both end in the message path: what a socket hands over is a message, and a
-   message that carried descriptors has to have them installed rather than
-   passed over. */
+/* `recv`, which is `recvmsg` with one part and no control data. */
 
 #include <errno.h>
 #include <sys/socket.h>

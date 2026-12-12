@@ -1,3 +1,5 @@
+#include <arch/segments.h>
+
 .section .text, "ax"
 .code64
 .altmacro
@@ -62,13 +64,13 @@ x86_syscall_entry:
     lfence
     movq %rsp, %gs:64
     movq %gs:0, %rsp
-    pushq $0x1b
+    pushq $X86_USER_DS
     pushq %gs:64
     pushq %r11
-    pushq $0x23
+    pushq $X86_USER_CS64
     pushq %rcx
     pushq $0
-    pushq $0x80
+    pushq $X86_SYSCALL_FRAME
 
 x86_exception_save:
     pushq %rax
@@ -87,7 +89,7 @@ x86_exception_save:
     pushq %r14
     pushq %r15
     /* SYSCALL has already exchanged GS before using the per-CPU stack. */
-    cmpq $0x80, 120(%rsp)
+    cmpq $X86_SYSCALL_FRAME, 120(%rsp)
     je .Lgs_user
     testb $3, 144(%rsp)
     jnz .Lgs_exchange
@@ -118,11 +120,15 @@ x86_exception_save:
 .Lgs_user:
     pushq $1
 .Lgs_ready:
+    cld
     movq %rsp, %rdi
-    cmpq $0x80, 128(%rsp)
-    jne 1f
-    sti
+    cmpq $X86_SYSCALL_FRAME, 128(%rsp)
+    je 1f
+    cmpq $X86_COMPAT_SYSCALL, 128(%rsp)
+    jne 2f
 1:
+    sti
+2:
     subq $8, %rsp
     call arch_exception
     addq $8, %rsp
@@ -148,9 +154,9 @@ x86_frame_return:
     popq %rax
     pushq %rcx
     pushq %r11
-    cmpq $0x80, 16(%rsp)
+    cmpq $X86_SYSCALL_FRAME, 16(%rsp)
     jne 2f
-    cmpq $0x23, 40(%rsp)
+    cmpq $X86_USER_CS64, 40(%rsp)
     jne 2f
     movq 32(%rsp), %rcx
     /* SYSRET requires a canonical PC below the 47-bit user limit. */

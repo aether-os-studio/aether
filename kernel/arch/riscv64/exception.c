@@ -11,7 +11,7 @@
 _Static_assert(sizeof(struct arch_frame) == 288, "trap frame size");
 _Static_assert(offsetof(struct arch_frame, pc) == 256, "trap PC offset");
 
-static bool linux_gateway_enter(struct arch_frame *frame, uint64_t gateway) {
+static bool syscall_gateway_enter(struct arch_frame *frame, uint64_t gateway) {
     struct aether_registers saved = {0};
     uint64_t stack = frame->registers[2];
     if (stack < PAGE_SIZE + sizeof(saved) + AETHER_VECTOR_STATE_ALIGNMENT ||
@@ -63,14 +63,26 @@ void arch_exception(struct arch_frame *frame, uint64_t unused) {
         if (cause == 8) {
             frame->pc += 4;
             uint64_t number = frame->registers[17];
-            if ((number & ~UINT64_C(0xffff)) != AETHER_NATIVE_SYSCALL_TAG) {
-                uint64_t gateway = program_linux_gateway(thread_current());
-                if (gateway != 0) {
-                    if (!linux_gateway_enter(frame, gateway))
-                        thread_fault_current(frame->cause, frame->registers[2],
-                                             frame->pc, AETHER_FAULT);
+            if (!syscall_is_native(number)) {
+                uint64_t arguments[6];
+                for (size_t index = 0; index < ARRAY_SIZE(arguments); ++index)
+                    arguments[index] = frame->registers[10 + index];
+                int64_t result;
+                if (program_seccomp_apply(thread_current(), (uint32_t)number,
+                                          arguments, UINT32_C(0xc00000f3),
+                                          frame->pc, &result)) {
+                    frame->registers[10] = (uint64_t)result;
                 } else {
-                    frame->registers[10] = (uint64_t)-38;
+                    uint64_t gateway =
+                        program_syscall_gateway(thread_current());
+                    if (gateway != 0) {
+                        if (!syscall_gateway_enter(frame, gateway))
+                            thread_fault_current(frame->cause,
+                                                 frame->registers[2], frame->pc,
+                                                 AETHER_FAULT);
+                    } else {
+                        frame->registers[10] = (uint64_t)-38;
+                    }
                 }
             } else {
                 number &= ~(uint64_t)AETHER_NATIVE_SYSCALL_TAG;

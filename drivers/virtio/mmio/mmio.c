@@ -64,6 +64,11 @@ static void notify(struct virtio_transport *transport, uint16_t index) {
     write_register(transport, 0x50, index);
 }
 
+static void set_config(struct virtio_transport *transport, uint32_t offset,
+                       uint32_t value) {
+    write_register(transport, 0x100 + offset, value);
+}
+
 static uint32_t config(struct virtio_transport *transport, uint32_t offset) {
     return read_register(transport, 0x100 + offset);
 }
@@ -87,6 +92,7 @@ static const struct virtio_transport_ops mmio_ops = {
     .queue = setup_queue,
     .notify = notify,
     .config = config,
+    .set_config = set_config,
     .generation = generation,
     .acknowledge = acknowledge,
 };

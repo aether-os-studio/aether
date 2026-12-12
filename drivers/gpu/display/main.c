@@ -8,18 +8,14 @@
 #include <aether/umalloc.h>
 #include <aether/ambus.h>
 #include <aether/boot.h>
+#include <aether/cpu.h>
 #include <aether/display.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
 #include <stdatomic.h>
 
 #define TEXT_LIMIT 256U
-#define CONNECTION_LIMIT 16U
 #define RESOURCE_FIRST 1U
-
-/* How many device contexts the server may have out at once, and which numbers
- * they may have. */
-#define CONTEXT_LIMIT (CONNECTION_LIMIT + 1U)
 
 /* The next resource number to hand out. */
 static uint32_t next_resource = RESOURCE_FIRST;
@@ -72,7 +68,7 @@ struct buffer_reference {
 };
 
 struct connection {
-    bool active;
+    struct connection *next;
     struct uhashmap buffers;
     struct buffer_reference *references;
     bool master;
@@ -80,7 +76,7 @@ struct connection {
     bool boot_suspended;
     /* The device context this connection's renderer objects live in, or zero
      * when it has not asked for one. */
-    uint32_t context;
+    struct program_context *program;
     /* Which program this connection belongs to, in the caller's own words --
      * the identifier the kernel gives a program, sent with the connection. */
     uint64_t identity;
@@ -114,10 +110,10 @@ struct connection {
 /* One program's device context, and how many of its connections are using it.
  */
 struct program_context {
-    bool used;
+    struct program_context *next;
     uint64_t identity;
     uint32_t context;
-    uint32_t connections;
+    size_t connections;
 };
 
 struct display {
@@ -132,9 +128,7 @@ struct display {
     size_t boot_holds;
     uint32_t width;
     uint32_t height;
-    /* Which connection owns the screen, as an index plus one, so that zero
-     * means nobody -- and a zeroed connection means the same thing. */
-    unsigned int master;
+    struct connection *master;
     /* The resource the device is scanning out, so that giving a buffer back can
      * take the screen off it first. */
     uint32_t scanout;
@@ -143,14 +137,8 @@ struct display {
     struct buffer *buffers;
     struct uhashmap identifiers;
     struct uhashmap addresses;
-    struct connection connections[CONNECTION_LIMIT];
-    /* Which device context numbers are out, as a bit per number in
-     * `CONTEXT_LIMIT`. */
-    uint32_t contexts;
-    /* The contexts programs share between their connections, one row per
-     * program that has asked for one, with how many of its connections are
-     * using it. */
-    struct program_context programs[CONTEXT_LIMIT];
+    struct connection *connections;
+    struct program_context *programs;
 };
 
 static struct display display;
@@ -220,65 +208,37 @@ static uint32_t make_context(uint32_t number) {
                : 0;
 }
 
-/* Give a context back, and with it every object made in it. */
-static void drop_context(uint32_t number) {
-    if (number == 0)
-        return;
-    (void)display_device_context_destroy(&display.device, number);
-    display.contexts &= ~(UINT32_C(1) << (number - 1U));
-}
-
-/* The context this connection renders in, taken from the device the first time
- * it is asked for and kept until the connection closes. */
-/* A context on a number nobody has, or zero when there is none to be had. */
-static uint32_t take_context(void) {
-    for (uint32_t number = CONTEXT_FIRST; number < CONTEXT_LIMIT; ++number) {
-        uint32_t bit = UINT32_C(1) << (number - 1U);
-        if ((display.contexts & bit) != 0)
-            continue;
-        display.contexts |= bit;
-        uint32_t made = make_context(number);
-        if (made == 0)
-            display.contexts &= ~bit;
-        return made;
-    }
-    return 0;
-}
-
 static uint32_t ensure_context(struct connection *connection) {
-    if (connection->context != 0)
-        return connection->context;
-    /* A program that has one already: this is a second connection of its own,
-     * and what it is here for is that program's objects. */
-    if (connection->identity != 0) {
-        for (unsigned int index = 0; index < CONTEXT_LIMIT; ++index) {
-            if (!display.programs[index].used ||
-                display.programs[index].identity != connection->identity)
-                continue;
-            ++display.programs[index].connections;
-            connection->context = display.programs[index].context;
-            return connection->context;
+    if (connection->program != NULL)
+        return connection->program->context;
+    struct program_context **slot = &display.programs;
+    uint32_t number = CONTEXT_FIRST + 1U;
+    for (struct program_context *program = display.programs; program != NULL;
+         program = program->next) {
+        if (connection->identity != 0 &&
+            program->identity == connection->identity) {
+            ++program->connections;
+            connection->program = program;
+            return program->context;
+        }
+        if (program->context == number) {
+            slot = &program->next;
+            ++number;
         }
     }
-    uint32_t made = take_context();
-    if (made == 0)
+    if (number == 0)
         return 0;
-    connection->context = made;
-    if (connection->identity == 0)
-        return made;
-    /* A program that has none yet: its first connection to ask for one is the
-     * one that names it. */
-    for (unsigned int index = 0; index < CONTEXT_LIMIT; ++index) {
-        if (display.programs[index].used)
-            continue;
-        display.programs[index] =
-            (struct program_context){.used = true,
-                                     .identity = connection->identity,
-                                     .context = made,
-                                     .connections = 1};
-        break;
+    struct program_context *program = umalloc(sizeof(*program));
+    if (program == NULL || make_context(number) == 0) {
+        ufree(program);
+        return 0;
     }
-    return made;
+    *program = (struct program_context){.next = *slot,
+                                        .identity = connection->identity,
+                                        .context = number,
+                                        .connections = 1};
+    *slot = connection->program = program;
+    return number;
 }
 
 static struct buffer *allocate_buffer(void) {
@@ -347,28 +307,18 @@ static void release_buffer(struct connection *connection,
 /* Drop this connection's buffer references before releasing its renderer
  * context. Other connections retain their buffers independently. */
 static void release_context(struct connection *connection) {
-    uint32_t context = connection->context;
-    connection->context = 0;
+    struct program_context *program = connection->program;
     while (connection->references != NULL)
         release_buffer(connection, connection->references);
     uhashmap_destroy(&connection->buffers);
-    if (context == 0) {
+    if (program == NULL || --program->connections != 0)
         return;
-    }
-    if (connection->identity != 0) {
-        for (unsigned int index = 0; index < CONTEXT_LIMIT; ++index) {
-            if (!display.programs[index].used ||
-                display.programs[index].identity != connection->identity ||
-                display.programs[index].context != context)
-                continue;
-            if (--display.programs[index].connections == 0) {
-                display.programs[index] = (struct program_context){0};
-                drop_context(context);
-            }
-            return;
-        }
-    }
-    drop_context(context);
+    struct program_context **link = &display.programs;
+    while (*link != program)
+        link = &(*link)->next;
+    *link = program->next;
+    (void)display_device_context_destroy(&display.device, program->context);
+    ufree(program);
 }
 
 static int query_display(void) {
@@ -860,12 +810,8 @@ static int scan_bus(const struct aether_bootstrap *bootstrap) {
         if (result != AETHER_OK)
             return result;
         display.renderer = display.device.info.renderer;
-        if (display.renderer.present) {
-            if (make_context(CONTEXT_FIRST) != 0)
-                display.contexts |= UINT32_C(1) << (CONTEXT_FIRST - 1U);
-            else
-                display.renderer.present = false;
-        }
+        if (display.renderer.present && make_context(CONTEXT_FIRST) == 0)
+            display.renderer.present = false;
         return AETHER_OK;
     }
 }
@@ -951,10 +897,6 @@ static void build_identity(struct aether_display_identity *identity) {
 
 /* --- Serving -------------------------------------------------------------- */
 
-static unsigned int connection_number(const struct connection *connection) {
-    return (unsigned int)(connection - display.connections) + 1U;
-}
-
 static void answer(struct connection *connection, int result,
                    const uint64_t *arguments) {
     struct aether_display_control control = {.version = AETHER_DISPLAY_VERSION,
@@ -997,8 +939,8 @@ static void close_connection(struct connection *connection) {
     if (connection->boot_suspended && --display.boot_holds == 0 &&
         !display.retiring)
         (void)display_device_boot_access(&display.device, true);
-    if (display.master == connection_number(connection))
-        display.master = 0;
+    if (display.master == connection)
+        display.master = NULL;
     /* The connection gives up its claim on its program's context, and the
      * context itself goes with the last claim -- taking everything made in it,
      * with one command to the device rather than an enumeration of a renderer's
@@ -1014,22 +956,18 @@ static void close_connection(struct connection *connection) {
         (void)aether_destroy_handle(connection->queue);
     if (connection->reply != 0)
         (void)aether_destroy_handle(connection->reply);
-    *connection = (struct connection){0};
+    ufree(connection);
 }
 
 static void create_connection(aether_handle_t reply, uint32_t role,
                               uint64_t cookie, uint64_t identity) {
-    unsigned int index = 0;
-    while (index < CONNECTION_LIMIT && display.connections[index].active)
-        ++index;
     int result = AETHER_OK;
-    struct connection *connection = NULL;
-    if (index == CONNECTION_LIMIT) {
-        result = AETHER_LIMIT;
+    struct connection *connection = umalloc(sizeof(*connection));
+    if (connection == NULL) {
+        result = AETHER_NO_MEMORY;
     } else {
-        connection = &display.connections[index];
         *connection =
-            (struct connection){.active = true,
+            (struct connection){.next = display.connections,
                                 .reply = reply,
                                 .master = role == AETHER_DISPLAY_MASTER,
                                 .identity = identity,
@@ -1053,7 +991,6 @@ static void create_connection(aether_handle_t reply, uint32_t role,
                 connection->response.rights = AMBUS_CHANNEL_RIGHTS;
             }
         }
-        connection->closing = result != AETHER_OK;
     }
     if (result != AETHER_OK) {
         /* The client is told on the channel it offered, because the one this
@@ -1066,24 +1003,26 @@ static void create_connection(aether_handle_t reply, uint32_t role,
                                           .control_length = sizeof(failure)};
         memcpy(response.control, &failure, sizeof(failure));
         (void)aether_channel_send(reply, &response);
-        (void)aether_destroy_handle(reply);
         if (connection != NULL)
-            *connection = (struct connection){0};
+            close_connection(connection);
+        else
+            (void)aether_destroy_handle(reply);
         return;
     }
+    display.connections = connection;
     answer(connection, AETHER_OK, NULL);
 }
 
 /* Whether this connection may put pixels on the screen. */
 /* Whether this connection may take the screen. */
 static bool may_take_screen(const struct connection *connection) {
-    return display.master == 0 || connection->master ||
-           display.master == connection_number(connection);
+    return display.master == NULL || connection->master ||
+           display.master == connection;
 }
 
 /* Whether this connection's frames are the ones on the screen. */
 static bool may_present(const struct connection *connection) {
-    return display.master == connection_number(connection);
+    return display.master == connection;
 }
 
 static void serve(struct connection *connection,
@@ -1317,7 +1256,7 @@ static void serve(struct connection *connection,
             /* Nothing to show, which needs no transfer and no second command:
              * one round trip to the device and the screen is dark. */
             int result = set_scanout(NULL);
-            display.master = connection_number(connection);
+            display.master = connection;
             display.scanout = 0;
             answer(connection, result, NULL);
             return;
@@ -1330,7 +1269,7 @@ static void serve(struct connection *connection,
         if (result != AETHER_OK)
             answer(connection, result, NULL);
         else
-            display.master = connection_number(connection);
+            display.master = connection;
         return;
     }
     case AETHER_DISPLAY_PRESENT: {
@@ -1548,32 +1487,25 @@ static bool flush_response(struct connection *connection) {
             aether_channel_send(connection->reply, &connection->response);
         if (result == AETHER_BUSY &&
             aether_clock(AETHER_CLOCK_MONOTONIC) < connection->deadline)
+            return true;
+        if (result != AETHER_OK || connection->closing)
             return false;
-        if (result != AETHER_OK || connection->closing) {
-            close_connection(connection);
-            return false;
-        }
         connection->responding = false;
         connection->response = (struct aether_message){0};
-        connection->deadline =
-            aether_clock(AETHER_CLOCK_MONOTONIC) + RESPONSE_TIMEOUT_NS;
     }
-    return connection->active;
+    return true;
 }
 
-static void poll_connection(struct connection *connection) {
-    if (connection->stage != STAGE_IDLE || !flush_response(connection))
-        return;
+static bool poll_connection(struct connection *connection) {
+    if (connection->stage != STAGE_IDLE || connection->responding)
+        return true;
     struct aether_completion completion;
     aether_handle_t memory;
     int result = aether_queue_receive(
         connection->queue, (void *)connection->mapping, &completion, &memory);
-    if (result != AETHER_OK) {
-        if (result != AETHER_BUSY ||
-            aether_channel_status(connection->reply) != AETHER_OK)
-            close_connection(connection);
-        return;
-    }
+    if (result != AETHER_OK)
+        return result == AETHER_BUSY &&
+               aether_channel_status(connection->reply) == AETHER_OK;
     /* A request may carry a memory object, and one does: `IMPORT` is the
      * operation whose subject is a capability rather than a number, because
      * what a program holding another's buffer has is a handle to the memory and
@@ -1585,21 +1517,13 @@ static void poll_connection(struct connection *connection) {
     serve(connection, &message);
     if (message.capability != 0)
         (void)aether_destroy_handle(message.capability);
+    return true;
 }
 
-static int build_wait_set(struct aether_queue_wait *waits) {
-    size_t count = 0;
-    waits[count++] =
-        (struct aether_queue_wait){display.queue, AETHER_QUEUE_WAIT_NEXT};
-    for (unsigned int index = 0; index < CONNECTION_LIMIT; ++index) {
-        const struct connection *connection = &display.connections[index];
-        if (!connection->active || connection->mapping == 0 ||
-            connection->stage != STAGE_IDLE || connection->responding)
-            continue;
-        waits[count++] = (struct aether_queue_wait){connection->queue,
-                                                    AETHER_QUEUE_WAIT_NEXT};
-    }
-    return (int)count;
+static void remove_connection(struct connection **link) {
+    struct connection *connection = *link;
+    *link = connection->next;
+    close_connection(connection);
 }
 
 static int publish(const struct aether_bootstrap *bootstrap) {
@@ -1691,11 +1615,14 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     static const char ready[] = "display: ready\n";
     log_text(AETHER_LOG_INFO, ready, sizeof(ready) - 1);
 
-    struct aether_queue_wait waits[CONNECTION_LIMIT + 1U];
+    struct aether_queue_wait waits[AETHER_WAIT_MAX_QUEUES];
+    int64_t delay = 0;
     for (;;) {
-        for (unsigned int index = 0; index < CONNECTION_LIMIT; ++index) {
-            if (display.connections[index].active)
-                poll_connection(&display.connections[index]);
+        for (struct connection **link = &display.connections; *link != NULL;) {
+            if (!poll_connection(*link))
+                remove_connection(link);
+            else
+                link = &(*link)->next;
         }
         poll_endpoint();
         if (display_device_pending(&display.device))
@@ -1703,22 +1630,38 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         /* Send completions in this pass; retry backpressure with a deadline. */
         bool parked = false;
         bool owed = false;
-        for (unsigned int index = 0; index < CONNECTION_LIMIT; ++index) {
-            struct connection *connection = &display.connections[index];
-            if (!connection->active)
+        bool overflow = false;
+        const struct aether_queue_header *recent = NULL;
+        size_t count = 1;
+        waits[0] =
+            (struct aether_queue_wait){display.queue, AETHER_QUEUE_WAIT_NEXT};
+        for (struct connection **link = &display.connections; *link != NULL;) {
+            struct connection *connection = *link;
+            if (connection->responding) {
+                if (!flush_response(connection)) {
+                    remove_connection(link);
+                    continue;
+                }
+                if (!connection->responding)
+                    recent = (void *)connection->mapping;
+            }
+            link = &connection->next;
+            if (connection->stage != STAGE_IDLE) {
+                parked = true;
                 continue;
+            }
             if (connection->responding)
-                (void)flush_response(connection);
-            if (!connection->active)
-                continue;
-            parked |= connection->stage != STAGE_IDLE;
-            owed |= connection->responding;
+                owed = true;
+            else if (count == AETHER_WAIT_MAX_QUEUES)
+                overflow = true;
+            else
+                waits[count++] = (struct aether_queue_wait){
+                    connection->queue, AETHER_QUEUE_WAIT_NEXT};
         }
         collect_buffers();
         if (display.retiring && !parked && !owed) {
-            for (unsigned int index = 0; index < CONNECTION_LIMIT; ++index)
-                if (display.connections[index].active)
-                    close_connection(&display.connections[index]);
+            while (display.connections != NULL)
+                remove_connection(&display.connections);
             if (boot_buffer != NULL) {
                 destroy_buffer(boot_buffer);
                 boot_buffer = NULL;
@@ -1730,11 +1673,28 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             log_text(AETHER_LOG_INFO, released, sizeof(released) - 1);
             return AETHER_OK;
         }
-        int count = build_wait_set(waits);
-        uint64_t deadline =
-            parked || owed ? (uint64_t)(aether_clock(AETHER_CLOCK_MONOTONIC) +
-                                        COMMAND_POLL_NS)
-                           : AETHER_WAIT_FOREVER;
-        (void)aether_wait_queues(waits, (size_t)count, deadline);
+        if (!parked)
+            delay = 0;
+        if (recent != NULL && !parked && aether_online_cpus() > 1) {
+            unsigned int spin = 0;
+            while (spin < AETHER_IPC_SPIN && !aether_queue_pending(recent)) {
+                ++spin;
+                aether_cpu_relax();
+            }
+            if (aether_queue_pending(recent))
+                continue;
+        }
+        uint64_t deadline = AETHER_WAIT_FOREVER;
+        if (parked || owed || overflow) {
+            int64_t interval = parked ? delay : COMMAND_POLL_NS;
+            deadline =
+                (uint64_t)(aether_clock(AETHER_CLOCK_MONOTONIC) + interval);
+            if (parked && delay < COMMAND_POLL_NS) {
+                delay = (delay + 1) * 2;
+                if (delay > COMMAND_POLL_NS)
+                    delay = COMMAND_POLL_NS;
+            }
+        }
+        (void)aether_wait_queues(waits, count, deadline);
     }
 }

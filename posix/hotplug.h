@@ -7,6 +7,8 @@ struct posix_socket;
 struct hotplug_device;
 struct hotplug_attribute {
     const char *name, *value;
+    /* A nonzero length describes a binary attribute. */
+    size_t length;
 };
 
 struct hotplug_device *posix_hotplug_add(const char *bus, const char *name,

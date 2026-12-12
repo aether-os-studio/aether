@@ -12,6 +12,7 @@
 struct bus_file {
     char *path, *value;
     uint32_t mode;
+    size_t length;
 };
 
 enum { DEVICE, BUS_LINK, SUBSYSTEM, UEVENT, ATTRIBUTES };
@@ -64,31 +65,47 @@ static struct hotplug_device *add(bool device_class, const char *bus,
         return NULL;
     d->count = ATTRIBUTES + count;
     char *path = join("devices/platform/aether/", name, "");
-    d->files[DEVICE] = (struct bus_file){path, NULL, 0040755U};
+    d->files[DEVICE] = (struct bus_file){.path = path, .mode = 0040755U};
     if (!path)
         goto failed;
     char *bus_devices = device_class ? join("class/", bus, "/")
                                      : join("bus/", bus, "/devices/");
     if (!bus_devices)
         goto failed;
-    d->files[BUS_LINK] = (struct bus_file){join(bus_devices, name, ""),
-                                           join("/sys/", path, ""), 0120777U};
+    d->files[BUS_LINK] = (struct bus_file){.path = join(bus_devices, name, ""),
+                                           .value = join("/sys/", path, ""),
+                                           .mode = 0120777U};
     ufree(bus_devices);
     d->files[SUBSYSTEM] = (struct bus_file){
-        join(path, "/subsystem", ""),
-        join(device_class ? "/sys/class/" : "/sys/bus/", bus, ""), 0120777U};
-    d->files[UEVENT] = (struct bus_file){join(path, "/uevent", ""),
-                                         join(properties, "", ""), 0100644U};
-    for (size_t i = 0; i < count; ++i)
-        d->files[ATTRIBUTES + i] =
-            (struct bus_file){join(path, "/", attrs[i].name),
-                              join(attrs[i].value, "\n", ""), 0100444U};
-    for (size_t i = 1; i < d->count; ++i)
-        if (!d->files[i].path || !d->files[i].value ||
-            strlen(d->files[i].path) >= POSIX_MOUNT_PATH_MAX ||
-            (d->files[i].mode == 0120777U &&
-             strlen(d->files[i].value) >= POSIX_MOUNT_PATH_MAX))
+        .path = join(path, "/subsystem", ""),
+        .value = join(device_class ? "/sys/class/" : "/sys/bus/", bus, ""),
+        .mode = 0120777U};
+    d->files[UEVENT] = (struct bus_file){.path = join(path, "/uevent", ""),
+                                         .value = join(properties, "", ""),
+                                         .mode = 0100644U};
+    for (size_t i = 0; i < count; ++i) {
+        struct bus_file *file = &d->files[ATTRIBUTES + i];
+        file->path = join(path, "/", attrs[i].name);
+        file->mode = 0100444U;
+        file->length = attrs[i].length;
+        if (file->length == 0) {
+            file->value = join(attrs[i].value, "\n", "");
+        } else {
+            file->value = umalloc(file->length);
+            if (file->value)
+                memcpy(file->value, attrs[i].value, file->length);
+        }
+    }
+    for (size_t i = 1; i < d->count; ++i) {
+        struct bus_file *file = &d->files[i];
+        if (!file->path || !file->value ||
+            strlen(file->path) >= POSIX_MOUNT_PATH_MAX)
             goto failed;
+        if (file->length == 0)
+            file->length = strlen(file->value);
+        if (file->mode == 0120777U && file->length >= POSIX_MOUNT_PATH_MAX)
+            goto failed;
+    }
     d->subsystem =
         d->files[SUBSYSTEM].value +
         (device_class ? sizeof("/sys/class/") : sizeof("/sys/bus/")) - 1;
@@ -158,7 +175,7 @@ static void describe(const struct bus_file *f, uint64_t inode,
         (struct aether_archive_entry){.mode = f->mode,
                                       .identifier = inode,
                                       .links = f->mode == 0040755U ? 2U : 1U,
-                                      .size = f->value ? strlen(f->value) : 0};
+                                      .size = f->length};
     if (f->mode == 0120777U) {
         char *s = link_text[posix_work_current_slot()];
         memcpy(s, f->value, entry->size + 1);
@@ -253,7 +270,7 @@ int posix_hotplug_read(uint64_t inode, uint64_t offset, aether_handle_t memory,
         const struct bus_file *f = &d->files[inode - d->first];
         result = AETHER_POSIX_IS_DIRECTORY;
         if (f->value) {
-            size_t n = strlen(f->value);
+            size_t n = f->length;
             size_t take = offset < n ? n - (size_t)offset : 0;
             if (take > length)
                 take = length;

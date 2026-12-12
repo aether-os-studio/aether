@@ -271,6 +271,20 @@ static volatile sig_atomic_t signal_stack_enabled;
 static sigjmp_buf signal_stack_jump;
 extern void __longjmp_chk(sigjmp_buf env, int value) __attribute__((noreturn));
 
+#if defined(__x86_64__)
+static volatile sig_atomic_t synchronous_signal;
+
+static void illegal_instruction(int number, siginfo_t *info, void *context) {
+    ucontext_t *uc = context;
+    greg_t *registers = uc->uc_mcontext.gregs;
+    synchronous_signal =
+        number == SIGILL && info->si_code == ILL_ILLOPN &&
+        (uintptr_t)info->si_addr == (uintptr_t)registers[REG_RIP] &&
+        registers[REG_TRAPNO] == 6 && uc->uc_mcontext.fpregs != NULL;
+    registers[REG_RIP] += 2;
+}
+#endif
+
 static void alternate_jump(int number) {
     (void)number;
     __longjmp_chk(signal_stack_jump, 1);
@@ -2766,6 +2780,8 @@ static int check_epoll(void) {
         shutdown(pair[1], SHUT_WR) != 0 ||
         epoll_wait(set, events, 1, 100) != 1 ||
         events[0].events != (EPOLLIN | EPOLLRDHUP) ||
+        recv(pair[0], &byte, 1, MSG_DONTWAIT) != 0 ||
+        send(pair[1], &byte, 1, MSG_NOSIGNAL) != -1 || errno != EPIPE ||
         write(pair[0], &byte, 1) != 1 || read(pair[1], &byte, 1) != 1)
         return 319;
     event.events = EPOLLIN;
@@ -3812,11 +3828,14 @@ static int check_socketpair(void) {
     if (getsockopt(pair[0], SOL_SOCKET, SO_TYPE, &kind, &kind_length) != 0 ||
         kind != SOCK_SEQPACKET)
         return 150;
-    if (send(pair[0], second, sizeof(second), 0) != (ssize_t)sizeof(second))
+    if (send(pair[0], second, sizeof(second), 0) != (ssize_t)sizeof(second) ||
+        send(pair[0], first, sizeof(first), 0) != (ssize_t)sizeof(first))
         return 151;
     memset(buffer, 0, sizeof(buffer));
     if (recv(pair[1], buffer, sizeof(buffer), 0) != (ssize_t)sizeof(second) ||
-        memcmp(buffer, second, sizeof(second)) != 0)
+        memcmp(buffer, second, sizeof(second)) != 0 ||
+        recv(pair[1], buffer, sizeof(buffer), 0) != (ssize_t)sizeof(first) ||
+        memcmp(buffer, first, sizeof(first)) != 0)
         return 152;
     if (close(pair[0]) != 0 || close(pair[1]) != 0)
         return 153;
@@ -3978,6 +3997,38 @@ static int check_discarded_rights(bool read_payload) {
 
 /* SCM_RIGHTS shares the sender's open file description. Stream payloads may
  * arrive in parts, but the descriptors accompany the first received bytes. */
+static int check_message_vectors(int pair[2], char *data) {
+    enum { capacity = 65536, room = 4101, prefix = capacity - room };
+    char *received = data + capacity;
+    for (size_t index = 0; index < capacity; ++index)
+        data[index] = (char)(index * 37 + index / 256);
+    struct iovec segments[] = {{NULL, 0},
+                               {data, 37},
+                               {NULL, 0},
+                               {data + 37, capacity - 37},
+                               {data, 1}};
+    struct msghdr sending = {.msg_iov = segments, .msg_iovlen = 5};
+    struct iovec targets[] = {
+        {received, 13}, {NULL, 0}, {received + 13, capacity - 13}};
+    struct msghdr receiving = {.msg_iov = targets, .msg_iovlen = 3};
+    if (sendmsg(pair[0], &sending, MSG_DONTWAIT) != capacity ||
+        sendmsg(pair[0], &sending, MSG_DONTWAIT) != -1 || errno != EAGAIN ||
+        recvmsg(pair[1], &receiving, MSG_DONTWAIT) != capacity ||
+        memcmp(received, data, capacity) != 0)
+        return 1128;
+    memset(received, 0, capacity);
+    if (send(pair[0], data, prefix, 0) != prefix ||
+        sendmsg(pair[0], &sending, MSG_DONTWAIT) != room ||
+        recvmsg(pair[1], &receiving, MSG_DONTWAIT) != capacity ||
+        memcmp(received, data, prefix) != 0 ||
+        memcmp(received + prefix, data, room) != 0 ||
+        send(pair[0], "short", 5, 0) != 5 ||
+        recvmsg(pair[1], &receiving, MSG_DONTWAIT) != 5 ||
+        memcmp(received, "short", 5) != 0 || received[5] != data[5])
+        return 1129;
+    return 0;
+}
+
 static int check_messages(void) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0)
@@ -3997,6 +4048,18 @@ static int check_messages(void) {
                            .msg_iovlen = 1,
                            .msg_control = batch_control.bytes,
                            .msg_controllen = sizeof(batch_control.bytes)};
+    struct msghdr plain = batch;
+    plain.msg_flags = MSG_CTRUNC;
+    plain.msg_namelen = sizeof(struct sockaddr_un);
+    if (recv(pair[1], &batch_byte, 1, MSG_DONTWAIT) != -1 || errno != EAGAIN ||
+        (fcntl(pair[1], F_GETFL) & O_NONBLOCK) != 0 ||
+        send(pair[0], "p", 1, MSG_DONTWAIT | MSG_NOSIGNAL) != 1 ||
+        recv(pair[1], &batch_byte, 1, MSG_PEEK) != 1 || batch_byte != 'p' ||
+        recvmsg(pair[1], &plain, MSG_DONTWAIT | MSG_CMSG_CLOEXEC) != 1 ||
+        batch_byte != 'p' || plain.msg_flags != 0 || plain.msg_namelen != 0 ||
+        plain.msg_controllen != 0)
+        return 1127;
+    batch_byte = 'b';
     struct cmsghdr *batch_cmsg = CMSG_FIRSTHDR(&batch);
     batch_cmsg->cmsg_level = SOL_SOCKET;
     batch_cmsg->cmsg_type = SCM_RIGHTS;
@@ -4026,7 +4089,10 @@ static int check_messages(void) {
         recvmsg(pair[1], &large_message, 0) != 4 ||
         large_message.msg_flags != 0 || memcmp(large, "test", 4))
         return 1109;
+    int vector_error = check_message_vectors(pair, large);
     free(large);
+    if (vector_error != 0)
+        return vector_error;
     int pending = -1;
     if (ioctl(pair[1], FIONREAD, &pending) != 0 || pending != 0 ||
         ioctl(pair[1], FIONREAD, NULL) != -1 || errno != EFAULT ||
@@ -4163,7 +4229,8 @@ static int check_messages(void) {
     if (sendmsg(pair[0], &out, 0) != (ssize_t)sizeof(first) ||
         close(last[0]) != 0)
         return 219;
-    if (write(pair[0], second, sizeof(second)) != (ssize_t)sizeof(second))
+    if (send(pair[0], second, sizeof(second), MSG_NOSIGNAL) !=
+        (ssize_t)sizeof(second))
         return 220;
     memset(&answer, 0, sizeof(answer));
     memset(received, 0, sizeof(received));
@@ -5264,7 +5331,20 @@ static int check_pipes(void) {
         write(pair[1], buffer, 1) != -1 || errno != EPIPE ||
         close(pair[1]) != 0 ||
         atomic_load_explicit(&io_interrupts, memory_order_relaxed) != 1 ||
-        sigaction(SIGPIPE, &previous, NULL) != 0)
+        socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0)
+        return 72;
+    for (unsigned int index = 0; index < 16; ++index)
+        if (send(pair[1], buffer, sizeof(buffer), MSG_DONTWAIT) !=
+            sizeof(buffer))
+            return 72;
+    if (send(pair[1], buffer, 1, MSG_DONTWAIT) != -1 || errno != EAGAIN ||
+        recv(pair[0], buffer, 1, 0) != 1 ||
+        send(pair[1], buffer, 1, MSG_DONTWAIT) != 1 || close(pair[0]) != 0 ||
+        send(pair[1], buffer, 1, MSG_NOSIGNAL) != -1 || errno != EPIPE ||
+        atomic_load_explicit(&io_interrupts, memory_order_relaxed) != 1 ||
+        send(pair[1], buffer, 1, 0) != -1 || errno != EPIPE ||
+        atomic_load_explicit(&io_interrupts, memory_order_relaxed) != 2 ||
+        close(pair[1]) != 0 || sigaction(SIGPIPE, &previous, NULL) != 0)
         return 72;
     if (pipe(pair) != 0)
         return 76;
@@ -5602,6 +5682,11 @@ static int check_fixed_memory(void) {
         return 1;
     area[0] = 17;
     area[2 * page] = 29;
+    if (mmap(area, page, PROT_NONE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
+             0) != MAP_FAILED ||
+        errno != EEXIST || area[0] != 17)
+        return 1;
     if (munmap(area + page, page) != 0 ||
         mmap(area, 3 * page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
              -1, 0) != area ||
@@ -6056,6 +6141,17 @@ static int stage_signal_stack(void) {
                error, signal_stack_error, errno);
         return error;
     }
+#if defined(__x86_64__)
+    struct sigaction illegal = {.sa_sigaction = illegal_instruction,
+                                .sa_flags = SA_SIGINFO};
+    struct sigaction previous;
+    sigemptyset(&illegal.sa_mask);
+    if (sigaction(SIGILL, &illegal, &previous) != 0)
+        return 1;
+    __asm__ volatile("ud2");
+    if (sigaction(SIGILL, &previous, NULL) != 0 || !synchronous_signal)
+        return 1;
+#endif
     puts("libc: alternate signal stack, nesting and inheritance passed");
     return 0;
 }

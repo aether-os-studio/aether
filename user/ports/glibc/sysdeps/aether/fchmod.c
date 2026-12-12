@@ -32,12 +32,10 @@
 
 /* Change the permissions of the file referenced by FD to MODE.  */
 int __fchmod(int fd, mode_t mode) {
-    if (fd < 0)
-        return __aether_finish(EBADF);
     struct aether_posix_control control = {
         .version = AETHER_POSIX_VERSION,
         .operation = AETHER_POSIX_FCHMOD,
-        .arguments = {(uint64_t)(uint32_t)fd, (uint64_t)mode & 07777U}};
+        .arguments = {(uint64_t)(uint32_t)fd, (uint64_t)mode}};
     return __aether_finish(__aether_posix_request(&control, 0, 0, NULL, NULL));
 }
 weak_alias(__fchmod, fchmod)

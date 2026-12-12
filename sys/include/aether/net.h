@@ -26,6 +26,12 @@
 #define AETHER_NET_PACKET_DGRAM 5U
 #define AETHER_NET_PING 6U
 
+enum aether_net_tcp_option {
+    AETHER_NET_TCP_KEEPIDLE = 0x10004,
+    AETHER_NET_TCP_KEEPINTVL,
+    AETHER_NET_TCP_KEEPCNT,
+};
+
 /* Appended after the offered payload on an error-queue receive, when there is
  * room. The POSIX server converts this record to sock_extended_err. */
 struct aether_net_error {
@@ -62,7 +68,8 @@ enum aether_net_operation {
     AETHER_NET_WIFI_REGISTER,
     AETHER_NET_WIFI_CLOSE,
     AETHER_NET_WIFI_EVENT,
-    AETHER_NET_WIFI_LINK
+    AETHER_NET_WIFI_LINK,
+    AETHER_NET_GET_OPTION
 };
 
 #define AETHER_NET_POSIX_SERVICE "net/posix"

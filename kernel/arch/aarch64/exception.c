@@ -53,7 +53,7 @@ static void handle_interrupts(void) {
     }
 }
 
-static bool linux_gateway_enter(struct arch_frame *frame, uint64_t gateway) {
+static bool syscall_gateway_enter(struct arch_frame *frame, uint64_t gateway) {
     struct aether_registers saved = {0};
     uint64_t stack = frame->sp;
     if (stack < PAGE_SIZE + sizeof(saved) + AETHER_VECTOR_STATE_ALIGNMENT ||
@@ -77,18 +77,26 @@ static bool linux_gateway_enter(struct arch_frame *frame, uint64_t gateway) {
 
 static void system_call(struct arch_frame *frame) {
     uint64_t number = frame->registers[8];
-    if ((number & ~UINT64_C(0xffff)) == AETHER_NATIVE_SYSCALL_TAG) {
+    if (syscall_is_native(number)) {
         number &= ~(uint64_t)AETHER_NATIVE_SYSCALL_TAG;
         frame->registers[0] =
             (uint64_t)syscall_dispatch(number, &frame->registers[0]);
         return;
     }
-    uint64_t gateway = program_linux_gateway(thread_current());
-    if (gateway == 0)
+    uint64_t gateway = program_syscall_gateway(thread_current());
+    uint64_t arguments[6];
+    for (size_t index = 0; index < ARRAY_SIZE(arguments); ++index)
+        arguments[index] = frame->registers[index];
+    int64_t result;
+    if (program_seccomp_apply(thread_current(), (uint32_t)number, arguments,
+                              UINT32_C(0xc00000b7), frame->pc, &result)) {
+        frame->registers[0] = (uint64_t)result;
+    } else if (gateway == 0) {
         frame->registers[0] = (uint64_t)-38;
-    else if (!linux_gateway_enter(frame, gateway))
+    } else if (!syscall_gateway_enter(frame, gateway)) {
         thread_fault_current(frame->syndrome, frame->sp, frame->pc,
                              AETHER_FAULT);
+    }
 }
 
 static void user_abort(struct arch_frame *frame, unsigned int class) {
