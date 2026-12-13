@@ -14,6 +14,7 @@ config BLOCKSERVER file /drivers/blockserver.elf @sysroot/drivers/blockserver.el
 config XHCI        file /drivers/xhci.elf @sysroot/drivers/xhci.elf
 config USBHID      file /drivers/usbhid.elf @sysroot/drivers/usbhid.elf
 config NETSERVER   file /drivers/netserver.elf @sysroot/drivers/netserver.elf
+config VIRTIO_SOUND file /drivers/virtio-sound.elf @sysroot/drivers/virtio-sound.elf
 config DISPLAY     file /drivers/display.elf @sysroot/drivers/display.elf
 config SIMPLE      file /drivers/simple.elf @sysroot/drivers/simple.elf
 config FBCON       file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf

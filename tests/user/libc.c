@@ -3040,6 +3040,40 @@ static int check_eventfd(void) {
 
 /* timerfd(2), which is a deadline a program waits on rather than a sleep it
  * takes. */
+static void *rearm_timerfd(void *argument) {
+    int descriptor = *(int *)argument;
+    usleep(50000);
+    struct itimerspec setting = {.it_value = {0, 20000000}};
+    return (void *)(intptr_t)timerfd_settime(descriptor, 0, &setting, NULL);
+}
+
+static int check_timerfd_rearm(int timer) {
+    int epoll = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event event = {.events = EPOLLIN, .data.fd = timer};
+    if (epoll < 0 || epoll_ctl(epoll, EPOLL_CTL_ADD, timer, &event) != 0)
+        return 362;
+    for (unsigned int mode = 0; mode < 4; ++mode) {
+        /* Arm an inactive timer, or shorten a deadline already being waited
+         * on, from another thread. Both poll and epoll must notice rearming. */
+        struct itimerspec setting = {.it_value = {mode & 1 ? 2 : 0, 0}};
+        if (timerfd_settime(timer, 0, &setting, NULL) != 0)
+            return 363;
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, rearm_timerfd, &timer) != 0)
+            return 364;
+        struct pollfd entry = {.fd = timer, .events = POLLIN};
+        int ready =
+            mode < 2 ? poll(&entry, 1, 500) : epoll_wait(epoll, &event, 1, 500);
+        void *result;
+        if (pthread_join(thread, &result) != 0 || result != NULL || ready != 1)
+            return 365;
+        uint64_t fired;
+        if (read(timer, &fired, sizeof(fired)) != sizeof(fired) || fired != 1)
+            return 366;
+    }
+    return close(epoll) != 0 ? 367 : 0;
+}
+
 static int check_timerfd(void) {
     int timer = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
     if (timer < 0)
@@ -3107,6 +3141,9 @@ static int check_timerfd(void) {
     errno = 0;
     if (timerfd_create(CLOCK_REALTIME_ALARM, 0) != -1 || errno != ENOTSUP)
         return 360;
+    int rearm_error = check_timerfd_rearm(timer);
+    if (rearm_error != 0)
+        return rearm_error;
     if (close(timer) != 0)
         return 361;
     /* Closed, so no longer a descriptor at all. */
@@ -5373,6 +5410,15 @@ static int check_pipes(void) {
         lseek(pair[0], 0, SEEK_CUR) != -1 || errno != ESPIPE ||
         isatty(pair[0]) != 0 || errno != ENOTTY)
         return 70;
+    /* writev uses the server's message path even for an ordinary pipe. Its
+     * bytes must remain a stream that can be read across vector boundaries. */
+    struct iovec vectors[] = {{.iov_base = "ab", .iov_len = 2},
+                              {.iov_base = "cde", .iov_len = 3}};
+    if (writev(pair[1], vectors, 2) != 5 || read(pair[0], buffer, 3) != 3 ||
+        memcmp(buffer, "abc", 3) != 0 || read(pair[0], buffer, 3) != 2 ||
+        memcmp(buffer, "de", 2) != 0)
+        return 70;
+    memset(buffer, 0x5a, sizeof(buffer));
     for (unsigned int index = 0; index < 16; ++index)
         if (write(pair[1], buffer, sizeof(buffer)) != sizeof(buffer))
             return 71;
@@ -6276,6 +6322,83 @@ static int stage_thread_stacks(void) {
     return 0;
 }
 
+static int check_eventfd_rights(void) {
+    int pair[2], original = eventfd(17, EFD_NONBLOCK),
+                 semaphore = eventfd(3, EFD_SEMAPHORE | EFD_NONBLOCK);
+    if (original < 0 || semaphore < 0 ||
+        socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0)
+        return 1180;
+    char byte = 'e';
+    struct iovec vector = {&byte, 1};
+    union message_control control;
+    int sent[2] = {original, semaphore};
+    message_rights(&control, sent, 2);
+    struct msghdr message = {.msg_iov = &vector,
+                             .msg_iovlen = 1,
+                             .msg_control = control.space,
+                             .msg_controllen = CMSG_SPACE(sizeof(sent))};
+    if (sendmsg(pair[0], &message, 0) != 1 || close(original) != 0 ||
+        close(semaphore) != 0)
+        return 1181;
+    memset(&control, 0, sizeof(control));
+    message.msg_controllen = sizeof(control);
+    if (recvmsg(pair[1], &message, MSG_CMSG_CLOEXEC) != 1 ||
+        (message.msg_flags & MSG_CTRUNC))
+        return 1182;
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&message);
+    int received[2];
+    if (cmsg == NULL || cmsg->cmsg_level != SOL_SOCKET ||
+        cmsg->cmsg_type != SCM_RIGHTS ||
+        cmsg->cmsg_len != CMSG_LEN(sizeof(received)))
+        return 1183;
+    memcpy(received, CMSG_DATA(cmsg), sizeof(received));
+    uint64_t value;
+    if (!(fcntl(received[0], F_GETFD) & FD_CLOEXEC) ||
+        !(fcntl(received[1], F_GETFD) & FD_CLOEXEC) ||
+        eventfd_read(received[1], &value) != 0 || value != 1 ||
+        eventfd_read(received[1], &value) != 0 || value != 1 ||
+        fcntl(received[0], F_SETFD, 0) != 0)
+        return 1184;
+    pid_t child = fork();
+    if (child < 0)
+        return 1185;
+    if (child == 0) {
+        char inherited[24], closed[24];
+        snprintf(inherited, sizeof(inherited), "%d", received[0]);
+        snprintf(closed, sizeof(closed), "%d", received[1]);
+        execl("/proc/self/exe", "/proc/self/exe", "eventfd-exec-check",
+              inherited, closed, (char *)NULL);
+        _exit(1);
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0 ||
+        (fcntl(received[0], F_GETFL) & O_NONBLOCK) != 0 ||
+        eventfd_read(received[0], &value) != 0 || value != 42 ||
+        eventfd_read(received[1], &value) != 0 || value != 1)
+        return 1186;
+    if (close(received[0]) || close(received[1]) || close(pair[0]) ||
+        close(pair[1]))
+        return 1187;
+    /* Exceed the old libc-only eventfd table and exercise mapping cleanup. */
+    int *many = calloc(80, sizeof(*many));
+    if (many == NULL)
+        return 1188;
+    for (size_t i = 0; i < 80; ++i) {
+        many[i] = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (many[i] < 0 || eventfd_write(many[i], i + 1) != 0)
+            return 1188;
+    }
+    for (size_t i = 0; i < 80; ++i)
+        if (eventfd_read(many[i], &value) != 0 || value != i + 1 ||
+            close(many[i]))
+            return 1189;
+    free(many);
+    puts("libc: eventfd SCM_RIGHTS, exec inheritance and dynamic allocation "
+         "passed");
+    return 0;
+}
+
 static int stage_unix_messages(void) {
     int error = check_async_io();
     if (error == 0)
@@ -6286,6 +6409,8 @@ static int stage_unix_messages(void) {
         error = check_discarded_rights(true);
     if (error == 0)
         error = check_memfd_namespace();
+    if (error == 0)
+        error = check_eventfd_rights();
     if (error != 0) {
         fprintf(stderr, "libc: Unix messages stage=%d errno=%d\n", error,
                 errno);
@@ -6303,7 +6428,70 @@ static int (*const stage_table[])(void) = {
     stage_thread_stacks, stage_unix_messages, check_poll_cache,
 };
 
+static int check_proc_root(void) {
+    char path[64], target[64];
+    snprintf(path, sizeof(path), "/proc/%d/root", (int)getpid());
+    ssize_t length = readlink(path, target, sizeof(target));
+    if (length != 1 || target[0] != '/')
+        return 1;
+    int root = open("/proc/self/root", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    struct stat actual, expected;
+    int result =
+        root < 0 || fstat(root, &actual) != 0 || stat("/", &expected) != 0 ||
+        actual.st_dev != expected.st_dev || actual.st_ino != expected.st_ino;
+    if (root >= 0)
+        close(root);
+    return result;
+}
+
+static int check_scheduler_policy(void) {
+    struct sched_param original, realtime = {.sched_priority = 10};
+    if (sched_get_priority_min(SCHED_FIFO) != 1 ||
+        sched_get_priority_max(SCHED_FIFO) != 99 ||
+        sched_get_priority_min(SCHED_RR) != 1 ||
+        sched_get_priority_max(SCHED_RR) != 99)
+        return 6;
+    int policy = sched_getscheduler(0);
+    if (policy < 0 || sched_getparam(0, &original) != 0)
+        return 1;
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_RTPRIO, &limit) != 0)
+        return 2;
+    if (geteuid() != 0 && limit.rlim_cur < (rlim_t)realtime.sched_priority)
+        return 0;
+    if (sched_setscheduler(0, SCHED_FIFO, &realtime) != 0)
+        return 3;
+    if (sched_getscheduler(0) != SCHED_FIFO ||
+        sched_getparam(0, &realtime) != 0 || realtime.sched_priority != 10) {
+        struct sched_param normal = {.sched_priority = 0};
+        (void)sched_setscheduler(0, policy, &normal);
+        return 4;
+    }
+    if (sched_setscheduler(0, SCHED_RR, &realtime) != 0 ||
+        sched_getscheduler(0) != SCHED_RR) {
+        struct sched_param normal = {.sched_priority = 0};
+        (void)sched_setscheduler(0, policy, &normal);
+        return 7;
+    }
+    struct sched_param normal = {.sched_priority = 0};
+    if (sched_setscheduler(0, policy, &normal) != 0 ||
+        sched_getscheduler(0) != policy)
+        return 5;
+    return 0;
+}
+
 int main(int count, char **arguments) {
+    if (count == 4 && strcmp(arguments[1], "eventfd-exec-check") == 0) {
+        int inherited = atoi(arguments[2]), closed = atoi(arguments[3]);
+        uint64_t value;
+        if (fcntl(closed, F_GETFD) != -1 || errno != EBADF ||
+            !(fcntl(inherited, F_GETFL) & O_NONBLOCK) ||
+            eventfd_read(inherited, &value) != 0 || value != 17 ||
+            fcntl(inherited, F_SETFL, 0) != 0 ||
+            eventfd_write(inherited, 42) != 0)
+            return 1;
+        return 0;
+    }
     if (count == 2 && strcmp(arguments[1], "file-paths-check") == 0) {
         return stage_file_paths();
     }
@@ -6541,6 +6729,16 @@ int main(int count, char **arguments) {
         ether_aton("gg:0B:aa:1:fe:ff") != NULL)
         return 38;
 
+    int scheduler_error = check_scheduler_policy();
+    if (scheduler_error != 0) {
+        printf("libc: real-time scheduler stage=%d errno=%d\n", scheduler_error,
+               errno);
+        return scheduler_error;
+    }
+    if (check_proc_root() != 0) {
+        printf("libc: proc root link failed, errno=%d\n", errno);
+        return 1;
+    }
     int console_error = check_console();
     if (console_error != 0) {
         char failure[64];
@@ -6566,6 +6764,8 @@ int main(int count, char **arguments) {
         pipe_error = check_epoll();
     if (pipe_error == 0)
         pipe_error = check_eventfd();
+    if (pipe_error == 0)
+        pipe_error = check_eventfd_rights();
     if (pipe_error == 0)
         pipe_error = check_timerfd();
     if (pipe_error == 0)

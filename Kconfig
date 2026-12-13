@@ -51,6 +51,19 @@ config NETSERVER
 	  host controller, hotplugged RNDIS network devices such as a
 	  phone sharing its connection.
 
+config SOUND
+	bool "Sound drivers"
+	default y
+	help
+	  Enable sound support and its configured drivers.
+
+config VIRTIO_SOUND
+	bool "Virtio sound driver"
+	depends on SOUND
+	default y
+	help
+	  Enable the virtio-sound driver using the Aether sound protocol.
+
 endmenu
 
 menu "Graphics"

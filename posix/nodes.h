@@ -27,6 +27,7 @@ struct posix_device {
     struct session_link link;
     char name[AETHER_POSIX_NAME_MAX];
     uint32_t mode;
+    uint32_t uid, gid;
     uint64_t device;
     uint64_t size;
     char subsystem[POSIX_DEVICE_SUBSYSTEM_MAX];

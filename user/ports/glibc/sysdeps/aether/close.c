@@ -49,6 +49,7 @@ int __close(int fd) {
        is what closes it. */
     if (__aether_local_close(fd))
         return 0;
+    __aether_eventfd_forget(fd);
 
     struct aether_posix_control control = {
         .version = AETHER_POSIX_VERSION,

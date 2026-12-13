@@ -45,6 +45,12 @@ static void write_address(struct virtio_transport *transport, size_t offset,
     write_register(transport, offset + 4, (uint32_t)(address >> 32));
 }
 
+static uint16_t queue_size(struct virtio_transport *transport, uint16_t index) {
+    write_register(transport, 0x30, index);
+    uint32_t size = read_register(transport, 0x34);
+    return size <= UINT16_MAX ? (uint16_t)size : 0;
+}
+
 static int setup_queue(struct virtio_transport *transport, uint16_t index,
                        uint16_t size, uint64_t descriptors, uint64_t available,
                        uint64_t used) {
@@ -89,6 +95,7 @@ static const struct virtio_transport_ops mmio_ops = {
     .set_features = set_features,
     .status = get_status,
     .set_status = set_status,
+    .queue_size = queue_size,
     .queue = setup_queue,
     .notify = notify,
     .config = config,

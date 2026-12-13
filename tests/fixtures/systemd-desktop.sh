@@ -35,6 +35,7 @@ while [ "$attempt" -lt 5 ]; do
 done
 echo 'systemd: network queries responsive'
 systemctl is-active --quiet display-manager.service
+systemctl start aether-pipewire-check.service
 /bin/sh /systemd-check.sh
 trap - EXIT
 echo 'systemd: desktop and network ready'

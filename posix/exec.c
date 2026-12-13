@@ -383,6 +383,20 @@ int posix_exec_begin(struct posix_process *process, aether_handle_t memory,
     }
     posix_name_process(process, arguments.path);
     replacement->thread = (uint64_t)thread;
+    /* Exec replaces the image and its native thread, but retains the calling
+     * thread's scheduling policy and priority. Apply them before it can run. */
+    struct aether_thread_scheduler scheduling;
+    result =
+        (int)aether_call6(AETHER_SYS_THREAD_SCHEDULER_INFO, process->thread,
+                          (uintptr_t)&scheduling, 0, 0, 0, 0);
+    if (result == AETHER_OK)
+        result =
+            (int)aether_call6(AETHER_SYS_THREAD_SCHEDULER, replacement->thread,
+                              scheduling.policy, scheduling.priority, 0, 0, 0);
+    if (result != AETHER_OK) {
+        discard(replacement);
+        return result;
+    }
     replacement->cookie = completion->cookie;
     replacement->deadline =
         (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + UINT64_C(4000000000);

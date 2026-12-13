@@ -170,6 +170,56 @@ class FrameworkTests(unittest.TestCase):
             log.write_text("stage one\n[ERROR] init: a service died\n")
             self.assertEqual(check(log, "stage one"), 1)
 
+    def test_plasma_audio_requires_three_recorded_stereo_tones(self):
+        import struct
+        import wave
+        from contextlib import redirect_stdout
+        import verify
+
+        markers = ("systemd: Plasma desktop session ready\n"
+                   "policy FIFO priority 88\n"
+                   "systemd: PipeWire ALSA playback passed\n"
+                   "Server Name: PulseAudio (on PipeWire 1.6)\n"
+                   "policy FIFO priority 83\n"
+                   "systemd: Pulse playback passed\n"
+                   "plasma-audio: KDE volume feedback submitted\n"
+                   "systemd: Plasma PipeWire audio passed\n")
+        rate = 8000
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "guest.log"
+            log.write_text(markers)
+            recording = Path(temporary) / "audio.wav"
+
+            def check(count=3, frequency=440, right=True, placeholder=False,
+                      gap=0, length=1):
+                tone = b"".join(struct.pack("<hh", value, value if right else 0)
+                                for frame in range(rate)
+                                for value in [500 if (frame * frequency * 2 // rate) & 1 else -500])
+                tone = tone[:int(len(tone) * length)]
+                middle = len(tone) // 8 * 4
+                tone = tone[:middle] + b"\0" * (int(rate * gap) * 4) + tone[middle:]
+                with wave.open(str(recording), "wb") as wav:
+                    wav.setparams((2, 2, rate, 0, "NONE", "not compressed"))
+                    wav.writeframes((tone + b"\0" * (rate * 4 // 2)) * count)
+                if placeholder:
+                    data = bytearray(recording.read_bytes())
+                    data[4:8] = data[40:44] = b"\0" * 4
+                    recording.write_bytes(data)
+                with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                    return verify.pipewire_main(["--log", str(log), "--wav",
+                                                 str(recording), "--plasma"])
+
+            self.assertEqual(check(), 0)
+            self.assertEqual(check(placeholder=True), 0)
+            self.assertEqual(check(gap=0.08), 0)
+            self.assertEqual(check(count=2), 1)
+            self.assertEqual(check(right=False), 1)
+            self.assertEqual(check(frequency=880), 1)
+            self.assertEqual(check(length=0.5), 1)
+            self.assertEqual(check(gap=0.4), 1)
+            log.write_text(markers.replace("plasma-audio: KDE volume feedback submitted\n", ""))
+            self.assertEqual(check(), 1)
+
     def test_merged_check_markers_can_be_unordered(self):
         import verify
 

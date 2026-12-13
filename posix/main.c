@@ -28,6 +28,7 @@
 #include "procfs.h"
 #include "pty.h"
 #include "signal.h"
+#include "soundclient.h"
 #include "sysfs.h"
 #include "terminal.h"
 #include "vfs.h"
@@ -109,7 +110,7 @@ static void worker_done(size_t slot) {
 }
 
 /* Driver completions are handled independently of request dispatch. */
-#define POSIX_SERVICE_QUEUES (13U + POSIX_FSCLIENT_SESSIONS - 1U)
+#define POSIX_SERVICE_QUEUES (14U + POSIX_FSCLIENT_SESSIONS - 1U)
 #define POSIX_SERVICE_INTERVAL UINT64_C(1000000)
 
 static struct aether_archive archive;
@@ -1191,6 +1192,8 @@ static void dispatch(struct posix_request *request,
      * the request rather than as an argument. */
     case AETHER_POSIX_MEMFD_CREATE:
     case AETHER_POSIX_PIDFD_OPEN:
+    case AETHER_POSIX_EVENTFD_CREATE:
+    case AETHER_POSIX_EVENTFD_MEMORY:
         used = 2;
         break;
     case AETHER_POSIX_MEMFD_ADOPT:
@@ -1227,6 +1230,7 @@ static void dispatch(struct posix_request *request,
     case AETHER_POSIX_UID:
     case AETHER_POSIX_GID:
     case AETHER_POSIX_CAPABILITY:
+    case AETHER_POSIX_SCHEDULER:
         used = 4;
         break;
     case AETHER_POSIX_PRCTL:
@@ -1987,6 +1991,9 @@ static void dispatch(struct posix_request *request,
     case AETHER_POSIX_SETRLIMIT:
         result = posix_rlimit_set(process, &control);
         break;
+    case AETHER_POSIX_SCHEDULER:
+        result = posix_scheduler(process, &control, completion->sender_thread);
+        break;
     case AETHER_POSIX_GETPRIORITY:
     case AETHER_POSIX_SETPRIORITY:
         result = posix_priority(process, &control);
@@ -2011,6 +2018,12 @@ static void dispatch(struct posix_request *request,
         arguments[0] = 0;
         break;
     }
+    case AETHER_POSIX_EVENTFD_CREATE:
+        result = posix_eventfd_create(process, &control, page_size);
+        break;
+    case AETHER_POSIX_EVENTFD_MEMORY:
+        result = posix_eventfd_memory(process, &control, page_size);
+        break;
     case AETHER_POSIX_MEMFD_CREATE:
         /* The name is the request's memory and the two flags are the whole of
          * the arguments, so a bit that is not one of them is a request this
@@ -2353,6 +2366,7 @@ static bool immediate_request(const struct aether_completion *completion) {
     case AETHER_POSIX_PRCTL:
     case AETHER_POSIX_GETRLIMIT:
     case AETHER_POSIX_SETRLIMIT:
+    case AETHER_POSIX_SCHEDULER:
     case AETHER_POSIX_FD_GET:
     case AETHER_POSIX_FD_SETFD:
     case AETHER_POSIX_FD_SETFL:
@@ -2552,6 +2566,7 @@ static void service_main(void) {
         (void)posix_drmclient_start(boot->endpoint);
         (void)posix_cdevclient_start(boot->endpoint, page_size);
         (void)posix_inputclient_start(boot->endpoint, page_size);
+        (void)posix_soundclient_start(boot->endpoint, page_size);
         struct aether_queue_wait observed[POSIX_SERVICE_QUEUES];
         size_t count = 3;
         posix_pipe_observe(&observed[0]);
@@ -2585,6 +2600,8 @@ static void service_main(void) {
             ++count;
         if (posix_inputclient_watching())
             posix_inputclient_observe(&observed[count++]);
+        if (posix_soundclient_watching())
+            posix_soundclient_observe(&observed[count++]);
         bool work = posix_pager_serve();
         posix_pager_collect(now);
         work = posix_pipe_poll(now) || work;
@@ -2596,6 +2613,7 @@ static void service_main(void) {
         work = posix_cdevclient_poll() || work;
         work = posix_usbclient_poll(boot->endpoint, now) || work;
         work = posix_inputclient_poll() || work;
+        work = posix_soundclient_poll(boot->endpoint, now) || work;
         work = posix_async_poll() || work;
         posix_terminal_flush();
         if (work) {

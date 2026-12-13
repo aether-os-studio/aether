@@ -1,17 +1,8 @@
 /* `eventfd`: a counter a program can wait on.
 
-   This is the second of the four descriptors the library keeps for itself, and
-   the simplest: the object is a number, and the whole of its behaviour is when
-   that number makes it readable and what a read of it takes away. Nothing here
-   is a request to anything -- there is no server object, because a counter
-   needs nothing from a server.
-
-   Reading and writing it are ordinary `read` and `write`, which is how every
-   caller of this actually uses it. What is created here is only the
-   descriptor, and the rules are carried out in `event-local.c`, where the
-   table is: a read takes the whole count, or one off it in semaphore mode, and
-   an empty counter either waits or is told to come back, which is the whole of
-   what `EFD_SEMAPHORE` and `EFD_NONBLOCK` mean.
+   The POSIX server owns the open description, allowing counters to survive
+   exec and travel through SCM_RIGHTS. The counter and wake sequence are shared
+   memory, so reads, writes and polls run locally in `event-local.c`.
 
    Copyright (C) 2007-2026 Free Software Foundation, Inc.
    This file is part of the GNU C Library.

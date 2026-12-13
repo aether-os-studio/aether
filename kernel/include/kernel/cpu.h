@@ -28,6 +28,7 @@ struct cpu {
     atomic_uint_fast64_t notifications;
     atomic_bool need_reschedule;
     atomic_bool wake_preempt;
+    atomic_bool yielded;
     struct arch_cpu arch;
     struct address_space *address_space;
     struct run_queue run_queue;

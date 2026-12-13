@@ -72,21 +72,18 @@ void __aether_local_fork(void) attribute_hidden;
    the same reason: what needs one level is a monitor that is itself an epoll,
    and nothing has needed five. */
 #define AETHER_EPOLL_DEPTH_LIMIT 4
-#define AETHER_EVENTFD_LIMIT 32
 #define AETHER_TIMERFD_LIMIT 32
 #define AETHER_SIGNALFD_LIMIT 16
 
 /* Where the library's own descriptors come from, and the first number no
    server descriptor can be: see the note above. */
 #define AETHER_LOCAL_FD_LIMIT                                                  \
-    (AETHER_EPOLL_SET_LIMIT + AETHER_EVENTFD_LIMIT + AETHER_TIMERFD_LIMIT +    \
-     AETHER_SIGNALFD_LIMIT)
+    (AETHER_EPOLL_SET_LIMIT + AETHER_TIMERFD_LIMIT + AETHER_SIGNALFD_LIMIT)
 #define AETHER_LOCAL_FIRST_FD ((int)AETHER_POSIX_FD_LIMIT)
 
 /* Which of the four tables a descriptor's object is in. */
 enum aether_local_kind {
     AETHER_LOCAL_EPOLL,
-    AETHER_LOCAL_EVENTFD,
     AETHER_LOCAL_TIMERFD,
     AETHER_LOCAL_SIGNALFD
 };
@@ -147,6 +144,7 @@ struct aether_epoll_set {
    it readable is not an event that happened but the clock having passed the
    deadline, which is why there is no counter to increment anywhere. */
 struct aether_timerfd {
+    _Atomic uint32_t sequence;
     bool used;
     size_t references;
     bool nonblock;
@@ -175,10 +173,14 @@ extern struct aether_signalfd aether_local_signalfds[AETHER_SIGNALFD_LIMIT];
 
 struct aether_local_descriptor *__aether_local_for(int descriptor);
 struct aether_epoll_set *__aether_epoll_for(int descriptor);
+void __aether_eventfd_forget(int descriptor) attribute_hidden;
 int __aether_eventfd_create(unsigned int count, int flags) attribute_hidden;
 int __aether_eventfd_memory(int descriptor,
                             aether_handle_t *memory) attribute_hidden;
 struct aether_timerfd *__aether_timerfd_for(int descriptor);
+void __aether_timerfd_lock(void) attribute_hidden;
+void __aether_timerfd_unlock(void) attribute_hidden;
+void __aether_timerfd_notify(struct aether_timerfd *timer) attribute_hidden;
 struct aether_signalfd *__aether_signalfd_for(int descriptor);
 
 /* A number for an object that already exists: what creating one of these does,

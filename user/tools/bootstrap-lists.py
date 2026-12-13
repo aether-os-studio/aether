@@ -54,6 +54,7 @@ NATIVE_COMPONENT_INPUTS = {
     "console": ["drivers/console"],
     "libvirtio": ["drivers/virtio"],
     "libdrmdrv": ["drivers/gpu/libdrmdrv"],
+    "libsnd": ["drivers/sound/libsnd"],
     "libusb": ["drivers/usb/libusb", "drivers/usb/include/aether"],
     "virtio-blk": ["drivers/block/virtio-blk",
                    "drivers/block/blockserver/device.h"],
@@ -61,6 +62,7 @@ NATIVE_COMPONENT_INPUTS = {
                     "drivers/block/usb-msc"],
     "virtio-net": ["drivers/net/virtio-net",
                    "drivers/net/netserver/device.h"],
+    "virtio-sound": ["drivers/sound/virtio-sound", "drivers/sound/libsnd"],
     "netserver": ["drivers/net/netserver", "drivers/net/usb-rndis"],
     "virtio-gpu": ["drivers/gpu/virtio-gpu",
                    "drivers/gpu/display/device.h"],
@@ -197,7 +199,7 @@ def input_paths(package, arch, sources):
         if args[1] == "libdriver":
             paths.append(REPO_ROOT / "sys/libdriver/include/aether")
         if args[1] not in ("libsys", "libnative", "libdriver", "libposix",
-                           "libvirtio", "libdrmdrv", "libusb", "liblwip", "liblcompat"):
+                           "libvirtio", "libdrmdrv", "libsnd", "libusb", "liblwip", "liblcompat"):
             paths.extend((REPO_ROOT / "sys/libsys/arch" / arch,
                           REPO_ROOT / "user/arch" / arch / "program.ld"))
     elif script == "build-lcompat-runtime.sh":

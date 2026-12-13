@@ -1,0 +1,13 @@
+[Unit]
+Description=Verify audio in a Plasma Wayland desktop session
+Requires=display-manager.service
+After=display-manager.service
+
+[Service]
+Type=oneshot
+User=void
+PAMName=login
+ExecStart=/bin/sh /systemd-plasma-audio.sh
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console

@@ -125,6 +125,13 @@ struct thread *thread_clone(struct thread *source, int *error) {
                                              program_syscall_gateway(source));
     if (*error == AETHER_OK)
         *error = program_seccomp_inherit(source, thread);
+    if (*error == AETHER_OK) {
+        struct aether_thread_scheduler scheduling;
+        *error = scheduler_thread_get_policy(source, &scheduling);
+        if (*error == AETHER_OK)
+            *error = scheduler_thread_set_policy(thread, scheduling.policy,
+                                                 scheduling.priority);
+    }
     if (*error == AETHER_OK)
         scheduler_place_thread(thread);
     program_snapshot_end(&snapshot);

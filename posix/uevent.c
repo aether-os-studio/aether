@@ -82,6 +82,9 @@ static size_t build(char *record, const struct posix_device *device,
     char path[UEVENT_PATH_MAX];
     if (AETHER_DEVICE_MAJOR(device->device) == AETHER_MAJOR_INPUT)
         posix_sysfs_input_path(AETHER_DEVICE_MINOR(device->device), true, path);
+    else if (AETHER_DEVICE_MAJOR(device->device) == AETHER_MAJOR_SOUND)
+        posix_sysfs_sound_path(AETHER_DEVICE_MINOR(device->device),
+                               device->name, path, sizeof(path));
     else
         usnprintf(path, sizeof(path), "class/%s/%s", device->subsystem,
                   basename_of(device->name));
@@ -143,6 +146,12 @@ static void publish_device(const struct posix_device *device,
         posix_sysfs_input_path(AETHER_DEVICE_MINOR(device->device), false,
                                parent);
         (void)posix_uevent_bus("input", parent, "", UEVENT_ACTION_ADD, socket);
+    }
+    if (AETHER_DEVICE_MAJOR(device->device) == AETHER_MAJOR_SOUND) {
+        char parent[80];
+        usnprintf(parent, sizeof(parent), "devices/virtual/sound/card%u",
+                  AETHER_DEVICE_MINOR(device->device) / 32U);
+        (void)posix_uevent_bus("sound", parent, "", UEVENT_ACTION_ADD, socket);
     }
     char record[UEVENT_RECORD_MAX];
     size_t length = build(record, device, UEVENT_ACTION_ADD, ++uevent_sequence);

@@ -54,6 +54,18 @@ struct aether_thread_options {
 /* Reserved option bit: give this thread service wake-up priority. */
 #define AETHER_THREAD_SERVICE 1U
 
+/* Linux-compatible scheduling policies and the real-time priority range. */
+#define AETHER_SCHED_OTHER 0U
+#define AETHER_SCHED_FIFO 1U
+#define AETHER_SCHED_RR 2U
+#define AETHER_SCHED_PRIORITY_MIN 1U
+#define AETHER_SCHED_PRIORITY_MAX 99U
+
+struct aether_thread_scheduler {
+    uint32_t policy;
+    uint32_t priority;
+};
+
 struct aether_thread_clone_result {
     aether_handle_t thread;
     aether_handle_t address_space;

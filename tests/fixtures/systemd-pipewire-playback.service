@@ -1,0 +1,13 @@
+[Unit]
+Description=Verify unprivileged PipeWire audio playback and realtime scheduling
+Requires=multi-user.target
+After=multi-user.target
+
+[Service]
+Type=oneshot
+User=void
+PAMName=login
+ExecStart=/bin/sh /systemd-pipewire.sh
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console

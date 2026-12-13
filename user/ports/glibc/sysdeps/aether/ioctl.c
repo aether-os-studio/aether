@@ -43,6 +43,8 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sound/asound.h>
+#include <stdlib.h>
 #include <sys/sysmacros.h>
 #include <sys/kd.h>
 #include <sys/vt.h>
@@ -166,7 +168,7 @@ static int vt_request(int fd, unsigned long request, void *argument) {
 static int device_request(int fd, uint64_t object, uint64_t request,
                           unsigned long direction, void *argument,
                           size_t room) {
-    if (room == 0 || room > AETHER_POSIX_TRANSFER_MAX)
+    if (room > AETHER_POSIX_TRANSFER_MAX)
         return ENOTTY;
 
     void *address;
@@ -201,6 +203,52 @@ static int device_request(int fd, uint64_t object, uint64_t request,
         memcpy(argument, address, count);
     }
     return 0;
+}
+
+/* Linux xferi contains a process pointer. Send an offset and the PCM bytes in
+   the shared request window; only the POSIX server talks to the sound driver.
+ */
+static int sound_transfer(int fd, uint64_t object, unsigned long request,
+                          struct snd_xferi *transfer) {
+    if (transfer == NULL || (transfer->frames && transfer->buf == NULL))
+        return EFAULT;
+    if (transfer->frames == 0) {
+        transfer->result = 0;
+        return 0;
+    }
+    struct snd_pcm_channel_info channel = {.channel = 0};
+    int error =
+        device_request(fd, object, SNDRV_PCM_IOCTL_CHANNEL_INFO,
+                       _IOC_READ | _IOC_WRITE, &channel, sizeof(channel));
+    if (error)
+        return error;
+    size_t frame_bytes = channel.step / 8U;
+    if (!frame_bytes || channel.step % 8U)
+        return EINVAL;
+    size_t frames =
+        (AETHER_POSIX_TRANSFER_MAX - sizeof(*transfer)) / frame_bytes;
+    if (frames > transfer->frames)
+        frames = transfer->frames;
+    size_t length = sizeof(*transfer) + frames * frame_bytes;
+    struct snd_xferi *packed = malloc(length);
+    if (!packed)
+        return ENOMEM;
+    *packed =
+        (struct snd_xferi){.buf = (void *)sizeof(*transfer), .frames = frames};
+    if (request == SNDRV_PCM_IOCTL_WRITEI_FRAMES)
+        memcpy(packed + 1, transfer->buf, length - sizeof(*transfer));
+    error = device_request(fd, object, request, _IOC_READ | _IOC_WRITE, packed,
+                           length);
+    if (!error &&
+        (packed->result < 0 || (snd_pcm_uframes_t)packed->result > frames))
+        error = EIO;
+    if (!error) {
+        transfer->result = packed->result;
+        if (request == SNDRV_PCM_IOCTL_READI_FRAMES && packed->result > 0)
+            memcpy(transfer->buf, packed + 1, packed->result * frame_bytes);
+    }
+    free(packed);
+    return error;
 }
 
 /* Perform the I/O control operation specified by REQUEST on FD.
@@ -381,6 +429,11 @@ int __ioctl(int fd, unsigned long int request, ...) {
     if (error != 0 || snapshot.object == 0)
         return __aether_finish(error != 0 ? error : EBADF);
 
+    if (request == SNDRV_PCM_IOCTL_WRITEI_FRAMES ||
+        request == SNDRV_PCM_IOCTL_READI_FRAMES)
+        return __aether_finish(
+            sound_transfer(fd, snapshot.object, request, argument));
+
     if (request == FIONREAD)
         return __aether_finish(device_request(
             fd, snapshot.object, request, _IOC_READ, argument, sizeof(int)));
@@ -452,7 +505,13 @@ int __ioctl(int fd, unsigned long int request, ...) {
         error = device_request(fd, snapshot.object, AETHER_POSIX_PTY_UNLOCK,
                                _IOC_WRITE, argument, sizeof(int32_t));
     else {
-        error = device_request(fd, snapshot.object, request, _IOC_DIR(request),
+        unsigned long direction = _IOC_DIR(request);
+        /* ALSA encodes these as _IOR, but both consume an input selector:
+         * the previous device number, or the channel whose layout is read. */
+        if (request == SNDRV_CTL_IOCTL_PCM_NEXT_DEVICE ||
+            request == SNDRV_PCM_IOCTL_CHANNEL_INFO)
+            direction |= _IOC_WRITE;
+        error = device_request(fd, snapshot.object, request, direction,
                                argument, _IOC_SIZE(request));
         /* A device the server refuses is one with a driver behind it, and the
            card is the only driver whose requests this library answers. It is

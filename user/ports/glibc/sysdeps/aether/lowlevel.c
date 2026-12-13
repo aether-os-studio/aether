@@ -16,6 +16,8 @@
 
 #include <errno.h>
 #include <sched.h>
+#include <sys/resource.h>
+#include <unistd.h>
 #include <signal.h>
 #include <sigsetops.h>
 #include <stdarg.h>
@@ -283,10 +285,8 @@ int __aether_rt_tgsigqueueinfo(int thread_group, int thread, int signal,
    count does not come through here either -- `get_nprocs` answers it from the
    kernel's own count.
 
-   The scheduler has one policy, no priority and no parameters, so
-   `sched_setscheduler` is refused for the same reason: `pthread_create` with
-   an explicit policy fails rather than starting a thread under a policy that
-   was never applied. */
+   Scheduling policy and priority are read and changed through the kernel's
+   thread scheduler interface. */
 int __aether_sched_getaffinity(int thread, unsigned long int size, void *set) {
     (void)thread;
     (void)size;
@@ -302,44 +302,56 @@ int __aether_sched_setaffinity(int thread, unsigned long int size,
     return -ENOSYS;
 }
 
-int __aether_sched_setscheduler(int thread, int policy,
-                                const void *parameters) {
-    (void)thread;
-    (void)policy;
-    (void)parameters;
-    return -ENOSYS;
-}
-
-static int scheduler_thread(int identifier) {
+/* POSIX IDs, credentials and resource limits belong to the POSIX server.
+   Native callers instead exercise the authority carried by a thread handle. */
+static int scheduler_request(int identifier, unsigned int operation, int policy,
+                             int priority,
+                             struct aether_posix_control *control) {
     if (identifier < 0)
         return -EINVAL;
-    /* The process ID also names the initial thread in the Linux ABI. */
-    if (identifier == 0 || identifier == __aether_gettid() ||
-        identifier == __getpid())
-        return 0;
-    int64_t thread = aether_program_thread(AETHER_CURRENT_THREAD,
-                                           (uint64_t)(uint32_t)identifier);
-    if (thread == AETHER_NOT_FOUND || thread == AETHER_CLOSED)
-        return -ESRCH;
-    if (thread < 0)
-        return -__aether_errno((int)thread);
-    int result = aether_destroy_handle((aether_handle_t)thread);
-    return result == AETHER_OK ? 0 : -__aether_errno(result);
+    *control = (struct aether_posix_control){
+        .version = AETHER_POSIX_VERSION,
+        .operation = AETHER_POSIX_SCHEDULER,
+        .arguments = {operation, (uint32_t)identifier, (uint32_t)policy,
+                      (uint32_t)priority}};
+    return -__aether_posix_request(control, 0, 0, NULL, NULL);
+}
+
+int __aether_sched_setscheduler(int thread, int policy,
+                                const void *parameters) {
+    if (parameters == NULL)
+        return -EFAULT;
+    struct sched_param requested;
+    memcpy(&requested, parameters, sizeof(requested));
+    struct aether_posix_control control;
+    return scheduler_request(thread, AETHER_POSIX_SCHED_SET, policy,
+                             requested.sched_priority, &control);
+}
+
+int __aether_sched_setparam(int thread, const struct sched_param *parameters) {
+    if (parameters == NULL)
+        return -EFAULT;
+    struct aether_posix_control control;
+    return scheduler_request(thread, AETHER_POSIX_SCHED_SETPARAM, 0,
+                             parameters->sched_priority, &control);
 }
 
 int __aether_sched_getparam(int identifier, struct sched_param *parameters) {
     if (parameters == NULL)
         return -EFAULT;
-    int result = scheduler_thread(identifier);
-    if (result != 0)
-        return result;
-    parameters->sched_priority = 0;
-    return 0;
+    struct aether_posix_control control;
+    int result =
+        scheduler_request(identifier, AETHER_POSIX_SCHED_GET, 0, 0, &control);
+    if (result == 0)
+        parameters->sched_priority = (int)control.arguments[1];
+    return result;
 }
 
 int __aether_sched_getscheduler(int identifier) {
-    int result = scheduler_thread(identifier);
-    return result == 0 ? SCHED_OTHER : result;
+    struct aether_posix_control control;
+    int result =
+        scheduler_request(identifier, AETHER_POSIX_SCHED_GET, 0, 0, &control);
+    return result == 0 ? (int)control.arguments[0] : result;
 }
 
 int __aether_sched_yield(void) { return -__aether_errno(aether_yield()); }

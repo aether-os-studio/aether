@@ -40,6 +40,9 @@ struct thread {
     int64_t exit_code;
     uint32_t exit_reason;
     uint32_t affinity;
+    uint32_t scheduler_policy;
+    uint32_t scheduler_priority;
+    uint64_t rr_remaining_ns;
     uint64_t demand_ns;
     uint64_t ipc_rate;
     /* What this thread adds to the queue it is in, fixed at the moment it is

@@ -19,7 +19,7 @@ voice:x:22:
 cdrom:x:24:
 floppy:x:25:
 tape:x:26:
-audio:x:29:
+audio:x:29:void
 dip:x:30:
 www-data:x:33:
 backup:x:34:

@@ -11,6 +11,10 @@
     sizeof("devices/virtual/input/input4294967295/event4294967295")
 void posix_sysfs_input_path(uint32_t minor, bool event,
                             char path[POSIX_SYSFS_INPUT_PATH_MAX]);
+/* ALSA nodes are children of a card, whose change event marks enumeration done.
+ */
+void posix_sysfs_sound_path(uint32_t minor, const char *device, char *path,
+                            size_t capacity);
 /* Where the filesystem is mounted changes the names it answers under -- a path
  * is turned into one of its entries by taking off the name the mount was given
  * -- so each mount carries its own set of them. */

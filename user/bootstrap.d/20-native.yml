@@ -154,6 +154,18 @@ packages:
           AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "libdrmdrv"]
+  - name: aether-libsnd
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libsys", "aether-libdriver", "aether-libnative"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "libsnd"]
   - name: aether-libusb
     architecture: "@OPTION:arch@"
     from_source: drivers
@@ -230,6 +242,19 @@ packages:
           AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "virtio-net"]
+  - name: aether-virtio-sound
+    labels: [config-VIRTIO_SOUND]
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libsnd", "aether-libvirtio", "aether-libnative", "aether-libdriver"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "virtio-sound"]
   - name: aether-netserver
     labels: [config-NETSERVER]
     architecture: "@OPTION:arch@"
@@ -312,7 +337,7 @@ packages:
   - name: aether-posixd
     architecture: "@OPTION:arch@"
     from_source: posix
-    pkgs_required: ["aether-libdriver", "aether-libnative", "aether-libusb", "linux-headers"]
+    pkgs_required: ["aether-libdriver", "aether-libnative", "aether-libusb", "aether-libsnd", "linux-headers"]
     build:
       - containerless: true
         environ:

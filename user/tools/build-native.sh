@@ -171,6 +171,13 @@ libdrmdrv)
 	"$AETHER_AR" rcs "$DESTDIR/usr/lib/libdrmdrv.a" $objects
 	cp "$root/drivers/gpu/libdrmdrv/include/drmdrv.h" "$DESTDIR/usr/include/"
 	;;
+libsnd)
+	CPPFLAGS="-I$root/drivers/sound/libsnd/include $CPPFLAGS"
+	objects=$(compile_tree "$root/drivers/sound/libsnd/*.c")
+	mkdir -p "$DESTDIR/usr/lib" "$DESTDIR/usr/include"
+	"$AETHER_AR" rcs "$DESTDIR/usr/lib/libsnd.a" $objects
+	cp "$root/drivers/sound/libsnd/include/snd.h" "$DESTDIR/usr/include/"
+	;;
 libvirtio)
 	# The virtio transport, which is a library and not a driver: a machine's
 	# virtio devices are reached the same way whatever is on the other end of
@@ -222,6 +229,18 @@ liblwip)
 	cp -R "$root/drivers/net/lwip/include/." "$DESTDIR/usr/include/aether-lwip/"
 	mkdir -p "$DESTDIR/usr/share/licenses/aether-lwip"
 	cp "$AETHER_SOURCE/COPYING" "$DESTDIR/usr/share/licenses/aether-lwip/"
+	;;
+virtio-sound)
+	CPPFLAGS="-I$root/drivers/sound/libsnd/include $CPPFLAGS"
+	objects=$(compile_tree "$root/drivers/sound/virtio-sound/*.c")
+	libraries="$AETHER_LIBDIR/libsys.a"
+	libraries="$AETHER_LIBDIR/libsnd.a $AETHER_LIBDIR/libvirtio.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
+	program="$objects_dir/virtio-sound.elf"
+	destination=/drivers/virtio-sound.elf
+	pool_add assemble "$root/sys/libsys/arch/$AETHER_ARCH/start.S" "$crt"
+	pool_drain
+	link_program "$program" "$objects" "$libraries"
+	install_program "$program" "$destination"
 	;;
 init | ambus | dtb | console | blockserver | netserver | display | simple | fbcon | ps2 | posixd | xhci | usbhid | lcompat-driver)
 	pool_add assemble "$root/sys/libsys/arch/$AETHER_ARCH/start.S" "$crt"
@@ -341,7 +360,7 @@ init | ambus | dtb | console | blockserver | netserver | display | simple | fbco
 		CPPFLAGS="$CPPFLAGS -idirafter $AETHER_LIBDIR/../include"
 		# The POSIX server grows tables and shares them between threads.
 		objects=$(compile_tree "$root/posix/*.c")
-		libraries="$AETHER_LIBDIR/libusb.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
+		libraries="$AETHER_LIBDIR/libsnd.a $AETHER_LIBDIR/libusb.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/posix.elf"
 		destination=/sbin/posix.elf
 		;;

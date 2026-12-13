@@ -391,6 +391,13 @@ long int syscall(long int number, ...) {
         result = (long int)sched_yield();
         break;
 
+    case SYS_sched_get_priority_min:
+        result = sched_get_priority_min((int)va_arg(arguments, long int));
+        break;
+    case SYS_sched_get_priority_max:
+        result = sched_get_priority_max((int)va_arg(arguments, long int));
+        break;
+
 #ifdef SYS_sched_getparam
     case SYS_sched_getparam: {
         pid_t thread = (pid_t)va_arg(arguments, long int);
@@ -404,6 +411,46 @@ long int syscall(long int number, ...) {
     case SYS_sched_getscheduler: {
         pid_t thread = (pid_t)va_arg(arguments, long int);
         result = sched_getscheduler(thread);
+        break;
+    }
+#endif
+
+#ifdef SYS_sched_setscheduler
+    case SYS_sched_setscheduler: {
+        pid_t thread = (pid_t)va_arg(arguments, long int);
+        int policy = (int)va_arg(arguments, long int);
+        const struct sched_param *parameters = va_arg(arguments, const void *);
+        result = __aether_sched_setscheduler(thread, policy, parameters);
+        if (result < 0) {
+            __set_errno((int)-result);
+            result = -1;
+        }
+        break;
+    }
+#endif
+
+#ifdef SYS_sched_setparam
+    case SYS_sched_setparam: {
+        pid_t thread = (pid_t)va_arg(arguments, long int);
+        const struct sched_param *parameters = va_arg(arguments, const void *);
+        result = sched_setparam(thread, parameters);
+        break;
+    }
+#endif
+
+#ifdef SYS_sched_rr_get_interval
+    case SYS_sched_rr_get_interval: {
+        pid_t thread = (pid_t)va_arg(arguments, long int);
+        struct timespec *interval = va_arg(arguments, void *);
+        result = sched_rr_get_interval(thread, interval);
+        break;
+    }
+#endif
+#if defined(SYS_sched_rr_get_interval_time64) && __TIMESIZE != 64
+    case SYS_sched_rr_get_interval_time64: {
+        pid_t thread = (pid_t)va_arg(arguments, long int);
+        struct __timespec64 *interval = va_arg(arguments, void *);
+        result = __sched_rr_get_interval64(thread, interval);
         break;
     }
 #endif

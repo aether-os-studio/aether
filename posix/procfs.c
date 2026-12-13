@@ -33,6 +33,7 @@ enum posix_proc_kind {
     POSIX_PROC_HOSTNAME,
     POSIX_PROC_MEMINFO,
     POSIX_PROC_EXE,
+    POSIX_PROC_ROOT,
     POSIX_PROC_STATUS,
     POSIX_PROC_TASK_DIRECTORY,
     POSIX_PROC_TASK_CHILDREN,
@@ -119,8 +120,9 @@ enum posix_proc_process_entry {
     POSIX_PROC_PROCESS_EXE,
     POSIX_PROC_PROCESS_STATUS,
     POSIX_PROC_PROCESS_TASK,
+    POSIX_PROC_PROCESS_ROOT,
 };
-#define PROC_PROCESS_ENTRY_COUNT 11
+#define PROC_PROCESS_ENTRY_COUNT 12
 /* What a process's directory holds, in the order it is listed. The directory
  * itself is not one of its own entries, which is why this starts after it. */
 #define PROC_PROCESS_FIRST_ENTRY 1
@@ -128,13 +130,13 @@ enum posix_proc_process_entry {
     (PROC_PROCESS_ENTRY_COUNT - PROC_PROCESS_FIRST_ENTRY)
 
 static const enum posix_proc_kind proc_process_kinds[] = {
-    POSIX_PROC_DIRECTORY,     POSIX_PROC_MOUNTS,        POSIX_PROC_MOUNTINFO,
-    POSIX_PROC_DIRECTORY,     POSIX_PROC_DIRECTORY,     POSIX_PROC_CGROUP,
-    POSIX_PROC_OOM_SCORE_ADJ, POSIX_PROC_STAT,          POSIX_PROC_EXE,
-    POSIX_PROC_STATUS,        POSIX_PROC_TASK_DIRECTORY};
+    POSIX_PROC_DIRECTORY,     POSIX_PROC_MOUNTS,         POSIX_PROC_MOUNTINFO,
+    POSIX_PROC_DIRECTORY,     POSIX_PROC_DIRECTORY,      POSIX_PROC_CGROUP,
+    POSIX_PROC_OOM_SCORE_ADJ, POSIX_PROC_STAT,           POSIX_PROC_EXE,
+    POSIX_PROC_STATUS,        POSIX_PROC_TASK_DIRECTORY, POSIX_PROC_ROOT};
 static const char *const proc_process_names[] = {
-    "",     "mounts", "mountinfo", "fd",  "fdinfo", "cgroup", "oom_score_adj",
-    "stat", "exe",    "status",    "task"};
+    "",     "mounts", "mountinfo", "fd",   "fdinfo", "cgroup", "oom_score_adj",
+    "stat", "exe",    "status",    "task", "root"};
 
 enum posix_proc_task_entry {
     POSIX_PROC_TASK_ENTRY_DIRECTORY,
@@ -915,7 +917,7 @@ static uint32_t proc_links(bool directory, size_t children) {
 
 /* What permissions a process's own entry reports. */
 static uint32_t proc_process_mode(enum posix_proc_kind kind) {
-    if (kind == POSIX_PROC_EXE)
+    if (kind == POSIX_PROC_EXE || kind == POSIX_PROC_ROOT)
         return 0120777U;
     if (kind == POSIX_PROC_DIRECTORY || kind == POSIX_PROC_TASK_DIRECTORY)
         return 0040555U;
@@ -1137,14 +1139,20 @@ static int proc_link_target(void *context, uint64_t identifier, uint32_t pid,
     }
     unsigned int which = 0;
     if (proc_is_process(identifier, &owner, &which) &&
-        proc_process_kinds[which] == POSIX_PROC_EXE) {
+        (proc_process_kinds[which] == POSIX_PROC_EXE ||
+         proc_process_kinds[which] == POSIX_PROC_ROOT)) {
         const struct posix_process *process = proc_process_for(owner);
-        if (process == NULL || process->executable[0] == 0)
+        if (process == NULL)
             return AETHER_NOT_FOUND;
-        size_t length = strlen(process->executable);
+        const char *path = proc_process_kinds[which] == POSIX_PROC_ROOT
+                               ? process->root
+                               : process->executable;
+        if (path == NULL || path[0] == 0)
+            return AETHER_NOT_FOUND;
+        size_t length = strlen(path);
         if (length >= capacity)
             return AETHER_POSIX_NAME_TOO_LONG;
-        memcpy(target, process->executable, length + 1);
+        memcpy(target, path, length + 1);
         return AETHER_OK;
     }
     if (identifier < POSIX_PROC_IDENTIFIER_BASE ||

@@ -16,6 +16,7 @@
 #include "procfs.h"
 #include "pty.h"
 #include "terminal.h"
+#include "soundclient.h"
 #include "vfs.h"
 #include "vt.h"
 #include <aether/ambus.h>
@@ -1123,7 +1124,9 @@ static int read_data_request(struct posix_process *process,
     bool events = device != 0 && posix_inputclient_owns(device);
     bool pseudoterminal = device != 0 && posix_pty_owns(device);
     bool block = device != 0 && posix_blockclient_owns(device);
-    if (device != 0 && !served && !events && !pseudoterminal && !block)
+    bool sound = device != 0 && posix_soundclient_owns(device);
+    if (device != 0 && !served && !events && !pseudoterminal && !block &&
+        !sound)
         return AETHER_POSIX_NO_DEVICE;
     if (completion->flags != AETHER_COMPLETION_MEMORY ||
         completion->offset != 0 || completion->length < count)
@@ -1131,8 +1134,8 @@ static int read_data_request(struct posix_process *process,
     /* A read of /dev/null answers with nothing and looks at nothing to say so,
      * so it needs no window either. */
     bool discarding = served && device == AETHER_DEVICE_NULL;
-    bool mapped =
-        (device != 0 && !block) || description->kind == POSIX_DESCRIPTION_MEMFD;
+    bool mapped = (device != 0 && !block && !sound) ||
+                  description->kind == POSIX_DESCRIPTION_MEMFD;
     size_t size = ((size_t)count + page_size - 1) & ~((size_t)page_size - 1);
     int64_t window = mapped ? (int64_t)process->request->file_window : 0;
     /* Deferred reads retain this request's capability and mapped destination.
@@ -1150,7 +1153,11 @@ static int read_data_request(struct posix_process *process,
     /* A file no volume describes -- one on a disk, as against one folded into
        the initramfs image -- has its bytes brought here instead of mapped. */
     if (device != 0) {
-        if (served)
+        if (sound)
+            result = posix_soundclient_read(
+                device, description->identifier, description->status, memory,
+                completion->offset, (size_t)count, &actual);
+        else if (served)
             result = posix_nodes_device_read(device, &position,
                                              (uint8_t *)(uintptr_t)window,
                                              (size_t)count, &actual);
@@ -1255,13 +1262,15 @@ static int ioctl_request(struct posix_process *process,
     if (result != AETHER_OK)
         return result;
     /* A request with no room is a request with nowhere to put its answer. */
-    if (count == 0 || count > AETHER_POSIX_TRANSFER_MAX)
+    if (count > AETHER_POSIX_TRANSFER_MAX)
         return AETHER_INVALID;
     arguments[0] = 0;
     if (completion->flags != AETHER_COMPLETION_MEMORY ||
         completion->offset != 0 || completion->length < count)
         return AETHER_INVALID;
-    size_t size = ((size_t)count + page_size - 1) & ~((size_t)page_size - 1);
+    size_t size =
+        count == 0 ? page_size
+                   : ((size_t)count + page_size - 1) & ~((size_t)page_size - 1);
     int64_t window = aether_map_any(0, memory, 0, size,
                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
     if (window < 0)
@@ -1293,7 +1302,11 @@ static int ioctl_request(struct posix_process *process,
             pending > INT32_MAX ? INT32_MAX : (int32_t)pending;
         result = AETHER_OK;
         actual = sizeof(int32_t);
-    } else if (posix_inputclient_owns(device)) {
+    } else if (posix_soundclient_owns(device))
+        result = posix_soundclient_ioctl(
+            device, description->identifier, description->status, request,
+            (void *)(uintptr_t)window, (size_t)count, memory, &actual);
+    else if (posix_inputclient_owns(device)) {
         if (request == AETHER_INPUT_IOCTL_REVOKE) {
             const int32_t *argument = (const int32_t *)(uintptr_t)window;
             if (count != sizeof(*argument) || *argument != 0)
@@ -1356,6 +1369,12 @@ bool posix_files_device_ready(struct posix_process *process,
         return true;
     }
     uint64_t device = description->entry.device;
+    if (posix_soundclient_owns(device)) {
+        int result = posix_soundclient_ready(device, description->identifier,
+                                             direction, ready);
+        *hangup = result != AETHER_OK;
+        return true;
+    }
     if (description->input_revoked) {
         *ready = 0;
         *hangup = 1;
@@ -1426,9 +1445,10 @@ static int write_data_request(struct posix_process *process,
      * log, and where the next line goes is not a place in the file the
      * descriptor is at. */
     bool served = device != 0 && posix_nodes_self_served(device);
+    bool sound = device != 0 && posix_soundclient_owns(device);
     bool pseudoterminal = device != 0 && posix_pty_owns(device);
     bool block = device != 0 && posix_blockclient_owns(device);
-    if (device != 0 && !served && !pseudoterminal && !block)
+    if (device != 0 && !served && !pseudoterminal && !block && !sound)
         return AETHER_POSIX_NO_DEVICE;
     if (completion->flags != AETHER_COMPLETION_MEMORY ||
         completion->offset != 0 || completion->length < count)
@@ -1443,7 +1463,7 @@ static int write_data_request(struct posix_process *process,
         device == 0 && description->kind != POSIX_DESCRIPTION_MEMFD;
     size_t size = ((size_t)count + page_size - 1) & ~((size_t)page_size - 1);
     int64_t window = 0;
-    bool mapped = !discarding && !filesystem && !block;
+    bool mapped = !discarding && !filesystem && !block && !sound;
     if (mapped) {
         window = aether_map_any(0, memory, 0, size, AETHER_PROT_READ);
         if (window < 0)
@@ -1459,7 +1479,11 @@ static int write_data_request(struct posix_process *process,
         offset = description->entry.size;
     size_t actual = 0;
     if (device != 0) {
-        if (served)
+        if (sound)
+            result = posix_soundclient_write(
+                device, description->identifier, description->status, memory,
+                completion->offset, (size_t)count, &actual);
+        else if (served)
             result =
                 posix_nodes_device_write(device, bytes, (size_t)count, &actual);
         else if (pseudoterminal)
@@ -1633,6 +1657,7 @@ static int descriptor_statfs(struct posix_process *process,
     switch (description->kind) {
     case POSIX_DESCRIPTION_PIDFD:
     case POSIX_DESCRIPTION_SYNC:
+    case POSIX_DESCRIPTION_EVENTFD:
         type = 0x09041934U; /* ANON_INODE_FS_MAGIC */
         break;
     case POSIX_DESCRIPTION_PIPE:
@@ -2744,6 +2769,7 @@ int posix_file_request(struct posix_process *process,
                         (uint32_t)arguments[0], (uint32_t)arguments[1]);
                 }
             } else if (!posix_nodes_self_served(entry.device) &&
+                       !posix_soundclient_owns(entry.device) &&
                        !posix_drmclient_owns(entry.device) &&
                        !posix_cdevclient_owns(entry.device) &&
                        !posix_inputclient_owns(entry.device)) {

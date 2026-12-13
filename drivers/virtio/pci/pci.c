@@ -1,8 +1,11 @@
 #include "../transport.h"
+#include <aether/format.h>
 #include <aether/device.h>
 #include <aether/info.h>
 #include <aether/io.h>
+#include <aether/string.h>
 #include <aether/syscall.h>
+#include <aether/umalloc.h>
 
 #define PCI_HEADER_SIZE 256U
 
@@ -146,11 +149,27 @@ static void set_status(struct virtio_transport *transport, uint32_t value) {
     common_write8(transport, COMMON_DEVICE_STATUS, (uint8_t)value);
 }
 
+static uint16_t queue_size(struct virtio_transport *transport, uint16_t index) {
+    common_write16(transport, COMMON_QUEUE_SELECT, index);
+    return common_read16(transport, COMMON_QUEUE_SIZE);
+}
+
 static int setup_queue(struct virtio_transport *transport, uint16_t index,
                        uint16_t size, uint64_t descriptors, uint64_t available,
                        uint64_t used) {
-    if (index >= VIRTIO_QUEUE_LIMIT)
-        return AETHER_LIMIT;
+    if ((size_t)index >= transport->queue_notify_count) {
+        size_t count = (size_t)index + 1;
+        if (count > SIZE_MAX / sizeof(*transport->queue_notify))
+            return AETHER_LIMIT;
+        volatile uint16_t **grown =
+            urealloc(transport->queue_notify, count * sizeof(*grown));
+        if (grown == NULL)
+            return AETHER_NO_MEMORY;
+        memset((void *)(grown + transport->queue_notify_count), 0,
+               (count - transport->queue_notify_count) * sizeof(*grown));
+        transport->queue_notify = grown;
+        transport->queue_notify_count = count;
+    }
     common_write16(transport, COMMON_QUEUE_SELECT, index);
     if (common_read16(transport, COMMON_QUEUE_ENABLE) != 0 ||
         common_read16(transport, COMMON_QUEUE_SIZE) < size)
@@ -169,7 +188,8 @@ static int setup_queue(struct virtio_transport *transport, uint16_t index,
 }
 
 static void notify(struct virtio_transport *transport, uint16_t index) {
-    if (index >= VIRTIO_QUEUE_LIMIT || transport->queue_notify[index] == NULL)
+    if ((size_t)index >= transport->queue_notify_count ||
+        transport->queue_notify[index] == NULL)
         return;
     aether_io_barrier();
     *transport->queue_notify[index] = index;
@@ -205,6 +225,7 @@ static const struct virtio_transport_ops pci_ops = {
     .set_features = set_features,
     .status = get_status,
     .set_status = set_status,
+    .queue_size = queue_size,
     .queue = setup_queue,
     .notify = notify,
     .config = config,

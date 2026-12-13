@@ -13,6 +13,7 @@ KVM ?= 1
 MEMORY ?= $(if $(filter riscv32,$(ARCH)),512M,2G)
 QEMU_NETWORK ?= user
 QEMU_NET ?= -netdev user,id=net0 -device virtio-net-pci,netdev=net0
+QEMU_SOUND ?= $(if $(check_$(CHECK)_sound),$(check_$(CHECK)_sound),-audiodev sdl,id=snd0 -device virtio-sound-pci,audiodev=snd0)
 QEMU_EXTRA ?=
 DISK ?= $(if $(filter 1,$(WITH_USER)),$(USER_ROOTFS))
 # The self-test build has no userland of its own; its payload is linked in.
@@ -52,7 +53,8 @@ include mk/tests.mk
 
 QEMU_FLAGS = $(QEMU_MACHINE_FLAGS) $(QEMU_GPU) $(QEMU_BOOT_FLAGS) \
 	-smp $(SMP) -m $(MEMORY) -serial mon:stdio \
-	$(QEMU_NET) -no-reboot $(QEMU_EXTRA)
+	$(QEMU_NET) $(QEMU_SOUND) \
+	-no-reboot $(QEMU_EXTRA)
 ifneq ($(DISK),)
 QEMU_FLAGS += $(QEMU_DISK_FLAGS)
 endif

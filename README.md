@@ -34,13 +34,3 @@ Kconfig selects the drivers and services built into the images.
 `make menuconfig` writes `.config` (`make defconfig`, `make olddefconfig`,
 `make savedefconfig` and `make showconfig` work as on Linux, and
 `CONFIG=path/to/file` selects another file).
-
-After the root filesystem takes over, the POSIX driver worker reads
-`/etc/drivers.d/*.conf` in filename order. Each line contains a PCI or USB
-modalias pattern, an absolute path to a native ELF, and an optional `admin`
-flag for drivers that register privileged bus services. Patterns accept
-`*` and `?`. A `#` starts a comment. The first matching rule starts one
-driver for the device, passing the PCI slot or USB endpoint as `argv[1]`.
-The driver owns its shutdown when the device disappears. PCI matching uses
-the kernel's boot-time device catalog. USB matching also handles devices
-plugged in after boot.

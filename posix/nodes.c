@@ -1277,8 +1277,9 @@ static int device_node(struct posix_node_mount *mount,
         directory = next;
         cursor = slash + 1;
     }
-    struct posix_node *node = node_make(
-        device->mode, (struct posix_owner){0, 0}, directory->identifier);
+    struct posix_node *node =
+        node_make(device->mode, (struct posix_owner){device->uid, device->gid},
+                  directory->identifier);
     if (node == NULL)
         return AETHER_LIMIT;
     node->device = device->device;

@@ -2,13 +2,14 @@
 #define KERNEL_SCHEDULER_H
 
 #include <kernel/spinlock.h>
+#include <aether/thread.h>
 
 struct thread;
 struct cpu;
 struct arch_frame;
 struct wait_source;
 
-/* Every ready thread gets the same turn. */
+/* Ordinary and RR threads use this quantum. FIFO has no time slice. */
 #define SCHED_SLICE_NS UINT64_C(1000000)
 
 /* How many wakes in a row may pass an ordinary thread before it is handed the
@@ -61,6 +62,10 @@ void scheduler_kick_all(void);
 bool scheduler_program_quiescent(const struct thread *anchor);
 bool scheduler_thread_active(struct thread *thread);
 int scheduler_wait_begin(struct thread *thread, bool poll);
+int scheduler_thread_set_policy(struct thread *thread, uint32_t policy,
+                                uint32_t priority);
+int scheduler_thread_get_policy(struct thread *thread,
+                                struct aether_thread_scheduler *scheduler);
 void scheduler_wait_wake(struct thread *thread, int result, bool preempt);
 void scheduler_wait_cancel(struct thread *thread, int result);
 struct thread *thread_current(void);

@@ -24,6 +24,8 @@
 #define AETHER_MAJOR_VT 4U
 #define AETHER_MAJOR_TTY 5U
 #define AETHER_MAJOR_BLOCK 8U
+/* ALSA control and PCM character devices. */
+#define AETHER_MAJOR_SOUND 116U
 /* The graphics devices, under the number Linux gives them so that a program
  * looking for /dev/dri/card0 finds what it expects in the stat as well as in
  * the name. */
@@ -136,6 +138,8 @@ enum aether_posix_vt_release {
 /* This open description holds one driver-backed character file. */
 #define AETHER_POSIX_CDEV 32768U
 #define AETHER_POSIX_STREAM_SOCKET 65536U
+/* Shared counter and wake sequence, owned by an open file description. */
+#define AETHER_POSIX_EVENTFD 131072U
 
 #define AETHER_POSIX_POLL_READABLE 1U
 #define AETHER_POSIX_POLL_WRITABLE 2U
@@ -335,6 +339,7 @@ enum aether_posix_operation {
     AETHER_POSIX_UNSHARE,
     AETHER_POSIX_GETPRIORITY,
     AETHER_POSIX_SETPRIORITY,
+    AETHER_POSIX_SCHEDULER,
 
     /* Descriptor table. */
     AETHER_POSIX_FD_INSTALL = 0x0300,
@@ -436,6 +441,8 @@ enum aether_posix_operation {
     AETHER_POSIX_MEMFD_ADOPT,
     AETHER_POSIX_MAP_FILE,
     AETHER_POSIX_MAP_FILE_SYNC,
+    AETHER_POSIX_EVENTFD_CREATE,
+    AETHER_POSIX_EVENTFD_MEMORY,
 
     /* Device interfaces. */
     AETHER_POSIX_TERMINAL = 0x0900,
@@ -644,6 +651,13 @@ struct aether_posix_inotify_event {
  * hold at once. */
 #define AETHER_POSIX_RLIMIT_STACK 3U
 #define AETHER_POSIX_RLIMIT_NOFILE 7U
+#define AETHER_POSIX_RLIMIT_RTPRIO 14U
+
+/* Scheduler request: operation, POSIX thread ID (0 = sender), policy, priority.
+ */
+#define AETHER_POSIX_SCHED_GET 0U
+#define AETHER_POSIX_SCHED_SET 1U
+#define AETHER_POSIX_SCHED_SETPARAM 2U
 
 /* No limit at all, which is the largest number the field can hold -- the same
  * value Unix uses, so a program that compares against `RLIM_INFINITY` gets the

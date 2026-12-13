@@ -21,6 +21,7 @@ struct virtio_transport_ops {
     void (*set_features)(struct virtio_transport *transport, uint64_t features);
     uint32_t (*status)(struct virtio_transport *transport);
     void (*set_status)(struct virtio_transport *transport, uint32_t status);
+    uint16_t (*queue_size)(struct virtio_transport *transport, uint16_t index);
     int (*queue)(struct virtio_transport *transport, uint16_t index,
                  uint16_t size, uint64_t descriptors, uint64_t available,
                  uint64_t used);
@@ -34,7 +35,6 @@ struct virtio_transport_ops {
 
 /* A transport's registers do not always live in one place. */
 #define VIRTIO_WINDOW_LIMIT 6
-#define VIRTIO_QUEUE_LIMIT 16
 
 struct virtio_window {
     aether_handle_t device;
@@ -64,7 +64,8 @@ struct virtio_transport {
     uint8_t pci_revision;
     volatile uint8_t *common;
     volatile uint8_t *notify;
-    volatile uint16_t *queue_notify[VIRTIO_QUEUE_LIMIT];
+    volatile uint16_t **queue_notify;
+    size_t queue_notify_count;
     volatile uint8_t *isr;
     volatile uint8_t *device_config;
     uint32_t notify_off_multiplier;

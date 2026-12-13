@@ -65,6 +65,7 @@ enum posix_description_kind {
     POSIX_DESCRIPTION_MEMFD,
     POSIX_DESCRIPTION_PIDFD,
     POSIX_DESCRIPTION_SYNC,
+    POSIX_DESCRIPTION_EVENTFD,
 };
 
 struct posix_description {
@@ -115,6 +116,10 @@ struct posix_description {
         struct {
             aether_handle_t sync_memory;
             uint32_t sync_minor;
+        };
+        struct {
+            aether_handle_t eventfd_memory;
+            bool eventfd_semaphore;
         };
         struct {
             /* The pair an end of a pseudoterminal belongs to, and the terminal
@@ -179,6 +184,10 @@ int posix_pidfd_poll_state(struct posix_process *,
                            struct aether_posix_control *, uint32_t);
 int posix_install_sync(struct posix_process *process, aether_handle_t memory,
                        uint32_t minor, uint32_t flags);
+int posix_eventfd_create(struct posix_process *, struct aether_posix_control *,
+                         uint32_t page);
+int posix_eventfd_memory(struct posix_process *, struct aether_posix_control *,
+                         uint32_t page);
 
 /* The device number a pidfd reports. */
 #define POSIX_DEVICE_PIDFD AETHER_DEVICE(AETHER_MAJOR_MEMORY, 12)

@@ -141,6 +141,20 @@ int __aether_clone_thread(struct clone_args *cl_args, int (*func)(void *),
         return __aether_finish(__aether_errno((int)handle));
     call->handle = (aether_handle_t)handle;
 
+    /* NPTL may request explicit attributes after clone; by default new
+       pthreads inherit the creating thread's policy and static priority. */
+    struct aether_thread_scheduler scheduling;
+    int scheduled = (int)aether_call6(AETHER_SYS_THREAD_SCHEDULER_INFO,
+                                      AETHER_CURRENT_THREAD,
+                                      (uintptr_t)&scheduling, 0, 0, 0, 0);
+    if (scheduled == AETHER_OK)
+        scheduled = (int)aether_call6(
+            AETHER_SYS_THREAD_SCHEDULER, (aether_handle_t)handle,
+            scheduling.policy, scheduling.priority, 0, 0, 0);
+    if (scheduled != AETHER_OK) {
+        (void)aether_destroy_handle((aether_handle_t)handle);
+        return __aether_finish(__aether_errno(scheduled));
+    }
     struct aether_thread_info info;
     if (aether_thread_info((aether_handle_t)handle, &info) != AETHER_OK) {
         (void)aether_destroy_handle((aether_handle_t)handle);

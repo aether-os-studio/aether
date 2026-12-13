@@ -39,6 +39,7 @@ bool cpu_init(const struct boot_info *info) {
         atomic_init(&cpu->notifications, 0);
         atomic_init(&cpu->need_reschedule, false);
         atomic_init(&cpu->wake_preempt, false);
+        atomic_init(&cpu->yielded, false);
         atomic_init(&cpu->idle_polling, false);
         cpu->idle_poll_until = 0;
         atomic_init(&cpu->run_queue.load, 0);

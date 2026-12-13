@@ -57,7 +57,6 @@ tcl
 tk
 
 # Graphics libraries, diagnostics, and applications.
-alacritty
 xorg-xwayland
 xorg-xmessage
 mesa
@@ -75,6 +74,9 @@ hwdata
 gsettings-desktop-schemas
 # ALARM omits this dependency, which carries the schemas' enums.
 gsettings-system-schemas
+
+# KDE Plasma audio session.
+config PLASMA pipewire pipewire-alsa pipewire-pulse wireplumber plasma-pa
 # Some useful apps
 nginx
 apache

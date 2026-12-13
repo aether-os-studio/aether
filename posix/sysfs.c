@@ -157,6 +157,7 @@ enum sysfs_class {
     SYSFS_CLASS_CARD,
     SYSFS_CLASS_TTY,
     SYSFS_CLASS_EVENT,
+    SYSFS_CLASS_SOUND,
     SYSFS_CLASS_COUNT
 };
 
@@ -169,6 +170,7 @@ static const struct {
     [SYSFS_CLASS_CARD] = {"drm", AETHER_MAJOR_DRM, "drm_minor"},
     [SYSFS_CLASS_TTY] = {"tty", AETHER_MAJOR_VT, "tty"},
     [SYSFS_CLASS_EVENT] = {"input", AETHER_MAJOR_INPUT, NULL},
+    [SYSFS_CLASS_SOUND] = {"sound", AETHER_MAJOR_SOUND, NULL},
 };
 
 /* How many classes a call that walks the published devices walks, in the order
@@ -199,6 +201,7 @@ enum sysfs_kind {
     SYSFS_ACTIVE_VT,
     SYSFS_NET_UEVENT,
     SYSFS_INPUT_UEVENT,
+    SYSFS_SOUND_UEVENT,
 };
 
 /* The room a device's uevent text takes. */
@@ -568,8 +571,65 @@ static bool sysfs_bus_device_add(const struct aether_display_identity *identity,
 /* "class/drm/card0" and the names under it, one after the other, which is how a
  * device appears in the class tree: the device itself, what it is, and what it
  * belongs to -- and, for a card, the bus device behind it. */
+void posix_sysfs_sound_path(uint32_t minor, const char *device, char *path,
+                            size_t capacity) {
+    usnprintf(path, capacity, "devices/virtual/sound/card%u/%s", minor / 32U,
+              sysfs_basename(device));
+}
+
+static void sysfs_sound_add(uint32_t minor, const char *device) {
+    char card[SYSFS_NAME_MAX], node[AETHER_POSIX_NAME_MAX + 80];
+    char path[SYSFS_NAME_MAX], target[SYSFS_NAME_MAX], text[32];
+    uint8_t owner = SYSFS_CLASS_SOUND;
+    usnprintf(card, sizeof(card), "devices/virtual/sound/card%u", minor / 32U);
+    (void)sysfs_name_add_(SYSFS_DIRECTORY, "class/sound", 0040755U,
+                          SYSFS_CLASS_NONE, 0, NULL, NULL);
+    (void)sysfs_name_add_(SYSFS_DIRECTORY, "devices/virtual/sound", 0040755U,
+                          SYSFS_CLASS_NONE, 0, NULL, NULL);
+    (void)sysfs_name_add_(SYSFS_DIRECTORY, card, 0040755U, owner, minor, NULL,
+                          NULL);
+    usnprintf(path, sizeof(path), "class/sound/card%u", minor / 32U);
+    sysfs_join(target, "/sys/", card);
+    (void)sysfs_name_add_(SYSFS_LINK, path, 0120777U, owner, minor, NULL,
+                          target);
+    sysfs_join(path, card, "/subsystem");
+    (void)sysfs_name_add_(SYSFS_LINK, path, 0120777U, owner, minor, NULL,
+                          "/sys/class/sound");
+    sysfs_join(path, card, "/uevent");
+    (void)sysfs_name_add_(SYSFS_SOUND_UEVENT, path, 0100644U, owner,
+                          minor / 32U, NULL, "");
+    sysfs_join(path, card, "/id");
+    usnprintf(text, sizeof(text), "Aether%u\n", minor / 32U);
+    (void)sysfs_name_add_(SYSFS_ATTRIBUTE, path, 0100444U, owner, minor, NULL,
+                          text);
+    posix_sysfs_sound_path(minor, device, node, sizeof(node));
+    (void)sysfs_name_add_(SYSFS_DIRECTORY, node, 0040755U, owner, minor, NULL,
+                          NULL);
+    sysfs_join(path, node, "/subsystem");
+    (void)sysfs_name_add_(SYSFS_LINK, path, 0120777U, owner, minor, NULL,
+                          "/sys/class/sound");
+    sysfs_join(path, node, "/uevent");
+    (void)sysfs_name_add_(SYSFS_UEVENT, path, 0100644U, owner, minor, device,
+                          NULL);
+    sysfs_join(path, node, "/dev");
+    usnprintf(text, sizeof(text), "%u:%u\n", AETHER_MAJOR_SOUND, minor);
+    (void)sysfs_name_add_(SYSFS_ATTRIBUTE, path, 0100444U, owner, minor, NULL,
+                          text);
+    sysfs_join(target, "/sys/", node);
+    sysfs_device_path(owner, device, "", path);
+    (void)sysfs_name_add_(SYSFS_LINK, path, 0120777U, owner, minor, NULL,
+                          target);
+    sysfs_devnumber_path(owner, minor, path);
+    (void)sysfs_name_add_(SYSFS_DEVNUMBER, path, 0120777U, owner, minor, device,
+                          target);
+}
+
 static void sysfs_device_add(uint8_t owner, uint32_t minor,
                              const char *device) {
+    if (owner == SYSFS_CLASS_SOUND) {
+        sysfs_sound_add(minor, device);
+        return;
+    }
     static const struct {
         const char *leaf;
         enum sysfs_kind kind;
@@ -1085,7 +1145,8 @@ static size_t sysfs_text(char *text, size_t index) {
      * device has already been asked. */
     if (sysfs_names[index].kind == SYSFS_ATTRIBUTE ||
         sysfs_names[index].kind == SYSFS_NET_UEVENT ||
-        sysfs_names[index].kind == SYSFS_INPUT_UEVENT)
+        sysfs_names[index].kind == SYSFS_INPUT_UEVENT ||
+        sysfs_names[index].kind == SYSFS_SOUND_UEVENT)
         return sysfs_append(text, 0, sysfs_names[index].target);
     return sysfs_uevent(text, index);
 }
@@ -1364,7 +1425,8 @@ static int sysfs_write(void *context, const struct posix_process *process,
             return AETHER_NOT_FOUND;
         name = &sysfs_names[(size_t)(identifier - POSIX_SYSFS_IDENTIFIER_BASE)];
         if (name->kind != SYSFS_UEVENT && name->kind != SYSFS_NET_UEVENT &&
-            name->kind != SYSFS_INPUT_UEVENT)
+            name->kind != SYSFS_INPUT_UEVENT &&
+            name->kind != SYSFS_SOUND_UEVENT)
             return AETHER_POSIX_READ_ONLY;
     }
     /* A uevent is written whole and at the beginning: what goes in it is one
@@ -1388,12 +1450,17 @@ static int sysfs_write(void *context, const struct posix_process *process,
     char input[POSIX_SYSFS_INPUT_PATH_MAX];
     if (name != NULL && name->kind == SYSFS_INPUT_UEVENT)
         posix_sysfs_input_path(name->minor, false, input);
+    if (name != NULL && name->kind == SYSFS_SOUND_UEVENT)
+        usnprintf(input, sizeof(input), "devices/virtual/sound/card%u",
+                  name->minor);
     int result =
         name == NULL ? posix_hotplug_trigger(identifier, text)
         : name->kind == SYSFS_NET_UEVENT
             ? posix_uevent_network(name->minor, text, NULL)
         : name->kind == SYSFS_INPUT_UEVENT
             ? posix_uevent_bus("input", input, name->target, text, NULL)
+        : name->kind == SYSFS_SOUND_UEVENT
+            ? posix_uevent_bus("sound", input, "", text, NULL)
             : posix_uevent_action(
                   AETHER_DEVICE(sysfs_classes[name->owner].major, name->minor),
                   text);

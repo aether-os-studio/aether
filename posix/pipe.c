@@ -1685,7 +1685,8 @@ int posix_pipe_send_message(struct posix_process *process,
         struct posix_description *description =
             process->descriptors[control->arguments[0]].description;
         plain_stream = description != NULL && description->pipe != NULL &&
-                       description->socket->type == POSIX_SOCKET_STREAM;
+                       (description->socket == NULL ||
+                        description->socket->type == POSIX_SOCKET_STREAM);
     }
     if (result == AETHER_OK && reads_ended(ring) && ring->readers == 0)
         result = AETHER_CLOSED;

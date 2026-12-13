@@ -461,6 +461,16 @@
         "sys/libdriver/include",
         "drivers"
       ]
+    },
+    "snd_protocol": {
+      "sources": [
+        "tests/host/snd_protocol_test.c",
+        "drivers/sound/libsnd/protocol.c"
+      ],
+      "includes": [
+        "sys/include",
+        "drivers/sound/libsnd/include"
+      ]
     }
   },
   "kernel": [
@@ -772,6 +782,21 @@
         ]
       }
     },
+    "realtime": {
+      "mode": "poweroff",
+      "timeout": "30",
+      "expect": "realtime: FIFO, RR, wake preemption and privilege checks passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "@shell",
+          "file /tests/realtime.elf @build/tests/realtime.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "realtime"
+      }
+    },
     "libc": {
       "mode": "poweroff",
       "timeout": "120",
@@ -1060,6 +1085,160 @@
         ]
       }
     },
+    "pipewire-realtime": {
+      "architectures": [
+        "x86_64"
+      ],
+      "mode": "smoke",
+      "disk_required": true,
+      "large": "1",
+      "expect": "systemd: PipeWire realtime scheduling passed",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'policy FIFO priority 88' --marker 'systemd: PipeWire realtime scheduling passed' --forbid 'fault: thread' --forbid 'Segmentation fault'",
+      "timeout": "60",
+      "image_spec": {
+        "manifest": "user/images/initramfs.list",
+        "files": []
+      },
+      "disk_spec": {
+        "copy": "{rootfs}",
+        "directories": [
+          "/etc/systemd/system/graphical.target.d",
+          "/tests"
+        ],
+        "inject": [
+          {
+            "destination": "/systemd-pipewire.sh",
+            "source": "tests/fixtures/systemd-pipewire.sh"
+          },
+          {
+            "destination": "/tests/realtime.elf",
+            "source": "{output}/realtime.elf",
+            "mode": "0100755"
+          },
+          {
+            "destination": "/etc/systemd/system/aether-boot-check.service",
+            "source": "tests/fixtures/systemd-pipewire-realtime.service",
+            "mode": "0100644"
+          },
+          {
+            "destination": "/etc/systemd/system/graphical.target.d/check.conf",
+            "source": "tests/fixtures/systemd-default.conf",
+            "mode": "0100644"
+          }
+        ]
+      }
+    },
+    "pipewire": {
+      "architectures": [
+        "x86_64"
+      ],
+      "mode": "smoke",
+      "disk_required": true,
+      "large": "1",
+      "expect": "systemd: PipeWire ALSA playback passed",
+      "sound": "-audiodev wav,id=snd0,path=$(BUILD)/pipewire.wav -device virtio-sound-pci,audiodev=snd0",
+      "verify": "tests/run.py verify pipewire --log $(BUILD)/$(CHECK).log --wav $(BUILD)/pipewire.wav",
+      "timeout": "90",
+      "image_spec": {
+        "manifest": "user/images/initramfs.list",
+        "files": []
+      },
+      "disk_spec": {
+        "copy": "{rootfs}",
+        "directories": [
+          "/etc/systemd/system/graphical.target.d",
+          "/tests"
+        ],
+        "inject": [
+          {
+            "destination": "/systemd-pipewire.sh",
+            "source": "tests/fixtures/systemd-pipewire.sh"
+          },
+          {
+            "destination": "/tests/realtime.elf",
+            "source": "{output}/realtime.elf",
+            "mode": "0100755"
+          },
+          {
+            "destination": "/tests/alsa-lib.elf",
+            "source": "{output}/alsa-lib.elf",
+            "mode": "0100755"
+          },
+          {
+            "destination": "/etc/systemd/system/aether-boot-check.service",
+            "source": "tests/fixtures/systemd-pipewire-playback.service",
+            "mode": "0100644"
+          },
+          {
+            "destination": "/etc/systemd/system/graphical.target.d/check.conf",
+            "source": "tests/fixtures/systemd-default.conf",
+            "mode": "0100644"
+          }
+        ]
+      }
+    },
+    "plasma-audio": {
+      "architectures": [
+        "x86_64"
+      ],
+      "mode": "smoke",
+      "disk_required": true,
+      "large": "1",
+      "expect": "systemd: Plasma PipeWire audio passed",
+      "sound": "-audiodev wav,id=snd0,path=$(BUILD)/plasma-audio.wav -device virtio-sound-pci,audiodev=snd0",
+      "verify": "tests/run.py verify pipewire --log $(BUILD)/$(CHECK).log --wav $(BUILD)/plasma-audio.wav --plasma",
+      "timeout": "150",
+      "image_spec": {
+        "manifest": "user/images/initramfs.list",
+        "files": []
+      },
+      "disk_spec": {
+        "copy": "{rootfs}",
+        "directories": [
+          "/etc/systemd/system/graphical.target.d",
+          "/tests"
+        ],
+        "inject": [
+          {
+            "destination": "/systemd-pipewire.sh",
+            "source": "tests/fixtures/systemd-pipewire.sh"
+          },
+          {
+            "destination": "/tests/realtime.elf",
+            "source": "{output}/realtime.elf",
+            "mode": "0100755"
+          },
+          {
+            "destination": "/tests/alsa-lib.elf",
+            "source": "{output}/alsa-lib.elf",
+            "mode": "0100755"
+          },
+          {
+            "destination": "/etc/systemd/system/graphical.target.d/check.conf",
+            "source": "tests/fixtures/systemd-default.conf",
+            "mode": "0100644"
+          },
+          {
+            "destination": "/systemd-plasma-audio.sh",
+            "source": "tests/fixtures/systemd-plasma-audio.sh"
+          },
+          {
+            "destination": "/plasma-audio.qml",
+            "source": "tests/fixtures/plasma-audio.qml"
+          },
+          {
+            "destination": "/etc/plasmalogin.conf",
+            "source": "tests/fixtures/plasma-audio-autologin.conf"
+          },
+          {
+            "destination": "/etc/systemd/system/aether-boot-check.service",
+            "source": "tests/fixtures/systemd-plasma-audio.service",
+            "mode": "0100644"
+          }
+        ]
+      },
+      "gl": "1"
+    },
     "systemd-desktop": {
       "architectures": [
         "x86_64"
@@ -1070,7 +1249,7 @@
       "large": "1",
       "network": "http",
       "expect": "systemd: desktop and network ready",
-      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'systemd: Plasma login Wayland socket ready' --marker 'systemd: network queries responsive' --marker 'Startup finished in' --marker 'systemd: core services active; no failed units' --marker 'systemd: desktop and network ready' --forbid 'Failed at step' --forbid 'Failed with result' --forbid 'fault: thread' --forbid 'Segmentation fault'",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'systemd: Plasma login Wayland socket ready' --marker 'systemd: network queries responsive' --marker 'systemd: PipeWire ALSA playback passed' --marker 'systemd: PipeWire realtime scheduling passed' --marker 'Startup finished in' --marker 'systemd: core services active; no failed units' --marker 'systemd: desktop and network ready' --forbid 'Failed at step' --forbid 'Failed with result' --forbid 'fault: thread' --forbid 'Segmentation fault'",
       "timeout": "120",
       "image_spec": {
         "manifest": "user/images/initramfs.list",
@@ -1079,7 +1258,8 @@
       "disk_spec": {
         "copy": "{rootfs}",
         "directories": [
-          "/etc/systemd/system/graphical.target.d"
+          "/etc/systemd/system/graphical.target.d",
+          "/tests"
         ],
         "inject": [
           {
@@ -1093,6 +1273,25 @@
           {
             "destination": "/systemd-desktop.sh",
             "source": "tests/fixtures/systemd-desktop.sh"
+          },
+          {
+            "destination": "/tests/alsa-lib.elf",
+            "source": "{output}/alsa-lib.elf",
+            "mode": "0100755"
+          },
+          {
+            "destination": "/systemd-pipewire.sh",
+            "source": "tests/fixtures/systemd-pipewire.sh"
+          },
+          {
+            "destination": "/tests/realtime.elf",
+            "source": "{output}/realtime.elf",
+            "mode": "0100755"
+          },
+          {
+            "destination": "/etc/systemd/system/aether-pipewire-check.service",
+            "source": "tests/fixtures/systemd-pipewire-check.service",
+            "mode": "0100644"
           },
           {
             "destination": "/etc/systemd/system/aether-boot-check.service",
@@ -1900,6 +2099,40 @@
         ],
         "boot": "lcompat-associate"
       }
+    },
+    "alsa-lib": {
+      "mode": "smoke",
+      "expect": "alsa-lib: hardware negotiation and PCM playback passed",
+      "sound": "-audiodev none,id=snd0 -device virtio-sound-pci,audiodev=snd0",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /drivers/virtio-sound.elf @sysroot/drivers/virtio-sound.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/alsa-lib.elf @build/tests/alsa-lib.elf",
+          "tree /usr/share/alsa @dist/usr/share/alsa",
+          "@loader",
+          "closure /usr/lib"
+        ],
+        "boot": "alsa-lib"
+      }
+    },
+    "sound": {
+      "mode": "smoke",
+      "expect": "alsa: POSIX discovery, ioctls, and PCM playback passed",
+      "sound": "-audiodev none,id=snd0 -device virtio-sound-pci,audiodev=snd0",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /drivers/virtio-sound.elf @sysroot/drivers/virtio-sound.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/sound.elf @build/tests/sound.elf",
+          "file /tests/alsa-posix.elf @build/tests/alsa-posix.elf"
+        ],
+        "boot": "sound"
+      }
     }
   },
   "native": {
@@ -2282,6 +2515,11 @@
       "env PATH=/bin",
       "session /bin/bash /libc-modes.sh"
     ],
+    "realtime": [
+      "@native",
+      "@console",
+      "session /tests/realtime.elf"
+    ],
     "libc-stages": [
       "bus /sbin/ambus.elf",
       "@console",
@@ -2441,6 +2679,21 @@
       "admin driver /drivers/netserver.elf",
       "await net/0",
       "admin driver /tests/lcompat-usb-driver.elf"
+    ],
+    "alsa-lib": [
+      "@native",
+      "driver /drivers/virtio-sound.elf",
+      "await sound/0",
+      "@console",
+      "session /tests/alsa-lib.elf"
+    ],
+    "sound": [
+      "@native",
+      "driver /drivers/virtio-sound.elf",
+      "await sound/0",
+      "service /tests/sound.elf",
+      "@console",
+      "session /tests/alsa-posix.elf"
     ]
   },
   "source_groups": {
@@ -2616,6 +2869,15 @@
       "profile": "static",
       "sources": [
         "tests/user/ipc_latency.c"
+      ],
+      "cflags": [
+        "-fno-stack-protector"
+      ]
+    },
+    "realtime": {
+      "profile": "static",
+      "sources": [
+        "tests/user/realtime.c"
       ],
       "cflags": [
         "-fno-stack-protector"
@@ -2968,6 +3230,35 @@
         "driver",
         "native",
         "sys"
+      ]
+    },
+    "sound": {
+      "profile": "native",
+      "sources": [
+        "tests/user/sound.c"
+      ],
+      "libraries": [
+        "snd",
+        "driver",
+        "sys"
+      ],
+      "cflags": [
+        "-Idrivers/sound/libsnd/include"
+      ]
+    },
+    "alsa-posix": {
+      "profile": "static",
+      "sources": [
+        "tests/user/alsa-posix.c"
+      ]
+    },
+    "alsa-lib": {
+      "profile": "shared",
+      "sources": [
+        "tests/user/alsa-lib.c"
+      ],
+      "libraries": [
+        "asound"
       ]
     }
   },

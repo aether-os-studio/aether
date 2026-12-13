@@ -6,6 +6,7 @@
 #include "fsclient.h"
 #include "pipe.h"
 #include "pty.h"
+#include "soundclient.h"
 #include "control.h"
 #include "signal.h"
 #include "group.h"
@@ -486,6 +487,9 @@ static void publish_descriptor(struct posix_descriptor *descriptor) {
         description != NULL
             ? description->status |
                   (description->cdev != 0 ? AETHER_POSIX_CDEV : 0) |
+                  (description->kind == POSIX_DESCRIPTION_EVENTFD
+                       ? AETHER_POSIX_EVENTFD
+                       : 0) |
                   (descriptor->poll != NULL ? AETHER_POSIX_DIRECT_POLL : 0) |
                   (description->file_watch != NULL &&
                            description->file_watch->source->consume_on_poll
@@ -698,6 +702,7 @@ static void description_hold(struct posix_description *description) {
 /* A description is let go when nothing names it any more: no descriptor points
  * at it, and no message that has been sent is still holding it. */
 static void description_release(struct posix_description *description) {
+    posix_soundclient_close(description->identifier);
     ulock_lock(&async_lock);
     struct posix_description **async_link = &async_descriptions;
     while (*async_link != NULL && *async_link != description)
@@ -744,6 +749,8 @@ static void description_release(struct posix_description *description) {
     }
     if (description->kind == POSIX_DESCRIPTION_SYNC)
         (void)aether_destroy_handle(description->sync_memory);
+    if (description->kind == POSIX_DESCRIPTION_EVENTFD)
+        (void)aether_destroy_handle(description->eventfd_memory);
     /* The memory object a memfd stands for goes with the last descriptor of it,
      * unless a program was handed the object itself -- in which case that
      * program's own handle is what keeps it alive, and this one is only ever a
@@ -1091,10 +1098,11 @@ static int install_description(struct posix_process *process, uint32_t minimum,
     if (minimum >= AETHER_POSIX_FD_LIMIT ||
         (flags & ~AETHER_POSIX_FD_CLOEXEC) != 0 ||
         (!socket_path &&
-         ((status & ~(AETHER_POSIX_READ | AETHER_POSIX_WRITE |
-                      AETHER_POSIX_APPEND | AETHER_POSIX_NONBLOCK |
-                      AETHER_POSIX_DATAGRAM | AETHER_POSIX_MESSAGE |
-                      AETHER_POSIX_DSYNC | AETHER_POSIX_SYNC)) != 0 ||
+         ((status &
+           ~(AETHER_POSIX_READ | AETHER_POSIX_WRITE | AETHER_POSIX_APPEND |
+             AETHER_POSIX_NONBLOCK | AETHER_POSIX_DATAGRAM |
+             AETHER_POSIX_MESSAGE | AETHER_POSIX_DSYNC | AETHER_POSIX_SYNC |
+             AETHER_POSIX_EVENTFD)) != 0 ||
           (status & (AETHER_POSIX_READ | AETHER_POSIX_WRITE)) == 0)))
         return AETHER_INVALID;
     while (minimum < AETHER_POSIX_FD_LIMIT &&
@@ -1478,6 +1486,71 @@ int posix_install_pidfd(struct posix_process *process, uint32_t pid,
     return install_description(process, 0, &initial, flags);
 }
 
+int posix_eventfd_create(struct posix_process *process,
+                         struct aether_posix_control *control, uint32_t page) {
+    uint64_t count = control->arguments[0], flags = control->arguments[1];
+    /* Linux EFD_SEMAPHORE, EFD_NONBLOCK, EFD_CLOEXEC. */
+    if (count > UINT32_MAX || (flags & ~UINT64_C(02004001)) != 0)
+        return AETHER_INVALID;
+    int64_t created =
+        aether_memory_create_shared(page, AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (created < 0)
+        return (int)created;
+    aether_handle_t memory = (aether_handle_t)created;
+    int64_t address = aether_map_any(0, memory, 0, page,
+                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
+    int result = (int)address;
+    if (address >= 0) {
+        struct aether_cdev_eventfd *state = (void *)(uintptr_t)address;
+        atomic_init(&state->count, count);
+        atomic_init(&state->sequence, 0);
+        (void)aether_unmap(0, (uint64_t)address, page);
+        uint64_t inode = synthetic_identifier();
+        const struct posix_description initial = {
+            .file = true,
+            .entry = {.mode = 0600U,
+                      .links = 1,
+                      .identifier = inode,
+                      .uid = process->euid,
+                      .gid = process->egid},
+            .inode = inode,
+            .status = AETHER_POSIX_READ | AETHER_POSIX_WRITE |
+                      ((flags & 04000U) != 0 ? AETHER_POSIX_NONBLOCK : 0),
+            .kind = POSIX_DESCRIPTION_EVENTFD,
+            .eventfd_memory = memory,
+            .eventfd_semaphore = (flags & 1U) != 0};
+        result = install_description(
+            process, 0, &initial,
+            (flags & 02000000U) != 0 ? AETHER_POSIX_FD_CLOEXEC : 0);
+    }
+    if (result < 0) {
+        (void)aether_destroy_handle(memory);
+        return result;
+    }
+    control->arguments[0] = (uint64_t)result;
+    return AETHER_OK;
+}
+
+int posix_eventfd_memory(struct posix_process *process,
+                         struct aether_posix_control *control, uint32_t page) {
+    uint64_t fd = control->arguments[0];
+    if (fd >= AETHER_POSIX_FD_LIMIT)
+        return AETHER_BAD_HANDLE;
+    struct posix_description *description =
+        process->descriptors[fd].description;
+    if (description == NULL || description->kind != POSIX_DESCRIPTION_EVENTFD ||
+        description->identifier != control->arguments[1])
+        return AETHER_BAD_HANDLE;
+    process->request->response.memory = description->eventfd_memory;
+    process->request->response.length = page;
+    process->request->response.rights =
+        AETHER_RIGHT_READ | AETHER_RIGHT_WRITE | AETHER_RIGHT_MAP |
+        AETHER_RIGHT_INSPECT | AETHER_RIGHT_DUPLICATE | AETHER_RIGHT_TRANSFER;
+    control->arguments[0] = page;
+    control->arguments[1] = description->eventfd_semaphore;
+    return AETHER_OK;
+}
+
 int posix_install_sync(struct posix_process *process, aether_handle_t memory,
                        uint32_t minor, uint32_t flags) {
     uint64_t inode = synthetic_identifier();
@@ -1668,7 +1741,8 @@ int posix_set_status(struct posix_process *process, uint32_t descriptor,
     description->status =
         (description->status &
          (AETHER_POSIX_READ | AETHER_POSIX_WRITE | AETHER_POSIX_DATAGRAM |
-          AETHER_POSIX_MESSAGE | AETHER_POSIX_DSYNC | AETHER_POSIX_SYNC)) |
+          AETHER_POSIX_MESSAGE | AETHER_POSIX_DSYNC | AETHER_POSIX_SYNC |
+          AETHER_POSIX_EVENTFD)) |
         status;
     ulock_unlock(&async_lock);
     posix_description_publish(description);

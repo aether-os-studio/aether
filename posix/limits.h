@@ -15,4 +15,7 @@ int posix_rlimit_set(struct posix_process *process,
 int posix_priority(struct posix_process *process,
                    struct aether_posix_control *control);
 
+int posix_scheduler(struct posix_process *process,
+                    struct aether_posix_control *control, uint64_t sender);
+
 #endif

@@ -70,6 +70,7 @@ int __dup3(int fd, int fd2, int flags) {
 
     if (fd >= (int)AETHER_POSIX_FD_LIMIT || fd2 >= (int)AETHER_POSIX_FD_LIMIT)
         return __aether_finish(EBADF);
+    __aether_eventfd_forget(fd2);
 
     struct aether_posix_control control = {
         .version = AETHER_POSIX_VERSION,

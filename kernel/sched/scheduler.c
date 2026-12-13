@@ -27,6 +27,10 @@ static atomic_uint placement_cursor;
 
 static void balance(struct cpu *cpu);
 static bool migrate(struct thread *thread, struct cpu *destination, bool front);
+static struct cpu *lock_thread(struct thread *thread, uint64_t *flags);
+static void kick_cpu(struct cpu *cpu);
+static bool queue_insert(struct run_queue *queue, struct thread *thread,
+                         bool counted, bool front);
 
 static void queue_prepend(struct run_queue *queue, struct thread *thread) {
     thread->queue_previous = NULL;
@@ -66,6 +70,9 @@ static void queue_remove(struct run_queue *queue, struct thread *thread) {
 #define SCHED_INITIAL_IPC_RATE 2U
 
 void scheduler_thread_init(struct thread *thread) {
+    thread->scheduler_policy = AETHER_SCHED_OTHER;
+    thread->scheduler_priority = 0;
+    thread->rr_remaining_ns = SCHED_SLICE_NS;
     thread->wait_poll = false;
     thread->front_queued = false;
     thread->queued_ns = 0;
@@ -74,6 +81,63 @@ void scheduler_thread_init(struct thread *thread) {
     thread->ipc_turn = 0;
     thread->ipc_peer_cpu = AETHER_CPU_ANY;
     thread->weight = SCHED_WEIGHT_FLOOR;
+}
+
+int scheduler_thread_set_policy(struct thread *thread, uint32_t policy,
+                                uint32_t priority) {
+    if (policy > AETHER_SCHED_RR ||
+        (policy == AETHER_SCHED_OTHER && priority != 0) ||
+        (policy != AETHER_SCHED_OTHER &&
+         (priority < AETHER_SCHED_PRIORITY_MIN ||
+          priority > AETHER_SCHED_PRIORITY_MAX)))
+        return AETHER_INVALID;
+    uint64_t flags;
+    struct cpu *cpu = lock_thread(thread, &flags);
+    unsigned int state =
+        atomic_load_explicit(&thread->state, memory_order_relaxed);
+    if (state == AETHER_THREAD_DEAD || state == AETHER_THREAD_STOPPING) {
+        spin_unlock_irqrestore(&cpu->run_queue.lock, flags);
+        return AETHER_CLOSED;
+    }
+    if (thread->scheduler_policy == policy &&
+        thread->scheduler_priority == priority) {
+        spin_unlock_irqrestore(&cpu->run_queue.lock, flags);
+        return AETHER_OK;
+    }
+    bool ready = state == AETHER_THREAD_READY;
+    bool front = policy == AETHER_SCHED_OTHER
+                     ? thread->front_queued
+                     : thread->scheduler_policy != AETHER_SCHED_OTHER &&
+                           priority < thread->scheduler_priority;
+    if (ready)
+        queue_remove(&cpu->run_queue, thread);
+    thread->scheduler_policy = policy;
+    thread->scheduler_priority = priority;
+    thread->rr_remaining_ns = SCHED_SLICE_NS;
+    if (state == AETHER_THREAD_RUNNING)
+        cpu->run_queue.current_slice_ns = SCHED_SLICE_NS;
+    if (ready)
+        (void)queue_insert(&cpu->run_queue, thread, true, front);
+    if (state == AETHER_THREAD_RUNNING || ready)
+        atomic_store_explicit(&cpu->need_reschedule, true,
+                              memory_order_release);
+    spin_unlock_irqrestore(&cpu->run_queue.lock, flags);
+    if (state == AETHER_THREAD_RUNNING || ready)
+        kick_cpu(cpu);
+    return AETHER_OK;
+}
+
+int scheduler_thread_get_policy(struct thread *thread,
+                                struct aether_thread_scheduler *scheduler) {
+    if (scheduler == NULL)
+        return AETHER_INVALID;
+    uint64_t flags;
+    struct cpu *cpu = lock_thread(thread, &flags);
+    *scheduler = (struct aether_thread_scheduler){
+        .policy = thread->scheduler_policy,
+        .priority = thread->scheduler_priority};
+    spin_unlock_irqrestore(&cpu->run_queue.lock, flags);
+    return AETHER_OK;
 }
 
 /* What a thread costs the processor it is on, as the balancer counts it. */
@@ -113,10 +177,12 @@ static bool queue_insert(struct run_queue *queue, struct thread *thread,
     else if (!counted)
         atomic_fetch_add_explicit(&queue->load, 1, memory_order_relaxed);
     thread->weight = balanced ? thread_weight(thread) : 0;
-    if (front && queue->wake_streak >= SCHED_WAKE_BURST)
-        front = false;
-    else if (front)
-        ++queue->wake_streak;
+    if (thread->scheduler_policy == AETHER_SCHED_OTHER) {
+        if (front && queue->wake_streak >= SCHED_WAKE_BURST)
+            front = false;
+        else if (front)
+            ++queue->wake_streak;
+    }
     thread->front_queued = front;
     thread->queued_ns = arch_time_ns();
     if (front)
@@ -128,7 +194,11 @@ static bool queue_insert(struct run_queue *queue, struct thread *thread,
                                   memory_order_relaxed);
     atomic_store_explicit(&thread->state, AETHER_THREAD_READY,
                           memory_order_release);
-    return queue->current == NULL || front;
+    struct thread *current = queue->current;
+    return current == NULL || front ||
+           (thread->scheduler_policy != AETHER_SCHED_OTHER &&
+            (current->scheduler_policy == AETHER_SCHED_OTHER ||
+             thread->scheduler_priority > current->scheduler_priority));
 }
 
 /* The other half: a thread that stops being runnable here. */
@@ -147,6 +217,20 @@ static struct thread *runnable_head(struct run_queue *queue) {
 
 static bool any_runnable(struct run_queue *queue) {
     return runnable_head(queue) != NULL;
+}
+
+static struct thread *realtime_head(struct run_queue *queue) {
+    struct thread *selected = NULL;
+    for (struct thread *candidate = queue->head; candidate != NULL;
+         candidate = candidate->queue_next) {
+        if (program_paused(candidate) ||
+            candidate->scheduler_policy == AETHER_SCHED_OTHER)
+            continue;
+        if (selected == NULL ||
+            candidate->scheduler_priority > selected->scheduler_priority)
+            selected = candidate;
+    }
+    return selected;
 }
 
 /* How much work a processor is carrying: every thread assigned to it, including
@@ -348,15 +432,20 @@ void scheduler_tick(void) {
     struct run_queue *queue = &cpu->run_queue;
     /* A tick is a chance to take the processor away from a thread that has had
      * its turn, and nothing more than that. */
+    uint64_t flags = spin_lock_irqsave(&queue->lock);
     struct thread *current = queue->current;
-    if (current != NULL && now - current->started_ns >= queue->current_slice_ns)
+    if (current != NULL && current->scheduler_policy != AETHER_SCHED_FIFO &&
+        now - current->started_ns >= queue->current_slice_ns)
         atomic_store_explicit(&cpu->need_reschedule, true,
                               memory_order_release);
+    spin_unlock_irqrestore(&queue->lock, flags);
     /* The tick is also the only clock the balancer has. */
     balance(cpu);
 }
 
 void scheduler_yield(void) {
+    atomic_store_explicit(&arch_cpu_current()->yielded, true,
+                          memory_order_release);
     atomic_store_explicit(&arch_cpu_current()->need_reschedule, true,
                           memory_order_release);
 }
@@ -515,7 +604,9 @@ int thread_unblock(struct thread *thread) {
         if (!resource_get(&thread->resource)) {
             result = AETHER_LIMIT;
         } else {
-            kick = queue_insert(queue, thread, false, thread->service);
+            kick = queue_insert(queue, thread, false,
+                                thread->service && thread->scheduler_policy ==
+                                                       AETHER_SCHED_OTHER);
         }
     }
     spin_unlock_irqrestore(&queue->lock, flags);
@@ -690,7 +781,8 @@ void scheduler_wait_wake(struct thread *thread, int result, bool preempt) {
     bool colocate = false;
     struct cpu *here = arch_cpu_current();
     struct thread *caller = thread_current();
-    bool front = thread->wait_poll || thread->service;
+    bool front = thread->scheduler_policy == AETHER_SCHED_OTHER &&
+                 (thread->wait_poll || thread->service);
     if (resource_has_capabilities(&thread->resource)) {
         if (state == AETHER_THREAD_BLOCKING) {
             /* The waiter had not reached the scheduler yet, so it is still on a
@@ -786,7 +878,12 @@ static bool migrate(struct thread *thread, struct cpu *destination,
         (void)queue_insert(&destination->run_queue, thread, false, front);
         moved = true;
     }
-    bool kick = moved && destination->run_queue.current == NULL;
+    struct thread *current = destination->run_queue.current;
+    bool kick =
+        moved && (current == NULL ||
+                  (thread->scheduler_policy != AETHER_SCHED_OTHER &&
+                   (current->scheduler_policy == AETHER_SCHED_OTHER ||
+                    thread->scheduler_priority > current->scheduler_priority)));
     spin_unlock_irqrestore(&second->run_queue.lock, second_flags);
     spin_unlock_irqrestore(&first->run_queue.lock, first_flags);
     if (kick)
@@ -908,7 +1005,10 @@ static struct thread *pick_thread(struct cpu *cpu, uint64_t now) {
     struct thread *thread = runnable_head(queue);
     if (thread == NULL)
         return NULL;
-    if (queue->front_picks >= SCHED_FRONT_RUN_LIMIT) {
+    struct thread *realtime = realtime_head(queue);
+    if (realtime != NULL)
+        thread = realtime;
+    if (realtime == NULL && queue->front_picks >= SCHED_FRONT_RUN_LIMIT) {
         /* Wakes have had their run of turns; hand the processor to the thread
          * that has been ready the longest, so that a stream of wakes cannot
          * keep it waiting. */
@@ -928,7 +1028,9 @@ static struct thread *pick_thread(struct cpu *cpu, uint64_t now) {
     bool was_front = thread->front_queued;
     queue_remove(queue, thread);
     queue->current = thread;
-    queue->current_slice_ns = SCHED_SLICE_NS;
+    queue->current_slice_ns = thread->scheduler_policy == AETHER_SCHED_RR
+                                  ? thread->rr_remaining_ns
+                                  : SCHED_SLICE_NS;
     bool ordinary = !thread->service && !thread->wait_poll;
     thread->wait_poll = false;
     if (ordinary)
@@ -1078,11 +1180,36 @@ void scheduler_exception(struct arch_frame *frame) {
                                                    memory_order_acq_rel);
         bool handoff = atomic_exchange_explicit(&cpu->wake_preempt, false,
                                                 memory_order_acq_rel);
+        bool yielded = atomic_exchange_explicit(&cpu->yielded, false,
+                                                memory_order_acq_rel);
         /* A thread that has used its slice, or that was woken by something more
          * urgent than itself, gives the processor up -- but only to somebody.
          */
+        struct thread *candidate = realtime_head(queue);
+        if (candidate == NULL)
+            candidate = runnable_head(queue);
+        bool previous_realtime =
+            previous->scheduler_policy != AETHER_SCHED_OTHER;
+        bool candidate_realtime =
+            candidate != NULL &&
+            candidate->scheduler_policy != AETHER_SCHED_OTHER;
+        bool higher_priority =
+            candidate != NULL &&
+            ((!previous_realtime && candidate_realtime) ||
+             (previous_realtime && candidate_realtime &&
+              candidate->scheduler_priority > previous->scheduler_priority));
+        bool equal_realtime =
+            candidate_realtime && previous_realtime &&
+            candidate->scheduler_priority == previous->scheduler_priority;
+        uint64_t now = arch_time_ns();
+        bool expired = now - previous->started_ns >= queue->current_slice_ns;
+        bool rotate_realtime =
+            equal_realtime &&
+            (yielded ||
+             (expired && previous->scheduler_policy == AETHER_SCHED_RR));
         if (state == AETHER_THREAD_RUNNING && !program_paused(previous) &&
-            (!reschedule || !any_runnable(queue))) {
+            !higher_priority && !rotate_realtime &&
+            (!reschedule || !any_runnable(queue) || previous_realtime)) {
             spin_unlock_irqrestore(&queue->lock, flags);
             if (atomic_load_explicit(&previous->interrupt_pending,
                                      memory_order_acquire)) {
@@ -1093,8 +1220,12 @@ void scheduler_exception(struct arch_frame *frame) {
             }
             return;
         }
-        uint64_t now = arch_time_ns();
         uint64_t run = now - previous->started_ns;
+        if (previous->scheduler_policy == AETHER_SCHED_RR)
+            previous->rr_remaining_ns =
+                !yielded && run < queue->current_slice_ns
+                    ? queue->current_slice_ns - run
+                    : SCHED_SLICE_NS;
         previous->runtime_ns += run;
         account_turn(previous, run);
         queue->current = NULL;
@@ -1111,12 +1242,19 @@ void scheduler_exception(struct arch_frame *frame) {
                                        : AETHER_THREAD_BLOCKED,
                                   memory_order_release);
             next = pick_thread(cpu, now);
-        } else if (reschedule && handoff && any_runnable(queue)) {
+        } else if (!previous_realtime && reschedule && handoff &&
+                   !higher_priority && any_runnable(queue)) {
             /* Hand the CPU to the wakeup, then keep the caller next in line. */
             next = pick_thread(cpu, now);
             (void)queue_insert(queue, previous, true, true);
         } else {
-            (void)queue_insert(queue, previous, true, false);
+            /* Preemption by a higher priority retains FIFO position and the
+             * remainder of an RR quantum. Yield/expiry go to the tail. */
+            (void)queue_insert(
+                queue, previous, true,
+                previous_realtime && !yielded &&
+                    (previous->scheduler_policy == AETHER_SCHED_FIFO ||
+                     !expired));
             next = pick_thread(cpu, now);
             same = next == previous;
         }

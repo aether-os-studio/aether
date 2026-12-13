@@ -110,6 +110,7 @@ extern int __aether_sched_yield(void);
 struct sched_param;
 extern int __aether_sched_getparam(int, struct sched_param *);
 extern int __aether_sched_getscheduler(int);
+extern int __aether_sched_setparam(int, const struct sched_param *);
 
 extern int __aether_tgkill(int, int, int);
 extern int __aether_rt_tgsigqueueinfo(int, int, int, const void *);

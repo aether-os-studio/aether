@@ -1,10 +1,14 @@
 import argparse
+import array
 import hashlib
+import io
 import json
 import re
 import statistics
+import struct
 import subprocess
 import sys
+import wave
 from pathlib import Path
 
 ext2_SUSPECT = ("wrong", "Fix?", "WARNING", "corrupt", "invalid", "error")
@@ -1085,6 +1089,83 @@ def markers_main(argv):
     return 0
 
 
+def pipewire_main(argv):
+    parser = argparse.ArgumentParser(description="Verify realtime PipeWire playback")
+    parser.add_argument("--log", type=Path, required=True)
+    parser.add_argument("--wav", type=Path, required=True)
+    parser.add_argument("--plasma", action="store_true")
+    parser.add_argument("extra", nargs="*", help=argparse.SUPPRESS)
+    options = parser.parse_args(argv)
+    required = ["policy FIFO priority 88", "systemd: PipeWire ALSA playback passed"]
+    if options.plasma:
+        required.insert(0, "systemd: Plasma desktop session ready")
+        required += ["PulseAudio (on PipeWire", "policy FIFO priority 83",
+                     "systemd: Pulse playback passed",
+                     "plasma-audio: KDE volume feedback submitted",
+                     "systemd: Plasma PipeWire audio passed"]
+    markers = ["--log", str(options.log),
+               "--forbid", "fault: thread", "--forbid", "Segmentation fault"]
+    for marker in required:
+        markers += ["--marker", marker]
+    if markers_main(markers):
+        return 1
+    try:
+        wav = options.wav.read_bytes()
+        # QEMU's WAV backend can leave its initial zero-length RIFF/data
+        # placeholders at shutdown. Only its exact PCM header is accepted;
+        # derive the lengths from the recorded payload without changing it.
+        if (len(wav) >= 44 and wav[:8] == b"RIFF\0\0\0\0" and
+                wav[8:16] == b"WAVEfmt " and
+                wav[16:20] == struct.pack("<I", 16) and
+                wav[36:44] == b"data\0\0\0\0"):
+            if (len(wav) - 44) % 4 or len(wav) - 8 > 0xffffffff:
+                raise ValueError("invalid QEMU PCM recording length")
+            wav = (wav[:4] + struct.pack("<I", len(wav) - 8) + wav[8:40] +
+                   struct.pack("<I", len(wav) - 44) + wav[44:])
+        with wave.open(io.BytesIO(wav), "rb") as recording:
+            channels = recording.getnchannels()
+            rate = recording.getframerate()
+            if channels != 2 or recording.getsampwidth() != 2:
+                raise ValueError("expected stereo S16 recording")
+            samples = array.array("h", recording.readframes(recording.getnframes()))
+        if sys.byteorder != "little":
+            samples.byteswap()
+        for channel in range(channels):
+            signal = samples[channel::channels]
+            active = [i for i, sample in enumerate(signal) if abs(sample) > 32]
+            segments = []
+            for frame in active:
+                if not segments or frame - segments[-1][-1] > rate * 0.2:
+                    segments.append([])
+                segments[-1].append(frame)
+            expected = 3 if options.plasma else 1
+            if len(segments) != expected:
+                raise ValueError(f"channel {channel}: expected {expected} tones, got {len(segments)}")
+            for number, segment in enumerate(segments):
+                if len(segment) < rate * 0.85:
+                    raise ValueError(f"channel {channel}: less than 0.85 s of nonzero audio")
+                duration = (segment[-1] - segment[0] + 1) / rate
+                if duration > 1.3:
+                    raise ValueError(f"channel {channel}: one-second tone took {duration:.3f} s")
+                tone = signal[segment[0]:segment[-1] + 1]
+                crossings = [i for i, (a, b) in enumerate(zip(tone, tone[1:]))
+                             if a <= 0 < b]
+                periods = [b - a for a, b in zip(crossings, crossings[1:])]
+                if not periods:
+                    raise ValueError(f"channel {channel}: no periodic audio")
+                # Pitch comes from successive cycles. Silence between cycles
+                # is checked separately by active and total playback duration.
+                frequency = rate / statistics.median(periods)
+                if not 425 <= frequency <= 455:
+                    raise ValueError(f"channel {channel}: expected 440 Hz, got {frequency:.1f} Hz")
+                print(f"pipewire: channel {channel} tone {number}: {duration:.3f} s, "
+                      f"{frequency:.1f} Hz, peak {max(abs(sample) for sample in tone)}")
+    except (OSError, ValueError, EOFError, wave.Error) as error:
+        print(f"pipewire: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
 CHECKERS = {
     "ext2": ext2_main,
     "display": display_main,
@@ -1096,6 +1177,7 @@ CHECKERS = {
     "df": df_main,
     "ipc-latency": ipc_latency_main,
     "markers": markers_main,
+    "pipewire": pipewire_main,
 }
 
 

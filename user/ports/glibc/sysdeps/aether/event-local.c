@@ -7,9 +7,8 @@
    these objects live beside it in `epoll.c`, `eventfd.c`, `timerfd.c` and
    `signalfd.c`, where the interface they answer to is named.
 
-   Nothing here locks. These tables are touched only by the calls above, and a
-   second thread that closed a descriptor under a waiting first is a program
-   racing with itself -- which is a thing Linux lets happen too. */
+   Event counter mappings, timer state and epoll sets are protected separately
+   so another thread may update an object while its event loop waits. */
 
 #include <errno.h>
 #include <fcntl.h>
@@ -38,13 +37,33 @@
 struct aether_eventfd {
     struct aether_cdev_eventfd *state;
     aether_handle_t memory;
-    size_t references, users;
-    int flags;
+    size_t users;
+    uint64_t object;
+    bool semaphore;
+    struct aether_eventfd *next;
 };
 
-static struct aether_eventfd eventfds[AETHER_EVENTFD_LIMIT];
+static struct aether_eventfd *eventfds;
 static struct ulock descriptor_lock;
 static struct ulock epoll_lock;
+static struct ulock timer_lock;
+
+void __aether_timerfd_lock(void) {
+    __aether_signal_hold();
+    ulock_lock(&timer_lock);
+}
+
+void __aether_timerfd_unlock(void) {
+    ulock_unlock(&timer_lock);
+    __aether_signal_release();
+}
+
+void __aether_timerfd_notify(struct aether_timerfd *timer) {
+    atomic_fetch_add_explicit(&timer->sequence, 1, memory_order_release);
+    (void)aether_futex_wake((const uint32_t *)&timer->sequence, UINT32_MAX);
+}
+
+static uint64_t timerfd_expirations_locked(const struct aether_timerfd *timer);
 
 void __aether_epoll_lock(void) {
     __aether_signal_hold();
@@ -135,55 +154,110 @@ struct aether_epoll_set *__aether_epoll_for(int descriptor) {
     return &aether_local_epoll_sets[entry->index];
 }
 
-static struct aether_eventfd *eventfd_for(int descriptor) {
-    struct aether_local_descriptor *entry = __aether_local_for(descriptor);
-    if (entry == NULL || entry->kind != AETHER_LOCAL_EVENTFD)
-        return NULL;
-    return &eventfds[entry->index];
+/* The server owns descriptor numbers and shared counter lifetime. Mappings
+ * are cached by open description, so SCM_RIGHTS, dup, fork and exec all refer
+ * to the same counter. Poll waiters pin mappings across concurrent close. */
+static void eventfd_dispose(struct aether_eventfd *counter) {
+    (void)aether_unmap(0, (uintptr_t)counter->state, AETHER_PAGE_SIZE);
+    (void)aether_destroy_handle(counter->memory);
+    ufree(counter);
 }
 
 static struct aether_eventfd *eventfd_get(int descriptor, int *flags) {
-    if (descriptor < AETHER_LOCAL_FIRST_FD)
+    struct aether_posix_snapshot snapshot;
+    if (descriptor < 0 || descriptor >= (int)AETHER_POSIX_FD_LIMIT ||
+        __aether_posix_state((uint32_t)descriptor, &snapshot) != 0 ||
+        !(snapshot.status_flags & AETHER_POSIX_EVENTFD))
         return NULL;
     lock_descriptors();
-    struct aether_eventfd *counter = eventfd_for(descriptor);
-    if (counter) {
+    struct aether_eventfd *counter = eventfds;
+    while (counter != NULL && counter->object != snapshot.object)
+        counter = counter->next;
+    if (counter == NULL) {
+        struct aether_posix_control control = {
+            .version = AETHER_POSIX_VERSION,
+            .operation = AETHER_POSIX_EVENTFD_MEMORY,
+            .arguments = {(uint32_t)descriptor, snapshot.object}};
+        aether_handle_t memory = 0;
+        int error = __aether_posix_request(&control, 0, 0, NULL, &memory);
+        if (error == 0 && memory != 0) {
+            const struct aether_map_options mapping = {
+                .version = AETHER_MAP_OPTIONS_VERSION,
+                .flags = AETHER_MAP_SHARED,
+                .memory = memory,
+                .length = AETHER_PAGE_SIZE,
+                .protections = AETHER_PROT_READ | AETHER_PROT_WRITE};
+            int64_t address = aether_map(&mapping);
+            if (address >= 0) {
+                counter = umalloc(sizeof(*counter));
+                if (counter != NULL) {
+                    *counter = (struct aether_eventfd){
+                        .state = (void *)(uintptr_t)address,
+                        .memory = memory,
+                        .users = 1,
+                        .object = snapshot.object,
+                        .semaphore = control.arguments[1] != 0,
+                        .next = eventfds};
+                    eventfds = counter;
+                } else {
+                    (void)aether_unmap(0, (uint64_t)address, AETHER_PAGE_SIZE);
+                }
+            }
+            if (counter == NULL)
+                (void)aether_destroy_handle(memory);
+        }
+    }
+    if (counter != NULL) {
         ++counter->users;
-        if (flags)
-            *flags = counter->flags;
+        if (flags != NULL)
+            *flags =
+                (counter->semaphore ? EFD_SEMAPHORE : 0) |
+                ((snapshot.status_flags & AETHER_POSIX_NONBLOCK) ? EFD_NONBLOCK
+                                                                 : 0);
     }
     unlock_descriptors();
     return counter;
 }
 
-static void eventfd_dispose(struct aether_eventfd *counter) {
-    (void)aether_unmap(0, (uintptr_t)counter->state, AETHER_PAGE_SIZE);
-    (void)aether_destroy_handle(counter->memory);
-    *counter = (struct aether_eventfd){0};
-}
-
 static void eventfd_put(void *context) {
     struct aether_eventfd *counter = context;
     lock_descriptors();
-    if (--counter->users == 0 && counter->references == 0)
+    if (--counter->users == 0)
         eventfd_dispose(counter);
     unlock_descriptors();
 }
 
-static int eventfd_poll(int descriptor, int writing, int *ready) {
-    if (descriptor < AETHER_LOCAL_FIRST_FD)
-        return 0;
+void __aether_eventfd_forget(int descriptor) {
+    struct aether_posix_snapshot snapshot;
+    if (descriptor < 0 || descriptor >= (int)AETHER_POSIX_FD_LIMIT ||
+        __aether_posix_state((uint32_t)descriptor, &snapshot) != 0 ||
+        !(snapshot.status_flags & AETHER_POSIX_EVENTFD))
+        return;
     lock_descriptors();
-    struct aether_eventfd *counter = eventfd_for(descriptor);
-    if (counter != NULL) {
-        if (__aether_poll_pin_word((const uint32_t *)&counter->state->sequence,
-                                   counter, eventfd_put))
-            ++counter->users;
-        uint64_t count = eventfd_count(counter->state);
-        *ready = writing ? count < UINT64_MAX - 1 : count > 0;
+    struct aether_eventfd **link = &eventfds;
+    while (*link != NULL && (*link)->object != snapshot.object)
+        link = &(*link)->next;
+    if (*link != NULL) {
+        struct aether_eventfd *counter = *link;
+        *link = counter->next;
+        eventfd_notify(counter->state);
+        if (--counter->users == 0)
+            eventfd_dispose(counter);
     }
     unlock_descriptors();
-    return counter != NULL;
+}
+
+static int eventfd_poll(int descriptor, int writing, int *ready) {
+    struct aether_eventfd *counter = eventfd_get(descriptor, NULL);
+    if (counter == NULL)
+        return 0;
+    bool pinned = __aether_poll_pin_word(
+        (const uint32_t *)&counter->state->sequence, counter, eventfd_put);
+    uint64_t count = eventfd_count(counter->state);
+    *ready = writing ? count < UINT64_MAX - 1 : count > 0;
+    if (!pinned)
+        eventfd_put(counter);
+    return 1;
 }
 
 int __aether_eventfd_memory(int descriptor, aether_handle_t *memory) {
@@ -252,59 +326,18 @@ int __aether_local_allocate(enum aether_local_kind kind, size_t index,
 }
 
 int __aether_eventfd_create(unsigned int count, int flags) {
-    const uint32_t protections = AETHER_PROT_READ | AETHER_PROT_WRITE;
-    int64_t memory = aether_memory_create(AETHER_PAGE_SIZE, protections);
-    if (memory < 0)
-        return __aether_finish(__aether_errno((int)memory));
-    /* An inherited descriptor refers to the same counter in both processes. */
-    const struct aether_map_options mapping = {
-        .version = AETHER_MAP_OPTIONS_VERSION,
-        .flags = AETHER_MAP_SHARED,
-        .memory = (aether_handle_t)memory,
-        .length = AETHER_PAGE_SIZE,
-        .protections = protections,
-    };
-    int64_t address = aether_map(&mapping);
-    if (address < 0) {
-        (void)aether_destroy_handle((aether_handle_t)memory);
-        return __aether_finish(__aether_errno((int)address));
-    }
-    struct aether_cdev_eventfd *state = (void *)(uintptr_t)address;
-    atomic_init(&state->count, count);
-    atomic_init(&state->sequence, 0);
-
-    lock_descriptors();
-    size_t index = 0;
-    while (index < AETHER_EVENTFD_LIMIT && eventfds[index].state)
-        ++index;
-    int number = index < AETHER_EVENTFD_LIMIT
-                     ? local_allocate(AETHER_LOCAL_EVENTFD, index, 0)
-                     : -1;
-    if (number >= 0) {
-        eventfds[index] = (struct aether_eventfd){
-            .state = state,
-            .memory = (aether_handle_t)memory,
-            .references = 1,
-            .flags = flags,
-        };
-        __aether_local_for(number)->cloexec = (flags & EFD_CLOEXEC) != 0;
-    }
-    unlock_descriptors();
-    if (number < 0) {
-        (void)aether_unmap(0, (uintptr_t)state, AETHER_PAGE_SIZE);
-        (void)aether_destroy_handle((aether_handle_t)memory);
-        return __aether_finish(EMFILE);
-    }
-    return number;
+    struct aether_posix_control control = {
+        .version = AETHER_POSIX_VERSION,
+        .operation = AETHER_POSIX_EVENTFD_CREATE,
+        .arguments = {count, (unsigned int)flags}};
+    int error = __aether_posix_request(&control, 0, 0, NULL, NULL);
+    return error == 0 ? (int)control.arguments[0] : __aether_finish(error);
 }
 
 static void local_hold(enum aether_local_kind kind, size_t index) {
     switch (kind) {
     case AETHER_LOCAL_EPOLL:
         ++aether_local_epoll_sets[index].references;
-        break;
-    case AETHER_LOCAL_EVENTFD:
-        ++eventfds[index].references;
         break;
     case AETHER_LOCAL_TIMERFD:
         ++aether_local_timerfds[index].references;
@@ -334,10 +367,6 @@ static void local_release(enum aether_local_kind kind, size_t index) {
             memset(set, 0, sizeof(*set));
         }
         break;
-    case AETHER_LOCAL_EVENTFD:
-        if (--eventfds[index].references == 0 && eventfds[index].users == 0)
-            eventfd_dispose(&eventfds[index]);
-        break;
     case AETHER_LOCAL_TIMERFD:
         if (--aether_local_timerfds[index].references == 0)
             memset(&aether_local_timerfds[index], 0,
@@ -364,8 +393,6 @@ static int local_close(int descriptor) {
     /* The number is free from here, so nothing may still be watching it: the
        next object to be given it would find itself in a set it never met. */
     __aether_epoll_forget_locked(descriptor);
-    if (kind == AETHER_LOCAL_EVENTFD)
-        eventfd_notify(eventfds[index].state);
     local_release(kind, index);
     return 1;
 }
@@ -398,19 +425,6 @@ int __aether_local_cloexec(int descriptor, int set, int *value) {
 int __aether_local_status(int descriptor, int set, int *value) {
     if (descriptor < AETHER_LOCAL_FIRST_FD)
         return 0;
-    lock_descriptors();
-    struct aether_eventfd *counter = eventfd_for(descriptor);
-    if (counter != NULL) {
-        if (set)
-            counter->flags = (counter->flags & ~EFD_NONBLOCK) |
-                             ((*value & O_NONBLOCK) != 0 ? EFD_NONBLOCK : 0);
-        else
-            *value = O_RDWR |
-                     ((counter->flags & EFD_NONBLOCK) != 0 ? O_NONBLOCK : 0);
-    }
-    unlock_descriptors();
-    if (counter != NULL)
-        return 1;
     struct aether_timerfd *timer = __aether_timerfd_for(descriptor);
     struct aether_signalfd *signals = __aether_signalfd_for(descriptor);
     bool *nonblock = timer != NULL     ? &timer->nonblock
@@ -509,12 +523,10 @@ int __aether_local_dup_to(int descriptor, int target, int *value) {
 void __aether_local_fork(void) {
     ulock_init(&descriptor_lock);
     ulock_init(&epoll_lock);
-    for (size_t index = 0; index < AETHER_EVENTFD_LIMIT; ++index) {
-        struct aether_eventfd *counter = &eventfds[index];
-        counter->users = 0;
-        if (counter->state != NULL && counter->references == 0)
-            eventfd_dispose(counter);
-    }
+    ulock_init(&timer_lock);
+    for (struct aether_eventfd *counter = eventfds; counter != NULL;
+         counter = counter->next)
+        counter->users = 1;
     for (size_t set = 0; set < (size_t)AETHER_EPOLL_SET_LIMIT; ++set) {
         struct aether_epoll_set *watches = &aether_local_epoll_sets[set];
         if (!watches->used || watches->watch == NULL)
@@ -581,6 +593,7 @@ int __aether_local_poll(int descriptor, int writing, int *ready) {
        to one is a mistake Linux answers by not being a thing that can
        happen. The wait ends when the timer does, so there is no word to
        wait on here. */
+    __aether_poll_word((const uint32_t *)&timer->sequence);
     *ready = !writing && __aether_timerfd_expirations(timer) != 0;
     return 1;
 }
@@ -592,15 +605,25 @@ int __aether_local_poll(int descriptor, int writing, int *ready) {
  * something to wait on rather than something to ask about over and over. */
 uint64_t __aether_local_timer_deadline(int descriptor) {
     const struct aether_timerfd *timer = __aether_timerfd_for(descriptor);
-    if (timer == NULL || !timer->armed)
+    if (timer == NULL)
+        return 0;
+    /* Register before reading the deadline: a concurrent rearm must either
+       be observed here or invalidate the futex snapshot before we sleep. */
+    __aether_poll_word((const uint32_t *)&timer->sequence);
+    __aether_timerfd_lock();
+    bool armed = timer->armed;
+    uint64_t deadline = timer->deadline;
+    int clock_kind = timer->clock_kind;
+    __aether_timerfd_unlock();
+    if (!armed)
         return 0;
     uint64_t now = 0;
-    if (__aether_timerfd_now(timer->clock_kind, &now) != 0)
+    if (__aether_timerfd_now(clock_kind, &now) != 0)
         return 0;
     int64_t monotonic = aether_clock(AETHER_CLOCK_MONOTONIC);
     if (monotonic < 0)
         return 0;
-    uint64_t remaining = timer->deadline > now ? timer->deadline - now : 0;
+    uint64_t remaining = deadline > now ? deadline - now : 0;
     return (uint64_t)monotonic + remaining;
 }
 
@@ -733,6 +756,7 @@ int __aether_local_read(int descriptor, void *buffer, size_t size,
         *error = EINVAL;
         return 1;
     }
+retry_timer:;
     int waiting = __aether_local_wait(timer->nonblock, timerfd_ready, timer);
     if (waiting != 0) {
         *error = waiting;
@@ -744,13 +768,20 @@ int __aether_local_read(int descriptor, void *buffer, size_t size,
        intervals as were reported, so a timer read late keeps its phase instead
        of drifting by however late it was; a timer that does not repeat is
        disarmed, because it has now gone off the once. */
-    uint64_t fired = __aether_timerfd_expirations(timer);
+    __aether_timerfd_lock();
+    uint64_t fired = timerfd_expirations_locked(timer);
+    if (fired == 0) {
+        __aether_timerfd_unlock();
+        goto retry_timer;
+    }
     if (timer->interval == 0) {
         timer->armed = false;
         timer->deadline = 0;
     } else {
         timer->deadline += fired * timer->interval;
     }
+    __aether_timerfd_notify(timer);
+    __aether_timerfd_unlock();
     memcpy(buffer, &fired, sizeof(fired));
     *actual = (ssize_t)sizeof(fired);
     return 1;
@@ -769,7 +800,8 @@ int __aether_local_write(int descriptor, const void *buffer, size_t size,
         *error = EINVAL;
         return 1;
     }
-    struct aether_eventfd *counter = eventfd_get(descriptor, NULL);
+    int flags;
+    struct aether_eventfd *counter = eventfd_get(descriptor, &flags);
     if (counter == NULL)
         return 0;
     *actual = 0;
@@ -787,12 +819,24 @@ int __aether_local_write(int descriptor, const void *buffer, size_t size,
         return 1;
     }
     struct aether_cdev_eventfd *state = counter->state;
-    uint64_t count = eventfd_count(state);
     for (;;) {
+        uint32_t sequence =
+            atomic_load_explicit(&state->sequence, memory_order_acquire);
+        uint64_t count = eventfd_count(state);
         if (UINT64_MAX - 1 - count < added) {
-            *error = EAGAIN;
-            eventfd_put(counter);
-            return 1;
+            if (flags & EFD_NONBLOCK) {
+                *error = EAGAIN;
+                eventfd_put(counter);
+                return 1;
+            }
+            int waited = aether_futex_wait((const uint32_t *)&state->sequence,
+                                           sequence, UINT64_MAX);
+            if (waited != AETHER_OK && waited != AETHER_BUSY) {
+                *error = __aether_errno(waited);
+                eventfd_put(counter);
+                return 1;
+            }
+            continue;
         }
         if (eventfd_update(state, &count, count + added))
             break;
@@ -864,7 +908,7 @@ uint64_t __aether_timerfd_nanoseconds(int64_t seconds, uint64_t nanoseconds) {
 /* How many times a timer has gone off and not yet been read, and where the
    deadline moves to once they have been. A repeating timer that has been unread
    for several intervals reports all of them, as Linux does. */
-uint64_t __aether_timerfd_expirations(const struct aether_timerfd *timer) {
+static uint64_t timerfd_expirations_locked(const struct aether_timerfd *timer) {
     if (!timer->armed)
         return 0;
     uint64_t now = 0;
@@ -879,4 +923,11 @@ uint64_t __aether_timerfd_expirations(const struct aether_timerfd *timer) {
     /* The largest count that fits, so a timer left unread for a very long time
        cannot wrap the answer it is reported as. */
     return count >= UINT64_MAX - 1 ? UINT64_MAX - 1 : count + 1;
+}
+
+uint64_t __aether_timerfd_expirations(const struct aether_timerfd *timer) {
+    __aether_timerfd_lock();
+    uint64_t result = timerfd_expirations_locked(timer);
+    __aether_timerfd_unlock();
+    return result;
 }

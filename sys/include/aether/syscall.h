@@ -72,6 +72,8 @@
 #define AETHER_SYS_YIELD 0x3d
 #define AETHER_SYS_THREAD_POINTER 0x3e
 #define AETHER_SYS_FAULT_CONFIGURE 0x3f
+#define AETHER_SYS_THREAD_SCHEDULER 0x47
+#define AETHER_SYS_THREAD_SCHEDULER_INFO 0x48
 
 /* Current-thread pointer registers. AUX is the user GS base on x86_64. */
 #define AETHER_THREAD_READ_TLS 0U

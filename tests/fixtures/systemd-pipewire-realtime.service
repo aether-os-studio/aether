@@ -1,0 +1,13 @@
+[Unit]
+Description=Verify unprivileged PipeWire realtime scheduling
+Requires=multi-user.target
+After=multi-user.target
+
+[Service]
+Type=oneshot
+User=void
+PAMName=login
+ExecStart=/bin/sh /systemd-pipewire.sh --realtime-only
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console

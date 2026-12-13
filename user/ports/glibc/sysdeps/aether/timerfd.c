@@ -104,8 +104,9 @@ int timerfd_create(__clockid_t clock, int flags) {
     return number;
 }
 
-int timerfd_settime(int descriptor, int flags, const struct itimerspec *value,
-                    struct itimerspec *oldvalue) {
+static int timerfd_settime_locked(int descriptor, int flags,
+                                  const struct itimerspec *value,
+                                  struct itimerspec *oldvalue) {
     struct aether_timerfd *timer = __aether_timerfd_for(descriptor);
     if (timer == NULL)
         return __aether_finish(EBADF);
@@ -172,7 +173,7 @@ int timerfd_settime(int descriptor, int flags, const struct itimerspec *value,
     return 0;
 }
 
-int timerfd_gettime(int descriptor, struct itimerspec *value) {
+static int timerfd_gettime_locked(int descriptor, struct itimerspec *value) {
     struct aether_timerfd *timer = __aether_timerfd_for(descriptor);
     if (timer == NULL)
         return __aether_finish(EBADF);
@@ -191,4 +192,21 @@ int timerfd_gettime(int descriptor, struct itimerspec *value) {
     put_time(&value->it_value, timer->absolute ? timer->deadline : left);
     put_time(&value->it_interval, timer->interval);
     return 0;
+}
+
+int timerfd_settime(int descriptor, int flags, const struct itimerspec *value,
+                    struct itimerspec *oldvalue) {
+    __aether_timerfd_lock();
+    int result = timerfd_settime_locked(descriptor, flags, value, oldvalue);
+    if (result == 0)
+        __aether_timerfd_notify(__aether_timerfd_for(descriptor));
+    __aether_timerfd_unlock();
+    return result;
+}
+
+int timerfd_gettime(int descriptor, struct itimerspec *value) {
+    __aether_timerfd_lock();
+    int result = timerfd_gettime_locked(descriptor, value);
+    __aether_timerfd_unlock();
+    return result;
 }

@@ -1,0 +1,13 @@
+[Unit]
+Description=Verify PipeWire playback through the Aether ALSA device
+Requires=display-manager.service
+After=display-manager.service
+
+[Service]
+Type=oneshot
+User=void
+PAMName=login
+ExecStart=/bin/sh /systemd-pipewire.sh
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console

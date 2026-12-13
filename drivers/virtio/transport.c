@@ -1,5 +1,6 @@
 #include "transport.h"
 #include <aether/syscall.h>
+#include <aether/umalloc.h>
 
 int virtio_reset(struct virtio_transport *transport) {
     transport->ops->set_status(transport, 0);
@@ -22,6 +23,7 @@ void virtio_transport_release(struct virtio_transport *transport) {
             (void)aether_unmap(0, window->address, window->size);
         (void)aether_destroy_handle(window->device);
     }
+    ufree((void *)transport->queue_notify);
     *transport = (struct virtio_transport){0};
 }
 

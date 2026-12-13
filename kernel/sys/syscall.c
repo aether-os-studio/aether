@@ -354,13 +354,16 @@ static int control_thread(uint64_t number, const uint64_t arguments[6]) {
          arguments[5] != 0 ||
          (number == AETHER_SYS_THREAD_INTERRUPT && arguments[1] != 0)))
         return AETHER_INVALID;
-    uint32_t rights =
-        number == AETHER_SYS_GET_REGISTERS || number == AETHER_SYS_THREAD_INFO
-            ? AETHER_RIGHT_INSPECT
-            : AETHER_RIGHT_MANAGE;
+    uint32_t rights = number == AETHER_SYS_GET_REGISTERS ||
+                              number == AETHER_SYS_THREAD_INFO ||
+                              number == AETHER_SYS_THREAD_SCHEDULER_INFO
+                          ? AETHER_RIGHT_INSPECT
+                          : AETHER_RIGHT_MANAGE;
     struct resource *resource;
     int result;
     if ((number == AETHER_SYS_THREAD_INFO ||
+         number == AETHER_SYS_THREAD_SCHEDULER ||
+         number == AETHER_SYS_THREAD_SCHEDULER_INFO ||
          number == AETHER_SYS_THREAD_INTERRUPT) &&
         arguments[0] == AETHER_CURRENT_THREAD) {
         resource = &thread_current()->resource;
@@ -388,6 +391,21 @@ static int control_thread(uint64_t number, const uint64_t arguments[6]) {
         result = thread_get_info(thread, &info);
         if (result == AETHER_OK)
             result = copy_out(arguments[1], &info, sizeof(info));
+    } else if (number == AETHER_SYS_THREAD_SCHEDULER) {
+        if (arguments[1] > UINT32_MAX || arguments[2] > UINT32_MAX ||
+            arguments[3] != 0 || arguments[4] != 0 || arguments[5] != 0)
+            result = AETHER_INVALID;
+        else
+            result = scheduler_thread_set_policy(thread, (uint32_t)arguments[1],
+                                                 (uint32_t)arguments[2]);
+    } else if (number == AETHER_SYS_THREAD_SCHEDULER_INFO) {
+        struct aether_thread_scheduler scheduler;
+        result = arguments[2] != 0 || arguments[3] != 0 || arguments[4] != 0 ||
+                         arguments[5] != 0
+                     ? AETHER_INVALID
+                     : scheduler_thread_get_policy(thread, &scheduler);
+        if (result == AETHER_OK)
+            result = copy_out(arguments[1], &scheduler, sizeof(scheduler));
     } else if (number == AETHER_SYS_STOP_THREAD) {
         thread_stop(thread, AETHER_EXIT_TERMINATED, (int64_t)arguments[1]);
     } else if (number == AETHER_SYS_THREAD_INTERRUPT) {
@@ -1284,6 +1302,8 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
     case AETHER_SYS_GET_REGISTERS:
     case AETHER_SYS_SET_REGISTERS:
     case AETHER_SYS_THREAD_INFO:
+    case AETHER_SYS_THREAD_SCHEDULER:
+    case AETHER_SYS_THREAD_SCHEDULER_INFO:
     case AETHER_SYS_BLOCK_THREAD:
     case AETHER_SYS_UNBLOCK_THREAD:
     case AETHER_SYS_STOP_THREAD:
