@@ -55,20 +55,16 @@
 
 struct aether_poll_watch;
 
+void __aether_epoll_lock(void) attribute_hidden;
+void __aether_epoll_unlock(void) attribute_hidden;
 /* Take every watch naming a number out of the sets that hold one, because the
    number is going away. Called wherever a number is given up. */
+void __aether_epoll_forget_locked(int descriptor) attribute_hidden;
 void __aether_epoll_forget(int descriptor);
 
 void __aether_local_fork(void) attribute_hidden;
 
 #define AETHER_EPOLL_SET_LIMIT 16
-/* How many descriptors one set can watch. This is the number that matters to
-   the programs this exists for: an event loop has one epoll set and registers
-   every descriptor it owns in it, so a limit smaller than the descriptors a
-   program may hold is a limit on the program. Nothing can watch more
-   descriptors than it can open, which is what ties this to
-   `AETHER_POSIX_FD_LIMIT` -- raising one without the other buys nothing. */
-#define AETHER_EPOLL_WATCH_LIMIT AETHER_POSIX_FD_LIMIT
 /* How deep a set may be watched through. A set that watches a set is a set
    whose readiness is another set's, and the question "has the one inside
    anything to report" is asked by walking down, so a chain that went round
@@ -120,9 +116,6 @@ struct aether_epoll_watch {
     /* Last notification generations, zero for unsupported directions. */
     uint64_t stamp;
     uint64_t write_stamp;
-    /* Whether the server watches this descriptor, which is what decides
-       whether it is put to the server or answered here. */
-    bool watched;
 };
 
 struct aether_epoll_set {
@@ -145,17 +138,9 @@ struct aether_epoll_set {
     struct aether_poll_watch *watch;
     /* Whether the set has changed since the server was last told about it. */
     bool dirty;
-    /* Whether the server has to be told again: a set that has only lost a
-       member does not, because the server watching one the caller has given up
-       is harmless -- the caller does not have it, and does not act on what it
-       is told about it. */
-    bool resend;
-    /* How many of the watches below are answered here rather than by the
-       server: the library's own descriptors, and the shared streams another
-       program writes into. They are looked at on every wait, and a set with
-       none of them is answered entirely by the server. */
-    size_t local_count;
-    struct aether_epoll_watch watches[AETHER_EPOLL_WATCH_LIMIT];
+    size_t server_count;
+    size_t capacity;
+    struct aether_epoll_watch *watches;
 };
 
 /* A timer is a deadline and what to do after it, and nothing ticks. What makes

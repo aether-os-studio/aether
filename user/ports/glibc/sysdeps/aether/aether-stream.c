@@ -165,18 +165,19 @@ static void release(struct stream_slot *slot, bool temporary) {
     unlock();
 }
 
-void __aether_poll_begin(struct aether_poll_wait *wait) {
+void __aether_poll_begin(struct aether_poll_wait *wait, bool blocking) {
     wait->previous = poll_wait;
     wait->count = wait->pins = 0;
     wait->capacity = sizeof(wait->local_words) / sizeof(wait->local_words[0]);
     wait->pin_capacity = sizeof(wait->local_pins) / sizeof(wait->local_pins[0]);
     wait->words = wait->local_words;
+    wait->addresses = (struct uhashmap){0};
     wait->held = wait->local_pins;
     wait->fallback = false;
     /* Zero is no timer of ours in the set, which is what the wait reads it
        for. */
     wait->deadline = 0;
-    poll_wait = wait;
+    poll_wait = blocking ? wait : NULL;
 }
 
 static void *poll_grow(void *buffer, void *local, size_t *capacity,
@@ -197,9 +198,15 @@ static void poll_word(const uint32_t *word, uint32_t expected) {
     if (poll_wait == NULL)
         return;
     __aether_signal_hold();
-    for (size_t i = 0; i < poll_wait->count; ++i)
-        if (poll_wait->words[i].address == (uintptr_t)word)
+    struct uhashmap *addresses = &poll_wait->addresses;
+    if (addresses->capacity != 0) {
+        if (uhashmap_get(addresses, (uintptr_t)word) != NULL)
             goto out;
+    } else {
+        for (size_t index = 0; index < poll_wait->count; ++index)
+            if (poll_wait->words[index].address == (uintptr_t)word)
+                goto out;
+    }
     if (poll_wait->count == poll_wait->capacity) {
         void *grown =
             poll_grow(poll_wait->words, poll_wait->local_words,
@@ -209,7 +216,15 @@ static void poll_word(const uint32_t *word, uint32_t expected) {
             goto out;
         }
         poll_wait->words = grown;
+        if (addresses->capacity == 0 &&
+            uhashmap_reserve(addresses, poll_wait->capacity))
+            for (size_t index = 0; index < poll_wait->count; ++index)
+                uhashmap_put(addresses, poll_wait->words[index].address,
+                             poll_wait);
     }
+    if (addresses->capacity != 0 &&
+        !uhashmap_put(addresses, (uintptr_t)word, poll_wait))
+        uhashmap_destroy(addresses);
     poll_wait->words[poll_wait->count++] = (struct aether_futex_wait){
         .address = (uintptr_t)word, .expected = expected};
 out:
@@ -271,6 +286,8 @@ void __aether_poll_end(struct aether_poll_wait *wait) {
     }
     if (wait->words != wait->local_words)
         ufree(wait->words);
+    if (wait->addresses.capacity != 0)
+        uhashmap_destroy(&wait->addresses);
     if (wait->held != wait->local_pins)
         ufree(wait->held);
     __aether_signal_release();
@@ -679,7 +696,7 @@ int __aether_stream_readiness(int descriptor, uint32_t direction, int *ready,
                                      .memory = slot->memory};
     } else
         __aether_poll_fallback();
-    uint32_t used = atomic_load_explicit(&ring->used, memory_order_relaxed);
+    uint32_t used = atomic_load_explicit(&ring->used, memory_order_acquire);
     uint32_t ended = atomic_load_explicit(&ring->ended, memory_order_acquire);
     if (direction == AETHER_POSIX_STREAM_RING_WRITE) {
         *ready = used < ring->capacity || (ended & AETHER_RING_READERS) != 0;

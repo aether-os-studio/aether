@@ -461,6 +461,7 @@ struct posix_process {
      * being one the process chose. */
     char comm[POSIX_COMM_LENGTH];
     char executable[AETHER_POSIX_PATH_MAX];
+    struct posix_poll_watch *poll_watches;
     struct posix_descriptor descriptors[AETHER_POSIX_FD_LIMIT];
 };
 

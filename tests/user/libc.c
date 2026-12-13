@@ -2498,6 +2498,20 @@ static int check_socket_notifications(void) {
     return 0;
 }
 
+struct delayed_watch {
+    int set;
+    int descriptor;
+};
+
+static void *poll_delayed_add(void *pointer) {
+    const struct delayed_watch *watch = pointer;
+    struct epoll_event event = {.events = EPOLLIN,
+                                .data.fd = watch->descriptor};
+    usleep(10000);
+    return (void *)(uintptr_t)(epoll_ctl(watch->set, EPOLL_CTL_ADD,
+                                         watch->descriptor, &event) != 0);
+}
+
 static int check_poll_notifications(void) {
     int pairs[36][2], counter = eventfd(0, EFD_NONBLOCK);
     if (counter < 0)
@@ -2512,6 +2526,20 @@ static int check_poll_notifications(void) {
     entries[72] = (struct pollfd){.fd = counter, .events = POLLIN};
     int set = epoll_create1(0);
     if (set < 0)
+        return 1;
+    struct delayed_watch watch = {.set = set, .descriptor = counter};
+    pthread_t adding;
+    if (eventfd_write(counter, 1) != 0 ||
+        pthread_create(&adding, NULL, poll_delayed_add, &watch) != 0)
+        return 1;
+    struct epoll_event added;
+    int reported = epoll_wait(set, &added, 1, 1000);
+    void *added_result;
+    eventfd_t initial;
+    if (pthread_join(adding, &added_result) != 0 || added_result != NULL ||
+        reported != 1 || added.data.fd != counter ||
+        epoll_ctl(set, EPOLL_CTL_DEL, counter, NULL) != 0 ||
+        eventfd_read(counter, &initial) != 0 || initial != 1)
         return 1;
     for (unsigned int i = 0; i < 36; ++i) {
         struct epoll_event event = {.events = EPOLLIN, .data.u32 = i};
@@ -2789,6 +2817,43 @@ static int check_epoll(void) {
         close(pair[1]) != 0 || epoll_wait(set, events, 1, 100) != 1 ||
         events[0].events != (EPOLLIN | EPOLLHUP) ||
         read(pair[0], &byte, 1) != 0 || close(pair[0]) != 0 || close(set) != 0)
+        return 319;
+    int counter = eventfd(1, EFD_NONBLOCK);
+    int sockets[3][2];
+    set = epoll_create1(0);
+    event = (struct epoll_event){.events = EPOLLIN, .data.fd = counter};
+    if (counter < 0 || set < 0 ||
+        epoll_ctl(set, EPOLL_CTL_ADD, counter, &event))
+        return 319;
+    for (size_t index = 0; index < 3; ++index) {
+        if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, sockets[index]))
+            return 319;
+        event.data.fd = sockets[index][0];
+        if (epoll_ctl(set, EPOLL_CTL_ADD, event.data.fd, &event) ||
+            send(sockets[index][1], &byte, 1, 0) != 1 ||
+            epoll_wait(set, events, 4, 0) != (int)index + 2)
+            return 319;
+    }
+    pid_t child = fork();
+    if (child == 0)
+        _exit(epoll_wait(set, events, 4, 0) == 4 && close(set) == 0 ? 0 : 1);
+    int status;
+    if (child < 0 || waitpid(child, &status, 0) != child ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+        epoll_wait(set, events, 4, 0) != 4)
+        return 319;
+    if (recv(sockets[0][0], &byte, 1, 0) != 1 ||
+        epoll_wait(set, events, 4, 0) != 3 ||
+        epoll_ctl(set, EPOLL_CTL_DEL, sockets[1][0], NULL) || close(counter) ||
+        epoll_wait(set, events, 4, 0) != 1 ||
+        events[0].data.fd != sockets[2][0] ||
+        recv(sockets[2][0], &byte, 1, 0) != 1 ||
+        epoll_wait(set, events, 4, 0) != 0)
+        return 319;
+    for (size_t index = 0; index < 3; ++index)
+        if (close(sockets[index][0]) || close(sockets[index][1]))
+            return 319;
+    if (close(set))
         return 319;
     const char passed[] =
         "libc: epoll registration, readiness, timeout and close passed";

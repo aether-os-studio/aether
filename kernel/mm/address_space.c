@@ -568,7 +568,8 @@ struct resource *address_space_resource(struct address_space *space) {
 
 static bool mapping_can_defer(const struct memory *memory,
                               uint32_t protections) {
-    return protections == 0 || memory->pager != NULL;
+    return protections == 0 || memory->private_anonymous ||
+           memory->pager != NULL;
 }
 
 /* Record at most one leaf, or one page at the edge of a reservation. */
@@ -1137,6 +1138,24 @@ static uint64_t leaf_end(uint64_t address) {
     return ALIGN_DOWN(address, span) + span;
 }
 
+static uint64_t mapping_run(const struct page_table_node *node,
+                            struct mapping_owner owner, uint64_t address,
+                            uint64_t limit) {
+    uint64_t end = MIN(leaf_end(address), limit);
+    if (node == NULL || node->table == NULL || owner.memory == NULL)
+        return end;
+    size_t index = arch_pt_index(address, ARCH_PT_LEVELS - 1);
+    uint64_t next = address + PAGE_SIZE;
+    for (; next < end; next += PAGE_SIZE) {
+        struct mapping_owner other = node->owners[++index];
+        if (other.memory != owner.memory || other.maximum != owner.maximum ||
+            other.protections != owner.protections ||
+            other.offset != owner.offset + (next - address))
+            break;
+    }
+    return next;
+}
+
 static int check_range(struct page_cursor *cursor, uint32_t protections) {
     struct address_space *space = cursor->space;
     for (uint64_t address = cursor->start; address < cursor->end;) {
@@ -1145,7 +1164,7 @@ static int check_range(struct page_cursor *cursor, uint32_t protections) {
             cursor_seek(cursor, address, CURSOR_LOOKUP);
         size_t index = arch_pt_index(address, ARCH_PT_LEVELS - 1);
         struct mapping_owner owner = mapping_at(node, index);
-        bool compact = node != NULL && node->table == NULL;
+        uint64_t next = mapping_run(node, owner, address, cursor->end);
         int result = AETHER_OK;
         if (owner.memory == NULL)
             result = AETHER_NOT_FOUND;
@@ -1155,7 +1174,7 @@ static int check_range(struct page_cursor *cursor, uint32_t protections) {
         spin_unlock_irqrestore(&space->tree_lock, flags);
         if (result != AETHER_OK)
             return result;
-        address = compact ? leaf_end(address) : address + PAGE_SIZE;
+        address = next;
     }
     return AETHER_OK;
 }
@@ -1272,6 +1291,7 @@ static int replace_mapping(struct address_space *space, uint64_t address,
             continue;
         }
         spin_unlock_irqrestore(&space->tree_lock, leaf_flags);
+        bool revoke = false;
         while (replaced < length && count < UNMAP_BATCH) {
             uint64_t flags = spin_lock_irqsave(&space->tree_lock);
             struct page_table_node *node =
@@ -1283,11 +1303,17 @@ static int replace_mapping(struct address_space *space, uint64_t address,
             size_t index =
                 arch_pt_index(address + replaced, ARCH_PT_LEVELS - 1);
             retired[count++] = node->owners[index];
-            arch_pt_store(&node->table[index], 0);
+            if (node->table[index] != 0) {
+                revoke = true;
+                arch_pt_store(&node->table[index], 0);
+            }
             spin_unlock_irqrestore(&space->tree_lock, flags);
             replaced += PAGE_SIZE;
         }
-        arch_user_invalidate(space->asid, address + start, replaced - start);
+        if (revoke)
+            arch_user_invalidate(space->asid, address + start,
+                                 replaced - start);
+        bool install = false;
         for (size_t position = start; position < replaced;
              position += PAGE_SIZE) {
             uint64_t flags = spin_lock_irqsave(&space->tree_lock);
@@ -1305,13 +1331,17 @@ static int replace_mapping(struct address_space *space, uint64_t address,
             /* Whether there is an entry to write is the same question as
              * everywhere else: a page that is not there yet is mapped by its
              * record, and the entry arrives with the page. */
-            node_store_page(node, index, memory,
-                            memory_entry(space, memory,
-                                         (offset + position) / PAGE_SIZE,
-                                         protections));
+            arch_pte_t entry = memory_entry(
+                space, memory, (offset + position) / PAGE_SIZE, protections);
+            if (entry != 0) {
+                install = true;
+                node_store_page(node, index, memory, entry);
+            }
             spin_unlock_irqrestore(&space->tree_lock, flags);
         }
-        arch_user_invalidate(space->asid, address + start, replaced - start);
+        if (install)
+            arch_user_invalidate_local(space->asid, address + start,
+                                       replaced - start);
         for (size_t index = 0; index < count; ++index)
             if (retired[index].memory != NULL)
                 memory_mapping_release(retired[index].memory, 1,
@@ -1349,9 +1379,7 @@ static struct mapping_owner protect_owner(struct page_cursor *cursor,
     struct page_table_node *node = cursor_seek(cursor, address, CURSOR_LOOKUP);
     size_t index = arch_pt_index(address, ARCH_PT_LEVELS - 1);
     struct mapping_owner owner = mapping_at(node, index);
-    *next = node != NULL && node->table == NULL
-                ? MIN(leaf_end(address), cursor->end)
-                : address + PAGE_SIZE;
+    *next = mapping_run(node, owner, address, cursor->end);
     spin_unlock_irqrestore(&space->tree_lock, flags);
     return owner;
 }
@@ -1406,53 +1434,46 @@ int address_space_protect(struct address_space *space, uint64_t address,
         page_cursor_close(&cursor);
         return result;
     }
-    for (size_t offset = 0; offset < length;) {
-        struct mapping_owner retired[UNMAP_BATCH];
-        size_t count = 0;
-        size_t start = offset;
-        while (offset < length && count < UNMAP_BATCH) {
-            uint64_t flags = spin_lock_irqsave(&space->tree_lock);
-            struct page_table_node *node =
-                cursor_seek(&cursor, address + offset, CURSOR_LOOKUP);
-            if (node->table == NULL) {
-                if (count != 0) {
-                    spin_unlock_irqrestore(&space->tree_lock, flags);
-                    break;
-                }
-                struct mapping_owner owner = node->reservation;
-                node->reservation.protections = protections;
-                spin_unlock_irqrestore(&space->tree_lock, flags);
-                if (owner.protections != protections)
-                    memory_mapping_release(owner.memory, ARCH_PT_ENTRIES,
-                                           owner.protections);
-                offset = (size_t)(MIN(leaf_end(address + offset), cursor.end) -
-                                  address);
-                break;
-            }
-            size_t index = arch_pt_index(address + offset, ARCH_PT_LEVELS - 1);
-            struct mapping_owner owner = node->owners[index];
-            if (owner.protections == protections) {
-                spin_unlock_irqrestore(&space->tree_lock, flags);
-                offset += PAGE_SIZE;
-                continue;
-            }
-            struct mapping_owner updated = owner;
-            updated.protections = protections;
-            struct memory *memory = updated.memory;
-            retired[count++] = owner;
-            node->owners[index] = updated;
-            node_store_page(node, index, memory,
-                            memory_entry(space, memory,
-                                         (size_t)(updated.offset / PAGE_SIZE),
-                                         protections));
+    for (uint64_t at = address; at < cursor.end; at = next) {
+        uint64_t flags = spin_lock_irqsave(&space->tree_lock);
+        struct page_table_node *node = cursor_seek(&cursor, at, CURSOR_LOOKUP);
+        size_t index = arch_pt_index(at, ARCH_PT_LEVELS - 1);
+        struct mapping_owner owner = mapping_at(node, index);
+        next = mapping_run(node, owner, at, cursor.end);
+        if (owner.protections == protections) {
             spin_unlock_irqrestore(&space->tree_lock, flags);
-            offset += PAGE_SIZE;
+            continue;
         }
-        if (count != 0)
-            arch_user_invalidate(space->asid, address + start, offset - start);
-        for (size_t index = 0; index < count; ++index)
-            memory_mapping_release(retired[index].memory, 1,
-                                   retired[index].protections);
+        unsigned int pages = (unsigned int)((next - at) / PAGE_SIZE);
+        bool revoke = false;
+        bool install = false;
+        if (node->table == NULL) {
+            node->reservation.protections = protections;
+        } else {
+            size_t first = (size_t)(owner.offset / PAGE_SIZE);
+            for (size_t page = 0; page < pages; ++page, ++index) {
+                if (page != 0 && page % UNMAP_BATCH == 0) {
+                    spin_unlock_irqrestore(&space->tree_lock, flags);
+                    flags = spin_lock_irqsave(&space->tree_lock);
+                }
+                node->owners[index].protections = protections;
+                arch_pte_t entry =
+                    protections == 0 ? 0
+                                     : memory_entry(space, owner.memory,
+                                                    first + page, protections);
+                revoke |= node->table[index] != 0;
+                if (node->table[index] == entry)
+                    continue;
+                install |= entry != 0;
+                node_store_page(node, index, owner.memory, entry);
+            }
+        }
+        spin_unlock_irqrestore(&space->tree_lock, flags);
+        if (revoke)
+            arch_user_invalidate(space->asid, at, next - at);
+        else if (install)
+            arch_user_invalidate_local(space->asid, at, next - at);
+        memory_mapping_release(owner.memory, pages, owner.protections);
     }
     page_cursor_close(&cursor);
     return AETHER_OK;
@@ -1473,32 +1494,41 @@ int address_space_discard(struct address_space *space, uint64_t address,
         page_cursor_close(&cursor);
         return result;
     }
+    void *local[UNMAP_BATCH];
+    void **retired =
+        length / PAGE_SIZE > ARRAY_SIZE(local) ? page_alloc(0) : NULL;
+    size_t capacity =
+        retired != NULL ? PAGE_SIZE / sizeof(*retired) : ARRAY_SIZE(local);
+    if (retired == NULL)
+        retired = local;
     for (uint64_t at = address; at < cursor.end;) {
-        void *retired[UNMAP_BATCH];
         size_t count = 0;
         uint64_t start = at;
         bool invalidate = false;
         uint64_t flags = spin_lock_irqsave(&space->tree_lock);
         struct page_table_node *node = cursor_seek(&cursor, at, CURSOR_LOOKUP);
-        uint64_t end = MIN(cursor.end, leaf_end(at));
-        while (at < end && count < UNMAP_BATCH) {
-            size_t index = arch_pt_index(at, ARCH_PT_LEVELS - 1);
-            struct mapping_owner owner = mapping_at(node, index);
-            retired[count++] = memory_take_private_page(
-                owner.memory, (size_t)(owner.offset / PAGE_SIZE));
-            if (node->table != NULL) {
-                invalidate |= node->table[index] != 0;
+        size_t index = arch_pt_index(at, ARCH_PT_LEVELS - 1);
+        struct mapping_owner owner = mapping_at(node, index);
+        uint64_t end = mapping_run(node, owner, at, cursor.end);
+        size_t pages = memory_take_private_pages(
+            owner.memory, (size_t)(owner.offset / PAGE_SIZE),
+            (size_t)((end - at) / PAGE_SIZE), retired, capacity, &count);
+        if (node->table != NULL)
+            for (size_t page = 0; page < pages; ++page, ++index) {
+                if (node->table[index] == 0)
+                    continue;
+                invalidate = true;
                 arch_pt_store(&node->table[index], 0);
             }
-            at += PAGE_SIZE;
-        }
+        at += pages * PAGE_SIZE;
         spin_unlock_irqrestore(&space->tree_lock, flags);
         if (invalidate)
             arch_user_invalidate(space->asid, start, at - start);
-        for (size_t index = 0; index < count; ++index)
-            if (retired[index] != NULL)
-                (void)page_free(retired[index]);
+        for (size_t page = 0; page < count; ++page)
+            (void)page_free(retired[page]);
     }
+    if (retired != local)
+        (void)page_free(retired);
     page_cursor_close(&cursor);
     return AETHER_OK;
 }
@@ -1519,7 +1549,11 @@ int address_space_unmap(struct address_space *space, uint64_t address,
         return result;
     }
     for (size_t offset = 0; offset < length;) {
-        struct mapping_owner retired[UNMAP_BATCH];
+        struct retired_mapping {
+            struct memory *memory;
+            uint32_t protections;
+            unsigned int pages;
+        } retired[UNMAP_BATCH];
         size_t count = 0;
         size_t start = offset;
         bool invalidate = false;
@@ -1536,14 +1570,24 @@ int address_space_unmap(struct address_space *space, uint64_t address,
             offset += ARCH_PT_ENTRIES * PAGE_SIZE;
             continue;
         }
-        while (offset < length && count < UNMAP_BATCH) {
+        while (offset < length && offset - start < MAP_BATCH * PAGE_SIZE) {
             node = cursor_seek(&cursor, address + offset, CURSOR_LOOKUP);
             if (node->table == NULL)
                 break;
             size_t index = arch_pt_index(address + offset, ARCH_PT_LEVELS - 1);
-            retired[count++] = node->owners[index];
-            invalidate |= node->table[index] != 0;
-            arch_pt_store(&node->table[index], 0);
+            struct mapping_owner owner = node->owners[index];
+            if (count == 0 || retired[count - 1].memory != owner.memory ||
+                retired[count - 1].protections != owner.protections) {
+                if (count == ARRAY_SIZE(retired))
+                    break;
+                retired[count++] = (struct retired_mapping){
+                    owner.memory, owner.protections, 0};
+            }
+            ++retired[count - 1].pages;
+            if (node->table[index] != 0) {
+                invalidate = true;
+                arch_pt_store(&node->table[index], 0);
+            }
             node->owners[index] = (struct mapping_owner){0};
             --node->populated;
             offset += PAGE_SIZE;
@@ -1552,7 +1596,7 @@ int address_space_unmap(struct address_space *space, uint64_t address,
         if (invalidate)
             arch_user_invalidate(space->asid, address + start, offset - start);
         for (size_t index = 0; index < count; ++index)
-            memory_mapping_release(retired[index].memory, 1,
+            memory_mapping_release(retired[index].memory, retired[index].pages,
                                    retired[index].protections);
     }
     uint64_t flags = spin_lock_irqsave(&space->tree_lock);

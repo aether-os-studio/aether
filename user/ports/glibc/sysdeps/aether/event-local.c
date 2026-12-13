@@ -25,6 +25,7 @@
 #include <aether/lock.h>
 #include <aether/posix.h>
 #include <aether/syscall.h>
+#include <aether/umalloc.h>
 
 #include "aether-cdev.h"
 #include "aether-card.h"
@@ -43,6 +44,17 @@ struct aether_eventfd {
 
 static struct aether_eventfd eventfds[AETHER_EVENTFD_LIMIT];
 static struct ulock descriptor_lock;
+static struct ulock epoll_lock;
+
+void __aether_epoll_lock(void) {
+    __aether_signal_hold();
+    ulock_lock(&epoll_lock);
+}
+
+void __aether_epoll_unlock(void) {
+    ulock_unlock(&epoll_lock);
+    __aether_signal_release();
+}
 
 static void lock_descriptors(void) {
     __aether_signal_hold();
@@ -316,9 +328,10 @@ static void local_release(enum aether_local_kind kind, size_t index) {
             /* The set is over, and the server is told so: the area it was
                answered in is let go of rather than held until the program
                ends. */
-            __aether_poll_watch_free(aether_local_epoll_sets[index].watch);
-            memset(&aether_local_epoll_sets[index], 0,
-                   sizeof(aether_local_epoll_sets[index]));
+            struct aether_epoll_set *set = &aether_local_epoll_sets[index];
+            __aether_poll_watch_free(set->watch);
+            ufree(set->watches);
+            memset(set, 0, sizeof(*set));
         }
         break;
     case AETHER_LOCAL_EVENTFD:
@@ -350,7 +363,7 @@ static int local_close(int descriptor) {
     memset(entry, 0, sizeof(*entry));
     /* The number is free from here, so nothing may still be watching it: the
        next object to be given it would find itself in a set it never met. */
-    __aether_epoll_forget(descriptor);
+    __aether_epoll_forget_locked(descriptor);
     if (kind == AETHER_LOCAL_EVENTFD)
         eventfd_notify(eventfds[index].state);
     local_release(kind, index);
@@ -360,9 +373,11 @@ static int local_close(int descriptor) {
 int __aether_local_close(int descriptor) {
     if (descriptor < AETHER_LOCAL_FIRST_FD)
         return 0;
+    __aether_epoll_lock();
     lock_descriptors();
     int result = local_close(descriptor);
     unlock_descriptors();
+    __aether_epoll_unlock();
     return result;
 }
 
@@ -483,17 +498,17 @@ static int local_dup_to(int descriptor, int target, int *value) {
 int __aether_local_dup_to(int descriptor, int target, int *value) {
     if (descriptor < AETHER_LOCAL_FIRST_FD)
         return 0;
+    __aether_epoll_lock();
     lock_descriptors();
     int result = local_dup_to(descriptor, target, value);
     unlock_descriptors();
+    __aether_epoll_unlock();
     return result;
 }
 
-/* A fork does not copy the watches: they belong to the process that made them,
-   and the server answers them for that one. The child answers its own sets
-   here instead, which is what a set of the parent's was worth to it anyway. */
 void __aether_local_fork(void) {
     ulock_init(&descriptor_lock);
+    ulock_init(&epoll_lock);
     for (size_t index = 0; index < AETHER_EVENTFD_LIMIT; ++index) {
         struct aether_eventfd *counter = &eventfds[index];
         counter->users = 0;
@@ -504,13 +519,9 @@ void __aether_local_fork(void) {
         struct aether_epoll_set *watches = &aether_local_epoll_sets[set];
         if (!watches->used || watches->watch == NULL)
             continue;
-        (void)aether_unmap(0, (uint64_t)(uintptr_t)watches->watch->area,
-                           watches->watch->size);
+        __aether_poll_watch_detach(watches->watch);
         watches->watch = NULL;
-        watches->dirty = true;
-        watches->local_count = watches->count;
-        for (size_t index = 0; index < watches->count; ++index)
-            watches->watches[index].watched = false;
+        watches->dirty = watches->server_count != 0;
     }
 }
 
@@ -538,7 +549,9 @@ int __aether_local_poll(int descriptor, int writing, int *ready) {
     struct aether_epoll_set *set = __aether_epoll_for(descriptor);
     if (set != NULL) {
         __aether_poll_fallback();
+        __aether_epoll_lock();
         *ready = !writing && __aether_epoll_pending(set, 0);
+        __aether_epoll_unlock();
         return 1;
     }
     if (eventfd_poll(descriptor, writing, ready))

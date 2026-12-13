@@ -52,18 +52,19 @@ static void memory_destroy(struct resource *resource) {
     if (memory->backing != NULL)
         resource_put(&memory->backing->resource);
     (void)heap_free(memory->page_state);
-    for (size_t index = 0; index < memory->size / PAGE_SIZE; ++index) {
-        /* A page that was never touched was never allocated, and giving back
-         * what was never taken is not a no-op to be relied on: `page_free`
-         * looks the pointer up in the allocator's descriptors. */
-        void *page = memory_page_owned(memory, index);
-        if (page != NULL)
-            (void)page_free(page);
+    size_t pages = memory->size / PAGE_SIZE;
+    size_t stride = memory->sparse ? MEMORY_RECORD_PAGES : pages;
+    for (size_t first = 0; first < pages; first += stride) {
+        void **chunk =
+            memory->sparse ? memory->pages[first / stride] : memory->pages;
+        if (chunk == NULL)
+            continue;
+        for (size_t index = 0; index < MIN(stride, pages - first); ++index)
+            if (chunk[index] != NULL)
+                (void)page_free(chunk[index]);
+        if (memory->sparse)
+            (void)heap_free(chunk);
     }
-    if (memory->sparse)
-        for (size_t index = 0;
-             index < record_count(memory->size / PAGE_SIZE, true); ++index)
-            (void)heap_free(memory->pages[index]);
     (void)heap_free(memory->pages);
     /* The arrays this object grew out of are released here, where the object
      * itself is: until now they may have been what a mapping was reading. */
@@ -239,9 +240,6 @@ struct memory *memory_create(size_t size, uint32_t protections) {
     }
     resource_init(&memory->resource, AETHER_MEMORY, &memory_ops);
     memory->protections = protections;
-    /* The pages are recorded and not allocated. */
-    for (size_t index = 0; index < records; ++index)
-        memory->pages[index] = NULL;
     memory->size = size;
     /* The words a wait on this object's pages sleeps on. */
     memory->page_waiters.sequence = &memory->page_sequence;
@@ -316,7 +314,7 @@ struct memory *memory_snapshot(struct memory *source) {
                 *slot = page;
         }
     }
-    source->cow = true;
+    atomic_store_explicit(&source->cow, true, memory_order_release);
     bool refresh = source->writable_translations || source->cow_refreshes != 0;
     source->writable_translations = false;
     if (refresh)
@@ -572,19 +570,30 @@ void *memory_page_read(struct memory *memory, size_t index) {
     return memory_page(memory, index);
 }
 
-void *memory_take_private_page(struct memory *memory, size_t index) {
+size_t memory_take_private_pages(struct memory *memory, size_t first,
+                                 size_t pages, void **retired, size_t capacity,
+                                 size_t *count) {
     uint64_t flags = spin_lock_irqsave(&memory->lock);
-    void *page = NULL;
+    size_t end = first + pages;
     if (memory->private_anonymous ||
         (!memory->clone_shared && memory->cow && memory->backing != NULL)) {
-        void **slot = page_slot(memory, index, false);
-        if (slot != NULL) {
-            page = *slot;
-            *slot = NULL;
+        size_t index = first;
+        while (index < end && *count < capacity) {
+            void **slot = page_slot(memory, index, false);
+            if (slot == NULL) {
+                index += MEMORY_RECORD_PAGES - index % MEMORY_RECORD_PAGES;
+                continue;
+            }
+            if (*slot != NULL) {
+                retired[(*count)++] = *slot;
+                __atomic_store_n(slot, NULL, __ATOMIC_RELEASE);
+            }
+            ++index;
         }
+        end = MIN(index, end);
     }
     spin_unlock_irqrestore(&memory->lock, flags);
-    return page;
+    return end - first;
 }
 
 void *memory_page(struct memory *memory, size_t index) {
@@ -618,7 +627,7 @@ void *memory_page(struct memory *memory, size_t index) {
         const void *source = memory_page_peek(memory, index);
         if (source != NULL)
             memcpy(page, source, PAGE_SIZE);
-        *slot = page;
+        __atomic_store_n(slot, page, __ATOMIC_RELEASE);
         page = NULL;
     } else {
         retired = NULL;
@@ -662,9 +671,9 @@ int memory_write_fragment(struct memory *memory, size_t index, size_t offset,
                           const void *source, size_t length) {
     if (offset >= PAGE_SIZE || length > PAGE_SIZE - offset)
         return AETHER_INVALID;
+    if (memory == NULL || index >= memory->size / PAGE_SIZE)
+        return AETHER_NO_MEMORY;
     for (;;) {
-        if (memory_page(memory, index) == NULL)
-            return AETHER_NO_MEMORY;
         uint64_t flags = spin_lock_irqsave(&memory->lock);
         void *page = memory_page_owned(memory, index);
         bool writable =
@@ -674,6 +683,8 @@ int memory_write_fragment(struct memory *memory, size_t index, size_t offset,
         spin_unlock_irqrestore(&memory->lock, flags);
         if (writable)
             return AETHER_OK;
+        if (memory_page(memory, index) == NULL)
+            return AETHER_NO_MEMORY;
     }
 }
 

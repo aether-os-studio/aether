@@ -1904,6 +1904,54 @@ static void large_reservation_clone(void) {
     assert(page_available() == baseline);
 }
 
+static void sparse_anonymous_mapping(void) {
+    const size_t span = arch_pt_span(ARCH_PT_LEVELS - 2);
+    const size_t length = 32 * span;
+    const uint64_t address = ALIGN_UP(TEST_VA, span);
+    const size_t baseline = page_available();
+    struct address_space *space = address_space_create();
+    uint64_t mapped;
+    assert(space != NULL);
+    assert(address_space_map_anonymous(space, address, length, READ_WRITE, true,
+                                       false, &mapped) == AETHER_OK);
+    assert(mapped == address && baseline - page_available() < 32);
+    uint64_t remote = atomic_load(&test_invalidations);
+    assert(address_space_protect(space, address + PAGE_SIZE, span,
+                                 AETHER_PROT_READ) == AETHER_OK);
+    assert(address_space_protect(space, address, length, READ_WRITE) ==
+           AETHER_OK);
+    assert(atomic_load(&test_invalidations) == remote);
+    const uint64_t start = address + 2 * span - PAGE_SIZE;
+    const uint64_t end = start + 2 * span;
+    unsigned char value = 42;
+    for (uint64_t at = start; at <= end; at += PAGE_SIZE)
+        assert(address_space_write(space, at, &value, 1) == AETHER_OK);
+    assert(address_space_demand(space, start + PAGE_SIZE, true,
+                                AETHER_PROT_WRITE, NULL) == AETHER_OK);
+    assert(address_space_protect(space, start + PAGE_SIZE, span,
+                                 AETHER_PROT_READ) == AETHER_OK);
+    assert(atomic_load(&test_invalidations) == remote + 1);
+    size_t before = page_available();
+    assert(address_space_discard(space, start + PAGE_SIZE,
+                                 end - start - PAGE_SIZE) == AETHER_OK);
+    assert(page_available() - before == (end - start) / PAGE_SIZE - 1);
+    assert(atomic_load(&test_invalidations) == remote + 2);
+    assert(address_space_discard(space, start + PAGE_SIZE,
+                                 end - start - PAGE_SIZE) == AETHER_OK);
+    assert(atomic_load(&test_invalidations) == remote + 2);
+    unsigned char observed;
+    for (uint64_t at = start; at <= end; at += PAGE_SIZE) {
+        assert(address_space_read(space, &observed, at, 1) == AETHER_OK);
+        assert(observed == (at == start || at == end ? value : 0));
+    }
+    assert(address_space_write(space, start + PAGE_SIZE, &value, 1) ==
+           AETHER_DENIED);
+    assert(address_space_unmap(space, address, length) == AETHER_OK);
+    resource_put(address_space_resource(space));
+    drain();
+    assert(page_available() == baseline);
+}
+
 static void large_paged_mapping(void) {
     const size_t span = arch_pt_span(ARCH_PT_LEVELS - 2);
     const size_t length = 32 * span;
@@ -2073,6 +2121,7 @@ int main(void) {
     sparse_cow_aliases();
     sparse_records();
     large_reservation_clone();
+    sparse_anonymous_mapping();
     large_paged_mapping();
     resident_views();
     assert(page_available() == baseline);

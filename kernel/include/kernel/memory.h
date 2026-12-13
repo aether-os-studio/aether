@@ -41,7 +41,7 @@ struct memory {
     enum memory_kind kind;
     bool clone_shared;
     bool private_anonymous;
-    bool cow;
+    _Atomic bool cow;
     /* Snapshot revocation is needed only after installing writable PTEs. */
     bool writable_translations;
     unsigned int cow_refreshes;
@@ -79,12 +79,15 @@ struct memory {
  * may be inspected before taking the object lock; publish them with release. */
 static inline void *memory_page_owned(const struct memory *memory,
                                       size_t index) {
-    if (!memory->sparse)
-        return memory->pages[index];
     void **records = __atomic_load_n(&memory->pages, __ATOMIC_ACQUIRE);
-    void **chunk = (void **)__atomic_load_n(
-        &records[index / MEMORY_RECORD_PAGES], __ATOMIC_ACQUIRE);
-    return chunk != NULL ? chunk[index % MEMORY_RECORD_PAGES] : NULL;
+    if (memory->sparse) {
+        records = __atomic_load_n(&records[index / MEMORY_RECORD_PAGES],
+                                  __ATOMIC_ACQUIRE);
+        if (records == NULL)
+            return NULL;
+        index %= MEMORY_RECORD_PAGES;
+    }
+    return __atomic_load_n(&records[index], __ATOMIC_ACQUIRE);
 }
 
 /* Prepare records before transferring ownership of the firmware archive. */
@@ -105,7 +108,9 @@ uint32_t memory_page_protections(struct memory *memory, size_t index,
 /* Read without creating a private copy of a file or fork-shared page. */
 void *memory_page_read(struct memory *memory, size_t index);
 /* Detach a private mapping's page. The caller retires its translation. */
-void *memory_take_private_page(struct memory *memory, size_t index);
+size_t memory_take_private_pages(struct memory *memory, size_t first,
+                                 size_t pages, void **retired, size_t capacity,
+                                 size_t *count);
 /* Copy within a single page while serializing with COW snapshots. */
 int memory_read_fragment(struct memory *memory, size_t index, size_t offset,
                          void *destination, size_t length);

@@ -64,9 +64,7 @@ static void drop_watch(uint32_t id) {
     (void)__aether_posix_request(&control, 0, 0, NULL, NULL);
 }
 
-struct aether_poll_watch *__aether_poll_watch_new(uint32_t capacity) {
-    if (capacity == 0 || capacity > AETHER_POSIX_FD_LIMIT)
-        return NULL;
+static struct aether_poll_watch *watch_new(uint32_t capacity) {
     struct aether_posix_control control = {.version = AETHER_POSIX_VERSION,
                                            .operation = AETHER_POSIX_POLL_WATCH,
                                            .arguments = {capacity, 0}};
@@ -113,12 +111,35 @@ struct aether_poll_watch *__aether_poll_watch_new(uint32_t capacity) {
     return watch;
 }
 
+bool __aether_poll_watch_reserve(struct aether_poll_watch **slot,
+                                 size_t count) {
+    if (count == 0 || (*slot != NULL && (*slot)->capacity >= count))
+        return true;
+    if (count > AETHER_POSIX_FD_LIMIT)
+        return false;
+    uint32_t capacity = (uint32_t)count;
+    if (*slot != NULL && (*slot)->capacity * 2U > capacity)
+        capacity = (*slot)->capacity * 2U;
+    if (capacity > AETHER_POSIX_FD_LIMIT)
+        capacity = AETHER_POSIX_FD_LIMIT;
+    struct aether_poll_watch *grown = watch_new(capacity);
+    if (grown == NULL)
+        return false;
+    __aether_poll_watch_free(*slot);
+    *slot = grown;
+    return true;
+}
+
 void __aether_poll_watch_free(struct aether_poll_watch *watch) {
     if (watch == NULL)
         return;
     /* The server is told the watch is over, so that the area it is answered in
      * is let go of rather than held until the program ends. */
     drop_watch(watch->id);
+    __aether_poll_watch_detach(watch);
+}
+
+void __aether_poll_watch_detach(struct aether_poll_watch *watch) {
     (void)aether_unmap(0, (uint64_t)(uintptr_t)watch->area, watch->size);
     ufree(watch->members);
     ufree(watch->ready);

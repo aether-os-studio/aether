@@ -28,7 +28,7 @@ struct posix_poll_member {
     uint32_t events;
     uint32_t index;
     uint32_t ready;
-    bool listed;
+    uint32_t position;
     /* The state whose readiness this member follows, and the link into it. */
     struct posix_poll_state *poll;
     struct posix_poll_link link;
@@ -36,7 +36,6 @@ struct posix_poll_member {
 
 struct posix_poll_watch {
     struct posix_poll_watch *next;
-    struct posix_process *process;
     uint32_t id;
     struct aether_posix_poll_area *area;
     aether_handle_t memory;
@@ -59,7 +58,6 @@ struct posix_poll_watch {
  * watches, so the other order would be two locks held at once in two different
  * orders. */
 static struct ulock lock;
-static struct posix_poll_watch *watches;
 static uint32_t next_id = 1;
 
 /* The members of a watch, and the ready list, are both in the area the caller
@@ -118,22 +116,32 @@ static void update_edges(struct posix_poll_state *state, uint32_t events) {
 
 /* Put a member into the ready list, or take it out. */
 static void list(struct posix_poll_watch *watch,
-                 struct posix_poll_member *member, bool listed) {
-    if (listed == member->listed)
-        return;
-    if (listed) {
-        watch->ready[watch->ready_count++] =
-            (uint32_t)(member - watch->members);
-        member->listed = true;
-        return;
+                 struct posix_poll_member *member) {
+    uint32_t events = reportable(member->ready, member->events);
+    if (events == 0) {
+        if (member->position == UINT32_MAX)
+            return;
+        uint32_t position = member->position;
+        member->position = UINT32_MAX;
+        if (position == --watch->ready_count)
+            return;
+        uint32_t moved = watch->ready[watch->ready_count];
+        watch->ready[position] = moved;
+        member = &watch->members[moved];
+        member->position = position;
+        events = reportable(member->ready, member->events);
+    } else if (member->position == UINT32_MAX) {
+        member->position = watch->ready_count++;
+        watch->ready[member->position] = (uint32_t)(member - watch->members);
     }
-    for (uint32_t index = 0; index < watch->ready_count; ++index) {
-        if (watch->ready[index] != (uint32_t)(member - watch->members))
-            continue;
-        watch->ready[index] = watch->ready[--watch->ready_count];
-        break;
-    }
-    member->listed = false;
+    struct posix_poll_state *state = member->poll;
+    area_ready(watch)[member->position] = (struct aether_posix_poll_ready){
+        .descriptor = member->descriptor,
+        .events = events,
+        .read_edge = state != NULL ? state->read_edge : 0,
+        .write_edge = state != NULL ? state->write_edge : 0,
+        .priority_edge = state != NULL ? state->priority_edge : 0,
+        .index = member->index};
 }
 
 /* Write the ready list into the area, and move the word that says it has
@@ -143,33 +151,47 @@ static void list(struct posix_poll_watch *watch,
  * reader can tell whether the list it read was whole: a word that is odd is a
  * write in progress, and a word that has moved is a list that is about to be
  * or has just been replaced. */
-static void publish(struct posix_poll_watch *watch) {
-    struct aether_posix_poll_ready *ready = area_ready(watch);
+static void begin_publish(struct posix_poll_watch *watch) {
     __atomic_add_fetch(&watch->area->sequence, 1, __ATOMIC_ACQ_REL);
-    for (uint32_t index = 0; index < watch->ready_count; ++index) {
-        struct posix_poll_member *member = &watch->members[watch->ready[index]];
-        ready[index] = (struct aether_posix_poll_ready){
-            .descriptor = member->descriptor,
-            .events = reportable(member->ready, member->events),
-            .read_edge = member->poll != NULL ? member->poll->read_edge : 0,
-            .write_edge = member->poll != NULL ? member->poll->write_edge : 0,
-            .priority_edge =
-                member->poll != NULL ? member->poll->priority_edge : 0,
-            .index = member->index};
-    }
+}
+
+static void publish(struct posix_poll_watch *watch) {
     __atomic_store_n(&watch->area->ready_count, watch->ready_count,
                      __ATOMIC_RELEASE);
     __atomic_add_fetch(&watch->area->sequence, 1, __ATOMIC_RELEASE);
     (void)aether_futex_wake(&watch->area->sequence, UINT32_MAX);
 }
 
-static struct posix_poll_watch *find(struct posix_process *process,
-                                     uint32_t id) {
-    for (struct posix_poll_watch *watch = watches; watch != NULL;
-         watch = watch->next)
-        if (watch->process == process && watch->id == id)
-            return watch;
-    return NULL;
+static struct posix_poll_watch **find(struct posix_process *process,
+                                      uint32_t id) {
+    struct posix_poll_watch **link = &process->poll_watches;
+    while (*link != NULL && (*link)->id != id)
+        link = &(*link)->next;
+    return link;
+}
+
+static void detach(struct posix_poll_member *member) {
+    if (member->poll == NULL)
+        return;
+    struct posix_poll_link **link = &member->poll->links;
+    while (*link != NULL && *link != &member->link)
+        link = &(*link)->next;
+    if (*link == &member->link)
+        *link = member->link.next;
+    member->poll = NULL;
+}
+
+static void detach_all(struct posix_poll_watch *watch) {
+    for (uint32_t index = 0; index < watch->count; ++index)
+        detach(&watch->members[index]);
+}
+
+static void destroy_watch(struct posix_poll_watch *watch) {
+    (void)aether_unmap(0, (uint64_t)(uintptr_t)watch->area, watch->size);
+    (void)aether_destroy_handle(watch->memory);
+    ufree(watch->members);
+    ufree(watch->ready);
+    ufree(watch);
 }
 
 int posix_poll_watch_create(struct posix_process *process,
@@ -179,34 +201,16 @@ int posix_poll_watch_create(struct posix_process *process,
         /* A capacity of zero is a watch being given back: the area it was
            answered in is let go of rather than held until the program ends. */
         ulock_lock(&lock);
-        struct posix_poll_watch **link = &watches;
-        while (*link != NULL) {
-            struct posix_poll_watch *watch = *link;
-            if (watch->process != process ||
-                watch->id != (uint32_t)control->arguments[1]) {
-                link = &watch->next;
-                continue;
-            }
+        struct posix_poll_watch **link =
+            find(process, (uint32_t)control->arguments[1]);
+        struct posix_poll_watch *watch = *link;
+        if (watch != NULL) {
             *link = watch->next;
-            for (uint32_t index = 0; index < watch->count; ++index) {
-                struct posix_poll_member *member = &watch->members[index];
-                if (member->poll == NULL)
-                    continue;
-                struct posix_poll_link **entry = &member->poll->links;
-                while (*entry != NULL && *entry != &member->link)
-                    entry = &(*entry)->next;
-                if (*entry == &member->link)
-                    *entry = member->link.next;
-            }
-            (void)aether_unmap(0, (uint64_t)(uintptr_t)watch->area,
-                               watch->size);
-            (void)aether_destroy_handle(watch->memory);
-            ufree(watch->members);
-            ufree(watch->ready);
-            ufree(watch);
-            break;
+            detach_all(watch);
         }
         ulock_unlock(&lock);
+        if (watch != NULL)
+            destroy_watch(watch);
         return AETHER_OK;
     }
     if (capacity > AETHER_POSIX_FD_LIMIT)
@@ -242,7 +246,6 @@ int posix_poll_watch_create(struct posix_process *process,
         return AETHER_NO_SPACE;
     }
     *watch = (struct posix_poll_watch){
-        .process = process,
         .area = (struct aether_posix_poll_area *)(uintptr_t)address,
         .memory = (aether_handle_t)memory,
         .size = size,
@@ -252,8 +255,8 @@ int posix_poll_watch_create(struct posix_process *process,
     watch->area->capacity = capacity;
     ulock_lock(&lock);
     watch->id = next_id++;
-    watch->next = watches;
-    watches = watch;
+    watch->next = process->poll_watches;
+    process->poll_watches = watch;
     ulock_unlock(&lock);
     process->request->response.memory = watch->memory;
     process->request->response.offset = 0;
@@ -269,7 +272,7 @@ int posix_poll_watch_set(struct posix_process *process,
                          struct aether_posix_control *control) {
     uint32_t id = (uint32_t)control->arguments[0];
     ulock_lock(&lock);
-    struct posix_poll_watch *watch = find(process, id);
+    struct posix_poll_watch *watch = *find(process, id);
     if (watch == NULL) {
         ulock_unlock(&lock);
         return AETHER_INVALID;
@@ -283,16 +286,8 @@ int posix_poll_watch_set(struct posix_process *process,
         count = watch->capacity;
     struct aether_posix_poll_member *given = area_members(watch);
     bool stale = false;
-    for (uint32_t index = 0; index < watch->count; ++index) {
-        struct posix_poll_member *member = &watch->members[index];
-        if (member->poll != NULL) {
-            struct posix_poll_link **link = &member->poll->links;
-            while (*link != NULL && *link != &member->link)
-                link = &(*link)->next;
-            if (*link == &member->link)
-                *link = member->link.next;
-        }
-    }
+    detach_all(watch);
+    begin_publish(watch);
     watch->count = count;
     watch->ready_count = 0;
     for (uint32_t index = 0; index < count; ++index) {
@@ -300,7 +295,8 @@ int posix_poll_watch_set(struct posix_process *process,
         *member =
             (struct posix_poll_member){.descriptor = given[index].descriptor,
                                        .events = given[index].events,
-                                       .index = given[index].index};
+                                       .index = given[index].index,
+                                       .position = UINT32_MAX};
         member->poll = source(process, member->descriptor);
         if (member->poll != NULL) {
             if (member->poll->links == NULL)
@@ -316,7 +312,7 @@ int posix_poll_watch_set(struct posix_process *process,
         }
         if (invalid(process, member->descriptor))
             member->ready |= AETHER_POSIX_POLL_INVALID;
-        list(watch, member, reportable(member->ready, member->events) != 0);
+        list(watch, member);
     }
     __atomic_store_n(&watch->area->stale, stale ? 1 : 0, __ATOMIC_RELEASE);
     publish(watch);
@@ -336,7 +332,11 @@ void posix_poll_watch_publish(struct posix_poll_state *state, uint32_t events) {
         if (member->ready == events)
             continue;
         member->ready = events;
-        list(watch, member, reportable(events, member->events) != 0);
+        if (member->position == UINT32_MAX &&
+            reportable(events, member->events) == 0)
+            continue;
+        begin_publish(watch);
+        list(watch, member);
         publish(watch);
     }
     ulock_unlock(&lock);
@@ -345,28 +345,21 @@ void posix_poll_watch_publish(struct posix_poll_state *state, uint32_t events) {
 void posix_poll_watch_forget(struct posix_process *process,
                              uint32_t descriptor) {
     ulock_lock(&lock);
-    for (struct posix_poll_watch *watch = watches; watch != NULL;
+    for (struct posix_poll_watch *watch = process->poll_watches; watch != NULL;
          watch = watch->next) {
-        if (watch->process != process)
-            continue;
         bool changed = false;
         for (uint32_t index = 0; index < watch->count; ++index) {
             struct posix_poll_member *member = &watch->members[index];
             if (member->descriptor != descriptor)
                 continue;
-            if (member->poll != NULL) {
-                struct posix_poll_link **link = &member->poll->links;
-                while (*link != NULL && *link != &member->link)
-                    link = &(*link)->next;
-                if (*link == &member->link)
-                    *link = member->link.next;
-            }
-            member->poll = NULL;
+            detach(member);
             member->ready = 0;
             /* Taken out of the ready list as well: a member that is no longer
              * watched must not be reported, and the list has room for only as
              * many as there are members. */
-            list(watch, member, false);
+            if (!changed)
+                begin_publish(watch);
+            list(watch, member);
             changed = true;
         }
         if (changed) {
@@ -381,29 +374,15 @@ void posix_poll_watch_forget(struct posix_process *process,
 
 void posix_poll_watch_close(struct posix_process *process) {
     ulock_lock(&lock);
-    struct posix_poll_watch **link = &watches;
-    while (*link != NULL) {
-        struct posix_poll_watch *watch = *link;
-        if (watch->process != process) {
-            link = &watch->next;
-            continue;
-        }
-        *link = watch->next;
-        for (uint32_t index = 0; index < watch->count; ++index) {
-            struct posix_poll_member *member = &watch->members[index];
-            if (member->poll == NULL)
-                continue;
-            struct posix_poll_link **entry = &member->poll->links;
-            while (*entry != NULL && *entry != &member->link)
-                entry = &(*entry)->next;
-            if (*entry == &member->link)
-                *entry = member->link.next;
-        }
-        (void)aether_unmap(0, (uint64_t)(uintptr_t)watch->area, watch->size);
-        (void)aether_destroy_handle(watch->memory);
-        ufree(watch->members);
-        ufree(watch->ready);
-        ufree(watch);
-    }
+    struct posix_poll_watch *watch = process->poll_watches;
+    process->poll_watches = NULL;
+    for (struct posix_poll_watch *current = watch; current != NULL;
+         current = current->next)
+        detach_all(current);
     ulock_unlock(&lock);
+    while (watch != NULL) {
+        struct posix_poll_watch *next = watch->next;
+        destroy_watch(watch);
+        watch = next;
+    }
 }

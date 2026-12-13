@@ -2,6 +2,7 @@
 #define _AETHER_POLL_H 1
 
 #include <stdbool.h>
+#include <aether/hashmap.h>
 #include <aether/posix.h>
 #include <aether/syscall.h>
 
@@ -42,6 +43,7 @@ struct aether_poll_wait {
     size_t count, pins, capacity, pin_capacity;
     bool fallback;
     struct aether_futex_wait *words;
+    struct uhashmap addresses;
     struct aether_poll_pin *held;
     struct aether_futex_wait local_words[8];
     struct aether_poll_pin local_pins[8];
@@ -50,7 +52,7 @@ struct aether_poll_wait {
     uint64_t deadline;
 };
 
-void __aether_poll_begin(struct aether_poll_wait *) attribute_hidden;
+void __aether_poll_begin(struct aether_poll_wait *, bool) attribute_hidden;
 void __aether_poll_end(struct aether_poll_wait *) attribute_hidden;
 int __aether_poll_sleep(struct aether_poll_wait *, uint64_t,
                         uint64_t) attribute_hidden;
@@ -63,8 +65,10 @@ bool __aether_poll_file(int descriptor, bool consume,
 
 /* Make a watch, and give it back. The server is asked for one, and the area it
  * is answered in is mapped for the caller. */
-struct aether_poll_watch *__aether_poll_watch_new(uint32_t) attribute_hidden;
+bool __aether_poll_watch_reserve(struct aether_poll_watch **,
+                                 size_t) attribute_hidden;
 void __aether_poll_watch_free(struct aether_poll_watch *) attribute_hidden;
+void __aether_poll_watch_detach(struct aether_poll_watch *) attribute_hidden;
 
 /* Where the set is written, and how much of it there is room for. */
 struct aether_posix_poll_member *

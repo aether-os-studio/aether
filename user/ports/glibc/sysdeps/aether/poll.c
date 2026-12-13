@@ -36,7 +36,6 @@
 #include <aether/posix.h>
 #include <aether/syscall.h>
 #include <aether/types.h>
-#include <aether/umalloc.h>
 
 #include "aether-libc.h"
 #include "aether-posix.h"
@@ -152,10 +151,7 @@ void __aether_poll_fork(void) {
         return;
     /* The area is let go of here rather than by the server: the watch it was
        answered in is the parent's, and the server would not find it. */
-    (void)aether_unmap(0, (uint64_t)(uintptr_t)watch->area, watch->size);
-    ufree(watch->members);
-    ufree(watch->ready);
-    ufree(watch);
+    __aether_poll_watch_detach(watch);
 }
 
 int __poll(struct pollfd *fds, nfds_t nfds, int timeout) {
@@ -168,7 +164,7 @@ int __poll(struct pollfd *fds, nfds_t nfds, int timeout) {
        timeout out in front of itself -- a poll with a timeout would otherwise
        never expire. */
     uint64_t deadline = UINT64_MAX;
-    if (timeout >= 0) {
+    if (timeout > 0) {
         int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
         if (now < 0)
             return __aether_finish(__aether_errno((int)now));
@@ -187,28 +183,14 @@ int __poll(struct pollfd *fds, nfds_t nfds, int timeout) {
             break;
         }
         struct aether_poll_wait wait;
-        __aether_poll_begin(&wait);
+        __aether_poll_begin(&wait, timeout != 0);
         ready = 0;
         for (nfds_t index = 0; index < nfds; ++index)
             fds[index].revents = 0;
 
-        /* The watch the server is asked about. It is made when the set is
-           larger than the one before, which is the only time a set grows. */
-        struct aether_poll_watch *watch = poll_watch;
-        if (watch == NULL || watch->capacity < nfds) {
-            struct aether_poll_watch *fresh =
-                __aether_poll_watch_new(nfds == 0 ? 1 : (uint32_t)nfds);
-            if (fresh != NULL) {
-                __aether_poll_watch_free(watch);
-                watch = fresh;
-                poll_watch = watch;
-            }
-        }
-
         uint32_t members = 0;
+        bool tried = false;
         struct aether_posix_poll_member *set = NULL;
-        if (watch != NULL && watch->capacity >= nfds)
-            set = __aether_poll_watch_members(watch);
         for (nfds_t index = 0; index < nfds; ++index) {
             int descriptor = fds[index].fd;
             /* A negative descriptor is a slot the caller left out, and
@@ -219,7 +201,9 @@ int __poll(struct pollfd *fds, nfds_t nfds, int timeout) {
             /* A descriptor of the library's own is not the server's to
                answer about, and the library answers it itself. */
             if (__aether_local_for(descriptor) != NULL) {
-                uint64_t due = __aether_local_timer_deadline(descriptor);
+                uint64_t due = timeout == 0
+                                   ? 0
+                                   : __aether_local_timer_deadline(descriptor);
                 if (due != 0 && (wait.deadline == 0 || due < wait.deadline))
                     wait.deadline = due;
                 int value = 0;
@@ -237,12 +221,19 @@ int __poll(struct pollfd *fds, nfds_t nfds, int timeout) {
             }
             /* A descriptor the server watches is put to it as part of the
                set, and it is the server that works out when it is ready. */
-            if (set != NULL && __aether_poll_watched(descriptor)) {
-                set[members++] = (struct aether_posix_poll_member){
-                    .descriptor = (uint32_t)descriptor,
-                    .events = wanted,
-                    .index = (uint32_t)index};
-                continue;
+            if (__aether_poll_watched(descriptor)) {
+                if (!tried) {
+                    tried = true;
+                    if (__aether_poll_watch_reserve(&poll_watch, nfds))
+                        set = __aether_poll_watch_members(poll_watch);
+                }
+                if (set != NULL) {
+                    set[members++] = (struct aether_posix_poll_member){
+                        .descriptor = (uint32_t)descriptor,
+                        .events = wanted,
+                        .index = (uint32_t)index};
+                    continue;
+                }
             }
             /* What is left is a descriptor the server cannot be told
                about: a shared stream, whose other end is another program,
@@ -255,7 +246,8 @@ int __poll(struct pollfd *fds, nfds_t nfds, int timeout) {
             __aether_poll_end(&wait);
             break;
         }
-        if (watch != NULL) {
+        struct aether_poll_watch *watch = poll_watch;
+        if (watch != NULL && (members != 0 || watch->count != 0)) {
             /* The set is put to the server, which is the one request a wait
                makes. A set that has not changed is not put again. */
             error = __aether_poll_watch_put(watch, members);
@@ -263,7 +255,8 @@ int __poll(struct pollfd *fds, nfds_t nfds, int timeout) {
                 __aether_poll_end(&wait);
                 break;
             }
-            __aether_poll_word(&watch->area->sequence);
+            if (members != 0)
+                __aether_poll_word(&watch->area->sequence);
             if (__atomic_load_n(&watch->area->stale, __ATOMIC_ACQUIRE) != 0) {
                 /* The server cannot watch one of the members, so it is asked
                    about here instead: there is nothing to be told about that
