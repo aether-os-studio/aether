@@ -1,6 +1,5 @@
 #include "msc.h"
 #include <block/blockserver/cache.h>
-#include <aether/block.h>
 #include <aether/format.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
@@ -11,7 +10,7 @@
 /* Keep the original CBW and outbound payload intact during REQUEST SENSE. */
 #define SENSE_CBW_OFFSET 64U
 #define SENSE_DATA_OFFSET 128U
-#define MSC_TRANSFER AETHER_BLOCK_MAX_TRANSFER
+#define MSC_TRANSFER (USB_MAX_TRANSFER / 2U)
 #define COMMAND_FAILED (-67)
 /* Linux's usb-storage times out SCSI I/O after 30 s; the probe stays short so
  * a device that hangs on an optional query is not waited on for long. */

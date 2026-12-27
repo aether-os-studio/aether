@@ -9,6 +9,7 @@ struct aether_spawn_options {
     aether_handle_t image_memory;
     aether_handle_t endpoint;
     aether_handle_t devices;
+    aether_handle_t ddi;
     aether_handle_t management;
     uint32_t endpoint_rights;
     uint32_t reserved;
@@ -19,6 +20,10 @@ struct aether_spawn_options {
     uint64_t initramfs_size;
     const char *const *argv;
     const char *const *envp;
+    /* Populate a private handle space before the first instruction. Return
+     * a child-local handle for bootstrap.startup, or a negative error. */
+    int64_t (*inherit)(aether_handle_t handles, void *context);
+    void *context;
 };
 
 /* Reserved option bit: the new program runs with service wake-up priority. */
@@ -42,6 +47,11 @@ int64_t aether_process_spawn(const struct aether_archive *archive,
 int64_t aether_process_prepare(const struct aether_archive *archive,
                                const char *path,
                                const struct aether_spawn_options *options);
+/* Load and link into new spaces, then replace the current image. A failure
+ * returns to the original image with its handles and mappings intact. */
+int aether_process_replace_source(const struct aether_image_source *source,
+                                  const char *path,
+                                  const struct aether_spawn_options *options);
 int64_t
 aether_process_prepare_source(const struct aether_image_source *source,
                               const char *path,

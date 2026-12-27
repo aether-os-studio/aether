@@ -287,19 +287,32 @@ def write(path, results):
 
 
 EXCHANGES = [
-    (b"console: ready for input\n", b"serial-input\n"),
-    (b"console: canonical input\n", b"discard\x15abX\x7fc\r\x04"),
-    (b"console: interbyte input\n", b"xy"),
-    (b"console: interrupt signal\n", b"discard\x03"),
-    (b"console: quit signal\n", b"kept\x1c"),
-    (b"console: suspend signal\n", b"\x1a"),
-    (b"console: resumed input\n", b"ok\n"),
+    (b"aether# ", b"echo dash-$((6*7))\n"),
+    (b"dash-42\n", b"echo file-$((50+5)) > /tmp/item; read x < /tmp/item; echo got-$x\n"),
+    (b"got-file-55\n", b"echo pipe-$((3+4)) | /bin/dash -c 'read x; echo child-$x'\n"),
+    (b"child-pipe-7\n", b"busybox echo busy-$((10+4))\n"),
+    (b"busy-14\n", b"cat /tmp/item | wc -c | { read n; echo counted-$n; }\n"),
+    (b"counted-8\n", b"mkdir -p /tmp/test/dir && echo data > /tmp/test/dir/a && cat /tmp/item > /tmp/test/b && ls -1 /tmp/test && rm -r /tmp/test && test ! -e /tmp/test && echo tree-$((3*9))\n"),
+    (b"tree-27\n", b"bash --norc -c 'a=(12 15); [[ ${a[1]} = 15 ]] && echo bash-$((a[0]*a[1]))'\n"),
+    (b"bash-180\n", b"echo from-dash | bash -c 'read -r item; echo ${item^^}'\n"),
+    (b"FROM-DASH\n", b"PS1='bsh\\v> ' bash --noprofile --norc -i\n"),
+    (b"bsh5.2> ", b"read -r -t 0.1 missing || echo timeout-$((7*11))\n"),
+    (b"timeout-77\n", b"read -r reply; echo answered-$reply\n"),
+    (b"echo answered-$reply\n", b"yes-31\n"),
+    (b"answered-yes-31\n", b"exit 0\n"),
+    (b"exit\n", b"echo native-$((81/9))-passed\n"),
 ]
 REQUIRED = [
-    b"console: termios passed\n",
-    b"stdio: inherited streams survived exec\n",
-    b"stdio: explicit stderr restoration passed\n",
-    b"stdio: session and controlling terminal survived exec\n",
+    b"dash-42\n",
+    b"got-file-55\n",
+    b"child-pipe-7\n",
+    b"busy-14\n",
+    b"counted-8\n",
+    b"tree-27\n",
+    b"bash-180\n",
+    b"FROM-DASH\n",
+    b"answered-yes-31\n",
+    b"native-9-passed\n",
 ]
 
 
@@ -503,7 +516,7 @@ def main(argv=None):
         help="forward host input to the serial console",
     )
     parser.add_argument(
-        "--console", action="store_true", help="run registered libc serial exchanges"
+        "--console", action="store_true", help="run freestanding shell exchanges"
     )
     parser.add_argument(
         "--screendump",

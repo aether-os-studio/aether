@@ -1,382 +1,184 @@
-#include <aether/boot.h>
-#include <aether/framebuffer.h>
-#include <aether/process.h>
-#include <aether/syscall.h>
-#include <aether/ipc.h>
-#include <stdbool.h>
 #include <aether/ambus.h>
+#include <aether/config.h>
+#include <aether/exec.h>
+#include <aether/format.h>
+#include <aether/process.h>
+#include <aether/string.h>
+#include <aether/syscall.h>
+#include <aether/umalloc.h>
 
-#define SERVICE_LIMIT 64
-#define SERVICE_NAME_LIMIT 64
-#define SERVICE_MESSAGE_LIMIT 256
+struct child {
+    struct child *next;
+    aether_handle_t handle;
+    char path[];
+};
 
-static void report(const char *message) {
-    size_t length = 0;
-    while (message[length] != 0)
-        ++length;
-    (void)aether_log_print(AETHER_LOG_ERROR, message, length);
+static struct child *children;
+static struct aether_archive archive;
+static aether_handle_t bus, management, client;
+
+static void report(const char *action, const char *path, int64_t code) {
+    char text[AETHER_LOG_LIMIT];
+    usnprintf(text, sizeof(text), "init: %s %s (%lld)", action, path,
+              (long long)code);
+    (void)aether_log_print(AETHER_LOG_ERROR, text, strlen(text));
 }
 
-static void warn(const char *message) {
-    size_t length = 0;
-    while (message[length] != 0)
-        ++length;
-    (void)aether_log_print(AETHER_LOG_WARN, message, length);
-}
-
-static void append(char *text, size_t *length, const char *source) {
-    while (*source != 0) {
-        if (*length + 1 >= SERVICE_MESSAGE_LIMIT)
-            return;
-        text[(*length)++] = *source++;
-    }
-}
-
-static void append_number(char *text, size_t *length, uint64_t value) {
-    char digits[24];
-    size_t count = 0;
-    do {
-        digits[count++] = (char)('0' + value % 10);
-        value /= 10;
-    } while (value != 0);
-    while (count != 0) {
-        if (*length + 1 >= SERVICE_MESSAGE_LIMIT)
-            return;
-        text[(*length)++] = digits[--count];
-    }
-}
-
-static void report_error(const char *message, int64_t code) {
-    char text[SERVICE_MESSAGE_LIMIT];
-    size_t length = 0;
-    append(text, &length, message);
-    append(text, &length, " (");
-    if (code < 0) {
-        append(text, &length, "-");
-        code = -code;
-    }
-    append_number(text, &length, (uint64_t)code);
-    append(text, &length, ")");
-    (void)aether_log_print(AETHER_LOG_ERROR, text, length);
-}
-
-static void warn_error(const char *message, int64_t code) {
-    char text[SERVICE_MESSAGE_LIMIT];
-    size_t length = 0;
-    append(text, &length, message);
-    append(text, &length, " (");
-    if (code < 0) {
-        append(text, &length, "-");
-        code = -code;
-    }
-    append_number(text, &length, (uint64_t)code);
-    append(text, &length, ")");
-    (void)aether_log_print(AETHER_LOG_WARN, text, length);
-}
-
-static void report_exit(const char *service,
-                        const struct aether_program_info *state) {
-    char text[SERVICE_MESSAGE_LIMIT];
-    size_t length = 0;
-    append(text, &length, "init: ");
-    append(text, &length, service);
-    append(text, &length, " exited with reason ");
-    append_number(text, &length, state->exit_reason);
-    append(text, &length, " and code ");
-    append_number(text, &length,
-                  state->exit_code < 0 ? (uint64_t)(-state->exit_code)
-                                       : (uint64_t)state->exit_code);
-    (void)aether_log_print(AETHER_LOG_ERROR, text, length);
-}
-
-static bool starts_with(const uint8_t *data, size_t size, const char *prefix) {
-    size_t index = 0;
-    while (prefix[index] != 0) {
-        if (index >= size || data[index] != (uint8_t)prefix[index])
-            return false;
-        ++index;
-    }
-    return true;
-}
-
-static bool same(const char *left, const char *right) {
-    while (*left != 0 && *left == *right) {
-        ++left;
-        ++right;
-    }
-    return *left == *right;
-}
-
-int aether_main(const struct aether_bootstrap *bootstrap) {
-    if (bootstrap->version != AETHER_BOOT_VERSION ||
-        bootstrap->size != sizeof(*bootstrap))
-        return AETHER_NOT_SUPPORTED;
-    struct aether_kernel_info info;
-    if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &info, sizeof(info)) !=
-        sizeof(info))
-        return AETHER_INVALID;
-    struct aether_framebuffer_info framebuffer;
-    bool has_framebuffer =
-        aether_get_kernel_info(AETHER_INFO_FRAMEBUFFER, 0, &framebuffer,
-                               sizeof(framebuffer)) == sizeof(framebuffer);
-    uint64_t length = (bootstrap->initramfs_size + info.page_size - 1) &
-                      ~((uint64_t)info.page_size - 1);
-    int64_t image =
-        aether_map_any(0, bootstrap->initramfs, 0, length, AETHER_PROT_READ);
-    if (image < 0)
-        return (int)image;
-    struct aether_archive archive;
-    int result = aether_archive_open(&archive, (void *)(uintptr_t)image,
-                                     bootstrap->initramfs_size);
-    if (result != AETHER_OK)
-        return result;
-    struct aether_archive_entry configuration;
-    result =
-        aether_archive_find(&archive, "etc/aether/boot.conf", &configuration);
-    if (result != AETHER_OK) {
-        report("init: missing /etc/aether/boot.conf");
-        return result;
-    }
-    aether_handle_t services[SERVICE_LIMIT];
-    static char names[SERVICE_LIMIT][SERVICE_NAME_LIMIT];
-    size_t count = 0;
-    aether_handle_t bus_queue = 0;
-    aether_handle_t bus_channel = 0;
-    aether_handle_t management_channel = 0;
-    size_t cursor = 0;
-    while (cursor < configuration.size) {
-        size_t start = cursor;
-        while (cursor < configuration.size &&
-               configuration.data[cursor] != '\n')
-            ++cursor;
-        size_t end = cursor;
-        if (cursor < configuration.size)
-            ++cursor;
-        while (start < end && (configuration.data[start] == ' ' ||
-                               configuration.data[start] == '\t'))
-            ++start;
-        while (end > start && (configuration.data[end - 1] == '\r' ||
-                               configuration.data[end - 1] == ' '))
-            --end;
-        if (start == end || configuration.data[start] == '#')
-            continue;
-        bool firmware_selected = true;
-        if (starts_with(configuration.data + start, end - start, "dtb ")) {
-            firmware_selected = info.firmware_source == AETHER_FIRMWARE_DTB;
-            start += 4;
-        } else if (starts_with(configuration.data + start, end - start,
-                               "acpi ")) {
-            firmware_selected = info.firmware_source == AETHER_FIRMWARE_ACPI;
-            start += 5;
-        } else if (starts_with(configuration.data + start, end - start,
-                               "framebuffer ")) {
-            firmware_selected = has_framebuffer;
-            start += 12;
-        }
-        if (!firmware_selected)
-            continue;
-        bool optional = false;
-        bool admin = false;
-        /* Modifiers may be written in either order (`optional admin driver` and `admin optional driver` are equivalent), while duplicate modifiers remain configuration errors. */
-        for (;;) {
-            if (starts_with(configuration.data + start, end - start,
-                            "optional ")) {
-                if (optional)
-                    return AETHER_INVALID;
-                optional = true;
-                start += 9;
-            } else if (starts_with(configuration.data + start, end - start,
-                                   "admin ")) {
-                if (admin)
-                    return AETHER_INVALID;
-                admin = true;
-                start += 6;
-            } else {
-                break;
-            }
-        }
-        bool is_bus =
-            starts_with(configuration.data + start, end - start, "bus ");
-        bool wait_service =
-            starts_with(configuration.data + start, end - start, "await ");
-        bool wait_exit =
-            starts_with(configuration.data + start, end - start, "wait ");
-        bool is_driver =
-            starts_with(configuration.data + start, end - start, "driver ");
-        if ((optional && is_bus) || (admin && (is_bus || wait_service || wait_exit)))
-            return AETHER_INVALID;
-        if (is_bus)
-            start += 4;
-        else if (wait_service)
-            start += 6;
-        else if (wait_exit)
-            start += 5;
-        else if (is_driver)
-            start += 7;
-        else if (starts_with(configuration.data + start, end - start,
-                             "service "))
-            start += 8;
-        else
-            return AETHER_INVALID;
-        if (is_bus) {
-            if (bus_queue != 0)
-                return AETHER_EXISTS;
-            int64_t created = aether_queue_create(64);
-            if (created < 0)
-                return (int)created;
-            bus_queue = (uint64_t)created;
-            created = aether_channel_create(bus_queue);
-            if (created < 0)
-                return (int)created;
-            bus_channel = (uint64_t)created;
-            created =
-                aether_channel_create_tagged(bus_queue, AMBUS_MANAGEMENT_TAG);
-            if (created < 0)
-                return (int)created;
-            management_channel = (uint64_t)created;
-        } else if (bus_channel == 0) {
-            return AETHER_NOT_FOUND;
-        }
-        char path[256];
-        if (end - start >= sizeof(path) ||
-            (!wait_service && !wait_exit && count == SERVICE_LIMIT)) {
-            report("init: boot configuration exceeds capacity");
-            return AETHER_LIMIT;
-        }
-        for (size_t index = 0; index < end - start; ++index)
-            path[index] = (char)configuration.data[start + index];
-        path[end - start] = 0;
-        /* `wait` stops the boot until a service that was started earlier has finished, and then forgets it: the handle is released here rather than kept for the monitoring loop below, because a service that was waited for has already been accounted for and reporting it a second time as a death would be wrong. */
-        if (wait_exit) {
-            size_t index = 0;
-            while (index < count && !same(names[index], path))
-                ++index;
-            if (index == count) {
-                report("init: no such started service to wait for");
-                report(path);
-                return AETHER_NOT_FOUND;
-            }
-            for (;;) {
-                struct aether_program_info state;
-                result = aether_program_info(services[index], &state);
-                if (result != AETHER_OK)
-                    return result;
-                if (state.state == AETHER_PROGRAM_DEAD) {
-                    if (state.exit_reason != AETHER_EXIT_NORMAL ||
-                        state.exit_code != 0)
-                        report_exit(names[index], &state);
-                    break;
-                }
-                (void)aether_wait_queues(
-                    NULL, 0,
-                    (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
-                        UINT64_C(100000000));
-            }
-            (void)aether_destroy_handle(services[index]);
-            --count;
-            services[index] = services[count];
-            for (size_t name = 0; name < SERVICE_NAME_LIMIT; ++name)
-                names[index][name] = names[count][name];
-            continue;
-        }
-        if (wait_service) {
-            int64_t endpoint =
-                ambus_resolve(bus_channel, path,
-                              optional ? UINT64_C(2000000000) :
-                                         UINT64_C(5000000000));
-            if (endpoint < 0) {
-                if (!optional) {
-                    report_error("init: service readiness failed", endpoint);
-                    report(path);
-                    return (int)endpoint;
-                }
-                warn_error("init: optional service is unavailable", endpoint);
-                warn(path);
+static int supervise(const char *path) {
+    for (;;) {
+        bool found = false;
+        size_t count = 0;
+        for (struct child **link = &children; *link;) {
+            struct child *child = *link;
+            struct aether_program_info state;
+            int result = aether_program_info(child->handle, &state);
+            if (result)
+                return result;
+            bool selected = path && uequal(child->path, path);
+            if (state.state != AETHER_PROGRAM_DEAD) {
+                found |= selected;
+                ++count;
+                link = &child->next;
                 continue;
             }
-            (void)aether_destroy_handle((uint64_t)endpoint);
-            continue;
+            if (state.exit_reason != AETHER_EXIT_NORMAL || state.exit_code)
+                report("exited", child->path, state.exit_code);
+            *link = child->next;
+            (void)aether_destroy_handle(child->handle);
+            ufree(child);
+            if (selected)
+                return AETHER_OK;
         }
-        const char *service_arguments[sizeof(path) / 2U];
-        uint32_t service_argument_count = 0;
-        char *word = path;
-        while (*word != 0) {
-            while (*word == ' ' || *word == '\t') ++word;
-            if (*word == 0) break;
-            if (service_argument_count == sizeof(service_arguments) / sizeof(service_arguments[0]))
-                return AETHER_LIMIT;
-            service_arguments[service_argument_count++] = word;
-            while (*word != 0 && *word != ' ' && *word != '\t') ++word;
-            if (*word != 0) *word++ = 0;
-        }
-        if (service_argument_count == 0)
-            return AETHER_INVALID;
-        const struct aether_spawn_options options = {
-            .argument_count = service_argument_count,
-            .argv = service_arguments,
-            .archive = is_driver ? bootstrap->initramfs : 0,
-            .image_memory = bootstrap->initramfs,
-            .devices = is_driver ? bootstrap->devices : 0,
-            .management = admin ? management_channel : 0,
-            .reserved = AETHER_SPAWN_SERVICE,
-            .endpoint = is_bus ? bus_queue : bus_channel,
-            .endpoint_rights = is_bus ? AETHER_RIGHT_READ | AETHER_RIGHT_MAP
-                                      : AETHER_RIGHT_WRITE |
-                                            AETHER_RIGHT_TRANSFER |
-                                            AETHER_RIGHT_DUPLICATE};
-        int64_t handle = aether_process_spawn(&archive, path, &options);
-        if (handle < 0) {
-            if (!optional) {
-                report_error("init: cannot start configured service", handle);
-                report(path);
-                return (int)handle;
-            }
-            warn_error("init: optional service unavailable", handle);
-            warn(path);
-            continue;
-        }
-        size_t name_length = 0;
-        while (path[name_length] != 0)
-            ++name_length;
-        if (name_length >= SERVICE_NAME_LIMIT)
-            name_length = SERVICE_NAME_LIMIT - 1;
-        for (size_t index = 0; index < name_length; ++index)
-            names[count][index] = path[index];
-        names[count][name_length] = 0;
-        services[count++] = (uint64_t)handle;
+        if (path && !found)
+            return AETHER_NOT_FOUND;
+        if (!children)
+            return AETHER_OK;
+        aether_handle_t *anchors = ucalloc(count, sizeof(*anchors));
+        if (!anchors)
+            return AETHER_NO_MEMORY;
+        size_t i = 0;
+        for (struct child *child = children; child; child = child->next)
+            anchors[i++] = child->handle;
+        int result = aether_wait_programs(anchors, count, AETHER_WAIT_FOREVER);
+        ufree(anchors);
+        if (result && result != AETHER_INTERRUPTED)
+            return result;
     }
-    if (bus_queue != 0)
-        (void)aether_destroy_handle(bus_queue);
-    if (bus_channel != 0)
-        (void)aether_destroy_handle(bus_channel);
-    if (management_channel != 0)
-        (void)aether_destroy_handle(management_channel);
+}
+
+static int64_t registry(void) {
+    if (bus)
+        return AETHER_EXISTS;
+    int64_t queue = aether_queue_create(AETHER_QUEUE_MAX_CAPACITY);
+    if (queue < 0)
+        return queue;
+    struct endpoint {
+        uint64_t tag;
+        aether_handle_t *out;
+    } endpoints[] = {{AMBUS_PUBLIC_TAG, &bus},
+                     {AMBUS_MANAGEMENT_TAG, &management},
+                     {AMBUS_CLIENT_TAG, &client}};
+    for (size_t i = 0; i < sizeof(endpoints) / sizeof(*endpoints); ++i) {
+        int64_t handle = aether_channel_create_tagged((aether_handle_t)queue,
+                                                      endpoints[i].tag);
+        if (handle < 0) {
+            while (i)
+                (void)aether_destroy_handle(*endpoints[--i].out);
+            (void)aether_destroy_handle((aether_handle_t)queue);
+            return handle;
+        }
+        *endpoints[i].out = (aether_handle_t)handle;
+    }
+    return queue;
+}
+
+static int launch(const struct aether_bootstrap *boot, struct uline *line) {
+    if (line->count < 2 || line->count - 1 > UINT32_MAX)
+        return AETHER_INVALID;
+    const char *action = line->words[0], *path = line->words[1];
+    bool is_bus = uequal(action, "bus");
+    if (!is_bus && !bus)
+        return AETHER_NOT_FOUND;
+    if (uequal(action, "await")) {
+        int64_t endpoint = ambus_resolve(bus, path, UINT64_C(5000000000));
+        return endpoint < 0 ? (int)endpoint
+                            : aether_destroy_handle((aether_handle_t)endpoint);
+    }
+    if (uequal(action, "wait"))
+        return supervise(path);
+    bool platform = uequal(action, "platform");
+    bool app = uequal(action, "program");
+    if (!is_bus && !platform && !app && !uequal(action, "service"))
+        return AETHER_INVALID;
+    int64_t endpoint = is_bus ? registry() : (int64_t)(app ? client : bus);
+    if (endpoint < 0)
+        return (int)endpoint;
+    size_t length = strlen(path) + 1;
+    struct child *child = umalloc(sizeof(*child) + length);
+    if (!child)
+        return AETHER_NO_MEMORY;
+    const char *env[] = {"PATH=/bin:/usr/bin", "HOME=/", "TERM=dumb",
+                         "USER=root", "PWD=/"};
+    const struct aether_spawn_options options = {
+        .argument_count = (uint32_t)line->count - 1,
+        .argv = (const char *const *)(line->words + 1),
+        .environment_count = app ? sizeof(env) / sizeof(*env) : 0,
+        .envp = app ? env : NULL,
+        .stack_size = app ? 2U * 1024 * 1024 : 0,
+        .image_memory = boot->initramfs,
+        .archive = platform ? boot->initramfs : 0,
+        .devices = platform ? boot->devices : 0,
+        .management = platform ? management : 0,
+        .reserved = app ? 0 : AETHER_SPAWN_SERVICE,
+        .endpoint = (aether_handle_t)endpoint,
+        .endpoint_rights = is_bus ? AETHER_RIGHT_READ | AETHER_RIGHT_MAP
+                                  : AMBUS_CHANNEL_RIGHTS};
+    int64_t handle = aether_process_spawn(&archive, path, &options);
+    if (is_bus)
+        (void)aether_destroy_handle((aether_handle_t)endpoint);
+    if (handle < 0) {
+        ufree(child);
+        return (int)handle;
+    }
+    memcpy(child->path, path, length);
+    child->handle = (aether_handle_t)handle;
+    child->next = children;
+    children = child;
+    return AETHER_OK;
+}
+
+int aether_main(const struct aether_bootstrap *boot) {
+    if (boot->version != AETHER_BOOT_VERSION || boot->size != sizeof(*boot))
+        return AETHER_NOT_SUPPORTED;
+    int status = uarchive_map(boot, &archive);
+    struct aether_archive_entry configuration;
+    if (!status)
+        status = aether_archive_find(&archive, "etc/aether/boot.conf",
+                                     &configuration);
+    if (status) {
+        report("cannot load", "/etc/aether/boot.conf", status);
+        return status;
+    }
+    size_t cursor = 0;
+    struct uline line;
+    while ((status = uline_next(&configuration, &cursor, &line)) == AETHER_OK) {
+        status = launch(boot, &line);
+        if (status)
+            report(line.words[0], line.count > 1 ? line.words[1] : "", status);
+        uline_free(&line);
+        if (status)
+            return status;
+    }
+    if (status != AETHER_NOT_FOUND)
+        return status;
+    uarchive_unmap(&archive);
+    if (bus)
+        (void)aether_destroy_handle(bus);
+    if (client)
+        (void)aether_destroy_handle(client);
+    if (management)
+        (void)aether_destroy_handle(management);
     const char ready[] = "init: initramfs mounted; native services started";
     (void)aether_log_print(AETHER_LOG_INFO, ready, sizeof(ready) - 1);
-    while (count != 0) {
-        for (size_t index = 0; index < count;) {
-            struct aether_program_info state;
-            result = aether_program_info(services[index], &state);
-            if (result != AETHER_OK)
-                return result;
-            if (state.state == AETHER_PROGRAM_DEAD) {
-                if (state.exit_reason != AETHER_EXIT_NORMAL ||
-                    state.exit_code != 0)
-                    report_exit(names[index], &state);
-                (void)aether_destroy_handle(services[index]);
-                --count;
-                services[index] = services[count];
-                for (size_t name = 0; name < SERVICE_NAME_LIMIT; ++name)
-                    names[index][name] = names[count][name];
-            } else {
-                ++index;
-            }
-        }
-        if (count != 0)
-            (void)aether_wait_queues(
-                NULL, 0,
-                (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
-                    UINT64_C(100000000));
-    }
-    return AETHER_OK;
+    return supervise(NULL);
 }

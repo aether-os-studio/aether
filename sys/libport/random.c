@@ -1,0 +1,66 @@
+#include "port.h"
+#include <aether/info.h>
+#include <limits.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+
+ssize_t getrandom(void *buffer, size_t length, unsigned flags) {
+    if (flags & ~(GRND_RANDOM | GRND_NONBLOCK))
+        return port_error(EINVAL);
+    if (length > INTPTR_MAX)
+        length = INTPTR_MAX;
+    size_t done = 0;
+    while (done < length) {
+        size_t n = length - done;
+        if (n > AETHER_INFO_RANDOM_MAX)
+            n = AETHER_INFO_RANDOM_MAX;
+        int64_t result = aether_get_kernel_info(AETHER_INFO_RANDOM, 0,
+                                                (uint8_t *)buffer + done, n);
+        if (result == AETHER_BUSY && !(flags & GRND_NONBLOCK) && !done) {
+            (void)aether_yield();
+            continue;
+        }
+        if (result <= 0)
+            return done ? (ssize_t)done : port_status((int)result);
+        done += (size_t)result;
+    }
+    return (ssize_t)done;
+}
+
+/* rand has its own repeatable sequence, separate from the entropy source. */
+static unsigned sequence = 1;
+void srand(unsigned seed) { sequence = seed; }
+int rand(void) {
+    sequence = sequence * 1103515245U + 12345U;
+    return (int)((sequence >> 1) & RAND_MAX);
+}
+
+static int temporary(char *pattern, bool directory) {
+    static const char alphabet[] =
+        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    size_t length = strlen(pattern);
+    if (length < 6 || strcmp(pattern + length - 6, "XXXXXX"))
+        return port_error(EINVAL);
+    char *suffix = pattern + length - 6;
+    for (;;) {
+        uint64_t value;
+        ssize_t n = getrandom(&value, sizeof(value), 0);
+        if (n < 0)
+            return -1;
+        if (n != sizeof(value))
+            return port_error(EIO);
+        for (size_t i = 0; i < 6; ++i) {
+            suffix[i] = alphabet[value % (sizeof(alphabet) - 1)];
+            value /= sizeof(alphabet) - 1;
+        }
+        int result = directory ? mkdir(pattern, 0700)
+                               : open(pattern, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (result >= 0 || errno != EEXIST)
+            return result;
+    }
+}
+
+int mkstemp(char *pattern) { return temporary(pattern, false); }
+char *mkdtemp(char *pattern) {
+    return temporary(pattern, true) ? NULL : pattern;
+}

@@ -1,5 +1,6 @@
+#include <aether/ddi.h>
 #include "../transport.h"
-#include <aether/info.h>
+#include <aether/umalloc.h>
 #include <aether/io.h>
 #include <aether/syscall.h>
 
@@ -109,43 +110,31 @@ int virtio_mmio_open(struct virtio_transport *transport,
                      const struct aether_device_info *info) {
     if (info->kind != AETHER_DEVICE_VIRTIO_MMIO || info->size < 0x200)
         return AETHER_NOT_SUPPORTED;
-    struct aether_kernel_info kernel;
-    if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &kernel, sizeof(kernel)) !=
-        sizeof(kernel))
-        return AETHER_INVALID;
-    size_t offset = info->address & (kernel.page_size - 1U);
-    if (info->size > SIZE_MAX - offset - kernel.page_size)
-        return AETHER_INVALID;
-    size_t size = (offset + info->size + kernel.page_size - 1U) &
-                  ~((size_t)kernel.page_size - 1U);
-    /* Releasing a probe can briefly reset the shared DMA domain while other
-     * drivers enumerate it. That is a transient busy result, not no device. */
+    struct ddi_mapping *window = umalloc(sizeof(*window));
+    if (!window)
+        return AETHER_NO_MEMORY;
+    /* A DMA domain may still be resetting after another probe. */
     int64_t deadline =
         aether_clock(AETHER_CLOCK_MONOTONIC) + INT64_C(1000000000);
-    int64_t device;
+    int status;
     do {
-        device = aether_device_open(authority, info->index);
-        if (device == AETHER_BUSY)
+        status = ddi_map_region(authority, info,
+                                AETHER_PROT_READ | AETHER_PROT_WRITE, window);
+        if (status == AETHER_BUSY)
             (void)aether_yield();
-    } while (device == AETHER_BUSY &&
+    } while (status == AETHER_BUSY &&
              aether_clock(AETHER_CLOCK_MONOTONIC) < deadline);
-    if (device < 0)
-        return (int)device;
-    int64_t address = aether_map_any(0, (uint64_t)device, 0, size,
-                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
-    if (address < 0) {
-        (void)aether_destroy_handle((uint64_t)device);
-        return (int)address;
+    if (status) {
+        ufree(window);
+        return status;
     }
     *transport = (struct virtio_transport){
         .ops = &mmio_ops,
-        .device = (uint64_t)device,
+        .device = window->device,
         .dma_coherent = (info->flags & AETHER_DEVICE_DMA_COHERENT) != 0,
         .window_count = 1,
-        .windows = {{.device = (uint64_t)device,
-                     .address = (uintptr_t)address,
-                     .size = size}},
-        .registers = (void *)((uintptr_t)address + offset)};
+        .windows = window,
+        .registers = (void *)window->registers};
     if (read_register(transport, 0) != UINT32_C(0x74726976) ||
         read_register(transport, 4) != 2) {
         virtio_transport_close(transport);

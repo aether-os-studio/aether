@@ -99,7 +99,7 @@ static void gpt(size_t block) {
 
 static size_t parse(struct partition_entry *entries) {
     return partition_parse(head, sizeof(head), DISK_SECTORS, entries,
-                           PARTITION_LIMIT);
+                           (sizeof(head) / 128));
 }
 
 static void completed(void *context, int result, void *data, uint32_t length) {
@@ -109,7 +109,7 @@ static void completed(void *context, int result, void *data, uint32_t length) {
 }
 
 int main(void) {
-    struct partition_entry entries[PARTITION_LIMIT];
+    struct partition_entry entries[(sizeof(head) / 128)];
 
     /* The USB layout: an EFI partition and an ext2 one, in an MBR. */
     memset(head, 0, sizeof(head));

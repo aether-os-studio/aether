@@ -1,5 +1,6 @@
 #include <blockfs.h>
 #include <aether/string.h>
+#include <aether/umalloc.h>
 #include <stddef.h>
 
 /* SUPERBLOCK reads the primary superblock, SUPERBLOCK_WRITE puts a 1024 byte
@@ -560,9 +561,15 @@ static void mount_gdt(struct blockfs_request *request, int result);
 
 static void mount_gdt_start(struct blockfs_request *request) {
     struct blockfs *fs = request->fs;
-    if (fs->groups == 0 || fs->groups > BLOCKFS_GROUP_MAX ||
-        fs->gdt_blocks == 0) {
+    if (fs->groups == 0 || fs->gdt_blocks == 0 ||
+        fs->gdt_blocks >= fs->blocks - fs->first_block ||
+        fs->block_size > fs->transfer_size) {
         finish(request, AETHER_INVALID);
+        return;
+    }
+    fs->group = ucalloc(fs->groups, sizeof(*fs->group));
+    if (!fs->group) {
+        finish(request, AETHER_NO_MEMORY);
         return;
     }
     request->index = 0;
@@ -677,12 +684,12 @@ static void parse_inode(struct blockfs_request *request, const uint8_t *bytes) {
     }
     /* READ and the two file mutations want a file; every other operation
        walks entries out of a directory. */
-    if (request->operation == AETHER_FS_READ) {
+    if (request->operation == AETHER_FS_FETCH) {
         if (type != 0100000U && type != 0120000U) {
             finish(request, AETHER_WRONG_TYPE);
             return;
         }
-    } else if (request->operation != AETHER_FS_WRITE &&
+    } else if (request->operation != AETHER_FS_COMMIT &&
                request->operation != AETHER_FS_TRUNCATE &&
                request->operation != AETHER_FS_CHMOD &&
                request->operation != AETHER_FS_CHOWN &&
@@ -690,8 +697,8 @@ static void parse_inode(struct blockfs_request *request, const uint8_t *bytes) {
         finish(request, AETHER_WRONG_TYPE);
         return;
     }
-    if (request->operation != AETHER_FS_READ &&
-        request->operation != AETHER_FS_READDIR &&
+    if (request->operation != AETHER_FS_FETCH &&
+        request->operation != AETHER_FS_ENUMERATE &&
         request->operation != AETHER_FS_LOOKUP) {
         parse_inode_mutation(request, type);
         return;
@@ -765,10 +772,10 @@ static const uint8_t *content_table(struct blockfs_request *request,
    the request over, whether that left a transfer in flight or finished it. */
 static bool try_content_run(struct blockfs_request *request) {
     struct blockfs *fs = request->fs;
-    if (request->operation != AETHER_FS_READ ||
+    if (request->operation != AETHER_FS_FETCH ||
         request->position % fs->block_size != 0)
         return false;
-    uint32_t run_limit = AETHER_FS_MAX_TRANSFER / fs->block_size;
+    uint32_t run_limit = fs->transfer_size / fs->block_size;
     if (run_limit < 2)
         return false;
     uint32_t blocks =
@@ -813,9 +820,9 @@ static bool try_content_run(struct blockfs_request *request) {
 static void next_content(struct blockfs_request *request) {
     struct blockfs *fs = request->fs;
     if (request->position >= request->stat.size ||
-        (request->operation == AETHER_FS_READ &&
+        (request->operation == AETHER_FS_FETCH &&
          request->transferred == request->capacity) ||
-        (request->operation == AETHER_FS_READDIR &&
+        (request->operation == AETHER_FS_ENUMERATE &&
          request->capacity - request->transferred <
              sizeof(struct aether_fs_dirent))) {
         finish(request, request->operation == AETHER_FS_LOOKUP
@@ -873,7 +880,7 @@ static void content(struct blockfs_request *request, const uint8_t *bytes) {
     uint64_t remaining = request->stat.size - request->position;
     if (remaining < available)
         available = (uint32_t)remaining;
-    if (request->operation == AETHER_FS_READ) {
+    if (request->operation == AETHER_FS_FETCH) {
         uint32_t amount = request->capacity - request->transferred;
         if (amount > available)
             amount = available;
@@ -902,7 +909,7 @@ static void content(struct blockfs_request *request, const uint8_t *bytes) {
             return;
         }
         request->position += size;
-        if (inode != 0 && request->operation == AETHER_FS_READDIR) {
+        if (inode != 0 && request->operation == AETHER_FS_ENUMERATE) {
             struct aether_fs_dirent entry = {.inode = inode,
                                              .next = request->position,
                                              .name_length =
@@ -2720,13 +2727,13 @@ static void parse_inode_mutation(struct blockfs_request *request,
         else
             unlink_begin(request);
         return;
-    case AETHER_FS_WRITE:
+    case AETHER_FS_COMMIT:
     case AETHER_FS_TRUNCATE:
         if (type != 0100000U) {
             finish(request, AETHER_WRONG_TYPE);
             return;
         }
-        if (request->operation == AETHER_FS_WRITE)
+        if (request->operation == AETHER_FS_COMMIT)
             write_begin(request);
         else
             truncate_begin(request);
@@ -3216,14 +3223,15 @@ static void report_space(struct blockfs_request *request) {
 
 int blockfs_mount(struct blockfs *fs, struct blockfs_request *request,
                   blockfs_read read, blockfs_write write, blockfs_flush flush,
-                  void *disk, uint64_t sectors, blockfs_done done,
-                  void *context) {
+                  void *disk, uint64_t sectors, uint32_t transfer_size,
+                  blockfs_done done, void *context) {
     if (request->busy || sectors < 4 || read == NULL || done == NULL)
         return AETHER_INVALID;
     *fs = (struct blockfs){.read = read,
                            .write = write,
                            .flush = flush,
                            .disk = disk,
+                           .transfer_size = transfer_size,
                            .sectors = sectors};
     *request = (struct blockfs_request){.fs = fs,
                                         .done = done,
@@ -3240,8 +3248,7 @@ int blockfs_start(struct blockfs *fs, struct blockfs_request *request,
                   uint32_t operation, uint64_t inode, uint64_t offset,
                   uint32_t mode, uint32_t uid, uint32_t gid, void *buffer,
                   uint32_t length, blockfs_done done, void *context) {
-    if (!fs->ready || request->busy || done == NULL ||
-        length > AETHER_FS_MAX_TRANSFER || offset > FILE_SIZE_MAX)
+    if (!fs->ready || request->busy || done == NULL || offset > FILE_SIZE_MAX)
         return AETHER_INVALID;
     if (operation < AETHER_FS_STAT || operation > AETHER_FS_FLUSH)
         return AETHER_NOT_SUPPORTED;
@@ -3268,13 +3275,13 @@ int blockfs_start(struct blockfs *fs, struct blockfs_request *request,
             offset != 0 || inode == 0)
             return AETHER_INVALID;
         break;
-    case AETHER_FS_READDIR:
+    case AETHER_FS_ENUMERATE:
         if (buffer == NULL || length < sizeof(struct aether_fs_dirent) ||
             inode == 0)
             return AETHER_INVALID;
         break;
-    case AETHER_FS_READ:
-    case AETHER_FS_WRITE:
+    case AETHER_FS_FETCH:
+    case AETHER_FS_COMMIT:
         if (buffer == NULL || length == 0 || inode == 0)
             return AETHER_INVALID;
         break;

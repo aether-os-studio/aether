@@ -1,3 +1,4 @@
+#include <aether/ddi.h>
 #include "xhci.h"
 #include <aether/boot.h>
 #include <aether/format.h>
@@ -83,10 +84,10 @@ static bool first_report(struct reported *list, uint32_t index) {
 
 static void discover(struct controller **controllers,
                      aether_handle_t authority) {
-    for (uint64_t offset = 0;; offset += sizeof(struct aether_device_info)) {
+    for (uint64_t ordinal = 0;; ++ordinal) {
         struct aether_device_info info;
-        if (aether_get_kernel_info(AETHER_INFO_DEVICES, offset, &info,
-                                   sizeof(info)) != sizeof(info))
+        int probe = ddi_resource_at(ordinal, &info);
+        if (probe)
             return;
         if (info.kind != AETHER_DEVICE_PCI_BAR || info.pci_bar != 0)
             continue;
@@ -140,7 +141,7 @@ static void discover(struct controller **controllers,
 
 int aether_main(const struct aether_bootstrap *bootstrap) {
     if (bootstrap == NULL || bootstrap->version != AETHER_BOOT_VERSION ||
-        bootstrap->devices == 0 || bootstrap->endpoint == 0)
+        bootstrap->ddi == 0 || bootstrap->endpoint == 0)
         return AETHER_INVALID;
     int result = usb_server_start(&server, bootstrap->endpoint);
     if (result != AETHER_OK)
@@ -151,7 +152,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
         if (now >= discover_at) {
             discover_at = now + INT64_C(1000000000);
-            discover(&controllers, bootstrap->devices);
+            discover(&controllers, bootstrap->ddi);
         }
         for (struct controller **link = &controllers; *link != NULL;) {
             struct controller *controller = *link;

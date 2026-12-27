@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 struct aether_bootstrap;
@@ -13,13 +14,18 @@ static void feed(const char *text) {
 static void line(const char *expected) {
     size_t length = strlen(expected);
     assert(console.length[console.first] == length);
-    assert(memcmp(console.text[console.first], expected, length) == 0);
+    assert(memcmp(console.text + (size_t)console.first * console.columns,
+                  expected, length) == 0);
 }
 
 int main(void) {
     console.columns = 24;
     console.rows = 8;
     console.lines = 1;
+    console.length =
+        calloc(console.rows, sizeof(*console.length) + console.columns);
+    assert(console.length);
+    console.text = (uint8_t *)(console.length + console.rows);
     feed("serial ");
     feed("\033[");
     feed("31mred\033");
@@ -39,6 +45,10 @@ int main(void) {
     feed("\n012345678901234567890123next");
     line("next");
     assert(console.lines == 4);
+    for (uint32_t i = 0; i <= console.rows; ++i)
+        feed("\nrow");
+    line("row");
+    free(console.length);
     puts("fbcon: split serial escapes, cursor controls and wrapping passed");
     return 0;
 }

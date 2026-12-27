@@ -78,6 +78,20 @@ int main(void) {
     assert(memcmp(serial + emitted + 9, long_message, sizeof(long_message)) ==
            0);
     assert(!log_pending(15));
+    struct memory *owner = (struct memory *)(void *)serial;
+    uint64_t first = log_delegate(owner);
+    assert(first == 15 && log_delegate(owner) == 0);
+    emitted = serial_size;
+    log_write(LOG_INFO, "held", 4);
+    log_stream(LOG_WARN, "body", 4);
+    assert(serial_size == emitted && log_pending(first));
+    length = log_read(first, record, sizeof(record), &sequence);
+    assert(sequence == first && length);
+    record[length] = 0;
+    assert(strstr(record, ",-;held\n"));
+    log_reclaim(owner);
+    log_stream(LOG_INFO, "returned", 8);
+    assert(serial_size == emitted + 8);
     puts("console: stream capture, no serial duplication and long records "
          "passed");
     return 0;

@@ -1,4 +1,5 @@
 #include <aether/string.h>
+#include <aether/umalloc.h>
 #include <aether/syscall.h>
 #include <aether/usb-service.h>
 
@@ -35,9 +36,7 @@ static int exchange(struct usb_client *client, aether_handle_t endpoint,
     control->device = client->id;
     uint32_t operation = control->operation;
     client->operation = operation;
-    aether_handle_t reply =
-        (operation == USB_CONNECT || operation == USB_DESCRIBE) ? client->reply
-                                                                : 0;
+    aether_handle_t reply = operation == USB_CONNECT ? client->reply : 0;
     int result =
         usb_send(endpoint, control, reply, reply != 0 ? AETHER_RIGHT_WRITE : 0,
                  ++client->cookie);
@@ -52,7 +51,7 @@ static int exchange(struct usb_client *client, aether_handle_t endpoint,
 
 static int client_init(struct usb_client *client) {
     *client = (struct usb_client){0};
-    int64_t handle = aether_queue_create(USB_PROTOCOL_DEPTH);
+    int64_t handle = aether_queue_create(AETHER_QUEUE_FAST_CAPACITY);
     if (handle < 0)
         return (int)handle;
     client->queue = (aether_handle_t)handle;
@@ -65,30 +64,6 @@ static int client_init(struct usb_client *client) {
         if (result == AETHER_OK)
             client->reply = (aether_handle_t)handle;
     }
-    return result;
-}
-
-int usb_client_describe(aether_handle_t endpoint, uint32_t ordinal,
-                        struct usb_match_info *identity, uint32_t *count) {
-    struct usb_client client;
-    int result = client_init(&client);
-    aether_handle_t capability = 0;
-    struct usb_control control = {.operation = USB_DESCRIBE, .offset = ordinal};
-    if (result == AETHER_OK)
-        result = exchange(&client, endpoint, &control, &capability);
-    if (capability) {
-        (void)aether_destroy_handle(capability);
-        result = AETHER_INVALID;
-    }
-    if (result == AETHER_OK) {
-        if (ordinal >= control.actual || control.actual > UINT8_MAX)
-            result = AETHER_INVALID;
-        else {
-            *identity = control.identity;
-            *count = control.actual;
-        }
-    }
-    usb_client_close(&client);
     return result;
 }
 
@@ -138,6 +113,15 @@ int usb_client_open(struct usb_client *client, aether_handle_t endpoint) {
     }
     if (capability != 0)
         (void)aether_destroy_handle(capability);
+    if (result == AETHER_OK) {
+        client->request_count = 1U + client->configuration.endpoint_count;
+        client->requests =
+            ucalloc(client->request_count, sizeof(*client->requests));
+        if (!client->requests) {
+            client->request_count = 0;
+            result = AETHER_NO_MEMORY;
+        }
+    }
     if (result != AETHER_OK)
         usb_client_close(client);
     return result;
@@ -148,7 +132,7 @@ static int start(struct usb_client *client, struct usb_control control,
     if (client->session == 0 || complete == NULL)
         return AETHER_INVALID;
     struct usb_client_request *request = NULL;
-    for (size_t i = 0; i < USB_SESSION_TRANSFERS && request == NULL; ++i)
+    for (size_t i = 0; i < client->request_count && request == NULL; ++i)
         if (client->requests[i].complete == NULL)
             request = &client->requests[i];
     if (request == NULL)
@@ -174,7 +158,7 @@ static void finish(struct usb_client *client,
     void *context = request->context;
     *request = (struct usb_client_request){0};
     client->pending = false;
-    for (size_t i = 0; i < USB_SESSION_TRANSFERS; ++i)
+    for (size_t i = 0; i < client->request_count; ++i)
         client->pending |= client->requests[i].complete != NULL;
     complete(context, status, actual);
 }
@@ -217,13 +201,13 @@ int usb_client_clear_halt(struct usb_client *client, uint8_t endpoint,
 }
 
 static void fail_all(struct usb_client *client, int status) {
-    for (size_t i = 0; i < USB_SESSION_TRANSFERS; ++i)
+    for (size_t i = 0; i < client->request_count; ++i)
         if (client->requests[i].complete != NULL)
             finish(client, &client->requests[i], status, 0);
 }
 
 int usb_client_cancel(struct usb_client *client, void *context) {
-    for (size_t i = 0; i < USB_SESSION_TRANSFERS; ++i) {
+    for (size_t i = 0; i < client->request_count; ++i) {
         const struct usb_client_request *r = &client->requests[i];
         if (r->complete && r->operation == USB_TRANSFER &&
             r->context == context) {
@@ -241,7 +225,7 @@ int usb_client_poll(struct usb_client *client) {
         return AETHER_CLOSED;
     int result = AETHER_BUSY;
     for (unsigned int budget = 0;
-         budget < USB_SESSION_TRANSFERS && client->pending; ++budget) {
+         budget < client->request_count && client->pending; ++budget) {
         struct usb_control control = {0};
         aether_handle_t capability = 0;
         uint64_t cookie = 0;
@@ -257,7 +241,7 @@ int usb_client_poll(struct usb_client *client) {
         if (result == AETHER_OK && control.operation == USB_CANCEL)
             continue;
         struct usb_client_request *request = NULL;
-        for (size_t i = 0; i < USB_SESSION_TRANSFERS; ++i)
+        for (size_t i = 0; i < client->request_count; ++i)
             if (client->requests[i].complete != NULL &&
                 client->requests[i].cookie == cookie)
                 request = &client->requests[i];
@@ -286,6 +270,7 @@ void usb_client_close(struct usb_client *client) {
     if (client->reply != 0)
         (void)aether_channel_close(client->reply);
     fail_all(client, AETHER_CLOSED);
+    ufree(client->requests);
     usb_configuration_destroy(&client->configuration);
     usb_dma_destroy(&client->buffer);
     if (client->mapping != 0) {

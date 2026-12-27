@@ -1,0 +1,203 @@
+[
+  {
+    "after": "usbhid: attached",
+    "delay": 0.9,
+    "execute": "send-key",
+    "arguments": {
+      "keys": [
+        {
+          "type": "qcode",
+          "data": "u"
+        }
+      ],
+      "hold-time": 65
+    }
+  },
+  {
+    "after": "usbhid: attached",
+    "delay": 0.125,
+    "execute": "send-key",
+    "arguments": {
+      "keys": [
+        {
+          "type": "qcode",
+          "data": "n"
+        }
+      ],
+      "hold-time": 65
+    }
+  },
+  {
+    "after": "usbhid: attached",
+    "delay": 0.125,
+    "execute": "send-key",
+    "arguments": {
+      "keys": [
+        {
+          "type": "qcode",
+          "data": "a"
+        }
+      ],
+      "hold-time": 65
+    }
+  },
+  {
+    "after": "usbhid: attached",
+    "delay": 0.125,
+    "execute": "send-key",
+    "arguments": {
+      "keys": [
+        {
+          "type": "qcode",
+          "data": "m"
+        }
+      ],
+      "hold-time": 65
+    }
+  },
+  {
+    "after": "usbhid: attached",
+    "delay": 0.125,
+    "execute": "send-key",
+    "arguments": {
+      "keys": [
+        {
+          "type": "qcode",
+          "data": "e"
+        }
+      ],
+      "hold-time": 65
+    }
+  },
+  {
+    "after": "usbhid: attached",
+    "delay": 0.125,
+    "execute": "send-key",
+    "arguments": {
+      "keys": [
+        {
+          "type": "qcode",
+          "data": "spc"
+        }
+      ],
+      "hold-time": 65
+    }
+  },
+  {
+    "after": "usbhid: attached",
+    "delay": 0.125,
+    "execute": "send-key",
+    "arguments": {
+      "keys": [
+        {
+          "type": "qcode",
+          "data": "minus"
+        }
+      ],
+      "hold-time": 65
+    }
+  },
+  {
+    "after": "usbhid: attached",
+    "delay": 0.125,
+    "execute": "send-key",
+    "arguments": {
+      "keys": [
+        {
+          "type": "qcode",
+          "data": "m"
+        }
+      ],
+      "hold-time": 65
+    }
+  },
+  {
+    "after": "usbhid: attached",
+    "delay": 0.125,
+    "execute": "send-key",
+    "arguments": {
+      "keys": [
+        {
+          "type": "qcode",
+          "data": "ret"
+        }
+      ],
+      "hold-time": 65
+    }
+  },
+  {
+    "after": "x86_64",
+    "delay": 0.2,
+    "execute": "device_del",
+    "arguments": {
+      "id": "kbd"
+    }
+  },
+  {
+    "after": "usb: device disconnected id=1",
+    "delay": 0.4,
+    "execute": "device_add",
+    "arguments": {
+      "driver": "usb-kbd",
+      "id": "kbd",
+      "port": "1",
+      "bus": "xhci.0"
+    }
+  },
+  {
+    "after": "usb: device configured id=2",
+    "delay": 0.9,
+    "execute": "send-key",
+    "arguments": {
+      "keys": [
+        {
+          "type": "qcode",
+          "data": "t"
+        }
+      ],
+      "hold-time": 65
+    }
+  },
+  {
+    "after": "usb: device configured id=2",
+    "delay": 0.125,
+    "execute": "send-key",
+    "arguments": {
+      "keys": [
+        {
+          "type": "qcode",
+          "data": "t"
+        }
+      ],
+      "hold-time": 65
+    }
+  },
+  {
+    "after": "usb: device configured id=2",
+    "delay": 0.125,
+    "execute": "send-key",
+    "arguments": {
+      "keys": [
+        {
+          "type": "qcode",
+          "data": "y"
+        }
+      ],
+      "hold-time": 65
+    }
+  },
+  {
+    "after": "usb: device configured id=2",
+    "delay": 0.125,
+    "execute": "send-key",
+    "arguments": {
+      "keys": [
+        {
+          "type": "qcode",
+          "data": "ret"
+        }
+      ],
+      "hold-time": 65
+    }
+  }
+]

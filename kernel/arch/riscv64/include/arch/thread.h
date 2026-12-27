@@ -44,6 +44,7 @@ int64_t arch_thread_pointer(struct thread *thread, uint32_t operation,
 void arch_frame_result(struct arch_frame *frame, int result);
 uintptr_t arch_boot_stack_top(void);
 void arch_thread_activate(struct thread *thread);
+static inline void arch_thread_clear_io(struct thread *thread) { (void)thread; }
 void arch_thread_destroy(struct thread *thread);
 int arch_thread_io_access(struct thread *thread, struct memory *memory,
                           uint32_t base, uint32_t length, bool enable);

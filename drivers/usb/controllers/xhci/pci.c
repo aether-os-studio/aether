@@ -1,3 +1,4 @@
+#include <aether/ddi.h>
 #include "xhci.h"
 #include <aether/info.h>
 #include <aether/syscall.h>
@@ -5,8 +6,8 @@
 /* Identity and class come from the function's config space. */
 static int match_class(aether_handle_t authority,
                        const struct aether_device_info *info) {
-    int64_t identity = aether_device_config(authority, info->index, 0, 4);
-    int64_t class_revision = aether_device_config(authority, info->index, 8, 4);
+    int64_t identity = ddi_config(authority, info->index, 0, 4);
+    int64_t class_revision = ddi_config(authority, info->index, 8, 4);
     if (identity < 0)
         return (int)identity;
     if (class_revision < 0)
@@ -44,28 +45,20 @@ int xhci_pci_open(struct xhci *xhci, aether_handle_t authority,
     int result = match_class(authority, info);
     if (result != AETHER_OK)
         return result;
-    size_t prefix = (size_t)(info->address & 4095U);
-    if (info->size < 0x1000 || info->size > UINT32_MAX ||
-        info->size > SIZE_MAX - prefix - 4095U)
+    if (info->size < 0x1000 || info->size > UINT32_MAX)
         return AETHER_INVALID;
-    int64_t handle = aether_device_open(authority, info->index);
-    if (handle < 0)
-        return (int)handle;
-    xhci->host.device = (aether_handle_t)handle;
+    struct ddi_mapping region;
+    result = ddi_map_bar(authority, info, 0,
+                         AETHER_PROT_READ | AETHER_PROT_WRITE, &region);
+    if (result)
+        return result;
+    xhci->host.device = region.device;
     route_intel_ports(xhci->host.device, info);
     xhci->host.coherent = (info->flags & AETHER_DEVICE_DMA_COHERENT) != 0;
     xhci->host.state = xhci;
-    size_t size = ((size_t)info->size + prefix + 4095U) & ~(size_t)4095U;
-    int64_t mapping = aether_map_any(0, (aether_handle_t)handle, 0, size,
-                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
-    if (mapping < 0) {
-        (void)aether_destroy_handle((aether_handle_t)handle);
-        xhci->host.device = 0;
-        return (int)mapping;
-    }
-    xhci->mapping = (uintptr_t)mapping;
-    xhci->mapping_size = size;
-    xhci->register_size = (size_t)info->size;
-    xhci->registers = (volatile uint8_t *)((uintptr_t)mapping + prefix);
+    xhci->mapping = region.address;
+    xhci->mapping_size = region.mapped;
+    xhci->register_size = region.size;
+    xhci->registers = (volatile uint8_t *)region.registers;
     return AETHER_OK;
 }

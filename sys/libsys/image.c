@@ -97,9 +97,9 @@ int aether_image_segment(const struct aether_image *image, size_t index,
     return AETHER_OK;
 }
 
-int aether_image_open(struct aether_image *image, const void *data, size_t size,
-                      uint16_t machine, uint8_t object_class,
-                      uint64_t page_size, uint64_t user_limit) {
+static int validate(struct aether_image *image, const void *data, size_t size,
+                    uint16_t machine, uint8_t object_class, uint64_t page_size,
+                    uint64_t user_limit, int dynamic, int library) {
     const uint8_t *bytes = data;
     const struct object_layout *layout = layout_of(object_class);
     if (image == NULL || bytes == NULL || layout == NULL ||
@@ -108,7 +108,7 @@ int aether_image_open(struct aether_image *image, const void *data, size_t size,
         return AETHER_INVALID;
     if (bytes[0] != 0x7f || bytes[1] != 'E' || bytes[2] != 'L' ||
         bytes[3] != 'F' || bytes[4] != object_class || bytes[5] != 1 ||
-        bytes[6] != 1 || read16(bytes + 16) != 2 ||
+        bytes[6] != 1 || read16(bytes + 16) != (dynamic ? 3 : 2) ||
         read16(bytes + 18) != machine || read32(bytes + 20) != 1)
         return AETHER_NOT_SUPPORTED;
     struct aether_image candidate = {
@@ -121,7 +121,7 @@ int aether_image_open(struct aether_image *image, const void *data, size_t size,
         .start = UINT64_MAX};
     if (read16(bytes + layout->ehsize) != layout->header_size ||
         read16(bytes + layout->phentsize) != layout->program_size ||
-        candidate.header_count == 0 || candidate.header_count > 128 ||
+        candidate.header_count == 0 ||
         !range_fits(candidate.headers,
                     (uint64_t)candidate.header_count * layout->program_size,
                     size))
@@ -133,8 +133,29 @@ int aether_image_open(struct aether_image *image, const void *data, size_t size,
             bytes + candidate.headers + index * layout->program_size;
         uint32_t type = read32(header);
         uint32_t flags = read32(header + layout->flags);
-        if (type == 2 || type == 3 || type == 7)
+        if (type == 3 || type == 7 || (type == 2 && !dynamic))
             return AETHER_NOT_SUPPORTED;
+        if (type == 2) {
+            if (candidate.dynamic_size)
+                return AETHER_INVALID;
+            candidate.dynamic_offset =
+                object_field(header, layout, layout->offset);
+            candidate.dynamic_size =
+                object_field(header, layout, layout->file_size);
+            if (!candidate.dynamic_size ||
+                !range_fits(candidate.dynamic_offset, candidate.dynamic_size,
+                            size))
+                return AETHER_INVALID;
+        }
+        if (type == 0x6474e552 && dynamic) {
+            if (candidate.relro_size)
+                return AETHER_INVALID;
+            candidate.relro = object_field(header, layout, layout->vaddr);
+            candidate.relro_size =
+                object_field(header, layout, layout->memory_size);
+            if (!range_fits(candidate.relro, candidate.relro_size, user_limit))
+                return AETHER_INVALID;
+        }
         if (type == 6) {
             if (phdr != NULL)
                 return AETHER_INVALID;
@@ -155,7 +176,8 @@ int aether_image_open(struct aether_image *image, const void *data, size_t size,
         if (memory_size == 0)
             continue;
         if (!range_fits(address, memory_size, user_limit) ||
-            address < page_size ||
+            (!dynamic && address < page_size) ||
+            (dynamic && alignment > page_size) ||
             (alignment > 1 &&
              (alignment > user_limit || (alignment & (alignment - 1)) != 0 ||
               ((address - offset) & (alignment - 1)) != 0)))
@@ -167,21 +189,12 @@ int aether_image_open(struct aether_image *image, const void *data, size_t size,
             (address + memory_size + page_size - 1) & ~(page_size - 1);
         if (end > user_limit || end < address)
             return AETHER_INVALID;
+        /* ELF requires PT_LOAD entries in ascending address order. */
+        if (start < candidate.end)
+            return AETHER_EXISTS;
         if (start < candidate.start)
             candidate.start = start;
-        if (end > candidate.end)
-            candidate.end = end;
-        for (size_t previous = 0; previous < index; ++previous) {
-            struct aether_image_segment other;
-            if (aether_image_segment(&candidate, previous, &other) != AETHER_OK)
-                continue;
-            uint64_t other_start = other.address & ~(page_size - 1);
-            uint64_t other_end =
-                (other.address + other.memory_size + page_size - 1) &
-                ~(page_size - 1);
-            if (start < other_end && other_start < end)
-                return AETHER_EXISTS;
-        }
+        candidate.end = end;
         if ((flags & 1) != 0 && candidate.entry >= address &&
             candidate.entry - address < memory_size)
             executable_entry = 1;
@@ -191,7 +204,8 @@ int aether_image_open(struct aether_image *image, const void *data, size_t size,
                        file_size))
             candidate.program_headers = address + candidate.headers - offset;
     }
-    if (!executable_entry)
+    if ((!library && !executable_entry) || candidate.start == UINT64_MAX ||
+        (dynamic && !candidate.dynamic_size))
         return AETHER_INVALID;
     if (phdr != NULL &&
         (object_field(phdr, layout, layout->vaddr) !=
@@ -204,4 +218,19 @@ int aether_image_open(struct aether_image *image, const void *data, size_t size,
         return AETHER_INVALID;
     *image = candidate;
     return AETHER_OK;
+}
+
+int aether_image_open(struct aether_image *image, const void *data, size_t size,
+                      uint16_t machine, uint8_t object_class,
+                      uint64_t page_size, uint64_t user_limit) {
+    return validate(image, data, size, machine, object_class, page_size,
+                    user_limit, 0, 0);
+}
+
+int aether_image_dynamic(struct aether_image *image, const void *data,
+                         size_t size, uint16_t machine, uint8_t object_class,
+                         uint64_t page_size, uint64_t user_limit,
+                         _Bool library) {
+    return validate(image, data, size, machine, object_class, page_size,
+                    user_limit, 1, library);
 }

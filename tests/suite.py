@@ -136,6 +136,8 @@ def make_config():
         includes = [
             "-I" + path.replace("{arch}", "$(ARCH)") for path in case["includes"]
         ]
+        if "-Isys/include" in includes:
+            includes.append("-Isys/libdevice/include")
         profiles = ["test"] + (["tsan"] if name in data["tsan"] else [])
         for profile in profiles:
             target = f"$(BUILD)/tests/{name}_{profile}"
@@ -147,7 +149,7 @@ def make_config():
             lines += [
                 f"{target}: {inputs} tests/suite.json tests/suite.py",
                 "\t@mkdir -p $(dir $@)",
-                f'\t$(HOSTCC) {flags} -MM -MT "$@" {inputs} > $@.d.tmp',
+                f'\t$(HOSTCC) {flags} -MM -MP -MT "$@" {inputs} > $@.d.tmp',
                 f"\t$(HOSTCC) {flags} {inputs} -o $@.tmp",
                 "\t@mv $@.d.tmp $@.d",
                 "\t@mv $@.tmp $@",
@@ -166,11 +168,27 @@ def generate_image(name, directory, arch="x86_64"):
         raise ValueError(f"{name}: no generated image specification")
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
+    bindings = []
     if "boot" in spec:
         boot = expand(data["boots"][spec["boot"]], data["profiles"]["boot"])
+        if arch == "x86_64":
+            boot = [line for line in boot if not line.startswith("bind platform/dtb ")]
+        bindings = [line for line in boot if line.startswith("bind ")]
+        if bindings:
+            boot = [line for line in boot if not line.startswith("bind ")]
+            boot[1:1] = ["platform /sbin/bus.elf /etc/aether/drivers.conf", "await bus/ready"]
+            (directory / "drivers.conf").write_text("\n".join(bindings) + "\n")
         (directory / "boot.conf").write_text("\n".join(boot) + "\n")
     files = (ROOT / spec["manifest"]).read_text().splitlines() if "manifest" in spec else []
     files += expand(spec["files"], data["profiles"]["files"])
+    if arch == "x86_64":
+        files = [line for line in files if not line.startswith("file /drivers/dtb.elf ")]
+    if any("/sbin/ambus.elf " in line for line in files):
+        for lib in ("sys", "native", "device", "driver", "virtio", "usb"):
+            files.append(f"file /lib/lib{lib}.so.1 @sysroot/usr/lib/lib{lib}.so.1 0755")
+    if bindings:
+        files += ["file /sbin/bus.elf @sysroot/sbin/bus.elf",
+                  "file /etc/aether/drivers.conf @generated/drivers.conf"]
     files = [
         line.replace("@generated", "@repo/" + os.path.relpath(directory, ROOT))
         for line in files
@@ -181,7 +199,7 @@ def generate_image(name, directory, arch="x86_64"):
 
 
 def toolchain(arch):
-    script = '. "$1" "$2"; exec "$3" -c "$4"'
+    script = 'AETHER_ARCH="$2"; . "$1"; exec "$3" -c "$4"'
     probe = "import json,os; print(json.dumps({k:v for k,v in os.environ.items() if k.startswith('AETHER_')}))"
     result = subprocess.run(
         [
@@ -224,6 +242,7 @@ def build_programs(args):
     includes = [
         "sys/include",
         "sys/libdriver/include",
+        "sys/libdevice/include",
         "drivers/block/libblockfs/include",
         "drivers/gpu/libdrmdrv/include",
         "tests/include",
@@ -250,6 +269,10 @@ def build_programs(args):
     def step(argv, timeout=300):
         command(argv, timeout=timeout, cwd=ROOT)
 
+    builtin_include = subprocess.check_output(
+        [*cc, "-print-resource-dir"], text=True
+    ).strip() + "/include"
+
     def build(name):
         recipe = data["programs"][name]
         profile = recipe["profile"]
@@ -270,13 +293,25 @@ def build_programs(args):
                 source = ROOT / source
             obj = output / f"{name}-{index}.o"
             extra = [flag.format(**context) for flag in recipe.get("cflags", [])]
+            if profile == "port":
+                extra += ["-fPIC", "-nostdinc", "-I" + str(sysroot / "usr/include/aether/port"),
+                          "-isystem", builtin_include, "-D__aether__=1"]
             step([*cc, *native, *extra, "-MMD", "-MP", "-c", source, "-o", obj])
             objects.append(obj)
         elf = output / (name + ".elf")
-        libraries = recipe.get("libraries", [])
+        libraries = list(recipe.get("libraries", []))
+        if "driver" in libraries and "device" not in libraries:
+            libraries.insert(libraries.index("driver") + 1, "device")
+        if "device" in libraries and "native" not in libraries:
+            libraries.insert(libraries.index("device") + 1, "native")
         system = [sysroot / ("usr/lib/lib" + lib + ".a") for lib in libraries]
         common = ["-nostdlib", "--build-id=none"]
-        if profile in ("native", "main"):
+        if profile == "port":
+            lib = sysroot / "usr/lib"
+            step([*ld, *shlex.split(tc["AETHER_PIE_FLAGS"]), "-o", elf,
+                  lib / "port-start.o", lib / "port-entry.o", *objects, "-L", lib,
+                  "--as-needed", *("-l:lib" + name + ".so.1" for name in libraries)])
+        elif profile in ("native", "main"):
             linker = ROOT / (
                 f"tests/arch/{args.arch}/user.ld"
                 if profile == "main"

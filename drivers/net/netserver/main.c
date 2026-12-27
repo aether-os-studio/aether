@@ -1,3 +1,4 @@
+#include <aether/ddi.h>
 #include "netserver.h"
 #include "wifi.h"
 #include <aether/ambus.h>
@@ -6,24 +7,24 @@
 #include <aether/ipc.h>
 #include <aether/net-link.h>
 #include <aether/syscall.h>
+#include <aether/wait-set.h>
 #include <aether/string.h>
 #include <aether/wireless.h>
 
 static struct net_service service;
 
 static int discover_devices(const struct aether_bootstrap *bootstrap) {
-    for (uint64_t offset = 0;; offset += sizeof(struct aether_device_info)) {
+    for (uint64_t ordinal = 0;; ++ordinal) {
         struct aether_device_info info;
-        int64_t copied = aether_get_kernel_info(AETHER_INFO_DEVICES, offset,
-                                                &info, sizeof(info));
-        if (copied == 0)
+        int probe = ddi_resource_at(ordinal, &info);
+        if (probe == AETHER_NOT_FOUND)
             return AETHER_OK;
-        if (copied != sizeof(info))
-            return copied < 0 ? (int)copied : AETHER_INVALID;
+        if (probe)
+            return probe;
         struct net_interface *iface = ucalloc(1, sizeof(*iface));
         if (iface == NULL)
             return AETHER_NO_MEMORY;
-        int result = net_device_open(&iface->device, bootstrap->devices, &info);
+        int result = net_device_open(&iface->device, bootstrap->ddi, &info);
         if (result == AETHER_NOT_FOUND || result == AETHER_NOT_SUPPORTED) {
             ufree(iface);
             continue;
@@ -62,7 +63,7 @@ static int publish(aether_handle_t bus, aether_handle_t channel,
 int aether_main(const struct aether_bootstrap *bootstrap) {
     if (bootstrap == NULL || bootstrap->version != AETHER_BOOT_VERSION ||
         bootstrap->size < sizeof(*bootstrap) || bootstrap->endpoint == 0 ||
-        bootstrap->devices == 0)
+        bootstrap->ddi == 0)
         return AETHER_INVALID;
     struct aether_kernel_info kernel;
     if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &kernel, sizeof(kernel)) !=
@@ -94,7 +95,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     service.endpoint = (aether_handle_t)handle;
     result = discover_devices(bootstrap);
     if (result == AETHER_OK)
-        result = net_usb_start(&service);
+        result = ddi_subscribe(&service.discovery);
     if (result != AETHER_OK)
         return result;
     const char ready[] = "net: lwIP service ready";
@@ -130,20 +131,18 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     if (result != AETHER_OK)
         return result;
     (void)aether_log_print(AETHER_LOG_INFO, ready, sizeof(ready) - 1);
-    const struct aether_queue_header *discovery =
-        (const void *)service.discovery.mapping;
+    struct uwait_set waits = {0};
     for (;;) {
-        struct aether_queue_wait waits[AETHER_WAIT_MAX_QUEUES];
-        waits[0] = (struct aether_queue_wait){service.queue,
-                                              aether_queue_sequence(header)};
-        waits[1] = (struct aether_queue_wait){service.discovery.queue,
-                                              aether_queue_sequence(discovery)};
-        size_t count = 2;
+        uwait_reset(&waits);
+        if (uwait_add(&waits, service.queue, aether_queue_sequence(header)) ||
+            uwait_add(&waits, service.discovery.notices.queue,
+                      AETHER_QUEUE_WAIT_NEXT))
+            return AETHER_NO_MEMORY;
         struct aether_queue_wait wifi = net_wifi_observe();
-        if (wifi.queue)
-            waits[count++] = wifi;
+        if (wifi.queue && uwait_add(&waits, wifi.queue, wifi.sequence))
+            return AETHER_NO_MEMORY;
         bool work = net_wifi_poll(&service);
-        result = net_usb_poll(&service, aether_clock(AETHER_CLOCK_MONOTONIC));
+        result = net_usb_poll(&service);
         if (result != AETHER_OK)
             return result;
         for (struct net_interface *iface = service.interfaces, *next;
@@ -191,10 +190,10 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         for (struct net_interface *iface = service.interfaces; iface != NULL;
              iface = iface->next) {
             aether_handle_t queue = net_link_queue(&iface->device);
-            if (queue && count < AETHER_WAIT_MAX_QUEUES)
-                waits[count++] =
-                    (struct aether_queue_wait){queue, AETHER_QUEUE_WAIT_NEXT};
-            else
+            if (queue) {
+                if (uwait_add(&waits, queue, AETHER_QUEUE_WAIT_NEXT))
+                    return AETHER_NO_MEMORY;
+            } else
                 poll_devices = true;
         }
         if (poll_devices && delay > 1)
@@ -206,15 +205,14 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
          * costs a system call to wake and another to be woken. */
         unsigned int spins = aether_online_cpus() > 1 ? AETHER_IPC_SPIN : 0;
         for (unsigned int spin = 0; spin < spins; ++spin) {
-            if (aether_queue_sequence(header) != waits[0].sequence)
+            if (aether_queue_sequence(header) != waits.entries[0].sequence)
                 break;
             aether_cpu_relax();
         }
-        if (aether_queue_sequence(header) != waits[0].sequence)
+        if (aether_queue_sequence(header) != waits.entries[0].sequence)
             continue;
-        (void)aether_wait_queues(
-            waits, count,
-            (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
-                (uint64_t)delay * UINT64_C(1000000));
+        (void)uwait_until(&waits,
+                          (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
+                              (uint64_t)delay * UINT64_C(1000000));
     }
 }

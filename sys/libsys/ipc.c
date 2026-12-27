@@ -329,9 +329,19 @@ int aether_channel_call(aether_handle_t channel,
     /* Captured before sending so a reply cannot advance the ring unseen. */
     const struct aether_queue_wait observed = {
         .queue = queue, .sequence = aether_queue_sequence(reply)};
-    int result = aether_channel_send(channel, message);
-    if (result != AETHER_OK)
-        return result;
+    /* Contending producers can lose the publish lock even when a queue
+     * has space. Retry only before publication. Retrying the entire RPC
+     * would execute a state-changing operation twice. */
+    for (;;) {
+        int result = aether_channel_send(channel, message);
+        if (result == AETHER_OK)
+            break;
+        if (result != AETHER_BUSY)
+            return result;
+        if ((uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) >= deadline)
+            return AETHER_TIMED_OUT;
+        (void)aether_yield();
+    }
     unsigned int spins = aether_online_cpus() > 1 ? FAST_SPIN : 0;
     for (unsigned int attempt = 0; attempt < spins; ++attempt) {
         if (aether_queue_pending(reply))

@@ -4,7 +4,7 @@
 The package and dependency names come from `user/bootstrap.d`, so this script
 does not keep a second package list in the Makefile. Per-package signatures
 cover each build recipe's in-tree inputs and its declaration. When one changes,
-the script clears that package and its reverse dependency closure before
+the script clears the package and affected consumers before
 xbstrap runs. A changed patch also clears its fetched source so xbstrap applies
 the patch to a pristine checkout.
 
@@ -43,13 +43,17 @@ STATE_NAME = ".aether-package-inputs.json"
 NATIVE_COMPONENT_INPUTS = {
     "libsys": ["sys/libsys", "sys/include/aether"],
     "libnative": ["sys/libnative"],
+    "libdevice": ["sys/libdevice"],
     "libdriver": ["sys/libdriver"],
     "ambus": ["ambus"],
+    "bus": ["drivers/bus"],
     "init": ["user/init"],
     "dtb": ["drivers/dtb"],
     "libcdev": ["drivers/libcdev"],
     "liblcompat": ["drivers/lcompat"],
     "lcompat-driver": [],
+    "ramfs": ["drivers/ramfs"],
+    "tty": ["drivers/tty"],
     "console": ["drivers/console"],
     "libvirtio": ["drivers/virtio"],
     "libdrmdrv": ["drivers/gpu/libdrmdrv"],
@@ -57,8 +61,8 @@ NATIVE_COMPONENT_INPUTS = {
     "libusb": ["drivers/usb/libusb", "drivers/usb/include/aether"],
     "virtio-blk": ["drivers/block/virtio-blk",
                    "drivers/block/blockserver/device.h"],
-    "blockserver": ["drivers/block/blockserver", "drivers/block/libblockfs",
-                    "drivers/block/usb-msc"],
+    "blockserver": ["drivers/block/blockserver", "drivers/block/usb-msc"],
+    "ext2": ["drivers/block/ext2", "drivers/block/libblockfs"],
     "virtio-net": ["drivers/net/virtio-net",
                    "drivers/net/netserver/device.h"],
     "virtio-sound": ["drivers/sound/virtio-sound", "drivers/sound/libsnd"],
@@ -177,10 +181,15 @@ def input_paths(package, arch):
             paths.append(REPO_ROOT / "drivers" / args[2])
         if args[1] == "libdriver":
             paths.append(REPO_ROOT / "sys/libdriver/include/aether")
-        if args[1] not in ("libsys", "libnative", "libdriver",
+        if args[1] not in ("libsys", "libnative", "libdriver", "libdevice",
                            "libvirtio", "libdrmdrv", "libsnd", "libusb", "liblwip", "liblcompat"):
-            paths.extend((REPO_ROOT / "sys/libsys/arch" / arch,
+            paths.extend((REPO_ROOT / "sys/libsys/arch" / arch / "start.S",
                           REPO_ROOT / "user/arch" / arch / "program.ld"))
+    elif script == "build-libport.sh":
+        paths.extend((ROOT / "tools/toolchain.sh", REPO_ROOT / "sys/libport",
+                      REPO_ROOT / "sys/libsys/arch" / arch / "start.S"))
+    elif script == "build-port.sh":
+        paths.extend((ROOT / "tools/toolchain.sh", ROOT / "ports" / args[1]))
     elif script == "build-lcompat-runtime.sh":
         port = REPO_ROOT / "drivers" / args[1]
         paths.extend((REPO_ROOT / "drivers/lcompat/lkl", REPO_ROOT / "drivers/libcdev/include", port / "configure.sh",
@@ -196,7 +205,7 @@ def input_paths(package, arch):
             paths.append(port / "lkl.patch")
     elif script == "build-lcompat-driver.sh":
         paths.extend((REPO_ROOT / "drivers" / args[1] / "main.c",
-                      REPO_ROOT / "sys/libsys/arch" / arch,
+                      REPO_ROOT / "sys/libsys/arch" / arch / "start.S",
                       ROOT / "arch" / arch / "program.ld",
                       ROOT / "tools/toolchain.sh"))
     source_names = [package.get("from_source")]
@@ -217,7 +226,9 @@ def path_digest(paths, arch=None):
                 relative = item.relative_to(path)
                 if arch is not None and "arch" in relative.parts:
                     index = relative.parts.index("arch")
-                    if index + 1 < len(relative.parts) and relative.parts[index + 1] != arch:
+                    if (index + 1 < len(relative.parts) and
+                            relative.parts[index + 1] != arch and
+                            not (arch.startswith("riscv") and relative.parts[index + 1] == "riscv")):
                         continue
                 if (item.name != ".xbstrap" and not item.name.endswith(".xbstrap")
                         and (item.is_file() or item.is_symlink())):
@@ -310,21 +321,58 @@ def drop_package(build_root, name):
             path.unlink()
 
 
-def affected_packages(packages, changed):
+# These packages publish a versioned shared library. Changes to private
+# implementation files leave existing PIE clients usable. Entry objects go
+# into the executable and therefore count as part of the public interface.
+SHARED_INPUTS = {
+    "aether-libsys": ["sys/include/aether", "sys/libsys/arch/{arch}/start.S"],
+    "aether-libnative": ["sys/libnative/include"],
+    "aether-libdevice": ["sys/libdevice/include"],
+    "aether-libdriver": ["sys/libdriver/include"],
+    "aether-libusb": ["drivers/usb/include"],
+    "aether-libvirtio": ["drivers/virtio/transport.h"],
+    "aether-libport": ["sys/libport/include", "sys/libport/entry.c",
+                       "sys/libsys/arch/{arch}/start.S"],
+}
+
+
+def interface_signatures(arch):
+    return {name: path_digest([REPO_ROOT / path.format(arch=arch) for path in paths], arch)
+            for name, paths in SHARED_INPUTS.items()}
+
+
+def affected_packages(packages, changed, private=frozenset()):
     """Changed packages and every package that depends on one of them."""
     dependents = {package["name"]: set() for package in packages}
     for package in packages:
         for dependency in package.get("pkgs_required", []):
             if dependency in dependents:
                 dependents[dependency].add(package["name"])
-    affected = set(changed)
-    pending = list(changed)
+    # Only static executables need relinking on a private library change.
+    affected = changed - private
+    for package in packages:
+        args = package.get("args", [])
+        if not args:
+            continue
+        script = Path(args[0]).name
+        if script == "build-native.sh" and args[1] == "init":
+            static = {"aether-libsys", "aether-libnative", "aether-libdevice"}
+        elif script == "build-lcompat-driver.sh":
+            static = {"aether-libsys", "aether-libnative", "aether-libdevice",
+                      "aether-libdriver"}
+            if "-lusb" in args:
+                static.add("aether-libusb")
+        else:
+            continue
+        if static & private:
+            affected.add(package["name"])
+    pending = list(affected)
     while pending:
         for dependent in dependents.get(pending.pop(), ()):
             if dependent not in affected:
                 affected.add(dependent)
                 pending.append(dependent)
-    return affected
+    return affected | private
 
 
 def invalidate(build_root, arch):
@@ -342,7 +390,10 @@ def invalidate(build_root, arch):
             source_dir = source_path(sources[source_name])
             if source_dir.is_dir():
                 shutil.rmtree(source_dir)
-    affected = affected_packages(packages, changed)
+    interfaces = interface_signatures(arch)
+    private = {name for name in changed & interfaces.keys()
+               if previous.get("interfaces", {}).get(name) == interfaces[name]}
+    affected = affected_packages(packages, changed, private)
     for name in sorted(affected | removed):
         drop_package(build_root, name)
     if affected or removed:
@@ -352,7 +403,7 @@ def invalidate(build_root, arch):
     # directories and installed markers track which steps still need to run
     # if the build fails or is interrupted.
     state = {"version": STATE_VERSION, "packages": signatures,
-             "source_patches": source_patches}
+             "source_patches": source_patches, "interfaces": interfaces}
     if state == previous:
         return
     destination = state_path(build_root)

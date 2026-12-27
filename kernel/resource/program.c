@@ -1,4 +1,5 @@
 #include <kernel/thread.h>
+#include <kernel/wait.h>
 #include <kernel/scheduler.h>
 #include <kernel/cpu.h>
 #include <kernel/heap.h>
@@ -22,6 +23,9 @@ struct program {
     atomic_uint_fast64_t runtime_ns;
     atomic_uint_fast64_t ipc_calls;
     atomic_uint *placement;
+    struct wait_source exited;
+    _Atomic uint64_t exit_sequence;
+    _Atomic uint32_t dead;
 };
 
 static struct program *programs;
@@ -91,6 +95,10 @@ int program_attach(struct thread *thread, struct address_space *space,
         program->space = space;
         program->bootstrap = false;
         atomic_init(&program->paused, false);
+        atomic_init(&program->exit_sequence, 0);
+        atomic_init(&program->dead, 0);
+        program->exited.sequence = &program->exit_sequence;
+        program->exited.closed = &program->dead;
         atomic_init(&program->runtime_ns, 0);
         atomic_init(&program->ipc_calls, 0);
         for (size_t index = 0; index < cpu_count(); ++index)
@@ -117,6 +125,58 @@ int program_attach(struct thread *thread, struct address_space *space,
     ++program->members;
     spin_unlock_irqrestore(&program_lock, flags);
     return AETHER_OK;
+}
+
+/* The loader has already built the page tables, capability table, stack
+ * and bootstrap. No image parsing, paths or descriptor semantics in the
+ * kernel. Claims on the new spaces are serialized with attach and clone. */
+int program_replace(struct address_space *space, struct handle_space *handles,
+                    const struct aether_thread_options *options) {
+    struct aether_registers registers = {0};
+    arch_thread_initialize(&registers, options);
+    if (!arch_registers_valid(&registers))
+        return AETHER_INVALID;
+    struct thread *thread = thread_current();
+    uint64_t flags = spin_lock_irqsave(&program_lock);
+    struct program *program = thread->program;
+    int status = AETHER_BUSY;
+    if (!program || program->aborted) {
+        status = AETHER_CLOSED;
+        goto fail;
+    }
+    if (program->members != 1 || program_paused(thread))
+        goto fail;
+    for (struct program_snapshot *s = snapshots; s; s = s->next)
+        if (s->program == program || s->space == space || s->handles == handles)
+            goto fail;
+    for (struct program *p = programs; p; p = p->next)
+        if (p->space == space || p->handles == handles)
+            goto fail;
+
+    struct address_space *old_space = program->space;
+    struct handle_space *old_handles = program->handles;
+    /* Activation acquires its reference before changing the hardware root.
+     * The program still owns the previous spaces until after the swap. */
+    if (!address_space_activate(space)) {
+        status = AETHER_LIMIT;
+        goto fail;
+    }
+    program->space = space;
+    program->handles = handles;
+    spin_unlock_irqrestore(&program_lock, flags);
+
+    (void)thread_interrupt_configure(0, 0);
+    (void)thread_fault_configure(0, 0, 0);
+    thread->registers = registers;
+    thread->restore_pending = true;
+    arch_thread_clear_io(thread);
+    /* Dropping a handle can run a finalizer, including a program operation. */
+    resource_put(handle_space_resource(old_handles));
+    resource_put(address_space_resource(old_space));
+    return AETHER_OK;
+fail:
+    spin_unlock_irqrestore(&program_lock, flags);
+    return status;
 }
 
 int program_snapshot_begin(struct thread *thread,
@@ -243,8 +303,11 @@ void program_detach(struct thread *thread) {
         }
     }
     spin_unlock_irqrestore(&program_lock, flags);
-    if (space != NULL)
+    if (space != NULL) {
+        atomic_store_explicit(&program->dead, 1, memory_order_seq_cst);
+        wait_notify(&program->exited);
         resource_put(address_space_resource(space));
+    }
     if (handles != NULL)
         resource_put(handle_space_resource(handles));
 }
@@ -341,6 +404,12 @@ int program_get_info(struct thread *anchor, struct aether_program_info *info) {
     }
     spin_unlock_irqrestore(&program_lock, flags);
     return AETHER_OK;
+}
+
+/* The anchor's group outlives the last thread until all its resource
+ * references are released, including those held by an active wait. */
+struct wait_source *program_exit_source(const struct thread *anchor) {
+    return &anchor->group->exited;
 }
 
 bool program_paused(const struct thread *thread) {

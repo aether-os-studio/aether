@@ -1,7 +1,10 @@
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "../../drivers/block/libblockfs/ext2.c"
+
+void *ucalloc(size_t n, size_t size) { return calloc(n, size); }
 
 static unsigned int reads, completed;
 static uint64_t expected_sector;
@@ -24,9 +27,13 @@ static void complete(void *context, int result, uint32_t length) {
 }
 
 static void boundary(uint32_t block_size, unsigned int depth, uint32_t entry) {
-    struct blockfs fs = {.block_size = block_size, .read = read_run};
-    struct blockfs_request request = {
-        .fs = &fs, .done = complete, .busy = true, .operation = AETHER_FS_READ};
+    struct blockfs fs = {.block_size = block_size,
+                         .read = read_run,
+                         .transfer_size = sizeof(payload)};
+    struct blockfs_request request = {.fs = &fs,
+                                      .done = complete,
+                                      .busy = true,
+                                      .operation = AETHER_FS_FETCH};
     uint64_t logical = 12, span = block_size / 4;
     for (unsigned int level = 1; level < depth; ++level) {
         logical += span;
@@ -130,6 +137,8 @@ static void metadata_poll(int result) {
 }
 
 static struct blockfs metadata_fs(uint32_t block_size) {
+    static struct blockfs_group groups[8];
+    memset(groups, 0, sizeof(groups));
     assert(!pending_io.active);
     memset(metadata, 0xa5, sizeof(metadata));
     meta_reads = meta_writes = meta_flushes = meta_done = meta_submissions = 0;
@@ -138,7 +147,8 @@ static struct blockfs metadata_fs(uint32_t block_size) {
                          .write = metadata_write,
                          .flush = metadata_flush,
                          .block_size = block_size,
-                         .groups = 8,
+                         .group = groups,
+                         .groups = sizeof(groups) / sizeof(*groups),
                          .blocks_per_group = 32,
                          .gdt_blocks = 1,
                          .first_block = block_size == 1024 ? 1 : 0};

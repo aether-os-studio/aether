@@ -428,8 +428,7 @@ static bool target_ready(const struct wait_target *target) {
 
 static int wait_current_enter(const struct wait_target *targets, size_t count,
                               uint64_t deadline, bool keeps_registers) {
-    if (UNLIKELY(count > WAIT_SOURCE_LIMIT ||
-                 (count == 0 && deadline == UINT64_MAX)))
+    if (UNLIKELY((count && !targets) || (!count && deadline == UINT64_MAX)))
         return AETHER_INVALID;
     if (deadline != UINT64_MAX && deadline <= arch_time_ns())
         return AETHER_OK;
@@ -644,11 +643,7 @@ int futex_wait(uint64_t address, uint32_t expected, uint64_t deadline) {
     return futex_wait_many(&word, 1, deadline);
 }
 
-int64_t futex_wake(uint64_t address, uint32_t count) {
-    struct futex_key mapping;
-    int result = futex_mapping(address, &mapping);
-    if (result != AETHER_OK)
-        return result;
+static uint32_t wake_key(struct futex_key mapping, uint32_t count) {
     uint64_t flags = wait_lock();
     uint32_t woken = 0;
     struct wait_node **root = futex_bucket(&mapping);
@@ -668,6 +663,92 @@ int64_t futex_wake(uint64_t address, uint32_t count) {
         ++woken;
     }
     wait_unlock(flags);
+    return woken;
+}
+
+int64_t futex_wake(uint64_t address, uint32_t count) {
+    struct futex_key mapping;
+    int result = futex_mapping(address, &mapping);
+    if (result != AETHER_OK)
+        return result;
+    uint32_t woken = wake_key(mapping, count);
     resource_put(&mapping.memory->resource);
     return woken;
+}
+
+/* A guard follows capability lifetime through duplication, cloning, program
+ * replacement and abnormal termination. Hold a writable mapping reference to
+ * prevent sealing. Only shared, stable pages qualify, never a private COW
+ * page, a device register or a user-supplied page fault handler. */
+struct futex_guard {
+    struct resource resource;
+    struct futex_key key;
+};
+
+static void guard_notify(struct resource *resource) {
+    struct futex_guard *guard = (struct futex_guard *)resource;
+    const struct futex_key *key = &guard->key;
+    uint64_t flags = spin_lock_irqsave(&key->memory->lock);
+    void *page = memory_page_owned(key->memory, key->offset / PAGE_SIZE);
+    uint32_t *word = (void *)((char *)page + key->offset % PAGE_SIZE);
+    __atomic_store_n(word, 1, __ATOMIC_SEQ_CST);
+    spin_unlock_irqrestore(&key->memory->lock, flags);
+    (void)wake_key(*key, UINT32_MAX);
+}
+
+static void guard_destroy(struct resource *resource) {
+    struct futex_guard *guard = (struct futex_guard *)resource;
+    struct memory *memory = guard->key.memory;
+    uint64_t flags = spin_lock_irqsave(&memory->lock);
+    --memory->futex_guards;
+    spin_unlock_irqrestore(&memory->lock, flags);
+    memory_mapping_release(memory, 1, AETHER_PROT_WRITE);
+}
+
+struct resource *futex_guard_create(uint64_t address, int *error) {
+    static const struct resource_ops ops = {guard_notify, guard_destroy};
+    *error = AETHER_INVALID;
+    if (address % sizeof(uint32_t))
+        return NULL;
+    struct page_mapping mapping;
+    *error = address_space_lookup_page(thread_address_space(thread_current()),
+                                       address, &mapping);
+    if (*error)
+        return NULL;
+    struct memory *memory = mapping.memory;
+    struct futex_guard *guard = NULL;
+    if (memory->kind != MEMORY_PAGED ||
+        !(mapping.protections & AETHER_PROT_WRITE)) {
+        *error = AETHER_DENIED;
+        goto release;
+    }
+    *error = memory_mapping_acquire(memory, 1, AETHER_PROT_WRITE);
+    if (*error)
+        goto release;
+    uint64_t flags = spin_lock_irqsave(&memory->lock);
+    bool stable = memory->clone_shared && !memory->private_anonymous &&
+                  !memory->pager && !memory->cow;
+    if (stable)
+        ++memory->futex_guards;
+    spin_unlock_irqrestore(&memory->lock, flags);
+    if (!stable) {
+        *error = AETHER_DENIED;
+        memory_mapping_release(memory, 1, AETHER_PROT_WRITE);
+        goto release;
+    }
+    if (memory_page(memory, mapping.offset / PAGE_SIZE))
+        guard = heap_alloc(sizeof(*guard));
+    if (!guard) {
+        flags = spin_lock_irqsave(&memory->lock);
+        --memory->futex_guards;
+        spin_unlock_irqrestore(&memory->lock, flags);
+        memory_mapping_release(memory, 1, AETHER_PROT_WRITE);
+        *error = AETHER_NO_MEMORY;
+    } else {
+        guard->key = (struct futex_key){memory, mapping.offset};
+        resource_init(&guard->resource, AETHER_FUTEX_GUARD, &ops);
+    }
+release:
+    resource_put(&memory->resource);
+    return guard ? &guard->resource : NULL;
 }

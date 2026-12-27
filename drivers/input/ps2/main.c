@@ -1,9 +1,10 @@
 /* The PS/2 controller: a keyboard and a mouse behind two I/O ports. */
 
+#include <aether/ddi.h>
 #include <aether/ambus.h>
 #include <aether/boot.h>
 #include <aether/device.h>
-#include <aether/input.h>
+#include <aether/input-server.h>
 #include <aether/io.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
@@ -48,9 +49,9 @@
 #define PS2_MOUSE_RATE 100U
 
 #define PS2_CONFIG_FIRST_IRQ 0x01U
-#define PS2_CONFIG_FIRST_CLOCK 0x02U
+#define PS2_CONFIG_FIRST_CLOCK 0x10U
 #define PS2_CONFIG_SYSTEM 0x04U
-#define PS2_CONFIG_SECOND_IRQ 0x10U
+#define PS2_CONFIG_SECOND_IRQ 0x02U
 #define PS2_CONFIG_SECOND_CLOCK 0x20U
 /* Set means the controller translates, which is the one bit of this byte whose
  * meaning is worth saying out loud: a keyboard speaks set 2, and with this bit
@@ -72,9 +73,6 @@ static void log_text(enum aether_log_level level, const char *text) {
 #define EV_KEY 1U
 #define EV_REL 2U
 #define SYN_REPORT 0U
-/* Sent when the ring had to drop events: a reader told it lost some can
- * resynchronise, and one that is not told will believe it saw everything. */
-#define SYN_DROPPED 3U
 #define REL_X 0U
 #define REL_Y 1U
 /* The wheel, which is not an axis: its number is how far the wheel turned in
@@ -85,35 +83,7 @@ static void log_text(enum aether_log_level level, const char *text) {
 #define BTN_RIGHT 0x111U
 #define BTN_MIDDLE 0x112U
 
-/* What the controller has produced and nobody has read yet. */
-#define INPUT_EVENT_LIMIT 128U
-struct input_ring {
-    struct aether_input_event events[INPUT_EVENT_LIMIT];
-    unsigned int head;
-    unsigned int tail;
-    bool lost;
-};
-
-/* Device 0 is the keyboard and device 1 is the mouse, in the order the two
- * halves of the controller are brought up. */
-static struct input_ring rings[2];
-
-static void ring_put(struct input_ring *ring, uint16_t type, uint16_t code,
-                     int32_t value) {
-    unsigned int next = (ring->head + 1U) % INPUT_EVENT_LIMIT;
-    if (next == ring->tail) {
-        ring->tail = (ring->tail + 1U) % INPUT_EVENT_LIMIT;
-        ring->lost = true;
-    }
-    int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
-    ring->events[ring->head] = (struct aether_input_event){
-        .seconds = now / INT64_C(1000000000),
-        .microseconds = (now % INT64_C(1000000000)) / 1000,
-        .type = type,
-        .code = code,
-        .value = value};
-    ring->head = next;
-}
+static int keyboard_id = -1, mouse_id = -1;
 
 /* --- Talking to the controller ------------------------------------------- */
 
@@ -323,9 +293,9 @@ static void keyboard_byte(struct keyboard_state *state, uint8_t byte) {
                         ? set1_keymap[code]
                         : 0U);
     if (keycode != 0) {
-        ring_put(&rings[0], EV_KEY, keycode, released ? 0 : 1);
+        input_emit(keyboard_id, EV_KEY, keycode, released ? 0 : 1);
         /* Every key is its own report. */
-        ring_put(&rings[0], EV_SYN, SYN_REPORT, 0);
+        input_emit(keyboard_id, EV_SYN, SYN_REPORT, 0);
     }
 }
 
@@ -357,13 +327,13 @@ static void mouse_byte(struct mouse_state *state, uint8_t byte) {
     int32_t x = (int32_t)state->packet[1] - ((flags & 0x10U) != 0 ? 256 : 0);
     int32_t y = (int32_t)state->packet[2] - ((flags & 0x20U) != 0 ? 256 : 0);
     if (x != 0)
-        ring_put(&rings[1], EV_REL, REL_X, x);
+        input_emit(mouse_id, EV_REL, REL_X, x);
     /* The sign, and not a detail: a PS/2 mouse counts Y upward from the bottom
      * of the screen and evdev counts it downward from the top, so the two
      * disagree about which way is positive and a pointer that did not flip here
      * would move the wrong way vertically and correctly horizontally. */
     if (y != 0)
-        ring_put(&rings[1], EV_REL, REL_Y, -y);
+        input_emit(mouse_id, EV_REL, REL_Y, -y);
     /* The wheel, when there is one: a signed byte of its own, and flipped for
      * the reason the Y axis is flipped and not for that reason at all. */
 
@@ -371,7 +341,7 @@ static void mouse_byte(struct mouse_state *state, uint8_t byte) {
     if (state->length == 4) {
         wheel = (int32_t)(int8_t)state->packet[3];
         if (wheel != 0)
-            ring_put(&rings[1], EV_REL, REL_WHEEL, -wheel);
+            input_emit(mouse_id, EV_REL, REL_WHEEL, -wheel);
     }
     uint8_t buttons = (uint8_t)(flags & 0x07U);
     bool reported = x != 0 || y != 0 || wheel != 0;
@@ -381,7 +351,7 @@ static void mouse_byte(struct mouse_state *state, uint8_t byte) {
             bool was = (state->buttons & (1U << index)) != 0;
             bool now = (buttons & (1U << index)) != 0;
             if (was != now)
-                ring_put(&rings[1], EV_KEY, codes[index], now ? 1 : 0);
+                input_emit(mouse_id, EV_KEY, codes[index], now ? 1 : 0);
         }
         state->buttons = buttons;
         reported = true;
@@ -389,7 +359,7 @@ static void mouse_byte(struct mouse_state *state, uint8_t byte) {
     /* The synchronisation event ends the frame, and every packet that reported
      * anything ends with one -- a click that moved nothing included. */
     if (reported)
-        ring_put(&rings[1], EV_SYN, SYN_REPORT, 0);
+        input_emit(mouse_id, EV_SYN, SYN_REPORT, 0);
 }
 
 /* Everything the two decoders remember, in one place, because more than one
@@ -566,7 +536,7 @@ static bool ps2_start(struct decoder *decoder, bool *found_keyboard,
     uint8_t config = 0;
     if (!controller_byte(decoder, &config))
         return false;
-    /* Interrupts stay off -- see the top of this file. */
+    /* Keep both interrupts masked until the bus installs the routes. */
     config =
         (uint8_t)(config & ~(PS2_CONFIG_FIRST_IRQ | PS2_CONFIG_SECOND_IRQ |
                              PS2_CONFIG_FIRST_CLOCK | PS2_CONFIG_SECOND_CLOCK));
@@ -685,190 +655,30 @@ static void describe_mouse(struct aether_input_device *device, bool wheel) {
         bits_set(device->relbits, REL_WHEEL);
 }
 
-/* --- The input service --------------------------------------------------- */
-
-#define INPUT_DEVICE_LIMIT 2U
-#define INPUT_QUEUE_CAPACITY 8U
-/* How long a reply may wait for its caller to have room. */
-#define INPUT_REPLY_TIMEOUT INT64_C(1000000000)
-/* How long the loop may sleep when there is nobody to serve. */
-#define INPUT_POLL_INTERVAL INT64_C(1000000)
-
-#define INPUT_RIGHTS                                                           \
-    (AETHER_RIGHT_READ | AETHER_RIGHT_MAP | AETHER_RIGHT_DUPLICATE |           \
-     AETHER_RIGHT_TRANSFER)
-
-struct input_service {
-    struct aether_input_device device[INPUT_DEVICE_LIMIT];
-    struct input_ring *ring[INPUT_DEVICE_LIMIT];
-    uint32_t count;
-};
-
-/* Every answer is one page. */
-#define INPUT_REPLY_BYTES 4096U
-
-_Static_assert(sizeof(struct aether_input_device) <= INPUT_REPLY_BYTES,
-               "a device description outgrew its page");
-
-/* Makes the memory for one answer and maps it read-write. */
-static int reply_memory(aether_handle_t *handle, void **window) {
-    int64_t memory = aether_memory_create(INPUT_REPLY_BYTES,
-                                          AETHER_PROT_READ | AETHER_PROT_WRITE);
-    if (memory < 0)
-        return (int)memory;
-    int64_t address = aether_map_any(0, (uint64_t)memory, 0, INPUT_REPLY_BYTES,
-                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
-    if (address < 0) {
-        (void)aether_destroy_handle((aether_handle_t)memory);
-        return (int)address;
-    }
-    *handle = (aether_handle_t)memory;
-    *window = (void *)(uintptr_t)address;
-    return AETHER_OK;
-}
-
-/* How many events are waiting on one device. */
-static uint64_t ring_count(const struct input_ring *ring) {
-    return (uint64_t)((ring->head + INPUT_EVENT_LIMIT - ring->tail) %
-                      INPUT_EVENT_LIMIT);
-}
-
-/* Builds the answer to one request. */
-static void answer(struct input_service *service,
-                   struct aether_message *response,
-                   const struct aether_input_control *request) {
-    struct aether_input_control control = *request;
-    control.status = AETHER_NOT_SUPPORTED;
-    control.length = 0;
-    response->capability = 0;
-    response->length = 0;
-    response->rights = 0;
-    bool clean = request->version == AETHER_INPUT_VERSION;
-    for (size_t index = 0; index < 5 && clean; ++index)
-        clean = request->reserved[index] == 0;
-    if (!clean) {
-        memcpy(response->control, &control, sizeof(control));
-        return;
-    }
-    switch (request->operation) {
-    case AETHER_INPUT_COUNT:
-        control.status = AETHER_OK;
-        control.length = service->count;
-        break;
-    case AETHER_INPUT_DESCRIBE: {
-        if (request->device >= service->count)
-            break;
-        aether_handle_t handle;
-        void *window;
-        control.status = reply_memory(&handle, &window);
-        if (control.status != AETHER_OK)
-            break;
-        memcpy(window, &service->device[request->device],
-               sizeof(struct aether_input_device));
-        (void)aether_unmap(0, (uint64_t)(uintptr_t)window, INPUT_REPLY_BYTES);
-        control.length = sizeof(struct aether_input_device);
-        response->capability = (uint64_t)handle;
-        response->length = sizeof(struct aether_input_device);
-        response->rights = INPUT_RIGHTS;
-        break;
-    }
-    case AETHER_INPUT_PENDING: {
-        /* How many events are waiting, and nothing else: the ring is looked at
-         * and left alone. */
-        if (request->device >= service->count)
-            break;
-        struct input_ring *ring = service->ring[request->device];
-        control.status = AETHER_OK;
-        control.length = ring_count(ring) + (ring->lost ? 1U : 0U);
-        break;
-    }
-    case AETHER_INPUT_READ: {
-        if (request->device >= service->count)
-            break;
-        struct input_ring *ring = service->ring[request->device];
-        uint64_t waiting = ring_count(ring);
-        if (ring->lost) {
-            /* The gap is reported, not hidden: the reader is owed the fact that
-             * its picture of the device has a hole in it, and evdev has carried
-             * a code for exactly this since before this tree existed. */
-            waiting += 1;
-        }
-        if (waiting > request->length)
-            waiting = request->length;
-        control.status = AETHER_OK;
-        if (waiting == 0) {
-            /* Zero events is an answer and not a refusal, so the reply is OK
-             * and carries no memory at all -- not an empty object, which would
-             * only make the caller unmap something to learn nothing. */
-            break;
-        }
-        aether_handle_t handle;
-        void *window;
-        control.status = reply_memory(&handle, &window);
-        if (control.status != AETHER_OK)
-            break;
-        struct aether_input_event *out = window;
-        uint64_t at = 0;
-        if (ring->lost) {
-            /* The gap is dated like every other event, and the date is not a
-             * detail. */
-            int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
-            out[at] = (struct aether_input_event){
-                .seconds = now / INT64_C(1000000000),
-                .microseconds = (now % INT64_C(1000000000)) / 1000,
-                .type = EV_SYN,
-                .code = SYN_DROPPED,
-                .value = 0};
-            ring->lost = false;
-            ++at;
-        }
-        while (at < waiting) {
-            out[at] = ring->events[ring->tail];
-            ring->tail = (ring->tail + 1U) % INPUT_EVENT_LIMIT;
-            ++at;
-        }
-        (void)aether_unmap(0, (uint64_t)(uintptr_t)window, INPUT_REPLY_BYTES);
-        control.length = at;
-        response->capability = (uint64_t)handle;
-        response->length = at * sizeof(struct aether_input_event);
-        response->rights = INPUT_RIGHTS;
-        break;
-    }
-    default:
-        break;
-    }
-    memcpy(response->control, &control, sizeof(control));
-}
-
 int aether_main(const struct aether_bootstrap *bootstrap) {
     if (bootstrap == NULL || bootstrap->version != AETHER_BOOT_VERSION ||
-        bootstrap->size < sizeof(*bootstrap) || bootstrap->devices == 0)
+        bootstrap->size < sizeof(*bootstrap) || bootstrap->ddi == 0)
         return AETHER_INVALID;
     if (!aether_io_ports_available())
         return AETHER_OK;
     /* The device is found by kind, not by address: the kernel decides where
      * the controller is and this driver only has to recognise it. */
     const struct aether_device_info *found = NULL;
-    for (uint64_t offset = 0;; offset += sizeof(struct aether_device_info)) {
+    for (uint64_t ordinal = 0;; ++ordinal) {
         static struct aether_device_info info;
-        int64_t copied = aether_get_kernel_info(AETHER_INFO_DEVICES, offset,
-                                                &info, sizeof(info));
-        if (copied == 0)
+        int probe = ddi_resource_at(ordinal, &info);
+        if (probe == AETHER_NOT_FOUND)
             break;
-        if (copied != (int64_t)sizeof(info))
-            return copied < 0 ? (int)copied : AETHER_INVALID;
+        if (probe)
+            return probe;
         if (info.kind == AETHER_DEVICE_PS2) {
             found = &info;
             break;
         }
     }
-    /* A machine with no controller is not an error: this driver is started by
-     * every boot and most of them are not x86 machines with an i8042. */
-    if (found == NULL) {
-        log_text(AETHER_LOG_INFO, "ps2: this machine has no controller\n");
-        return AETHER_OK;
-    }
-    int64_t device = aether_device_open(bootstrap->devices, found->index);
+    if (!found)
+        return AETHER_NOT_FOUND;
+    int64_t device = ddi_open(bootstrap->ddi, found->index);
     if (device < 0)
         return (int)device;
     /* Whether the ports may be touched at all is the kernel's decision, and
@@ -888,94 +698,65 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         (void)aether_destroy_handle((aether_handle_t)device);
         return AETHER_OK;
     }
-    /* The devices that answered, in the order they are numbered. */
-    struct input_service service = {0};
+    struct aether_input_device description;
     if (has_keyboard) {
-        describe_keyboard(&service.device[service.count]);
-        service.ring[service.count++] = &rings[0];
+        describe_keyboard(&description);
+        keyboard_id = input_add(&description);
+        if (keyboard_id < 0)
+            return keyboard_id;
     }
     if (has_mouse) {
-        describe_mouse(&service.device[service.count], has_wheel);
-        service.ring[service.count++] = &rings[1];
+        describe_mouse(&description, has_wheel);
+        mouse_id = input_add(&description);
+        if (mouse_id < 0)
+            return mouse_id;
     }
-    int64_t queue = aether_queue_create(INPUT_QUEUE_CAPACITY);
-    if (queue < 0)
-        return (int)queue;
-    int64_t mapping = aether_queue_map((uint64_t)queue, 0, 0);
-    if (mapping < 0)
-        return (int)mapping;
-    int64_t channel = aether_channel_create((uint64_t)queue);
-    if (channel < 0)
-        return (int)channel;
-    /* Published under the name a compositor looks for. */
-    do {
-        result = ambus_register(bootstrap->endpoint, (uint64_t)channel,
-                                "input/0", 1);
-        if (result == AETHER_BUSY)
-            (void)aether_yield();
-    } while (result == AETHER_BUSY);
-    if (result != AETHER_OK)
+    result = input_start(bootstrap->endpoint, "input/0");
+    if (result)
         return result;
-
-    aether_handle_t recipient = 0;
-    struct aether_message response = {0};
-    int64_t reply_deadline = 0;
+    struct device_port interrupts;
+    result = device_port_open(&interrupts);
+    if (result)
+        return result;
+    uint8_t enabled = 0;
+    if (has_keyboard && !ddi_irq_route(found->index, 0, interrupts.channel, 1))
+        enabled |= PS2_CONFIG_FIRST_IRQ;
+    if (has_mouse && !ddi_irq_route(found->index, 1, interrupts.channel, 2))
+        enabled |= PS2_CONFIG_SECOND_IRQ;
+    if (enabled && (!write_command(PS2_CMD_WRITE_CONFIG) ||
+                    !write_data((uint8_t)(enabled | PS2_CONFIG_SYSTEM |
+                                          PS2_CONFIG_TRANSLATE))))
+        enabled = 0;
+    bool reported = false;
     for (;;) {
-        /* The controller is drained first, and on every pass. */
+        struct device_port *service = &input_server.port;
+        struct aether_queue_wait waits[] = {
+            {service->queue, aether_queue_sequence(service->mapping)},
+            {interrupts.queue, aether_queue_sequence(interrupts.mapping)}};
+        struct aether_completion signal;
+        aether_handle_t handle;
+        while (!aether_queue_receive(interrupts.queue, interrupts.mapping,
+                                     &signal, &handle)) {
+            if (handle)
+                (void)aether_destroy_handle(handle);
+            if (!reported && signal.sender_program == 0) {
+                log_text(AETHER_LOG_INFO, "ps2: received bus interrupt");
+                reported = true;
+            }
+        }
         for (;;) {
             uint8_t status = aether_io_read8(PS2_STATUS);
-            if ((status & PS2_STATUS_OUTPUT) == 0)
+            if (!(status & PS2_STATUS_OUTPUT))
                 break;
             decoder_byte(&decoder, status, aether_io_read8(PS2_DATA));
         }
-        if (recipient != 0) {
-            int sent = aether_channel_send(recipient, &response);
-            if (sent == AETHER_BUSY &&
-                aether_clock(AETHER_CLOCK_MONOTONIC) < reply_deadline) {
-                (void)aether_yield();
-                continue;
-            }
-            /* Either it went, or the caller has not made room in a second and
-             * the answer is stale by now. Either way this reply is over. */
-            (void)aether_destroy_handle(recipient);
-            recipient = 0;
-            continue;
-        }
-        struct aether_completion completion;
-        aether_handle_t capability = 0;
-        result = aether_queue_receive(
-            (uint64_t)queue, (const struct aether_queue_header *)mapping,
-            &completion, &capability);
-        if (result == AETHER_CLOSED)
-            return AETHER_OK;
-        if (result == AETHER_OK) {
-            struct ambus_control bus;
-            /* Registration was answered before this loop began, so anything the
-             * bus has to say now is not something this driver asked for; it is
-             * dropped rather than guessed at. */
-            if (ambus_decode(&completion, &bus) == AETHER_OK && capability == 0)
-                continue;
-            if (completion.flags == AETHER_COMPLETION_CHANNEL &&
-                completion.control_length ==
-                    sizeof(struct aether_input_control)) {
-                struct aether_input_control request;
-                memcpy(&request, completion.control, sizeof(request));
-                answer(&service, &response, &request);
-                response.cookie = completion.cookie;
-                response.control_length = sizeof(struct aether_input_control);
-                recipient = capability;
-                reply_deadline =
-                    aether_clock(AETHER_CLOCK_MONOTONIC) + INPUT_REPLY_TIMEOUT;
-                continue;
-            }
-            if (capability != 0)
-                (void)aether_destroy_handle(capability);
-            continue;
-        }
-        /* Nothing to serve. */
-        (void)aether_queue_wait((uint64_t)queue,
-                                (const struct aether_queue_header *)mapping,
-                                (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
-                                    (uint64_t)INPUT_POLL_INTERVAL);
+        result = device_server_poll(&input_server);
+        if (result)
+            return result;
+        /* A periodic drain also covers missed edges and unroutable lines. */
+        uint64_t delay = enabled ? UINT64_C(50000000) : UINT64_C(1000000);
+        (void)aether_wait_queues(
+            waits, sizeof(waits) / sizeof(*waits),
+            (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + delay);
     }
 }

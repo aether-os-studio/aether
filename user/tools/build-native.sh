@@ -20,43 +20,18 @@ root="$(cd "$tools_dir/../.." && pwd)"
 # `drivers` is on the path so that a driver can name a shared driver-tree
 # header as `<virtio/transport.h>`: the directories below it are libraries and
 CPPFLAGS="-I$root/sys/include -I$root/sys/libnative/include \
--I$root/sys/libdriver/include \
+-I$root/sys/libdriver/include -I$root/sys/libdevice/include \
 -I$root/drivers/block/libblockfs/include -I$root/drivers/gpu/libdrmdrv/include \
 -I$root/drivers/usb/include \
 -I$root/drivers"
-CFLAGS="-std=c11 -O3 -g -ffreestanding -fno-builtin -fno-stack-protector \
+CFLAGS="-fPIC -std=c11 -O3 -g -ffreestanding -fno-builtin -fno-stack-protector \
 -fno-common -Wall -Wextra -Werror -Wshadow -Wconversion -Wstrict-prototypes \
 -MMD -MP --target=$AETHER_BARE_TRIPLE $AETHER_BARE_CFLAGS"
 ASFLAGS="-g --target=$AETHER_BARE_TRIPLE $AETHER_BARE_CFLAGS -MMD -MP"
-LDFLAGS="-nostdlib -static --build-id=none"
+
 
 objects_dir="$AETHER_BUILD/$component"
 mkdir -p "$objects_dir"
-
-# ---------------------------------------------------------------------------
-# A small job pool. `wait` without operands always succeeds, which would hide
-pool_pids=""
-pool_count=0
-
-pool_add() {
-	"$@" &
-	pool_pids="$pool_pids $!"
-	pool_count=$((pool_count + 1))
-	if [ "$pool_count" -ge "$AETHER_BUILD_JOBS" ]; then
-		pool_drain
-	fi
-}
-
-pool_drain() {
-	for pid in $pool_pids; do
-		if ! wait "$pid"; then
-			echo "build-native.sh: a build job failed" >&2
-			exit 1
-		fi
-	done
-	pool_pids=""
-	pool_count=0
-}
 
 compile() {
 	mkdir -p "$(dirname "$2")"
@@ -95,12 +70,31 @@ install_program() {
 }
 
 link_program() {
-	# $1: output, $2: objects, $3: libraries
-	"$AETHER_LD" $LDFLAGS -T "$root/user/arch/$AETHER_ARCH/program.ld" \
-		-o "$1" "$crt" $2 $3
+	# The kernel only needs to load init. All other processes can use the
+	# shared libraries installed by their xbstrap prerequisites.
+	if [ "$component" = init ]; then
+		"$AETHER_LD" -nostdlib -static --build-id=none \
+			-T "$root/user/arch/$AETHER_ARCH/program.ld" \
+			-o "$1" "$crt" $2 -L"$AETHER_LIBDIR" -ldevice -lnative -lsys
+		return
+	fi
+	case "$component" in
+	bus | ramfs | ext2) driver= ;;
+	*) driver=-l:libdriver.so.1 ;;
+	esac
+	"$AETHER_LD" $AETHER_PIE_FLAGS -o "$1" "$crt" $2 -L"$AETHER_LIBDIR" \
+		--as-needed $3 $driver -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1
 }
 
 crt="$objects_dir/sys_libsys_arch_${AETHER_ARCH}_start.S.o"
+
+shared_library() {
+    soname="$component.so.1"
+    "$AETHER_LD" -nostdlib -shared -z defs -z now -z relro --hash-style=sysv \
+        -z max-page-size=4096 --build-id=none -soname "$soname" \
+        -o "$DESTDIR/usr/lib/$soname" --whole-archive "$DESTDIR/usr/lib/$component.a" \
+        --no-whole-archive -L"$AETHER_LIBDIR" --as-needed "$@"
+}
 
 case "$component" in
 libsys)
@@ -114,6 +108,7 @@ libsys)
 	"$AETHER_AR" rcs "$DESTDIR/usr/lib/libsys.a" $objects \
 		"$objects_dir/sys_libsys_arch_${AETHER_ARCH}_syscall.S.o"
 	cp -R "$root/sys/include/aether" "$DESTDIR/usr/include/"
+	shared_library
 	;;
 libnative)
 	# What a native component needs when it is not one thread answering one
@@ -125,6 +120,14 @@ libnative)
 	# Into an `aether` directory the syscall library has already made, which
 	# is why this copies the contents and not the directory: `cp -R` of the
 	cp -R "$root/sys/libnative/include/aether/." "$DESTDIR/usr/include/aether/"
+	shared_library -l:libsys.so.1
+	;;
+libdevice)
+	objects=$(compile_tree "$root/sys/libdevice/*.c")
+	mkdir -p "$DESTDIR/usr/lib" "$DESTDIR/usr/include"
+	"$AETHER_AR" rcs "$DESTDIR/usr/lib/libdevice.a" $objects
+	cp -R "$root/sys/libdevice/include/aether" "$DESTDIR/usr/include/"
+	shared_library -l:libnative.so.1 -l:libsys.so.1
 	;;
 libdriver)
 	objects=$(compile_tree "$root/sys/libdriver/*.c" \
@@ -133,6 +136,7 @@ libdriver)
 	# shellcheck disable=SC2086
 	"$AETHER_AR" rcs "$DESTDIR/usr/lib/libdriver.a" $objects
 	cp -R "$root/sys/libdriver/include/aether" "$DESTDIR/usr/include/"
+	shared_library -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1
 	;;
 libcdev)
 	CPPFLAGS="-I$root/drivers/libcdev/include $CPPFLAGS"
@@ -181,12 +185,14 @@ libvirtio)
 	# shellcheck disable=SC2086
 	"$AETHER_AR" rcs "$DESTDIR/usr/lib/libvirtio.a" $objects
 	cp "$root/drivers/virtio/transport.h" "$DESTDIR/usr/include/virtio/"
+	shared_library -l:libdriver.so.1 -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1
 	;;
 libusb)
 	objects=$(compile_tree "$root/drivers/usb/libusb/*.c")
 	mkdir -p "$DESTDIR/usr/lib" "$DESTDIR/usr/include/aether"
 	"$AETHER_AR" rcs "$DESTDIR/usr/lib/libusb.a" $objects
 	cp "$root/drivers/usb/include/aether/"*.h "$DESTDIR/usr/include/aether/"
+	shared_library -l:libdriver.so.1 -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1
 	;;
 virtio-net | virtio-gpu | virtio-blk)
     case "$component" in
@@ -227,8 +233,7 @@ liblwip)
 virtio-sound)
 	CPPFLAGS="-I$root/drivers/sound/libsnd/include $CPPFLAGS"
 	objects=$(compile_tree "$root/drivers/sound/virtio-sound/*.c")
-	libraries="$AETHER_LIBDIR/libsys.a"
-	libraries="$AETHER_LIBDIR/libsnd.a $AETHER_LIBDIR/libvirtio.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
+	libraries="-l:libsnd.a -l:libvirtio.so.1"
 	program="$objects_dir/virtio-sound.elf"
 	destination=/drivers/virtio-sound.elf
 	pool_add assemble "$root/sys/libsys/arch/$AETHER_ARCH/start.S" "$crt"
@@ -236,11 +241,11 @@ virtio-sound)
 	link_program "$program" "$objects" "$libraries"
 	install_program "$program" "$destination"
 	;;
-init | ambus | dtb | console | blockserver | netserver | display | simple | fbcon | ps2 | xhci | usbhid | lcompat-driver)
+init | bus | ramfs | ext2 | ambus | dtb | console | tty | blockserver | netserver | display | simple | fbcon | ps2 | xhci | usbhid | lcompat-driver)
 	pool_add assemble "$root/sys/libsys/arch/$AETHER_ARCH/start.S" "$crt"
 	pool_drain
 
-	libraries="$AETHER_LIBDIR/libsys.a"
+	libraries=""
 	case "$component" in
 	lcompat-driver)
 		: "${AETHER_SOURCE:?Linux source directory required}"
@@ -260,44 +265,48 @@ init | ambus | dtb | console | blockserver | netserver | display | simple | fbco
 			objects="$objects $object"
 		done < "$driver/sources.list"
 		pool_drain
-		libraries="$AETHER_LIBDIR/liblcompat.a $AETHER_LIBDIR/libcdev.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
+		libraries="-l:liblcompat.a -l:libcdev.a"
 		program="$objects_dir/$name.elf"
 		destination=/drivers/$name.elf
 		mkdir -p "$DESTDIR/usr/share/licenses/aether-$name"
 		cp "$AETHER_SOURCE/LICENSES/preferred/GPL-2.0" "$DESTDIR/usr/share/licenses/aether-$name/"
 		;;
+	bus | ramfs)
+		objects=$(compile_tree "$root/drivers/$component/*.c")
+		program="$objects_dir/$component.elf"
+		destination=/drivers/$component.elf
+		if [ "$component" = bus ]; then destination=/sbin/bus.elf; fi
+		;;
 	init)
 		objects=$(compile_tree "$root/user/init/*.c")
-		libraries="$AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/init.elf"
 		destination=/sbin/init.elf
 		;;
 	ambus)
 		objects=$(compile_tree "$root/ambus/*.c")
-		libraries="$AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/ambus.elf"
 		destination=/sbin/ambus.elf
 		;;
 	dtb)
 		objects=$(compile_tree "$root/drivers/dtb/*.c")
-		libraries="$AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/dtb.elf"
 		destination=/drivers/dtb.elf
 		;;
-	console)
-		objects=$(compile_tree "$root/drivers/console/main.c" \
-			"$root/drivers/console/terminal.c" "$root/drivers/console/ns16550.c" \
-			"$root/drivers/console/pl011.c")
-		libraries="$AETHER_LIBDIR/libdriver.a $libraries"
-		program="$objects_dir/console.elf"
-		destination=/drivers/console.elf
+	console | tty)
+		objects=$(compile_tree "$root/drivers/$component/*.c")
+		program="$objects_dir/$component.elf"
+		destination=/drivers/$component.elf
+		;;
+	ext2)
+		objects=$(compile_tree "$root/drivers/block/ext2/*.c" \
+			"$root/drivers/block/libblockfs/*.c")
+		program="$objects_dir/ext2.elf"
+		destination=/drivers/ext2.elf
 		;;
 	blockserver)
-		# Block IPC and ext2 are independent of the hardware backend.
 		objects=$(compile_tree "$root/drivers/block/blockserver/*.c" \
-			"$root/drivers/block/libblockfs/*.c" \
 			"$root/drivers/block/usb-msc/*.c")
-		libraries="$AETHER_LIBDIR/libvirtio-blk.a $AETHER_LIBDIR/libusb.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libvirtio.a $AETHER_LIBDIR/libdriver.a $libraries"
+		libraries="-l:libvirtio-blk.a -l:libusb.so.1 -l:libvirtio.so.1"
 		program="$objects_dir/blockserver.elf"
 		destination=/drivers/blockserver.elf
 		;;
@@ -307,46 +316,43 @@ init | ambus | dtb | console | blockserver | netserver | display | simple | fbco
 		# backend of the network server rather than a library of their own.
 		objects=$(compile_tree "$root/drivers/net/netserver/*.c" \
 			"$root/drivers/net/usb-rndis/*.c")
-		libraries="$AETHER_LIBDIR/libvirtio-net.a $AETHER_LIBDIR/liblwip.a $AETHER_LIBDIR/libusb.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libvirtio.a $AETHER_LIBDIR/libdriver.a $libraries"
+		libraries="-l:libvirtio-net.a -l:liblwip.a -l:libusb.so.1 -l:libvirtio.so.1"
 		program="$objects_dir/netserver.elf"
 		destination=/drivers/netserver.elf
 		;;
 	simple)
 		CPPFLAGS="$CPPFLAGS -DAETHER_SIMPLE_DISPLAY"
 		objects=$(compile_tree "$root/drivers/gpu/display/*.c" "$root/drivers/gpu/simple/*.c")
-		libraries="$AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/simple.elf"
 		destination=/drivers/simple.elf
 		;;
 	display)
 		# The graphics service links a replaceable device backend.
 		objects=$(compile_tree "$root/drivers/gpu/display/*.c")
-		libraries="$AETHER_LIBDIR/libvirtio-gpu.a $AETHER_LIBDIR/libdrmdrv.a $AETHER_LIBDIR/libcdev.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libvirtio.a $AETHER_LIBDIR/libdriver.a $libraries"
+		libraries="-l:libvirtio-gpu.a -l:libdrmdrv.a -l:libcdev.a -l:libvirtio.so.1"
 		program="$objects_dir/display.elf"
 		destination=/drivers/display.elf
 		;;
 	fbcon)
 		objects=$(compile_tree "$root/drivers/fbcon/*.c")
-		libraries="$AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/fbcon.elf"
 		destination=/drivers/fbcon.elf
 		;;
 	ps2)
 		# Port I/O capability is provided by libdriver's architecture backend.
 		objects=$(compile_tree "$root/drivers/input/ps2/*.c")
-		libraries="$AETHER_LIBDIR/libdriver.a $libraries"
 		program="$objects_dir/ps2.elf"
 		destination=/drivers/ps2.elf
 		;;
 	usbhid)
 		objects=$(compile_tree "$root/drivers/input/usbhid/*.c")
-		libraries="$AETHER_LIBDIR/libusb.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
+		libraries="-l:libusb.so.1"
 		program="$objects_dir/usbhid.elf"
 		destination=/drivers/usbhid.elf
 		;;
 	xhci)
 		objects=$(compile_tree "$root/drivers/usb/controllers/xhci/*.c")
-		libraries="$AETHER_LIBDIR/libusb.a $AETHER_LIBDIR/libnative.a $AETHER_LIBDIR/libdriver.a $libraries"
+		libraries="-l:libusb.so.1"
 		program="$objects_dir/xhci.elf"
 		destination=/drivers/xhci.elf
 		;;

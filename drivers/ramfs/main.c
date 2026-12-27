@@ -1,0 +1,155 @@
+#include "tree.h"
+#include <aether/device-server.h>
+#include <aether/string.h>
+#include <aether/syscall.h>
+#include <aether/umalloc.h>
+
+static int attach(struct device_peer *peer, uint32_t key,
+                  enum device_direction direction, size_t capacity) {
+    (void)peer;
+    (void)capacity;
+    if ((key == TREE_NAMES && direction == DEVICE_TO_DRIVER) ||
+        (key == TREE_ENTRIES && direction == DEVICE_FROM_DRIVER))
+        return AETHER_OK;
+    return AETHER_DENIED;
+}
+
+static int transfer(struct device_lane *lane, char *text, size_t bytes) {
+    for (size_t at = 0; at < bytes;) {
+        void *span;
+        size_t size;
+        int status = device_span(lane, &span, &size);
+        if (status)
+            return status;
+        if (size > bytes - at)
+            size = bytes - at;
+        if (lane->producer)
+            memcpy(span, text + at, size);
+        else
+            memcpy(text + at, span, size);
+        (void)device_advance(lane, size);
+        at += size;
+    }
+    return AETHER_OK;
+}
+
+static int path_command(struct device_peer *peer, struct device_rpc *rpc,
+                        struct node **node) {
+    struct device_lane *lane = device_lane_find(peer->lanes, TREE_NAMES);
+    if (!lane || !rpc->arg[0] || rpc->arg[0] > lane->capacity)
+        return AETHER_INVALID;
+    size_t bytes = (size_t)rpc->arg[0];
+    /* Take one snapshot before traversing. The producer still has a mapping. */
+    char *path = umalloc(bytes + 1);
+    if (!path)
+        return AETHER_NO_MEMORY;
+    int status = transfer(lane, path, bytes);
+    path[bytes] = 0;
+    if (!status && strlen(path) != bytes)
+        status = AETHER_INVALID;
+    if (!status && rpc->method != TREE_LOOKUP &&
+        !(peer->features & TREE_MUTATE))
+        status = AETHER_DENIED;
+    if (!status)
+        status = change_path(rpc->method, path, rpc->arg[1], node);
+    ufree(path);
+    return status;
+}
+
+static int command(struct device_peer *peer, struct device_rpc *rpc,
+                   const struct device_cap *offer, struct device_cap *result) {
+    if (offer->handle)
+        return AETHER_INVALID;
+    struct node *node = NULL;
+    int status = AETHER_OK;
+    switch (rpc->method) {
+    case TREE_LOOKUP:
+    case TREE_CREATE:
+    case TREE_REMOVE:
+    case TREE_MOVE:
+        status = path_command(peer, rpc, &node);
+        break;
+    case TREE_SNAPSHOT:
+    case TREE_MAP:
+    case TREE_RESIZE:
+    case TREE_SET_MODE:
+    case TREE_DESCRIBE:
+    case TREE_CHILD:
+        node = by_id(rpc->arg[0]);
+        if (!node)
+            return AETHER_NOT_FOUND;
+        if (rpc->method == TREE_SNAPSHOT) {
+            status = snapshot_node(node, result);
+            break;
+        }
+        if (rpc->method == TREE_MAP) {
+            if (rpc->arg[1] && !(peer->features & TREE_MUTATE))
+                return AETHER_DENIED;
+            return map_node(node, rpc->arg[1] != 0, result);
+        }
+        if (rpc->method == TREE_SET_MODE) {
+            if (node->source || !(peer->features & TREE_MUTATE))
+                return AETHER_DENIED;
+            if (rpc->arg[1] > 07777U)
+                return AETHER_INVALID;
+            node->info.mode =
+                (node->info.mode & TREE_KIND) | (uint32_t)rpc->arg[1];
+            return AETHER_OK;
+        }
+        if (rpc->method == TREE_RESIZE)
+            return peer->features & TREE_MUTATE ? resize_node(node, rpc->arg[1])
+                                                : AETHER_DENIED;
+        if (rpc->method == TREE_CHILD) {
+            if ((node->info.mode & TREE_KIND) != TREE_DIRECTORY)
+                return AETHER_WRONG_TYPE;
+            struct device_lane *lane =
+                device_lane_find(peer->lanes, TREE_ENTRIES);
+            if (!lane)
+                return AETHER_INVALID;
+            /* A removed or renamed entry cannot invalidate a scan. Links
+             * are inserted in descending cookie order. */
+            node = node->children;
+            while (node && rpc->arg[1] && node->cookie >= rpc->arg[1])
+                node = node->next;
+            if (!node)
+                return AETHER_NOT_FOUND;
+            size_t length = strlen(node->name);
+            rpc->arg[4] = length;
+            rpc->arg[5] = node->cookie;
+            if (length > lane->capacity)
+                return AETHER_NO_SPACE;
+            status = transfer(lane, node->name, length);
+        }
+        break;
+    default:
+        return AETHER_NOT_SUPPORTED;
+    }
+    if (!status && node) {
+        rpc->arg[0] = node->info.id;
+        rpc->arg[1] = node->info.size;
+        rpc->arg[2] = node->info.mode;
+        rpc->arg[3] = node->info.modified;
+    }
+    return status;
+}
+
+int aether_main(const struct aether_bootstrap *boot) {
+    static const struct device_ops ops = {.protocol = TREE_PROTOCOL,
+                                          .features = TREE_MUTATE,
+                                          .attach = attach,
+                                          .control = command};
+    int status = mount_archive(boot);
+    if (status)
+        return status;
+    struct device_server server;
+    status = device_server_open(&server, boot->endpoint, "fs/root", &ops);
+    while (!status) {
+        status = device_server_poll(&server);
+        reclaim_nodes();
+        if (!status)
+            status = device_server_wait(
+                &server, (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
+                             UINT64_C(500000000));
+    }
+    return status;
+}

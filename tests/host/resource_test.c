@@ -220,7 +220,7 @@ static void wait_lifetime(void) {
     struct queue *queue = queue_create(2);
     assert(queue != NULL);
     struct thread thread = {0};
-    struct wait_target targets[WAIT_SOURCE_LIMIT];
+    struct wait_target targets[129];
     for (unsigned int i = 0; i < ARRAY_SIZE(targets); ++i)
         targets[i] = (struct wait_target){queue_resource(queue),
                                           queue_wait_source(queue), 0};
@@ -232,7 +232,7 @@ static void wait_lifetime(void) {
            1 + ARRAY_SIZE(targets));
     wait_unlock(flags);
     assert(atomic_load(&queue_resource(queue)->references) == 1);
-    const unsigned int counts[] = {1, WAIT_SOURCE_LIMIT};
+    const unsigned int counts[] = {1, ARRAY_SIZE(targets)};
     for (unsigned int c = 0; c < ARRAY_SIZE(counts); ++c) {
         uint64_t held = 0, total = 0;
         for (unsigned int i = 0; i < 1000; ++i) {
@@ -531,6 +531,12 @@ int arch_thread_io_access(struct thread *thread, struct memory *memory,
     (void)enable;
     return AETHER_NOT_SUPPORTED;
 }
+
+uint64_t log_delegate(struct memory *owner) {
+    (void)owner;
+    return 1;
+}
+void log_reclaim(struct memory *owner) { (void)owner; }
 
 void log_printf(enum log_level level, const char *format, ...) {
     (void)level;

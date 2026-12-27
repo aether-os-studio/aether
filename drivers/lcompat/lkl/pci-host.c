@@ -1,3 +1,4 @@
+#include <aether/ddi.h>
 #include "pci-host.h"
 #include "host-thread.h"
 #include "native.h"
@@ -105,8 +106,8 @@ static void pci_slot(const struct aether_device_info *info, char name[13]) {
 
 static int add_bridge(struct lcompat_pci *pci,
                       const struct aether_device_info *info) {
-    int64_t numbers = aether_device_config(pci->devices, info->index,
-                                           PCI_BUS_NUMBERS_OFFSET, 4);
+    int64_t numbers =
+        ddi_config(pci->devices, info->index, PCI_BUS_NUMBERS_OFFSET, 4);
     if (numbers < 0)
         return lcompat_errno(numbers);
 
@@ -173,64 +174,6 @@ static int select_bridge_chain(struct lcompat_pci *pci) {
         link = &bridge->next;
     }
     return 0;
-}
-
-int lcompat_pci_discover(const struct aether_bootstrap *boot, const char *path,
-                         const char *const *aliases) {
-    if (!boot->devices || boot->argument_count != 1)
-        return -EINVAL;
-    struct aether_archive archive = {0};
-    int result = 0;
-    char previous[13] = {0};
-    for (uint64_t offset = 0;; offset += sizeof(struct aether_device_info)) {
-        struct aether_device_info info;
-        int64_t n = aether_get_kernel_info(AETHER_INFO_DEVICES, offset, &info,
-                                           sizeof(info));
-        if (n != sizeof(info)) {
-            if (n && !result)
-                result = -EIO;
-            break;
-        }
-        if (info.kind != AETHER_DEVICE_PCI_BAR)
-            continue;
-        char slot[sizeof(previous)] = {0};
-        pci_slot(&info, slot);
-        /* The catalog emits all BARs of a function together. */
-        if (!memcmp(previous, slot, sizeof(slot)))
-            continue;
-        memcpy(previous, slot, sizeof(slot));
-        int64_t revision =
-            aether_device_config(boot->devices, info.index, 8, 4);
-        if (revision < 0)
-            continue;
-        char alias[sizeof(
-            "pci:v00000000d00000000sv00000000sd00000000bc00sc00i00")];
-        usnprintf(alias, sizeof(alias),
-                  "pci:v%08Xd%08Xsv%08Xsd%08Xbc%02Xsc%02Xi%02X",
-                  info.pci_vendor, info.pci_device, info.pci_subsystem_vendor,
-                  info.pci_subsystem_device, (unsigned)revision >> 24,
-                  ((unsigned)revision >> 16) & 255U,
-                  ((unsigned)revision >> 8) & 255U);
-        if (!lcompat_matches(alias, aliases))
-            continue;
-        if (!archive.data) {
-            int error = lcompat_archive_open(boot, &archive);
-            if (error)
-                return error;
-        }
-        aether_handle_t child;
-        int error = lcompat_spawn(boot, &archive, path, slot, &child);
-        if (error) {
-            lcompat_log("lcompat: %s: failed to start %s (%d)", path, slot,
-                        error);
-            if (!result)
-                result = error;
-        } else {
-            (void)aether_destroy_handle(child);
-        }
-    }
-    lcompat_archive_close(&archive);
-    return result;
 }
 
 void lcompat_pci_host_set_irq_interval(struct lcompat_pci *pci,
@@ -461,7 +404,7 @@ int lcompat_pci_host_reserve_ram(struct lcompat_pci *pci, size_t size) {
         return pci->size == size ? 0 : -EBUSY;
     /* The backing handle is shared by the direct map, vmalloc aliases and
      * exported pages. Keep the device's DMA addresses separate from CPU VAs. */
-    int64_t h = aether_dma_create_runs(pci->control->memory, size);
+    int64_t h = ddi_dma_create_runs(pci->control->memory, size);
     if (h < 0)
         return -ENOMEM;
     struct dma_extent *extents = NULL;
@@ -780,8 +723,7 @@ static int bridge_config_access(struct lcompat_pci *pci,
         unsigned int index = offset / 4;
         if (bridge->cached[index])
             continue;
-        int64_t dword =
-            aether_device_config(pci->devices, bridge->info.index, offset, 4);
+        int64_t dword = ddi_config(pci->devices, bridge->info.index, offset, 4);
         if (dword < 0) {
             ulock_unlock(&bridge_config_lock);
             return -EIO;
@@ -936,7 +878,7 @@ static int open_bar(struct lcompat_pci *pci, aether_handle_t devices,
     struct bar *b = ucalloc(1, sizeof(*b));
     if (!b)
         return -ENOMEM;
-    int64_t h = aether_device_open(devices, info->index);
+    int64_t h = ddi_open(devices, info->index);
     if (h < 0) {
         ufree(b);
         return lcompat_errno(h);
@@ -976,12 +918,11 @@ int lcompat_pci_host_open(aether_handle_t devices, const char *slot,
     pci->devices = devices;
     int result = 0;
     struct aether_device_info info;
-    for (uint64_t offset = 0;; offset += sizeof(info)) {
-        int64_t n = aether_get_kernel_info(AETHER_INFO_DEVICES, offset, &info,
-                                           sizeof(info));
-        if (!n)
+    for (uint64_t ordinal = 0;; ++ordinal) {
+        int probe = ddi_resource_at(ordinal, &info);
+        if (probe == AETHER_NOT_FOUND)
             break;
-        if (n != sizeof(info)) {
+        if (probe) {
             result = -EIO;
             break;
         }

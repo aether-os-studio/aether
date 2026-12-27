@@ -1,0 +1,63 @@
+diff -rN -U0 dash-0.5.12/src/cd.c mod-dash-0.5.12/src/cd.c
+--- dash-0.5.12/src/cd.c
++++ mod-dash-0.5.12/src/cd.c
+@@ -271 +270,0 @@
+-#ifdef __GLIBC__
+@@ -276,6 +274,0 @@
+-#else
+-	char buf[PATH_MAX];
+-
+-	if (getcwd(buf, sizeof(buf)))
+-		return savestr(buf);
+-#endif
+diff -rN -U0 dash-0.5.12/src/expand.c mod-dash-0.5.12/src/expand.c
+--- dash-0.5.12/src/expand.c
++++ mod-dash-0.5.12/src/expand.c
+@@ -1268 +1268 @@
+-		expdir_max = len + PATH_MAX;
++		expdir_max = len + 2;
+@@ -1391,0 +1392,8 @@
++			size_t needed = expdir_len + strlen(dp->d_name) + name_len + 2;
++			if (needed > UINT_MAX)
++				sh_error("expanded path too long");
++			if (needed > expdir_max) {
++				expdir_max = needed;
++				expdir = ckrealloc(expdir, needed);
++				enddir = expdir + expdir_len;
++			}
+@@ -1397 +1404,0 @@
+-				unsigned len;
+@@ -1403,7 +1409,0 @@
+-				len = offset + name_len + NAME_MAX;
+-				if (len > expdir_max) {
+-					len += PATH_MAX;
+-					expdir = ckrealloc(expdir, len);
+-					expdir_max = len;
+-				}
+-
+diff -rN -U0 dash-0.5.12/src/jobs.c mod-dash-0.5.12/src/jobs.c
+--- dash-0.5.12/src/jobs.c
++++ mod-dash-0.5.12/src/jobs.c
+@@ -971 +971 @@
+-	pid = vfork();
++	pid = fork();
+@@ -1179 +1179 @@
+-			err = wait3(status, flags, NULL);
++			err = waitpid(-1, status, flags);
+diff -rN -U0 dash-0.5.12/src/main.c mod-dash-0.5.12/src/main.c
+--- dash-0.5.12/src/main.c
++++ mod-dash-0.5.12/src/main.c
+@@ -79 +79 @@
+-int main(int, char **);
++int port_main(int, char **, char **);
+@@ -90 +90 @@
+-main(int argc, char **argv)
++port_main(int argc, char **argv, char **envp)
+@@ -91,0 +92 @@
++	(void)envp;
+diff -rN -U0 dash-0.5.12/src/var.c mod-dash-0.5.12/src/var.c
+--- dash-0.5.12/src/var.c
++++ mod-dash-0.5.12/src/var.c
+@@ -181 +181 @@
+-		vps1.text = "PS1=# ";
++		vps1.text = "PS1=aether# ";

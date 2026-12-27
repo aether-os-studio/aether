@@ -10,6 +10,12 @@ enum { PRODUCERS = 4, MESSAGES = 10000 };
 static struct fast_view views[PRODUCERS];
 static atomic_uint notifications;
 static bool reentrant_notify;
+static unsigned int publications, attempts;
+static int64_t tick;
+int64_t aether_clock(enum aether_clock clock) {
+    assert(clock == AETHER_CLOCK_MONOTONIC);
+    return ++tick;
+}
 
 int64_t aether_call6(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
                      uint64_t a3, uint64_t a4, uint64_t a5) {
@@ -19,6 +25,14 @@ int64_t aether_call6(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
     (void)a3;
     (void)a4;
     (void)a5;
+    if (number == AETHER_SYS_CHANNEL_SEND) {
+        if (++attempts < 3)
+            return AETHER_BUSY;
+        ++publications;
+        return AETHER_OK;
+    }
+    if (number == AETHER_SYS_WAIT_QUEUE)
+        return AETHER_OK;
     assert(number == AETHER_SYS_CHANNEL_NOTIFY);
     if (reentrant_notify) {
         reentrant_notify = false;
@@ -129,6 +143,12 @@ int main(void) {
     assert(atomic_load(&control->generation) ==
            PRODUCERS * MESSAGES + AETHER_QUEUE_FAST_CAPACITY + 2);
     assert(atomic_load(&notifications) == PRODUCERS * MESSAGES);
+    struct aether_message request = {.capability = 1};
+    assert(aether_channel_call(1, &request, 2, header, 2) == AETHER_TIMED_OUT);
+    assert(attempts == 2 && !publications);
+    attempts = 0;
+    assert(aether_channel_call(1, &request, 2, header, 10) == AETHER_OK);
+    assert(attempts == 3 && publications == 1);
     free(mapping);
     puts("LIBSYS IPC TEST PASS");
     return 0;

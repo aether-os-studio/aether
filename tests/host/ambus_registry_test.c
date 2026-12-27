@@ -89,9 +89,22 @@ int main(void) {
     assert(call(AMBUS_WATCH, "disk/", 20, 0, 0, true).status == AETHER_OK);
     assert(call(AMBUS_REGISTER, "disk/z", 1, 0, 0, true).status == AETHER_OK);
     assert(call(AMBUS_REGISTER, "disk/a", 1, 0, 0, true).status == AETHER_OK);
+    assert(notices == 2);
     assert(call(AMBUS_REGISTER, "disk/m", 2, AMBUS_MANAGEMENT_TAG, 0, true)
                .status == AETHER_OK);
-    struct ambus_control result = call(AMBUS_ENUMERATE, "disk/", 3, 0, 5, true);
+    assert(notices == 2);
+    assert(call(AMBUS_LOOKUP, "disk/m", 1, AMBUS_CLIENT_TAG, 0, true).status ==
+           AETHER_NOT_FOUND);
+    assert(call(AMBUS_LOOKUP, "disk/a", 3, AMBUS_CLIENT_TAG, 0, true).status ==
+           AETHER_OK);
+    assert(
+        call(AMBUS_REGISTER, "disk/x", 1, AMBUS_CLIENT_TAG, 0, true).status ==
+        AETHER_DENIED);
+    assert(
+        call(AMBUS_UNREGISTER, "disk/a", 1, AMBUS_CLIENT_TAG, 0, true).status ==
+        AETHER_DENIED);
+    struct ambus_control result =
+        call(AMBUS_ENUMERATE, "disk/", 3, AMBUS_CLIENT_TAG, 5, true);
     assert(result.status == AETHER_OK && strcmp(result.name, "disk/a") == 0);
     result = call(AMBUS_ENUMERATE, "disk/a", 3, 0, 5, true);
     assert(result.status == AETHER_OK && strcmp(result.name, "disk/z") == 0);

@@ -111,6 +111,7 @@ int program_stop(struct thread *anchor, enum aether_exit_reason reason,
                  int64_t code);
 int program_get_info(struct thread *anchor, struct aether_program_info *info);
 uint64_t thread_program_identifier(const struct thread *thread);
+struct wait_source *program_exit_source(const struct thread *anchor);
 bool program_paused(const struct thread *thread);
 void program_mark_bootstrap(struct thread *thread);
 bool program_is_bootstrap(const struct thread *thread);
@@ -123,6 +124,9 @@ struct address_space *thread_address_space(const struct thread *thread);
 struct handle_space *thread_handle_space(const struct thread *thread);
 int program_attach(struct thread *thread, struct address_space *space,
                    struct handle_space *handles);
+/* On success the program takes the caller's references to both spaces. */
+int program_replace(struct address_space *space, struct handle_space *handles,
+                    const struct aether_thread_options *options);
 void program_detach(struct thread *thread);
 void program_release(struct thread *thread);
 uint64_t program_runtime_ns(const struct program *program);

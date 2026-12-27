@@ -16,7 +16,7 @@ static uint32_t device_status =
 static uint32_t interrupt_status;
 static unsigned int status_reads, acknowledgements;
 
-int64_t aether_dma_create(aether_handle_t device, size_t size) {
+int64_t ddi_dma_create(aether_handle_t device, size_t size) {
     (void)device;
     requested_pool = size;
     return AETHER_NOT_SUPPORTED;

@@ -4,29 +4,18 @@
 #include "hid.h"
 #include "hidinput.h"
 
-#include <aether/ambus.h>
+#include <aether/ddi.h>
+#include <aether/wait-set.h>
 #include <aether/boot.h>
-#include <aether/input.h>
+#include <aether/input-server.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
 #include <aether/umalloc.h>
 #include <aether/usb-service.h>
 
 #define SERVICE_NAME "input/1"
-#define INPUT_DEVICE_LIMIT 16U
-#define INPUT_EVENT_LIMIT 256U
-#define INPUT_QUEUE_CAPACITY 16U
-#define INPUT_REPLY_BYTES 8192U
-#define INPUT_RIGHTS                                                           \
-    (AETHER_RIGHT_READ | AETHER_RIGHT_MAP | AETHER_RIGHT_DUPLICATE |           \
-     AETHER_RIGHT_TRANSFER)
-#define INTERFACE_LIMIT 8U
-#define REPORT_LIMIT 1024U
-#define REPORT_BASE 4096U
 #define CONTROL_TIMEOUT_MS 1000U
 #define INTERRUPT_TIMEOUT_MS 60000U
-#define IGNORED_LIMIT 64U
-#define WAIT_LIMIT 24U
 #define POLL_INTERVAL UINT64_C(50000000)
 
 #define HID_CLASS 3U
@@ -34,9 +23,6 @@
 #define HID_REPORT_DESCRIPTOR 0x22U
 #define HID_SET_IDLE 0x0aU
 #define HID_SET_PROTOCOL 0x0bU
-
-_Static_assert(sizeof(struct aether_input_device) <= INPUT_REPLY_BYTES,
-               "a device description outgrew its reply");
 
 static void log_text(const char *text) {
     (void)aether_log_print(AETHER_LOG_INFO, text, strlen(text));
@@ -60,206 +46,6 @@ static void log_number(const char *text, int64_t value) {
     log_text(line);
 }
 
-/* --- The input service ---------------------------------------------------- */
-
-struct input_ring {
-    struct aether_input_event events[INPUT_EVENT_LIMIT];
-    unsigned int head, tail;
-    bool lost;
-};
-
-/* Slots outlive devices so a replugged keyboard keeps its event node. */
-struct input_slot {
-    struct aether_input_device description;
-    struct input_ring ring;
-    bool attached;
-};
-
-static struct input_slot slots[INPUT_DEVICE_LIMIT];
-static uint32_t slot_count;
-
-static void ring_put(struct input_ring *ring, uint16_t type, uint16_t code,
-                     int32_t value) {
-    unsigned int next = (ring->head + 1U) % INPUT_EVENT_LIMIT;
-    if (next == ring->tail) {
-        ring->tail = (ring->tail + 1U) % INPUT_EVENT_LIMIT;
-        ring->lost = true;
-    }
-    int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
-    ring->events[ring->head] = (struct aether_input_event){
-        .seconds = now / INT64_C(1000000000),
-        .microseconds = (now % INT64_C(1000000000)) / 1000,
-        .type = type,
-        .code = code,
-        .value = value};
-    ring->head = next;
-}
-
-static uint64_t ring_count(const struct input_ring *ring) {
-    return (ring->head + INPUT_EVENT_LIMIT - ring->tail) % INPUT_EVENT_LIMIT;
-}
-
-static bool same_device(const struct aether_input_device *a,
-                        const struct aether_input_device *b) {
-    return a->vendor == b->vendor && a->product == b->product &&
-           memcmp(a->name, b->name, sizeof(a->name)) == 0 &&
-           memcmp(a->phys, b->phys, sizeof(a->phys)) == 0;
-}
-
-static int slot_attach(const struct aether_input_device *description) {
-    for (uint32_t i = 0; i < slot_count; ++i)
-        if (!slots[i].attached &&
-            same_device(&slots[i].description, description)) {
-            slots[i].attached = true;
-            return (int)i;
-        }
-    if (slot_count == INPUT_DEVICE_LIMIT)
-        return -1;
-    struct input_slot *slot = &slots[slot_count];
-    memset(slot, 0, sizeof(*slot));
-    slot->description = *description;
-    slot->attached = true;
-    return (int)slot_count++;
-}
-
-static int reply_memory(aether_handle_t *handle, void **window) {
-    int64_t memory = aether_memory_create(INPUT_REPLY_BYTES,
-                                          AETHER_PROT_READ | AETHER_PROT_WRITE);
-    if (memory < 0)
-        return (int)memory;
-    int64_t address = aether_map_any(0, (uint64_t)memory, 0, INPUT_REPLY_BYTES,
-                                     AETHER_PROT_READ | AETHER_PROT_WRITE);
-    if (address < 0) {
-        (void)aether_destroy_handle((aether_handle_t)memory);
-        return (int)address;
-    }
-    *handle = (aether_handle_t)memory;
-    *window = (void *)(uintptr_t)address;
-    return AETHER_OK;
-}
-
-static void answer(struct aether_message *response,
-                   const struct aether_input_control *request) {
-    struct aether_input_control control = *request;
-    control.status = AETHER_NOT_SUPPORTED;
-    control.length = 0;
-    *response = (struct aether_message){0};
-    bool clean = request->version == AETHER_INPUT_VERSION;
-    for (size_t i = 0; i < 5 && clean; ++i)
-        clean = request->reserved[i] == 0;
-    struct input_slot *slot =
-        clean && request->device < slot_count ? &slots[request->device] : NULL;
-    if (clean && request->operation == AETHER_INPUT_COUNT) {
-        control.status = AETHER_OK;
-        control.length = slot_count;
-    } else if (slot != NULL && request->operation == AETHER_INPUT_DESCRIBE) {
-        aether_handle_t handle;
-        void *window;
-        control.status = reply_memory(&handle, &window);
-        if (control.status == AETHER_OK) {
-            memcpy(window, &slot->description, sizeof(slot->description));
-            (void)aether_unmap(0, (uint64_t)(uintptr_t)window,
-                               INPUT_REPLY_BYTES);
-            control.length = sizeof(slot->description);
-            response->capability = handle;
-            response->length = sizeof(slot->description);
-            response->rights = INPUT_RIGHTS;
-        }
-    } else if (slot != NULL && request->operation == AETHER_INPUT_PENDING) {
-        control.status = AETHER_OK;
-        control.length = ring_count(&slot->ring) + (slot->ring.lost ? 1U : 0U);
-    } else if (slot != NULL && request->operation == AETHER_INPUT_READ) {
-        struct input_ring *ring = &slot->ring;
-        uint64_t limit = INPUT_REPLY_BYTES / sizeof(struct aether_input_event);
-        uint64_t waiting = ring_count(ring) + (ring->lost ? 1U : 0U);
-        if (waiting > request->length)
-            waiting = request->length;
-        if (waiting > limit)
-            waiting = limit;
-        control.status = AETHER_OK;
-        aether_handle_t handle;
-        void *window;
-        if (waiting != 0)
-            control.status = reply_memory(&handle, &window);
-        if (waiting != 0 && control.status == AETHER_OK) {
-            struct aether_input_event *out = window;
-            uint64_t at = 0;
-            if (ring->lost) {
-                int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
-                out[at++] = (struct aether_input_event){
-                    .seconds = now / INT64_C(1000000000),
-                    .microseconds = (now % INT64_C(1000000000)) / 1000,
-                    .type = 0,
-                    .code = 3};
-                ring->lost = false;
-            }
-            for (; at < waiting; ++at) {
-                out[at] = ring->events[ring->tail];
-                ring->tail = (ring->tail + 1U) % INPUT_EVENT_LIMIT;
-            }
-            (void)aether_unmap(0, (uint64_t)(uintptr_t)window,
-                               INPUT_REPLY_BYTES);
-            control.length = at;
-            response->capability = handle;
-            response->length = at * sizeof(struct aether_input_event);
-            response->rights = INPUT_RIGHTS;
-        }
-    }
-    response->control_length = sizeof(control);
-    memcpy(response->control, &control, sizeof(control));
-}
-
-struct service {
-    aether_handle_t queue, channel, recipient;
-    uintptr_t mapping;
-    struct aether_message response;
-    int64_t reply_deadline;
-    bool registered;
-};
-
-static void serve(struct service *service, aether_handle_t bus) {
-    if (!service->registered) {
-        int result = ambus_register(bus, service->channel, SERVICE_NAME, 1);
-        service->registered = result == AETHER_OK;
-    }
-    for (unsigned int budget = 0; budget < 32; ++budget) {
-        if (service->recipient != 0) {
-            int sent =
-                aether_channel_send(service->recipient, &service->response);
-            if (sent == AETHER_BUSY &&
-                aether_clock(AETHER_CLOCK_MONOTONIC) < service->reply_deadline)
-                return;
-            if (sent != AETHER_OK && service->response.capability != 0)
-                (void)aether_destroy_handle(service->response.capability);
-            (void)aether_destroy_handle(service->recipient);
-            service->recipient = 0;
-        }
-        struct aether_completion completion;
-        aether_handle_t capability = 0;
-        int result =
-            aether_queue_receive(service->queue, (const void *)service->mapping,
-                                 &completion, &capability);
-        if (result != AETHER_OK)
-            return;
-        struct ambus_control control;
-        if (capability == 0 && ambus_decode(&completion, &control) == AETHER_OK)
-            continue;
-        if (capability != 0 && completion.flags == AETHER_COMPLETION_CHANNEL &&
-            completion.control_length == sizeof(struct aether_input_control)) {
-            struct aether_input_control request;
-            memcpy(&request, completion.control, sizeof(request));
-            answer(&service->response, &request);
-            service->response.cookie = completion.cookie;
-            service->recipient = capability;
-            service->reply_deadline =
-                aether_clock(AETHER_CLOCK_MONOTONIC) + INT64_C(1000000000);
-            continue;
-        }
-        if (capability != 0)
-            (void)aether_destroy_handle(capability);
-    }
-}
-
 /* --- USB devices ---------------------------------------------------------- */
 
 struct hid_interface {
@@ -269,31 +55,29 @@ struct hid_interface {
     uint8_t number, subclass, protocol, endpoint;
     uint16_t max_packet, descriptor_length;
     uint32_t report_length;
+    size_t report_offset;
     int slot[HID_MAX_APPLICATIONS];
     bool running;
 };
 
 struct hid_device {
     struct hid_device *next;
-    char source[AMBUS_NAME_SIZE];
     struct usb_client client;
-    struct hid_interface interfaces[INTERFACE_LIMIT];
-    size_t interface_count;
+    struct hid_interface *interfaces;
+    size_t interface_count, report_bytes;
     char name[AETHER_INPUT_NAME_MAX], serial[AETHER_INPUT_UNIQ_MAX];
     uint16_t vendor, product, revision;
     bool dead;
 };
 
 static struct hid_device *devices;
-static char ignored[IGNORED_LIMIT][AMBUS_NAME_SIZE];
-static size_t ignored_count;
 
 static void emit(void *context, size_t device, uint16_t type, uint16_t code,
                  int32_t value) {
     struct hid_interface *interface = context;
     int slot = device < HID_MAX_APPLICATIONS ? interface->slot[device] : -1;
     if (slot >= 0)
-        ring_put(&slots[slot].ring, type, code, value);
+        input_emit(slot, type, code, value);
 }
 
 struct control_wait {
@@ -429,7 +213,8 @@ static void scan_configuration(struct hid_device *device) {
         if (d[1] == USB_DESC_INTERFACE && d[0] >= 9) {
             current = NULL;
             if (d[3] == 0 && d[5] == HID_CLASS &&
-                device->interface_count < INTERFACE_LIMIT) {
+                device->interface_count <
+                    device->client.configuration.interface_count) {
                 current = &device->interfaces[device->interface_count++];
                 *current = (struct hid_interface){.device = device,
                                                   .number = d[2],
@@ -454,7 +239,7 @@ static int setup_interface(struct hid_device *device,
     if (interface->endpoint == 0)
         return AETHER_NOT_FOUND;
     interface->descriptor = umalloc(sizeof(*interface->descriptor));
-    interface->in = umalloc(sizeof(*interface->in));
+    interface->in = ucalloc(1, sizeof(*interface->in));
     if (interface->descriptor == NULL || interface->in == NULL)
         return AETHER_NO_MEMORY;
     /* Report only on change; many devices stall this, which is fine. */
@@ -464,7 +249,7 @@ static int setup_interface(struct hid_device *device,
     int result = AETHER_INVALID;
     uint32_t actual = 0;
     if (interface->descriptor_length != 0 &&
-        interface->descriptor_length <= REPORT_BASE) {
+        interface->descriptor_length <= device->client.buffer.size) {
         result = control(device, 0x81, USB_GET_DESCRIPTOR,
                          HID_REPORT_DESCRIPTOR << 8, interface->number,
                          interface->descriptor_length, &actual);
@@ -501,8 +286,13 @@ static int setup_interface(struct hid_device *device,
         if (bytes > longest)
             longest = bytes;
     }
-    interface->report_length =
-        (uint32_t)(longest < REPORT_LIMIT ? longest : REPORT_LIMIT);
+    /* All descriptor requests complete before the interrupt transfers
+     * start. Pack their actual report spans into the shared DMA mapping. */
+    if (longest > device->client.buffer.size - device->report_bytes)
+        return AETHER_NO_SPACE;
+    interface->report_offset = device->report_bytes;
+    interface->report_length = (uint32_t)longest;
+    device->report_bytes += longest;
     char phys[AETHER_INPUT_PHYS_MAX];
     static const char prefix[] = "usb-";
     memcpy(phys, prefix, sizeof(prefix) - 1);
@@ -524,18 +314,16 @@ static int setup_interface(struct hid_device *device,
                                emit, interface);
     for (size_t i = 0; i < HID_MAX_APPLICATIONS; ++i)
         interface->slot[i] =
-            i < count ? slot_attach(&interface->in->devices[i].description)
-                      : -1;
+            i < count ? input_add(&interface->in->devices[i].description) : -1;
     return count != 0 ? AETHER_OK : AETHER_NOT_SUPPORTED;
 }
 
 static void received(void *context, int status, uint32_t actual);
 
-static int listen(struct hid_interface *interface, size_t ordinal) {
+static int listen(struct hid_interface *interface) {
     struct usb_client *client = &interface->device->client;
     struct usb_transfer transfer = {.buffer = &client->buffer,
-                                    .offset =
-                                        REPORT_BASE + ordinal * REPORT_LIMIT,
+                                    .offset = interface->report_offset,
                                     .length = interface->report_length,
                                     .timeout_ms = INTERRUPT_TIMEOUT_MS,
                                     .flags = USB_SHORT_OK,
@@ -550,8 +338,7 @@ static void halt_cleared(void *context, int status, uint32_t actual) {
     (void)actual;
     struct hid_interface *interface = context;
     if (status == AETHER_OK)
-        (void)listen(interface,
-                     (size_t)(interface - interface->device->interfaces));
+        (void)listen(interface);
     else
         interface->device->dead = true;
 }
@@ -559,16 +346,15 @@ static void halt_cleared(void *context, int status, uint32_t actual) {
 static void received(void *context, int status, uint32_t actual) {
     struct hid_interface *interface = context;
     struct hid_device *device = interface->device;
-    size_t ordinal = (size_t)(interface - device->interfaces);
     interface->running = false;
     if (status == AETHER_OK && actual != 0)
         hidin_report(interface->in,
                      (const uint8_t *)device->client.buffer.mapping +
-                         REPORT_BASE + ordinal * REPORT_LIMIT,
+                         interface->report_offset,
                      actual);
     if (status == AETHER_OK || status == AETHER_TIMED_OUT ||
         status == USB_TRANSACTION_ERROR || status == USB_BABBLE) {
-        if (listen(interface, ordinal) != AETHER_OK)
+        if (listen(interface) != AETHER_OK)
             device->dead = true;
     } else if (status == USB_STALL) {
         if (usb_client_clear_halt(&device->client, interface->endpoint,
@@ -588,20 +374,18 @@ static void destroy(struct hid_device *device) {
             hidin_release(interface->in);
         for (size_t s = 0; s < HID_MAX_APPLICATIONS; ++s)
             if (interface->slot[s] >= 0)
-                slots[interface->slot[s]].attached = false;
+                input_remove(interface->slot[s]);
         ufree(interface->in);
         ufree(interface->descriptor);
     }
+    ufree(device->interfaces);
     ufree(device);
 }
 
-static void ignore(const char *name) {
-    if (ignored_count < IGNORED_LIMIT)
-        memcpy(ignored[ignored_count++], name, AMBUS_NAME_SIZE);
-}
-
-/* AETHER_BUSY means another driver holds it now; it is retried later. */
-static int open_device(const char *name, aether_handle_t endpoint) {
+static int open_device(void *context, const char *name,
+                       aether_handle_t endpoint) {
+    (void)context;
+    (void)name;
     struct hid_device *device = ucalloc(1, sizeof(*device));
     if (device == NULL)
         return AETHER_NO_MEMORY;
@@ -610,13 +394,17 @@ static int open_device(const char *name, aether_handle_t endpoint) {
         ufree(device);
         return result;
     }
-    memcpy(device->source, name, AMBUS_NAME_SIZE);
+    size_t count = device->client.configuration.interface_count;
+    if (count &&
+        !(device->interfaces = ucalloc(count, sizeof(*device->interfaces)))) {
+        destroy(device);
+        return AETHER_NO_MEMORY;
+    }
     scan_configuration(device);
-    for (size_t i = 0; i < INTERFACE_LIMIT; ++i)
+    for (size_t i = 0; i < device->interface_count; ++i)
         for (size_t s = 0; s < HID_MAX_APPLICATIONS; ++s)
             device->interfaces[i].slot[s] = -1;
     if (device->interface_count == 0) {
-        ignore(name);
         destroy(device);
         return AETHER_NOT_FOUND;
     }
@@ -628,11 +416,9 @@ static int open_device(const char *name, aether_handle_t endpoint) {
     for (size_t i = 0; i < device->interface_count && !device->dead; ++i)
         if (device->interfaces[i].in != NULL &&
             device->interfaces[i].slot[0] >= 0 &&
-            listen(&device->interfaces[i], i) != AETHER_OK)
+            listen(&device->interfaces[i]) != AETHER_OK)
             device->dead = true;
     if (working == 0 || device->dead) {
-        if (!device->dead)
-            ignore(name);
         destroy(device);
         return AETHER_NOT_SUPPORTED;
     }
@@ -644,103 +430,20 @@ static int open_device(const char *name, aether_handle_t endpoint) {
     return AETHER_OK;
 }
 
-struct discovery {
-    aether_handle_t queue, reply, bus;
-    uintptr_t mapping;
-    uint64_t cookie;
-    char cursor[AMBUS_NAME_SIZE];
-    int64_t retry_at, deadline;
-    bool pending;
-};
-
-static bool known(const char *name) {
-    for (struct hid_device *device = devices; device != NULL;
-         device = device->next)
-        if (memcmp(device->source, name, AMBUS_NAME_SIZE) == 0)
-            return true;
-    for (size_t i = 0; i < ignored_count; ++i)
-        if (memcmp(ignored[i], name, AMBUS_NAME_SIZE) == 0)
-            return true;
-    return false;
-}
-
-static int discover(struct discovery *discovery, int64_t now) {
-    if (!discovery->pending && now >= discovery->retry_at) {
-        ++discovery->cookie;
-        int result =
-            ambus_enumerate(discovery->bus, discovery->reply, "usb/device/",
-                            discovery->cursor, discovery->cookie);
-        discovery->pending = result == AETHER_OK;
-        discovery->deadline = now + INT64_C(1000000000);
-        discovery->retry_at = now + INT64_C(100000000);
-    }
-    struct aether_completion completion;
-    aether_handle_t capability = 0;
-    int result = aether_queue_receive(
-        discovery->queue, (void *)discovery->mapping, &completion, &capability);
-    if (result == AETHER_BUSY) {
-        if (now >= discovery->deadline)
-            discovery->pending = false;
-        return AETHER_OK;
-    }
-    if (result != AETHER_OK)
-        return result;
-    struct ambus_control control;
-    if (completion.cookie == discovery->cookie &&
-        ambus_decode(&completion, &control) == AETHER_OK &&
-        control.operation == AMBUS_ENUMERATE) {
-        discovery->pending = false;
-        if (control.status == AETHER_OK && capability != 0 &&
-            completion.flags == AETHER_COMPLETION_CHANNEL) {
-            /* The client talks over the capability but does not keep it. */
-            if (!known(control.name))
-                result = open_device(control.name, capability);
-            if (result != AETHER_NO_MEMORY)
-                memcpy(discovery->cursor, control.name, AMBUS_NAME_SIZE);
-            discovery->retry_at = now;
-        } else if (control.status == AETHER_NOT_FOUND) {
-            discovery->cursor[0] = 0;
-            discovery->retry_at = now + INT64_C(1000000000);
-        }
-    }
-    if (capability != 0)
-        (void)aether_destroy_handle(capability);
-    return AETHER_OK;
-}
-
-static int queue_open(aether_handle_t *queue, uintptr_t *mapping,
-                      aether_handle_t *channel, uint32_t capacity) {
-    int64_t handle = aether_queue_create(capacity);
-    if (handle < 0)
-        return (int)handle;
-    *queue = (aether_handle_t)handle;
-    handle = aether_queue_map(*queue, 0, 0);
-    if (handle < 0)
-        return (int)handle;
-    *mapping = (uintptr_t)handle;
-    handle = aether_channel_create(*queue);
-    if (handle < 0)
-        return (int)handle;
-    *channel = (aether_handle_t)handle;
-    return AETHER_OK;
-}
-
 int aether_main(const struct aether_bootstrap *bootstrap) {
     if (bootstrap == NULL || bootstrap->version != AETHER_BOOT_VERSION ||
         bootstrap->size < sizeof(*bootstrap) || bootstrap->endpoint == 0)
         return AETHER_INVALID;
-    struct service service = {0};
-    struct discovery discovery = {.bus = bootstrap->endpoint};
-    int result = queue_open(&service.queue, &service.mapping, &service.channel,
-                            INPUT_QUEUE_CAPACITY);
+    struct device_port *service = &input_server.port;
+    struct ddi_discovery discovery;
+    struct uwait_set waits = {0};
+    int result = input_start(bootstrap->endpoint, SERVICE_NAME);
     if (result == AETHER_OK)
-        result = queue_open(&discovery.queue, &discovery.mapping,
-                            &discovery.reply, 8);
+        result = ddi_subscribe(&discovery);
     if (result != AETHER_OK)
         return result;
     for (;;) {
-        int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
-        result = discover(&discovery, now);
+        result = ddi_discover(&discovery, open_device, NULL);
         if (result != AETHER_OK)
             return result;
         for (struct hid_device **link = &devices; *link != NULL;) {
@@ -757,24 +460,18 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             }
             link = &device->next;
         }
-        serve(&service, bootstrap->endpoint);
-        struct aether_queue_wait waits[WAIT_LIMIT];
-        size_t live = 0;
-        waits[live++] = (struct aether_queue_wait){
-            service.queue,
-            aether_queue_sequence((const void *)service.mapping)};
-        waits[live++] = (struct aether_queue_wait){
-            discovery.queue,
-            aether_queue_sequence((const void *)discovery.mapping)};
-        for (struct hid_device *device = devices;
-             device != NULL && live < WAIT_LIMIT; device = device->next)
-            waits[live++] = (struct aether_queue_wait){
-                device->client.queue,
-                aether_queue_sequence((const void *)device->client.mapping)};
+        result = device_server_poll(&input_server);
+        if (result)
+            return result;
+        uwait_reset(&waits);
+        if (uwait_add(&waits, service->queue, AETHER_QUEUE_WAIT_NEXT) ||
+            uwait_add(&waits, discovery.notices.queue, AETHER_QUEUE_WAIT_NEXT))
+            return AETHER_NO_MEMORY;
+        for (struct hid_device *device = devices; device; device = device->next)
+            if (uwait_add(&waits, device->client.queue, AETHER_QUEUE_WAIT_NEXT))
+                return AETHER_NO_MEMORY;
         uint64_t wake =
-            (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
-            (service.recipient != 0 || !service.registered ? UINT64_C(1000000)
-                                                           : POLL_INTERVAL);
-        (void)aether_wait_queues(waits, live, wake);
+            (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + POLL_INTERVAL;
+        (void)uwait_until(&waits, wake);
     }
 }

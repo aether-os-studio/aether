@@ -5,6 +5,10 @@
 
 enum log_level { LOG_TRACE, LOG_DEBUG, LOG_INFO, LOG_WARN, LOG_ERROR };
 
+struct memory;
+uint64_t log_delegate(struct memory *owner);
+void log_reclaim(struct memory *owner);
+
 void log_write(enum log_level level, const char *message, size_t length);
 void log_stream(enum log_level level, const char *message, size_t length);
 void log_capture(const char *message, size_t length);

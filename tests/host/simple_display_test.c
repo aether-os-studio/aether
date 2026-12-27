@@ -49,7 +49,7 @@ int64_t aether_get_kernel_info(uint64_t selector, uint64_t offset, void *buffer,
     return (int64_t)capacity;
 }
 
-int64_t aether_device_open(aether_handle_t authority, uint32_t index) {
+int64_t ddi_open(aether_handle_t authority, uint32_t index) {
     assert(authority == 1 && index == 2);
     if (fail_open)
         return AETHER_DENIED;

@@ -1,0 +1,21 @@
+license=LICENSE
+flags="$flags -Wno-string-plus-int -Wno-constant-logical-operand"
+cd objects
+sed 's/^\([a-z]*\)$/APPLET(\1)/' "$recipe/applets" > applets.inc
+for unit in $(cat "$recipe/applets"); do
+    compile_object "$unit.o" -I. -I"$recipe" -c "$src/coreutils/$unit.c"
+done
+for unit in appletlib ask_confirmation bb_cat copyfd concat_path_file concat_subpath_file full_write \
+            get_last_path_component getopt32 last_char_is llist make_directory mode_string parse_mode \
+            process_escape_sequence remove_file safe_write single_argv warn_ignoring_args; do
+    compile_object "$unit.o" -I. -I"$recipe" -c "$src/libbb/$unit.c"
+done
+compile_object adapter.o -I. -I"$recipe" -c "$recipe/adapter.c"
+link
+
+# The image tool merges this symlink farm into /bin.
+links="$DESTDIR/usr/share/busybox/bin"
+mkdir -p "$links"
+while read -r name; do
+    ln -sf busybox "$links/$name"
+done < "$recipe/applets"

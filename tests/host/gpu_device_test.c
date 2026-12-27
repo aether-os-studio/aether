@@ -72,13 +72,13 @@ int aether_dma_run(aether_handle_t memory, uint32_t index,
     *run = (struct aether_dma_run){.address = memory * 4096, .length = 4096};
     return AETHER_OK;
 }
-int64_t aether_dma_create(aether_handle_t device, size_t size) {
+int64_t ddi_dma_create(aether_handle_t device, size_t size) {
     (void)device;
     (void)size;
     return AETHER_NOT_SUPPORTED;
 }
-int64_t aether_dma_create_runs(aether_handle_t device, size_t size) {
-    return aether_dma_create(device, size);
+int64_t ddi_dma_create_runs(aether_handle_t device, size_t size) {
+    return ddi_dma_create(device, size);
 }
 int64_t aether_map_any(aether_handle_t space, aether_handle_t memory,
                        uint64_t offset, uint64_t size, uint32_t protection) {

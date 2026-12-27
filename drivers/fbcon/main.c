@@ -4,26 +4,18 @@
 #include <aether/ambus.h>
 #include <aether/boot.h>
 #include <aether/display.h>
+#include <aether/device-server.h>
+#include <aether/tty.h>
 #include <aether/info.h>
+#include <aether/kmsg.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
 #include <aether/umalloc.h>
 #include <stdbool.h>
 
-/* Up to 8K in 8x8 cells: a smaller cap leaves the screen's bottom rows, where
- * the newest line belongs, out of the console (1080p needs 135 rows). */
-#define MAX_COLUMNS 960U
-#define MAX_ROWS 540U
 #define REPLY_QUEUE_CAPACITY 8U
-/* How much of a burst is drawn at once. */
-#define DRAIN_LIMIT 4096U
 /* How long the console sleeps when the log has nothing new. */
-#define IDLE_INTERVAL_NS INT64_C(50000000)
-
-/* A record of the log is "<priority>,<sequence>,<usec>,-;<text>", which is what
- * /dev/kmsg hands a reader; the text is what is drawn and the sequence is what
- * the next read asks from. */
-#define RECORD_MAX AETHER_INFO_KMSG_MAX
+#define IDLE_INTERVAL_NS INT64_C(10000000)
 
 struct console {
     aether_handle_t endpoint;
@@ -42,8 +34,8 @@ struct console {
     uint32_t rows;
     uint32_t first;
     uint32_t column;
-    uint8_t text[MAX_ROWS][MAX_COLUMNS];
-    uint16_t length[MAX_ROWS];
+    uint8_t *text;
+    uint32_t *length;
     /* How many lines have ever been started, which is what says how far the
      * screen has to move when the next paint happens, and how many of them have
      * been drawn. */
@@ -74,7 +66,6 @@ static struct {
     char cursor[AMBUS_NAME_SIZE];
     bool pending;
     int64_t next_scan;
-    bool registered, registering;
 } bus;
 
 static void log_text(enum aether_log_level level, const char *text,
@@ -280,10 +271,7 @@ static aether_handle_t next_display(bool *simple) {
         return 0;
     struct ambus_control control;
     if (ambus_decode(&completion, &control) == AETHER_OK) {
-        if (control.operation == AMBUS_REGISTER && completion.cookie == 3) {
-            bus.registering = false;
-            bus.registered = control.status == AETHER_OK;
-        } else if (control.operation == AMBUS_NOTICE) {
+        if (control.operation == AMBUS_NOTICE) {
             bus.next_scan = 0;
         } else if (control.operation == AMBUS_ENUMERATE &&
                    completion.cookie == 1) {
@@ -390,10 +378,6 @@ static void geometry_of(uint32_t width, uint32_t height, uint32_t *columns,
                         uint32_t *rows) {
     *columns = width / FONT_WIDTH;
     *rows = height / FONT_HEIGHT;
-    if (*columns > MAX_COLUMNS)
-        *columns = MAX_COLUMNS;
-    if (*rows > MAX_ROWS)
-        *rows = MAX_ROWS;
 }
 
 static bool geometry_matches(uint32_t width, uint32_t height) {
@@ -436,6 +420,21 @@ static int resize(uint32_t width, uint32_t height) {
     geometry_of(width, height, &columns, &rows);
     if (columns == 0 || rows == 0)
         return AETHER_INVALID;
+    /* Store the length vector and all cells in a single allocation.
+     * Carry the newest visible rows over, bottom aligned. The caller owns
+     * the previous allocation until the display switch commits. */
+    uint32_t *length = ucalloc(rows, sizeof(*length) + columns);
+    if (!length)
+        return AETHER_NO_MEMORY;
+    uint8_t *text = (uint8_t *)(length + rows);
+    for (uint32_t back = 0; back < rows && back < console.rows; ++back) {
+        uint32_t from = (console.first + console.rows - back) % console.rows;
+        uint32_t to = rows - 1 - back;
+        length[to] =
+            console.length[from] < columns ? console.length[from] : columns;
+        memcpy(text + (size_t)to * columns,
+               console.text + (size_t)from * console.columns, length[to]);
+    }
     uint32_t old_identifier = console.identifier;
     uint8_t *old_pixels = console.pixels;
     size_t old_size = console.size;
@@ -450,12 +449,18 @@ static int resize(uint32_t width, uint32_t height) {
         /* A screen that cannot be re-made is better left showing the old one
          * than left blank, and the size it has is the size the next attempt
          * will try again from. */
+        ufree(length);
         console.columns = old_columns;
         console.rows = old_rows;
         console.width = old_columns * FONT_WIDTH;
         console.height = old_rows * FONT_HEIGHT;
         return result;
     }
+    console.text = text;
+    console.length = length;
+    console.first = rows - 1;
+    if (console.column > columns)
+        console.column = columns;
     log_screen(console.width, console.height);
     (void)memset(console.pixels, 0, console.size);
     console.owned = claim_screen() == AETHER_OK;
@@ -509,14 +514,16 @@ static void scroll_up(uint8_t *destination, const uint8_t *source,
 /* Which line the screen row `row` is showing, counted from the top. */
 static uint32_t slot_of(uint32_t row) {
     uint32_t back = console.rows - 1U - row;
-    return (console.first + MAX_ROWS - back % MAX_ROWS) % MAX_ROWS;
+    return (console.first + console.rows - back) % console.rows;
 }
 
 static void paint_row(uint32_t row) {
     uint32_t slot = slot_of(row);
     for (uint32_t column = 0; column < console.columns; ++column) {
         uint8_t character =
-            column < console.length[slot] ? console.text[slot][column] : ' ';
+            column < console.length[slot]
+                ? console.text[(size_t)slot * console.columns + column]
+                : ' ';
         draw_cell(column, row, character);
     }
 }
@@ -547,7 +554,9 @@ static int paint(void) {
         size_t shift = (size_t)started * FONT_HEIGHT * console.stride;
         size_t total = (size_t)console.rows * FONT_HEIGHT * console.stride;
         scroll_up(console.pixels, console.pixels + shift, total - shift);
-        first = console.rows - (uint32_t)started;
+        /* Input may have filled the old last row before the first newline.
+         * Redraw it at its new position along with the newly added rows. */
+        first = console.rows - (uint32_t)started - 1U;
     } else {
         /* Nothing was started, so the only thing that can have changed is the
          * end of the line being written -- and that is one row, in place. */
@@ -571,7 +580,7 @@ static int paint(void) {
 
 static void start_line(void) {
     console.column = 0;
-    console.first = (console.first + 1U) % MAX_ROWS;
+    console.first = (console.first + 1U) % console.rows;
     console.length[console.first] = 0;
     console.lines++;
 }
@@ -582,10 +591,10 @@ static void put_character(uint8_t character) {
     if (console.column >= console.columns)
         start_line();
     uint32_t slot = console.first;
-    console.text[slot][console.column] = character;
+    console.text[(size_t)slot * console.columns + console.column] = character;
     console.column++;
     if (console.column > console.length[slot])
-        console.length[slot] = (uint16_t)console.column;
+        console.length[slot] = console.column;
 }
 
 static void put_tab(void) {
@@ -641,63 +650,13 @@ static void put_message(const uint8_t *text, size_t length) {
 
 /* --- The log -------------------------------------------------------------- */
 
-/* The sequence a record names, which is what the next read asks from. */
-static uint64_t record_sequence(const char *record, size_t length) {
-    size_t index = 0;
-    while (index < length && record[index] != ',')
-        index++;
-    if (index == length)
-        return 0;
-    index++;
-    uint64_t value = 0;
-    while (index < length && record[index] >= '0' && record[index] <= '9') {
-        value = value * 10U + (uint64_t)(record[index] - '0');
-        index++;
-    }
-    return value;
-}
-
-/* Where the text of a record begins, which is just past the `;` that ends its
- * fields. */
-static bool record_text(const char *record, size_t length, size_t *at) {
-    for (size_t index = 0; index < length; ++index) {
-        if (record[index] == ';') {
-            *at = index + 1U;
-            return true;
-        }
-    }
-    return false;
-}
-
-/* Reads everything the log has that has not been drawn. */
 static bool drain_log(void) {
-    static char record[RECORD_MAX];
+    struct aether_kmsg msg;
     bool drew = false;
-    for (unsigned int pass = 0; pass < DRAIN_LIMIT; ++pass) {
-        if (!aether_get_kernel_info(AETHER_INFO_KMSG_PENDING, console.sequence,
-                                    NULL, 0))
+    for (unsigned int pass = 0; pass < console.rows; ++pass) {
+        if (aether_kmsg_next(&console.sequence, &msg))
             break;
-        int64_t length = aether_get_kernel_info(
-            AETHER_INFO_KMSG, console.sequence, record, sizeof(record));
-        if (length <= 0)
-            break;
-        uint64_t sequence = record_sequence(record, (size_t)length);
-        /* A record that came back numbered before the one that was asked for
-         * means the reader and the log are not talking about the same records
-         * and nothing after this would be worth drawing. */
-        if (sequence == 0 || sequence < console.sequence)
-            break;
-        size_t at = 0;
-        if (record_text(record, (size_t)length, &at)) {
-            size_t end = (size_t)length;
-            if (at >= 2 && record[at - 2] == 'c' && end > at &&
-                record[end - 1] == '\n')
-                --end;
-            put_message((const uint8_t *)record + at, end - at);
-        }
-        /* What the read returns is the record that was asked for, so the one
-         * to ask for next is the one after it. */
-        console.sequence = sequence + 1;
+        put_message((const uint8_t *)msg.text, msg.length);
         drew = true;
     }
     if (drew)
@@ -713,20 +672,18 @@ static void follow_screen(void) {
         return;
     if (console.identifier != 0 && geometry_matches(width, height))
         return;
+    uint32_t *previous = console.length;
     if (resize(width, height) != AETHER_OK)
         return;
+    ufree(previous);
     /* Nothing on the screen is what the new one should be showing, so the
      * whole of it is drawn rather than the rows the ring says have changed. */
     paint();
 }
 
 static int switch_display(aether_handle_t endpoint, bool simple) {
-    struct console *previous = umalloc(sizeof(*previous));
-    if (previous == NULL) {
-        (void)aether_destroy_handle(endpoint);
-        return AETHER_NO_MEMORY;
-    }
-    *previous = console;
+    struct console old = console;
+    struct console *previous = &old;
     console.endpoint = console.queue = console.session = 0;
     console.mapping = 0;
     console.identifier = 0;
@@ -748,9 +705,13 @@ static int switch_display(aether_handle_t endpoint, bool simple) {
         result = AETHER_OK;
     if (result != AETHER_OK) {
         disconnect_display(&console, false);
+        if (console.length != previous->length)
+            ufree(console.length);
         console = *previous;
     } else {
         console.simple = simple;
+        if (console.length != previous->length)
+            ufree(previous->length);
         disconnect_display(previous, previous->simple && !simple);
         if (previous->simple && !simple) {
             static const char switched[] =
@@ -762,8 +723,57 @@ static int switch_display(aether_handle_t endpoint, bool simple) {
             log_text(AETHER_LOG_INFO, ready, sizeof(ready) - 1);
         }
     }
-    ufree(previous);
     return result;
+}
+
+/* Interactive output uses a private data channel, never the kernel log. */
+static int attach(struct device_peer *peer, uint32_t key,
+                  enum device_direction direction, size_t capacity) {
+    (void)capacity;
+    return (peer->features & TTY_OUTPUT) && key == TTY_OUTPUT &&
+                   direction == DEVICE_TO_DRIVER
+               ? AETHER_OK
+               : AETHER_DENIED;
+}
+
+static int geometry(struct device_peer *peer, struct device_rpc *rpc,
+                    const struct device_cap *offer, struct device_cap *out) {
+    (void)peer;
+    (void)out;
+    if (rpc->method != CONSOLE_GEOMETRY || offer->handle)
+        return AETHER_NOT_SUPPORTED;
+    rpc->arg[0] = console.columns;
+    rpc->arg[1] = console.rows;
+    return AETHER_OK;
+}
+
+static int render(struct device_server *terminal, aether_handle_t registry) {
+    static const struct device_ops ops = {.protocol = CONSOLE_PROTOCOL,
+                                          .features = TTY_OUTPUT,
+                                          .attach = attach,
+                                          .control = geometry};
+    if (!terminal->port.queue)
+        return device_server_open(terminal, registry, "console/framebuffer",
+                                  &ops);
+    int status = device_server_poll(terminal);
+    if (status)
+        return status;
+    bool changed = false;
+    for (struct device_peer *peer = terminal->peers; peer; peer = peer->next) {
+        struct device_lane *lane = peer->lanes;
+        if (!lane)
+            continue;
+        void *data;
+        size_t bytes;
+        if (!device_span(lane, &data, &bytes)) {
+            put_message(data, bytes);
+            (void)device_advance(lane, bytes);
+            changed = true;
+        }
+    }
+    if (changed && console.owned && console.identifier)
+        (void)paint();
+    return AETHER_OK;
 }
 
 /* --- Entry ---------------------------------------------------------------- */
@@ -781,6 +791,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     int result = watch_displays(bootstrap->endpoint);
     if (result != AETHER_OK)
         return result;
+    struct device_server terminal = {0};
     console.lines = 1;
     for (;;) {
         bool simple = false;
@@ -811,10 +822,9 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         }
         if (!drain_log() || console.identifier == 0)
             follow_screen();
-        if (!bus.registered && !bus.registering &&
-            ambus_register(bus.endpoint, bus.channel, "console/framebuffer",
-                           3) == AETHER_OK)
-            bus.registering = true;
+        result = render(&terminal, bootstrap->endpoint);
+        if (result)
+            return result;
         /* A console that does not own the screen asks for it back while there
          * is nothing else to do. */
         if (!console.owned && console.identifier != 0 &&

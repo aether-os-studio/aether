@@ -4,7 +4,6 @@
 #include <aether/framebuffer.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
-#include <lcompat/device-aliases.h>
 #include <lcompat/gpu-pci.h>
 #include <lcompat/native.h>
 #include <lcompat/nvidia-cdev.h>
@@ -123,11 +122,9 @@ out:
 }
 
 int aether_main(const struct aether_bootstrap *boot) {
-    if (!boot->endpoint || !boot->devices)
+    if (!boot->endpoint || !boot->ddi)
         return -EINVAL;
     const char *const *argv = (const void *)(uintptr_t)boot->argv;
-    if (boot->argument_count == 1)
-        return lcompat_pci_discover(boot, argv[0], device_aliases);
     if (boot->argument_count != 2)
         return -EINVAL;
 

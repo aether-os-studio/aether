@@ -30,7 +30,9 @@ static bool add(struct partition_entry *entries, size_t *count, size_t limit,
     if (length == 0 || start == 0 || start >= sectors ||
         length > sectors - start)
         return false;
-    if (*count < limit)
+    if (!entries)
+        ++*count;
+    else if (*count < limit)
         entries[(*count)++] = (struct partition_entry){number, start, length};
     return true;
 }
@@ -49,8 +51,8 @@ static size_t parse_gpt(const uint8_t *head, size_t length, uint64_t sectors,
     uint32_t count = le32(header + 80);
     uint32_t stride = le32(header + 84);
     uint64_t scale = block / 512U;
-    if (stride < 128 || stride % 8 != 0 || count == 0 || count > 1024 ||
-        table == 0 || table > length / block)
+    if (stride < 128 || stride % 8 != 0 || count == 0 || table == 0 ||
+        table > length / block)
         return 0;
     uint64_t bytes = (uint64_t)count * stride;
     /* The table must be read whole for its checksum to say anything. */

@@ -127,8 +127,11 @@ struct thread *thread_clone(struct thread *source, int *error) {
             *error = scheduler_thread_set_policy(thread, scheduling.policy,
                                                  scheduling.priority);
     }
-    if (*error == AETHER_OK)
+    if (*error == AETHER_OK) {
+        if (source == thread_current())
+            arch_thread_frame_result(thread, AETHER_THREAD_CLONED);
         scheduler_place_thread(thread);
+    }
     program_snapshot_end(&snapshot);
     int alive = thread_snapshot_end(source);
     if (*error == AETHER_OK)

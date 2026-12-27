@@ -3,6 +3,7 @@
     "serial": {
       "sources": [
         "tests/host/serial_test.c",
+        "sys/libdevice/mapping.c",
         "drivers/console/ns16550.c",
         "drivers/console/pl011.c"
       ],
@@ -119,7 +120,8 @@
     },
     "simple_display": {
       "sources": [
-        "tests/host/simple_display_test.c"
+        "tests/host/simple_display_test.c",
+        "sys/libdevice/mapping.c"
       ],
       "includes": [
         "sys/include",
@@ -173,6 +175,7 @@
       "includes": [
         "sys/include",
         "sys/libdriver/include",
+        "sys/libnative/include",
         "drivers/block/libblockfs/include"
       ]
     },
@@ -364,7 +367,7 @@
       "sources": [
         "tests/host/block_partition_test.c",
         "drivers/block/blockserver/partition.c",
-        "sys/libdriver/block.c"
+        "sys/libdevice/block-name.c"
       ],
       "includes": [
         "sys/include",
@@ -373,11 +376,20 @@
         "drivers"
       ]
     },
+    "device_lane": {
+      "sources": [
+        "tests/host/device_lane_test.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include"
+      ]
+    },
     "ambus_registry": {
       "sources": [
         "tests/host/ambus_registry_test.c",
         "sys/libnative/hashmap.c",
-        "sys/libdriver/ambus.c"
+        "sys/libdevice/ambus.c"
       ],
       "includes": [
         "sys/include",
@@ -428,6 +440,7 @@
     "release"
   ],
   "tsan": [
+    "device_lane",
     "resource",
     "ipc"
   ],
@@ -463,6 +476,7 @@
           "@native",
           "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
           "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/ext2.elf @sysroot/drivers/ext2.elf",
           "file /tests/fs.elf @build/tests/fs.elf"
         ],
         "boot": "fs"
@@ -483,6 +497,7 @@
           "@native",
           "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
           "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/ext2.elf @sysroot/drivers/ext2.elf",
           "file /tests/fswrite.elf @build/tests/fswrite.elf"
         ],
         "boot": "fs-write"
@@ -622,10 +637,10 @@
         ],
         "boot": "ps2"
       },
-      "sendkey_after": "ps2: mouse reporting on, with a wheel",
+      "sendkey_after": "input: subscription ready",
       "mousemove": "-5,0",
       "mousewheel": "-1",
-      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'input: the pointer moved, x -5' --marker 'input: the wheel turned, -1' --marker 'input: a client read a keystroke through the protocol'",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'input: the pointer moved, x -5' --marker 'input: the wheel turned, -1' --marker 'input: a client read a keystroke through the protocol' --unordered --marker 'ps2: received bus interrupt'",
       "artifact": "$(BUILD)/$(CHECK).log"
     },
     "lcompat": {
@@ -673,7 +688,8 @@
           "file /etc/aether/boot.conf @generated/boot.conf",
           "file /tests/blockgone.elf @build/tests/blockgone.elf",
           "file /tests/inputgone.elf @build/tests/inputgone.elf",
-          "file /tests/displaygone.elf @build/tests/displaygone.elf"
+          "file /tests/displaygone.elf @build/tests/displaygone.elf",
+          "file /tests/unplug.elf @build/tests/unplug.elf"
         ],
         "boot": "device-unplug"
       }
@@ -848,6 +864,123 @@
         ],
         "boot": "sound"
       }
+    },
+    "device": {
+      "mode": "smoke",
+      "architectures": [
+        "x86_64"
+      ],
+      "expect": "device: negotiation, RPC, keyboard and shared lanes passed",
+      "qmp_actions": "tests/fixtures/tty-keys.json",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
+          "file /drivers/tty.elf @sysroot/drivers/tty.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/device.elf @build/tests/device.elf"
+        ],
+        "boot": "device"
+      }
+    },
+    "ramfs": {
+      "mode": "smoke",
+      "expect": "ramfs: archive, shared mapping, move and unlink passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/ramfs.elf @sysroot/drivers/ramfs.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/ramfs.elf @build/tests/ramfs.elf"
+        ],
+        "boot": "ramfs"
+      }
+    },
+    "snapshot": {
+      "mode": "smoke",
+      "expect": "snapshot: self, isolated memory and child status passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/snapshot.elf @build/tests/snapshot.elf"
+        ],
+        "boot": "snapshot"
+      }
+    },
+    "port": {
+      "mode": "smoke",
+      "expect": "port: shared SDK, streams, inherited descriptors, poll and dynamic exec passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /lib/libport.so.1 @sysroot/usr/lib/libport.so.1",
+          "file /drivers/ramfs.elf @sysroot/drivers/ramfs.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/port.elf @build/tests/port.elf"
+        ],
+        "boot": "port"
+      }
+    },
+    "topology": {
+      "mode": "smoke",
+      "architectures": [
+        "x86_64"
+      ],
+      "timeout": "15",
+      "qemu_extra": "-device pcie-pci-bridge,id=bridge -device pci-testdev,bus=bridge -device pci-testdev,bus=bridge",
+      "expect": "topology: lazy PCI grants, per-parent binding and removal passed",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --forbid 'topology: check' --forbid 'bus: cannot attach' --marker 'topology: lazy PCI grants'",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/topology.elf @build/tests/topology.elf"
+        ],
+        "boot": "topology"
+      }
+    },
+    "keyboard-shell": {
+      "mode": "smoke",
+      "architectures": [
+        "x86_64"
+      ],
+      "timeout": "25",
+      "expect": "/dev/tty",
+      "qemu_extra": "-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,port=1,id=kbd",
+      "qmp_actions": "tests/fixtures/keyboard-shell.json",
+      "verify": "tests/run.py verify fbcon --text x86_64 --text 'uname -m' --forbid '/drivers/blockserver.elf'",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_keyboard-shell_screendump)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf",
+          "file /drivers/xhci.elf @sysroot/drivers/xhci.elf",
+          "file /drivers/usbhid.elf @sysroot/drivers/usbhid.elf",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /drivers/tty.elf @sysroot/drivers/tty.elf",
+          "file /drivers/ramfs.elf @sysroot/drivers/ramfs.elf",
+          "file /lib/libport.so.1 @sysroot/usr/lib/libport.so.1 0755",
+          "file /bin/dash @sysroot/bin/dash",
+          "file /bin/busybox @sysroot/bin/busybox",
+          "link /bin/uname busybox",
+          "link /bin/tty busybox"
+        ],
+        "boot": "keyboard-shell"
+      }
+    },
+    "commands": {
+      "mode": "smoke",
+      "image": "$(USER_INITRAMFS)",
+      "console": true,
+      "expect": "native-9-passed",
+      "timeout": "18"
     }
   },
   "native": {
@@ -958,83 +1091,84 @@
     "boot": {
       "native": [
         "bus /sbin/ambus.elf",
-        "dtb service /drivers/dtb.elf",
-        "dtb await platform/dtb"
+        "bind platform/dtb match=dtb auto /drivers/dtb.elf"
       ],
       "console": [
-        "admin driver /drivers/console.elf",
-        "await console/0"
+        "bind console/serial match=platform:serial /drivers/console.elf",
+        "await console/serial"
       ]
     }
   },
   "boots": {
     "block": [
       "@native",
-      "driver /drivers/blockserver.elf",
+      "bind block/* match=virtio:2 on=usb/device/* /drivers/blockserver.elf",
       "await block/0",
       "service /tests/block.elf"
     ],
     "lcompat": [
       "@native",
-      "driver /tests/lcompat-lifetime.elf",
-      "wait /tests/lcompat-lifetime.elf"
+      "bind test/pci match=pci:v00001B36d00000005* auto /tests/lcompat-lifetime.elf"
     ],
     "fs-write": [
       "@native",
-      "driver /drivers/blockserver.elf",
+      "bind block/* match=virtio:2 on=usb/device/* /drivers/blockserver.elf",
+      "bind fs/* per=block/id/* per=block/volatile/* need=block/0 /drivers/ext2.elf",
       "await fs/0",
       "service /tests/fswrite.elf"
     ],
     "fs": [
       "@native",
-      "driver /drivers/blockserver.elf",
+      "bind block/* match=virtio:2 on=usb/device/* /drivers/blockserver.elf",
+      "bind fs/* per=block/id/* per=block/volatile/* need=block/0 /drivers/ext2.elf",
       "await fs/0",
       "service /tests/fs.elf"
     ],
     "simple-fbcon": [
       "@native",
-      "driver /drivers/simple.elf",
-      "service /drivers/fbcon.elf"
+      "bind display/simple match=platform:fb auto /drivers/simple.elf",
+      "bind console/framebuffer match=virtual auto /drivers/fbcon.elf"
     ],
     "fbcon-handover": [
       "@native",
-      "driver /drivers/simple.elf",
-      "service /drivers/fbcon.elf",
+      "bind display/simple match=platform:fb auto /drivers/simple.elf",
+      "bind console/framebuffer match=virtual auto /drivers/fbcon.elf",
       "await console/framebuffer",
-      "driver /drivers/display.elf"
+      "bind display/0 match=virtio:16 /drivers/display.elf",
+      "await display/0"
     ],
     "fbcon": [
       "@native",
-      "driver /drivers/display.elf",
-      "service /drivers/fbcon.elf"
+      "bind display/0 match=virtio:16 auto /drivers/display.elf",
+      "bind console/framebuffer match=virtual auto /drivers/fbcon.elf"
     ],
     "display": [
       "@native",
-      "driver /drivers/blockserver.elf",
-      "driver /drivers/display.elf"
+      "bind block/* match=virtio:2 on=usb/device/* /drivers/blockserver.elf",
+      "bind display/0 match=virtio:16 auto /drivers/display.elf"
     ],
     "drm": [
       "@native",
-      "driver /drivers/display.elf",
+      "bind display/0 match=virtio:16 auto /drivers/display.elf",
       "await display/0",
       "service /tests/drm.elf"
     ],
     "scroll": [
       "@native",
-      "driver /drivers/display.elf",
-      "service /drivers/fbcon.elf",
+      "bind display/0 match=virtio:16 auto /drivers/display.elf",
+      "bind console/framebuffer match=virtual auto /drivers/fbcon.elf",
       "service /tests/scroll.elf"
     ],
     "virgl": [
       "@native",
-      "driver /drivers/blockserver.elf",
-      "driver /drivers/display.elf",
+      "bind block/* match=virtio:2 on=usb/device/* /drivers/blockserver.elf",
+      "bind display/0 match=virtio:16 auto /drivers/display.elf",
       "await display/0",
       "service /tests/virgl.elf"
     ],
     "ps2": [
       "bus /sbin/ambus.elf",
-      "driver /drivers/ps2.elf",
+      "bind input/0 match=platform:ps2 /drivers/ps2.elf",
       "service /tests/input.elf all"
     ],
     "entropy": [
@@ -1051,45 +1185,86 @@
       "@console",
       "service /tests/blockgone.elf",
       "service /tests/inputgone.elf",
-      "service /tests/displaygone.elf"
+      "service /tests/displaygone.elf",
+      "program /tests/unplug.elf"
     ],
     "net-late": [
       "@native",
       "service /tests/netwait.elf",
       "await netwait/ready",
-      "driver /drivers/netserver.elf"
+      "bind net/0 match=virtual match=virtio:1 admin /drivers/netserver.elf"
     ],
     "rtw88-runtime": [
       "@native",
-      "driver /tests/rtw88-runtime.elf"
+      "bind test/rtw88 match=virtual archive auto /tests/rtw88-runtime.elf"
     ],
     "usb-enumeration": [
       "@native",
-      "driver /drivers/xhci.elf"
+      "bind usb/device/* match=pci:*bc0Csc03i30 auto /drivers/xhci.elf"
     ],
     "usb-msc": [
       "bus /sbin/ambus.elf",
-      "driver /drivers/xhci.elf",
-      "driver /drivers/blockserver.elf",
+      "bind usb/device/* match=pci:*bc0Csc03i30 auto /drivers/xhci.elf",
+      "bind block/* match=virtio:2 on=usb/device/* filter=usb:*ic08isc06ip50* auto /drivers/blockserver.elf",
       "service /tests/block.elf"
     ],
     "usb-rndis": [
       "@native",
-      "driver /drivers/xhci.elf",
-      "driver /drivers/netserver.elf --dhcp"
+      "bind usb/device/* match=pci:*bc0Csc03i30 auto /drivers/xhci.elf",
+      "bind net/0 match=virtual match=virtio:1 on=usb/device/* filter=usb:*ic02isc02ipFF* filter=usb:*icE0isc01ip03* filter=usb:*icEFisc04ip01* admin auto /drivers/netserver.elf --dhcp"
     ],
     "lcompat-usb": [
       "@native",
-      "driver /drivers/xhci.elf",
-      "admin driver /drivers/netserver.elf",
+      "bind usb/device/* match=pci:*bc0Csc03i30 auto /drivers/xhci.elf",
+      "bind net/0 match=virtual match=virtio:1 admin /drivers/netserver.elf",
       "await net/0",
-      "admin driver /tests/lcompat-usb-driver.elf"
+      "bind test/usb per=usb/device/* filter=usb:v0627p0001* admin archive auto /tests/lcompat-usb-driver.elf"
     ],
     "sound": [
       "@native",
-      "driver /drivers/virtio-sound.elf",
+      "bind sound/0 match=virtio:25 /drivers/virtio-sound.elf",
       "await sound/0",
       "service /tests/sound.elf"
+    ],
+    "topology": [
+      "@native",
+      "bind leaf/* per=probe/* need=probe/* /tests/topology.elf leaf",
+      "bind probe/* per=pci/* filter=pci:v00001B36d00000005* /tests/topology.elf pci",
+      "program /tests/topology.elf"
+    ],
+    "keyboard-shell": [
+      "@native",
+      "@console",
+      "bind usb/device/* match=pci:*bc0Csc03i30 /drivers/xhci.elf",
+      "bind input/1 need=usb/device/* on=usb/device/* filter=usb:*ic03* /drivers/usbhid.elf",
+      "bind block/* on=usb/device/* filter=usb:*ic08* auto /drivers/blockserver.elf",
+      "bind display/0 match=virtio:16 /drivers/display.elf",
+      "bind console/framebuffer match=virtual need=display/0 /drivers/fbcon.elf",
+      "bind tty/0 match=virtual on=console/* on=input/* need=console/serial need=input/1 need=console/framebuffer /drivers/tty.elf",
+      "bind fs/root match=virtual archive /drivers/ramfs.elf",
+      "await tty/0",
+      "program /bin/dash -i"
+    ],
+    "device": [
+      "@native",
+      "@console",
+      "bind input/0 match=platform:ps2 /drivers/ps2.elf",
+      "bind tty/0 match=virtual on=console/* on=input/* need=input/0 need=console/serial /drivers/tty.elf",
+      "program /tests/device.elf"
+    ],
+    "ramfs": [
+      "@native",
+      "bind fs/root match=virtual archive /drivers/ramfs.elf",
+      "service /tests/ramfs.elf"
+    ],
+    "port": [
+      "@native",
+      "bind fs/root match=virtual archive /drivers/ramfs.elf",
+      "program /tests/port.elf"
+    ],
+    "snapshot": [
+      "bus /sbin/ambus.elf",
+      "program /tests/snapshot.elf"
     ]
   },
   "source_groups": {
@@ -1189,6 +1364,8 @@
       ],
       "libraries": [
         "driver",
+        "device",
+        "native",
         "sys"
       ]
     },
@@ -1256,13 +1433,38 @@
         "sys"
       ]
     },
+    "topology": {
+      "profile": "native",
+      "sources": [
+        "tests/user/topology.c"
+      ],
+      "libraries": [
+        "device",
+        "native",
+        "sys"
+      ]
+    },
+    "unplug": {
+      "profile": "native",
+      "sources": [
+        "tests/user/unplug.c"
+      ],
+      "libraries": [
+        "drmdrv",
+        "driver",
+        "device",
+        "native",
+        "sys"
+      ]
+    },
     "blockgone": {
       "profile": "native",
       "sources": [
         "tests/user/blockgone.c"
       ],
       "libraries": [
-        "driver",
+        "device",
+        "native",
         "sys"
       ]
     },
@@ -1273,6 +1475,8 @@
       ],
       "libraries": [
         "driver",
+        "device",
+        "native",
         "sys"
       ]
     },
@@ -1305,7 +1509,6 @@
         "-Idrivers/lcompat/lkl/include",
         "-include",
         "drivers/lcompat/lkl/include/lkl-build.h",
-        "-Itests/fixtures/lcompat-usb/include",
         "-Idrivers/usb/include",
         "-isystem",
         "{sysroot}/usr/lib/lcompat/rtw88/include",
@@ -1334,6 +1537,50 @@
       "cflags": [
         "-Idrivers/sound/libsnd/include"
       ]
+    },
+    "device": {
+      "profile": "native",
+      "sources": [
+        "tests/user/device.c"
+      ],
+      "libraries": [
+        "device",
+        "native",
+        "sys"
+      ]
+    },
+    "ramfs": {
+      "profile": "native",
+      "sources": [
+        "tests/user/ramfs.c"
+      ],
+      "libraries": [
+        "device",
+        "native",
+        "sys"
+      ]
+    },
+    "port": {
+      "profile": "port",
+      "sources": [
+        "tests/user/port.c"
+      ],
+      "libraries": [
+        "port",
+        "device",
+        "native",
+        "sys"
+      ]
+    },
+    "snapshot": {
+      "profile": "native",
+      "sources": [
+        "tests/user/snapshot.c"
+      ],
+      "libraries": [
+        "native",
+        "sys"
+      ]
     }
   },
   "platforms": {
@@ -1344,13 +1591,17 @@
         "components": [
           "libsys",
           "libnative",
+          "libdevice",
           "libdriver",
           "libvirtio",
+          "libusb",
           "virtio-blk",
           "ambus",
+          "bus",
           "init",
           "dtb",
-          "blockserver"
+          "blockserver",
+          "ext2"
         ],
         "programs": [
           "block",
@@ -1407,13 +1658,17 @@
         "components": [
           "libsys",
           "libnative",
+          "libdevice",
           "libdriver",
           "libvirtio",
+          "libusb",
           "virtio-blk",
           "ambus",
+          "bus",
           "init",
           "dtb",
-          "blockserver"
+          "blockserver",
+          "ext2"
         ],
         "programs": [
           "block",

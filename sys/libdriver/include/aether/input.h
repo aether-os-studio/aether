@@ -1,9 +1,9 @@
 #ifndef AETHER_INPUT_H
 #define AETHER_INPUT_H
 
-#include <aether/ipc.h>
+#include <aether/libdevice.h>
 
-#define AETHER_INPUT_VERSION 0x494e0003U
+#define AETHER_INPUT_VERSION 0x494e0004U
 
 /* The names a device answers to. */
 #define AETHER_INPUT_NAME_MAX 80U
@@ -80,85 +80,20 @@ struct aether_input_event {
     int32_t value;
 };
 
-/* One conversation with the input service. */
-enum aether_input_operation {
-    /* How many devices there are, so that a reader can walk them. */
-    AETHER_INPUT_COUNT = 1,
-    /* `device` names one, and the reply carries its description as a memory
-     * object the service made. */
-    AETHER_INPUT_DESCRIBE,
-    /* `device` names one and `length` is how many events the caller would like;
-       the reply carries however many there were, as a memory object, and the
-       count comes back in `length` -- zero when nothing has happened, and zero
-       leaves the caller holding no memory at all rather than an empty one. */
-    AETHER_INPUT_READ,
-    /* `device` names one, and the reply says how many events are waiting for it
-       in `length` -- without taking any of them. */
-    AETHER_INPUT_PENDING
-};
-
-/* The last operation there is. */
-#define AETHER_INPUT_OPERATION_MAX AETHER_INPUT_PENDING
-
-struct aether_input_control {
-    uint32_t version;
-    uint32_t operation;
-    int32_t status;
-    /* Which device the request is about. */
+/* One aligned event record never straddles the end of the data ring. */
+struct aether_input_sample {
+    struct aether_input_event event;
     uint32_t device;
-    /* Out: the number of events in the reply, for a read, and the size of the
-     * description, for a describe. In: how many events a read would like. */
-    uint64_t length;
-    uint64_t reserved[5];
+    uint32_t flags;
+};
+#define AETHER_INPUT_LOST 1U
+#define AETHER_INPUT_EVENTS 1U
+
+enum aether_input_operation {
+    AETHER_INPUT_COUNT = DEVICE_FIRST_METHOD,
+    AETHER_INPUT_DESCRIBE
 };
 
-/* The requests a program makes of an event node, and the numbers it spells them
- * with. */
-#define AETHER_INPUT_IOCTL_TYPE_SHIFT 8U
-#define AETHER_INPUT_IOCTL_NUMBER_SHIFT 0U
-#define AETHER_INPUT_IOCTL_SIZE_SHIFT 16U
-#define AETHER_INPUT_IOCTL_SIZE_MASK 0x3fffU
-#define AETHER_INPUT_IOCTL_NUMBER_MASK 0xffU
-#define AETHER_INPUT_IOCTL_DIRECTION_SHIFT 30U
-/* The type every one of them has, which is `'E'` -- evdev's letter. */
-#define AETHER_INPUT_IOCTL_TYPE 0x45U
-/* What the numbers are, once the type is known to be this one. */
-#define AETHER_INPUT_IOCTL_VERSION 0x01U
-#define AETHER_INPUT_IOCTL_ID 0x02U
-#define AETHER_INPUT_IOCTL_REPEAT 0x03U
-#define AETHER_INPUT_IOCTL_KEYCODE 0x04U
-#define AETHER_INPUT_IOCTL_NAME 0x06U
-#define AETHER_INPUT_IOCTL_PHYS 0x07U
-#define AETHER_INPUT_IOCTL_UNIQ 0x08U
-#define AETHER_INPUT_IOCTL_PROPERTIES 0x09U
-#define AETHER_INPUT_IOCTL_MT_SLOTS 0x0aU
-/* The state of what a device controls rather than what it reports: which keys
- * are down, which lights are on, which switches are closed. */
-#define AETHER_INPUT_IOCTL_KEY_STATE 0x18U
-#define AETHER_INPUT_IOCTL_LED_STATE 0x19U
-#define AETHER_INPUT_IOCTL_SND_STATE 0x1aU
-#define AETHER_INPUT_IOCTL_SW_STATE 0x1bU
-/* `EVIOCGBIT(event_type, length)` is this plus the type: zero asks which event
- * types the device has at all, and any other asks which codes of that type it
- * can report. */
-#define AETHER_INPUT_IOCTL_BIT_BASE 0x20U
-#define AETHER_INPUT_IOCTL_TYPE_LIMIT 0x20U
-/* `EVIOCGABS(axis)`, one per axis of an absolute device. */
-#define AETHER_INPUT_IOCTL_ABS_BASE 0x40U
-#define AETHER_INPUT_IOCTL_ABS_LIMIT 0x80U
-/* `EVIOCSFF` and the rest of the force-feedback range, which is a device
- * being told something rather than asked. */
-#define AETHER_INPUT_IOCTL_FF_BASE 0x80U
-/* The version evdev's own protocol is at, which is what `EVIOCGVERSION`
- * answers. */
-#define AETHER_INPUT_IOCTL_EVDEV_VERSION 0x010001
-/* EVIOCREVOKE takes a zero by value even though it uses _IOW. */
-#define AETHER_INPUT_IOCTL_REVOKE 0x40044591U
-
-int aether_input_request(aether_handle_t endpoint, aether_handle_t reply,
-                         uint32_t operation, uint32_t device, uint64_t length,
-                         uint64_t cookie);
-int aether_input_decode(const struct aether_completion *completion,
-                        struct aether_input_control *control);
-
+int input_describe(struct device_session *session, uint32_t index,
+                   struct aether_input_device *description);
 #endif

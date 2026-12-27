@@ -7,6 +7,7 @@
 #include <aether/net-link.h>
 #include <aether/ambus.h>
 #include <aether/syscall.h>
+#include <aether/wait-set.h>
 #include <errno.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
@@ -684,6 +685,7 @@ static void run(void *arg) {
     struct lcompat_net *net = arg;
     int last_error = 0;
     uint64_t next_scan = 0, next_radio = 0;
+    struct uwait_set waits = {0};
     while (!atomic_load(&net->stopping)) {
         bool poll_packets = atomic_load(&net->packet_failed);
         bool packets_ready = false;
@@ -733,19 +735,17 @@ static void run(void *arg) {
             }
         }
         if (!work) {
-            struct aether_queue_wait waits[AETHER_WAIT_MAX_QUEUES] = {
-                {net->packet_queue, AETHER_QUEUE_WAIT_NEXT}};
-            size_t count = 1;
+            uwait_reset(&waits);
+            if (uwait_add(&waits, net->packet_queue, AETHER_QUEUE_WAIT_NEXT))
+                break;
             uint64_t deadline = next_scan;
             if (net->relay && next_radio < deadline)
                 deadline = next_radio;
             bool retry = poll_packets && net->interfaces;
             for (struct interface *i = net->interfaces; i; i = i->next) {
                 /* Writable sockets and remote queue space have no wake here. */
-                if (!i->tx_size && !i->tx_ack && count < AETHER_WAIT_MAX_QUEUES)
-                    waits[count++] = (struct aether_queue_wait){
-                        i->queue, AETHER_QUEUE_WAIT_NEXT};
-                else
+                if (i->tx_size || i->tx_ack ||
+                    uwait_add(&waits, i->queue, AETHER_QUEUE_WAIT_NEXT))
                     retry = true;
                 bool carrier = (i->identity.flags & AETHER_LINK_CARRIER) != 0;
                 retry |= i->rx_size || i->publish || i->carrier != carrier;
@@ -754,9 +754,10 @@ static void run(void *arg) {
             }
             if (retry && now + RETRY_NS < deadline)
                 deadline = now + RETRY_NS;
-            (void)aether_wait_queues(waits, count, deadline);
+            (void)uwait_until(&waits, deadline);
         }
     }
+    uwait_destroy(&waits);
     wifi_relay_free(net->relay);
     while (net->interfaces) {
         struct interface *i = net->interfaces;

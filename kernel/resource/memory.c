@@ -294,6 +294,13 @@ struct memory *memory_snapshot(struct memory *source) {
     copy->private_anonymous = source->private_anonymous;
     copy->cow = true;
     uint64_t flags = spin_lock_irqsave(&source->lock);
+    /* A concurrent MAP_SHARED can promote an object after the clone's
+     * initial test. A live close notification needs a stable shared page. */
+    if (source->futex_guards) {
+        spin_unlock_irqrestore(&source->lock, flags);
+        resource_put(&copy->resource);
+        return NULL;
+    }
     bool valid = source->size == copy->size;
     if (valid && source->backing != NULL) {
         valid = resource_get(&source->backing->resource);
@@ -405,7 +412,7 @@ int memory_set_pager(struct memory *memory, struct channel *pager,
         return AETHER_LIMIT;
     }
     uint64_t flags = spin_lock_irqsave(&memory->lock);
-    if (memory->pager != NULL) {
+    if (memory->pager != NULL || memory->futex_guards) {
         spin_unlock_irqrestore(&memory->lock, flags);
         resource_put(channel_resource(pager));
         (void)heap_free(state);

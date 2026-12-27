@@ -77,8 +77,13 @@ int aether_dma_run(aether_handle_t memory, uint32_t index,
                    struct aether_dma_run *run);
 
 int64_t aether_dma_create_runs(aether_handle_t device, size_t size);
-/* Drivers can obtain an individual PCI BAR. */
-int64_t aether_pci_open_bar(uint32_t index);
+/* Route a declared interrupt to a notification channel. Zero removes a
+ * route. The interrupt cookie and sender_program == 0 identify a wakeup. */
+/* Return the first log sequence for exclusive UART ownership. */
+int64_t aether_device_console_claim(aether_handle_t authority,
+                                    aether_handle_t uart);
+int aether_device_irq(aether_handle_t authority, uint32_t index, uint32_t line,
+                      aether_handle_t channel, uint64_t cookie);
 int64_t aether_device_open(aether_handle_t authority, uint32_t index);
 int aether_device_access(aether_handle_t device, bool enable);
 /* Read 1, 2 or 4 bytes of a catalog device's configuration space, such as a

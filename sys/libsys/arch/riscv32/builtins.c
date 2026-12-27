@@ -38,11 +38,11 @@ long long __divdi3(long long numerator, long long denominator) {
     unsigned long long right = (unsigned long long)denominator;
     int negative = (int)((numerator < 0) != (denominator < 0));
     if (numerator < 0)
-        left = (unsigned long long)-(long long)left;
+        left = 0ULL - left;
     if (denominator < 0)
-        right = (unsigned long long)-(long long)right;
+        right = 0ULL - right;
     unsigned long long quotient = __udivdi3(left, right);
-    return negative != 0 ? -(long long)quotient : (long long)quotient;
+    return (long long)(negative ? 0ULL - quotient : quotient);
 }
 
 long long __moddi3(long long numerator, long long denominator) {
@@ -50,9 +50,20 @@ long long __moddi3(long long numerator, long long denominator) {
     unsigned long long right = (unsigned long long)denominator;
     int negative = (int)(numerator < 0);
     if (numerator < 0)
-        left = (unsigned long long)-(long long)left;
+        left = 0ULL - left;
     if (denominator < 0)
-        right = (unsigned long long)-(long long)right;
+        right = 0ULL - right;
     unsigned long long remainder = __umoddi3(left, right);
     return negative != 0 ? -(long long)remainder : (long long)remainder;
+}
+
+/* RV32D converts each 32-bit half exactly. Only the final addition rounds.
+ * A signed high half also handles negative values, including INT64_MIN. */
+double __floatdidf(int64_t value) {
+    int32_t high = (int32_t)((uint64_t)value >> 32);
+    return (double)high * 0x1p32 + (double)(uint32_t)value;
+}
+
+double __floatundidf(uint64_t value) {
+    return (double)(uint32_t)(value >> 32) * 0x1p32 + (double)(uint32_t)value;
 }

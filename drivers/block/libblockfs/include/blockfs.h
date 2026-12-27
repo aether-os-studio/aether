@@ -6,8 +6,6 @@
 
 /* Largest block size a request can stage in its private buffers. */
 #define BLOCKFS_BLOCK_MAX 4096U
-/* Group descriptors retained in memory; larger filesystems are rejected. */
-#define BLOCKFS_GROUP_MAX 1024U
 /* Indirect chain depth (single, double and triple indirection). */
 #define BLOCKFS_LEVEL_MAX 3U
 /* Depth of the block-tree walker used by truncate and unlink. */
@@ -61,7 +59,8 @@ struct blockfs {
     bool filetype;
     bool linux_ids;
     bool ready;
-    struct blockfs_group group[BLOCKFS_GROUP_MAX];
+    struct blockfs_group *group;
+    uint32_t transfer_size;
     uint8_t superblock[1024];
 };
 
@@ -230,8 +229,8 @@ struct blockfs_request {
 
 int blockfs_mount(struct blockfs *fs, struct blockfs_request *request,
                   blockfs_read read, blockfs_write write, blockfs_flush flush,
-                  void *disk, uint64_t sectors, blockfs_done done,
-                  void *context);
+                  void *disk, uint64_t sectors, uint32_t transfer_size,
+                  blockfs_done done, void *context);
 
 /* Begin a request. */
 int blockfs_start(struct blockfs *fs, struct blockfs_request *request,

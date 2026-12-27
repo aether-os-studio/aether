@@ -371,8 +371,8 @@ bool scheduler_program_quiescent(const struct thread *anchor) {
     for (size_t index = 0; index < cpu_count(); ++index) {
         struct run_queue *queue = &cpu_get(index)->run_queue;
         uint64_t flags = spin_lock_irqsave(&queue->lock);
-        bool active =
-            queue->current != NULL && queue->current->group == anchor->group;
+        bool active = queue->current != NULL && queue->current != anchor &&
+                      queue->current->group == anchor->group;
         spin_unlock_irqrestore(&queue->lock, flags);
         if (active)
             return false;
@@ -521,10 +521,18 @@ int thread_snapshot_begin(struct thread *thread,
     if (state == AETHER_THREAD_DEAD || state == AETHER_THREAD_STOPPING ||
         !resource_has_capabilities(&thread->resource)) {
         result = AETHER_CLOSED;
-    } else if (state == AETHER_THREAD_BLOCKED && thread->wait == NULL &&
-               !thread->snapshot_active) {
+    } else if ((state == AETHER_THREAD_BLOCKED ||
+                (thread == thread_current() &&
+                 state == AETHER_THREAD_RUNNING)) &&
+               thread->wait == NULL && !thread->snapshot_active) {
+        /* The caller is already stopped in its syscall frame. Save lazy
+         * vector state before taking a snapshot of the calling thread. */
         thread->snapshot_active = true;
+        if (state == AETHER_THREAD_RUNNING)
+            arch_thread_state_save(thread);
         arch_thread_frame_load(thread, registers);
+        if (state == AETHER_THREAD_RUNNING)
+            arch_thread_state_restore(thread);
         result = AETHER_OK;
     }
     spin_unlock_irqrestore(&cpu->run_queue.lock, flags);
@@ -535,9 +543,12 @@ int thread_snapshot_begin(struct thread *thread,
 int thread_snapshot_end(struct thread *thread) {
     uint64_t flags;
     struct cpu *cpu = lock_thread(thread, &flags);
-    int result = atomic_load_explicit(&thread->state, memory_order_relaxed) ==
-                             AETHER_THREAD_BLOCKED &&
-                         resource_has_capabilities(&thread->resource)
+    unsigned int state =
+        atomic_load_explicit(&thread->state, memory_order_relaxed);
+    bool stopped =
+        state == AETHER_THREAD_BLOCKED ||
+        (thread == thread_current() && state == AETHER_THREAD_RUNNING);
+    int result = stopped && resource_has_capabilities(&thread->resource)
                      ? AETHER_OK
                      : AETHER_CLOSED;
     thread->snapshot_active = false;

@@ -50,7 +50,7 @@ int aether_main(const struct aether_bootstrap *boot) {
     umalloc_stats(&before);
     for (unsigned int pass = 0; pass < 2; ++pass) {
         decline = pass == 0;
-        if (lcompat_pci_probe(boot->devices) != AETHER_OK)
+        if (lcompat_pci_probe(boot->ddi) != AETHER_OK)
             return AETHER_FAULT;
         lcompat_pci_remove();
         umalloc_stats(&after);

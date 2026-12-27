@@ -1,3 +1,4 @@
+#include <aether/ddi.h>
 #include "gpu.h"
 #include "device.h"
 #include <aether/string.h>
@@ -283,7 +284,7 @@ static int virgl_probe(struct virtio_display *state) {
     uintptr_t mapping = 0;
     struct virtio_gpu_resource_unref destroy;
     int64_t allocated =
-        aether_dma_create(state->gpu.transport.device, VIRGL_PROBE_BYTES);
+        ddi_dma_create(state->gpu.transport.device, VIRGL_PROBE_BYTES);
     if (allocated < 0) {
         result = (int)allocated;
         goto cleanup;
@@ -560,9 +561,8 @@ static int device_mode(void *opaque, uint32_t output,
 
 static int64_t device_memory(void *opaque, size_t size, bool contiguous) {
     struct virtio_display *state = opaque;
-    return contiguous
-               ? aether_dma_create(state->gpu.transport.device, size)
-               : aether_dma_create_runs(state->gpu.transport.device, size);
+    return contiguous ? ddi_dma_create(state->gpu.transport.device, size)
+                      : ddi_dma_create_runs(state->gpu.transport.device, size);
 }
 
 static int device_create_2d(void *opaque, uint32_t resource, uint32_t format,

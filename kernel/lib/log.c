@@ -41,6 +41,27 @@ static struct log_record log_records[LOG_RECORDS];
 /* The sequence the next record will be given, and therefore the number one past
  * the newest that exists. */
 static uint64_t log_next = 1;
+static struct memory *console_owner;
+
+/* Hand off at an exact record boundary. All records from this sequence
+ * onward go through the user driver. Dropping the device restores boot I/O. */
+uint64_t log_delegate(struct memory *owner) {
+    uint64_t flags = spin_lock_irqsave(&console_lock);
+    uint64_t since = 0;
+    if (!console_owner) {
+        console_owner = owner;
+        since = log_next;
+    }
+    spin_unlock_irqrestore(&console_lock, flags);
+    return since;
+}
+
+void log_reclaim(struct memory *owner) {
+    uint64_t flags = spin_lock_irqsave(&console_lock);
+    if (!owner || owner == console_owner)
+        console_owner = NULL;
+    spin_unlock_irqrestore(&console_lock, flags);
+}
 
 /* The priority a record carries, in the numbering a reader of /dev/kmsg knows:
  * the facility in the bits above the level. */
@@ -78,7 +99,7 @@ static void remember(enum log_level level, const char *text, size_t length,
 
 static void log_emit(enum log_level level, const char *text, size_t length) {
     uint64_t flags = spin_lock_irqsave(&console_lock);
-    if (begin_line(level)) {
+    if (!console_owner && begin_line(level)) {
         for (size_t index = 0; index < length; ++index) {
             unsigned char character = (unsigned char)text[index];
             arch_console_putc(character == '\n' || character == '\t' ||
@@ -105,8 +126,9 @@ void log_stream(enum log_level level, const char *message, size_t length) {
     uint64_t flags = spin_lock_irqsave(&console_lock);
     while (length != 0) {
         size_t count = MIN(length, (size_t)LOG_TEXT_MAX);
-        for (size_t index = 0; index < count; ++index)
-            arch_console_putc(message[index]);
+        if (!console_owner)
+            for (size_t index = 0; index < count; ++index)
+                arch_console_putc(message[index]);
         remember(level, message, count, true);
         message += count;
         length -= count;
@@ -290,6 +312,7 @@ size_t log_read(uint64_t since, char *out, size_t capacity,
 
 NORETURN void kernel_fatal(const char *message) {
     (void)arch_irq_save();
+    log_reclaim(NULL);
     log_printf(LOG_ERROR, "unrecoverable kernel failure: %s", message);
     arch_halt();
 }

@@ -26,10 +26,22 @@ packages:
           AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "libnative"]
+  - name: aether-libdevice
+    architecture: "@OPTION:arch@"
+    from_source: sys
+    pkgs_required: ["aether-libnative"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "libdevice"]
   - name: aether-libdriver
     architecture: "@OPTION:arch@"
-    from_source: drivers
-    pkgs_required: ["aether-libsys"]
+    from_source: sys
+    pkgs_required: ["aether-libdevice"]
     build:
       - containerless: true
         environ:
@@ -62,10 +74,34 @@ packages:
           AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "ambus"]
+  - name: aether-bus
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libdevice"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "bus"]
+  - name: aether-ramfs
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libdevice"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "ramfs"]
   - name: aether-init
     architecture: "@OPTION:arch@"
     from_source: user
-    pkgs_required: ["aether-libdriver"]
+    pkgs_required: ["aether-libdevice"]
     build:
       - containerless: true
         environ:
@@ -88,6 +124,19 @@ packages:
           AETHER_SOURCE: "@THIS_SOURCE_DIR@"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "liblcompat"]
+  - name: aether-tty
+    labels: [config-TTY]
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libdriver"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "tty"]
   - name: aether-console
     labels: [config-CONSOLE]
     architecture: "@OPTION:arch@"
@@ -119,7 +168,7 @@ packages:
   - name: aether-libvirtio
     architecture: "@OPTION:arch@"
     from_source: drivers
-    pkgs_required: ["aether-libsys"]
+    pkgs_required: ["aether-libdriver"]
     build:
       - containerless: true
         environ:
@@ -205,6 +254,19 @@ packages:
           AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "virtio-blk"]
+  - name: aether-ext2
+    labels: [config-EXT2]
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-libdevice"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "ext2"]
   - name: aether-blockserver
     labels: [config-BLOCKSERVER]
     architecture: "@OPTION:arch@"

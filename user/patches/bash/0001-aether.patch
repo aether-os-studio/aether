@@ -1,0 +1,112 @@
+diff -rN -U0 bash-5.2.37/builtins/read.def mod-bash-5.2.37/builtins/read.def
+--- bash-5.2.37/builtins/read.def
++++ mod-bash-5.2.37/builtins/read.def
+@@ -476 +476 @@
+-#if defined (HAVE_SELECT)
++#if defined (HAVE_SELECT) || defined (HAVE_POLL)
+diff -rN -U0 bash-5.2.37/include/posixwait.h mod-bash-5.2.37/include/posixwait.h
+--- bash-5.2.37/include/posixwait.h
++++ mod-bash-5.2.37/include/posixwait.h
+@@ -37 +37 @@
+-#if !defined (_POSIX_VERSION)
++#if !defined (_POSIX_VERSION) && !defined (__aether__)
+@@ -53 +53 @@
+-#if defined (_POSIX_VERSION)
++#if (defined (_POSIX_VERSION) || defined (__aether__))
+diff -rN -U0 bash-5.2.37/include/shtty.h mod-bash-5.2.37/include/shtty.h
+--- bash-5.2.37/include/shtty.h
++++ mod-bash-5.2.37/include/shtty.h
+@@ -29 +29 @@
+-#if defined (_POSIX_VERSION) && defined (HAVE_TERMIOS_H) && defined (HAVE_TCGETATTR) && !defined (TERMIOS_MISSING)
++#if (defined (_POSIX_VERSION) || defined (__aether__)) && defined (HAVE_TERMIOS_H) && defined (HAVE_TCGETATTR) && !defined (TERMIOS_MISSING)
+diff -rN -U0 bash-5.2.37/include/timer.h mod-bash-5.2.37/include/timer.h
+--- bash-5.2.37/include/timer.h
++++ mod-bash-5.2.37/include/timer.h
+@@ -24,0 +25 @@
++#include <sys/time.h>
+diff -rN -U0 bash-5.2.37/lib/sh/input_avail.c mod-bash-5.2.37/lib/sh/input_avail.c
+--- bash-5.2.37/lib/sh/input_avail.c
++++ mod-bash-5.2.37/lib/sh/input_avail.c
+@@ -44,0 +45,3 @@
++#if defined (HAVE_POLL)
++#  include <poll.h>
++#endif
+@@ -78 +81,4 @@
+-#if defined (HAVE_SELECT)
++#if defined (HAVE_POLL)
++  struct pollfd input = { .fd = fd, .events = POLLIN };
++  return poll (&input, 1, 0);
++#elif defined (HAVE_SELECT)
+@@ -135 +141,4 @@
+-#if defined (HAVE_PSELECT)
++#if defined (HAVE_POLL)
++      struct pollfd input = { .fd = fd, .events = POLLIN };
++      result = poll (&input, 1, -1);
++#elif defined (HAVE_PSELECT)
+diff -rN -U0 bash-5.2.37/lib/sh/random.c mod-bash-5.2.37/lib/sh/random.c
+--- bash-5.2.37/lib/sh/random.c
++++ mod-bash-5.2.37/lib/sh/random.c
+@@ -37,0 +38 @@
++#include <sys/time.h>
+@@ -93 +94 @@
+-  iv = (u_bits32_t)seedrand;		/* let the compiler truncate */
++  iv = (u_bits32_t)(uintptr_t)seedrand;		/* let the compiler truncate */
+diff -rN -U0 bash-5.2.37/lib/sh/timers.c mod-bash-5.2.37/lib/sh/timers.c
+--- bash-5.2.37/lib/sh/timers.c
++++ mod-bash-5.2.37/lib/sh/timers.c
+@@ -39,0 +40,3 @@
++#if defined (HAVE_POLL)
++#  include <poll.h>
++#endif
+@@ -180 +183 @@
+-#if defined (HAVE_SELECT) || defined (HAVE_PSELECT)
++#if defined (HAVE_SELECT) || defined (HAVE_PSELECT) || defined (HAVE_POLL)
+@@ -186,0 +190,3 @@
++#if defined (HAVE_POLL)
++  struct pollfd input;
++#else
+@@ -188 +194,2 @@
+-#if defined (HAVE_PSELECT)
++#endif
++#if defined (HAVE_PSELECT) || defined (HAVE_POLL)
+@@ -227 +234 @@
+-#if defined (HAVE_PSELECT)
++#if defined (HAVE_PSELECT) || defined (HAVE_POLL)
+@@ -233,0 +241,5 @@
++#if defined (HAVE_POLL)
++  input.fd = t->fd;
++  input.events = POLLIN;
++  r = ppoll (&input, 1, &ts, &blocked_sigs);
++#else
+@@ -244,0 +257 @@
++#endif
+diff -rN -U0 bash-5.2.37/nojobs.c mod-bash-5.2.37/nojobs.c
+--- bash-5.2.37/nojobs.c
++++ mod-bash-5.2.37/nojobs.c
+@@ -859 +859 @@
+-#if !defined (_POSIX_VERSION)
++#if !defined (_POSIX_VERSION) && !defined (__aether__)
+diff -rN -U0 bash-5.2.37/parse.y mod-bash-5.2.37/parse.y
+--- bash-5.2.37/parse.y
++++ mod-bash-5.2.37/parse.y
+@@ -74,0 +75 @@
++extern int count_all_jobs PARAMS((void));
+@@ -2652,0 +2654 @@
++#if defined (HANDLE_MULTIBYTE)
+@@ -2653,0 +2656 @@
++#endif
+diff -rN -U0 bash-5.2.37/shell.c mod-bash-5.2.37/shell.c
+--- bash-5.2.37/shell.c
++++ mod-bash-5.2.37/shell.c
+@@ -370 +370 @@
+-main (argc, argv, env)
++port_main (argc, argv, env)
+diff -rN -U0 bash-5.2.37/y.tab.c mod-bash-5.2.37/y.tab.c
+--- bash-5.2.37/y.tab.c
++++ mod-bash-5.2.37/y.tab.c
+@@ -124,0 +125 @@
++extern int count_all_jobs PARAMS((void));
+@@ -4967,0 +4969 @@
++#if defined (HANDLE_MULTIBYTE)
+@@ -4968,0 +4971 @@
++#endif

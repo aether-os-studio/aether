@@ -1,0 +1,28 @@
+[
+  {
+    "after": "device: type a line",
+    "delay": 0.15,
+    "execute": "send-key",
+    "arguments": {
+      "keys": [
+        {
+          "type": "qcode",
+          "data": "a"
+        }
+      ]
+    }
+  },
+  {
+    "after": "device: type a line",
+    "delay": 0.15,
+    "execute": "send-key",
+    "arguments": {
+      "keys": [
+        {
+          "type": "qcode",
+          "data": "ret"
+        }
+      ]
+    }
+  }
+]

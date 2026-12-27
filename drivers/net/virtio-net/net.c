@@ -1,3 +1,4 @@
+#include <aether/ddi.h>
 #include "net.h"
 #include <aether/string.h>
 #include <aether/syscall.h>
@@ -263,7 +264,7 @@ int virtio_net_start(struct virtio_net *net) {
         return AETHER_NOT_SUPPORTED;
 
     /* Allocate DMA memory */
-    int64_t memory = aether_dma_create(transport->device, DMA_SIZE);
+    int64_t memory = ddi_dma_create(transport->device, DMA_SIZE);
     if (memory < 0)
         return (int)memory;
     net->dma = (uint64_t)memory;

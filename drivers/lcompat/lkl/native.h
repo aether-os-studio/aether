@@ -14,9 +14,5 @@ bool lcompat_decimal(const char *text, const char **end, uint32_t *value);
 int lcompat_archive_open(const struct aether_bootstrap *boot,
                          struct aether_archive *archive);
 void lcompat_archive_close(const struct aether_archive *archive);
-bool lcompat_matches(const char *text, const char *const *aliases);
-int lcompat_spawn(const struct aether_bootstrap *boot,
-                  const struct aether_archive *archive, const char *path,
-                  const char *device, aether_handle_t *child);
 
 #endif

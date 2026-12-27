@@ -18,7 +18,7 @@ void aether_io_write8(uint16_t port, uint8_t value) {
     (void)value;
     assert(false);
 }
-int64_t aether_device_open(aether_handle_t authority, uint32_t index) {
+int64_t ddi_open(aether_handle_t authority, uint32_t index) {
     (void)authority;
     (void)index;
     return 1;
@@ -61,7 +61,7 @@ int main(void) {
                                 (shift << AETHER_DEVICE_SERIAL_SHIFT_BITS)
                           : 0};
         struct serial_device device;
-        assert(serial_open(&device, 1, &info, 4096) == AETHER_OK);
+        assert(serial_open(&device, 1, &info) == AETHER_OK);
         unsigned char *uart = registers + (info.address & 4095U);
         assert(device.registers == (uintptr_t)uart);
         assert(uart[1U << shift] == 0);

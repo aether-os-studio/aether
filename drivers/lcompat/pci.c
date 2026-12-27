@@ -1,3 +1,4 @@
+#include <aether/ddi.h>
 #include <lcompat/driver.h>
 #include <linux/pci.h>
 #include <linux/io.h>
@@ -60,7 +61,7 @@ static struct bar *find_bar(struct pci_dev *dev, int index) {
 static int open_bar(struct function *fn, struct bar *bar) {
     if (bar->handle)
         return 0;
-    int64_t handle = aether_device_open(fn->authority, bar->info.index);
+    int64_t handle = ddi_open(fn->authority, bar->info.index);
     if (handle < 0)
         return handle == AETHER_NO_MEMORY ? -ENOMEM : -ENODEV;
     bar->handle = (aether_handle_t)handle;
@@ -151,8 +152,8 @@ void iounmap(volatile void *address) {
 #define PCIBIOS_DEVICE_NOT_FOUND 0x86
 int pci_read_config_byte(struct pci_dev *dev, int offset, u8 *value) {
     struct function *fn = function_of(dev);
-    int64_t result = aether_device_config(fn->authority, fn->bars->info.index,
-                                          (u32)offset, 1);
+    int64_t result =
+        ddi_config(fn->authority, fn->bars->info.index, (u32)offset, 1);
     *value = result < 0 ? UINT8_MAX : (u8)result;
     return result < 0 ? PCIBIOS_DEVICE_NOT_FOUND : 0;
 }
@@ -182,7 +183,7 @@ static int discover(aether_handle_t authority, size_t page,
     while (fn && !same_function(&fn->bars->info, info))
         fn = fn->next;
     if (!fn) {
-        int64_t revision = aether_device_config(authority, info->index, 8, 4);
+        int64_t revision = ddi_config(authority, info->index, 8, 4);
         if (revision < 0)
             return AETHER_OK;
         struct pci_dev pci = {.vendor = info->pci_vendor,
@@ -253,14 +254,13 @@ int lcompat_pci_probe(aether_handle_t authority) {
         return AETHER_FAULT;
     /* Each BAR is a separate catalog record, in no prescribed order. Gather
      * the complete function before handing any of it to a Linux probe. */
-    for (uint64_t offset = 0;; offset += sizeof(struct aether_device_info)) {
+    for (uint64_t ordinal = 0;; ++ordinal) {
         struct aether_device_info info;
-        int64_t n = aether_get_kernel_info(AETHER_INFO_DEVICES, offset, &info,
-                                           sizeof(info));
-        if (!n)
+        int probe = ddi_resource_at(ordinal, &info);
+        if (probe == AETHER_NOT_FOUND)
             break;
-        if (n != sizeof(info))
-            return n < 0 ? (int)n : AETHER_INVALID;
+        if (probe)
+            return probe;
         if (info.kind == AETHER_DEVICE_PCI_BAR &&
             info.resource == AETHER_DEVICE_RESOURCE_MMIO) {
             int result = discover(authority, kernel.page_size, &info);

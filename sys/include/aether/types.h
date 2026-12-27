@@ -43,7 +43,8 @@ enum aether_resource_type {
     AETHER_MEMORY,
     AETHER_THREAD,
     AETHER_CHANNEL,
-    AETHER_QUEUE
+    AETHER_QUEUE,
+    AETHER_FUTEX_GUARD
 };
 
 enum aether_right {

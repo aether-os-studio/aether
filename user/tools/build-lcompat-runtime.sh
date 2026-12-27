@@ -76,7 +76,7 @@ install -m644 "$backend/native.h" "$include/lcompat/native.h"
 install -m644 "$backend/host-thread.h" "$include/lcompat/host-thread.h"
 
 native_flags="$AETHER_SYSTEM_CFLAGS -O2 -ffreestanding -fno-builtin -fno-stack-protector -fPIC -ffunction-sections -fdata-sections"
-native_headers="-I$backend/include -include $backend/include/lkl-build.h -I$repo/sys/include -I$repo/sys/libnative/include -I$repo/sys/libdriver/include -I$repo/drivers/usb/include"
+native_headers="-I$backend/include -include $backend/include/lkl-build.h -I$repo/sys/include -I$repo/sys/libnative/include -I$repo/sys/libdriver/include -I$repo/sys/libdevice/include -I$repo/drivers/usb/include"
 host_flags=
 if [ "$bus" = pci ]; then
     host_flags=-DLCOMPAT_HOST_MMU_EXTENSIONS

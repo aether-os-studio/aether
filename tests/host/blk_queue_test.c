@@ -14,7 +14,7 @@ static unsigned int status_reads, acknowledgements, synchronizations;
 static int64_t clock_now = 1;
 static uint32_t device_status = VIRTIO_STATUS_DRIVER_OK, interrupt_status;
 
-int64_t aether_dma_create(aether_handle_t device, size_t size) {
+int64_t ddi_dma_create(aether_handle_t device, size_t size) {
     (void)device;
     assert(size == SLOT_SIZE);
     if (allocation_fails)

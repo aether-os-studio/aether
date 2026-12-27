@@ -1,7 +1,7 @@
 #ifndef VIRTIO_TRANSPORT_H
 #define VIRTIO_TRANSPORT_H
 
-#include <aether/device.h>
+#include <aether/ddi.h>
 #include <stdbool.h>
 
 #define VIRTIO_F_VERSION_1 (UINT64_C(1) << 32)
@@ -33,19 +33,10 @@ struct virtio_transport_ops {
     uint32_t (*acknowledge)(struct virtio_transport *transport);
 };
 
-/* A transport's registers do not always live in one place. */
-#define VIRTIO_WINDOW_LIMIT 6
-
-struct virtio_window {
-    aether_handle_t device;
-    uintptr_t address;
-    size_t size;
-};
-
 struct virtio_transport {
     const struct virtio_transport_ops *ops;
     aether_handle_t device;
-    struct virtio_window windows[VIRTIO_WINDOW_LIMIT];
+    struct ddi_mapping *windows;
     bool dma_coherent;
     size_t window_count;
     volatile uint8_t *registers;
@@ -68,7 +59,7 @@ struct virtio_transport {
     size_t queue_notify_count;
     volatile uint8_t *isr;
     volatile uint8_t *device_config;
-    uint32_t notify_off_multiplier;
+    uint32_t notify_off_multiplier, notify_size, config_size;
 };
 
 /* Maps the device's register window wherever the kernel finds room; the

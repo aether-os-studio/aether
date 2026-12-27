@@ -1,6 +1,18 @@
 #include <aether/device.h>
 #include <aether/syscall.h>
 
+int64_t aether_device_console_claim(aether_handle_t authority,
+                                    aether_handle_t uart) {
+    return aether_call6(AETHER_SYS_DEVICE_CONSOLE_CLAIM, authority, uart, 0, 0,
+                        0, 0);
+}
+
+int aether_device_irq(aether_handle_t authority, uint32_t index, uint32_t line,
+                      aether_handle_t channel, uint64_t cookie) {
+    return (int)aether_call6(AETHER_SYS_DEVICE_IRQ, authority, index, line,
+                             channel, cookie, 0);
+}
+
 int64_t aether_device_open(aether_handle_t authority, uint32_t index) {
     return aether_call6(AETHER_SYS_DEVICE_OPEN, authority, index, 0, 0, 0, 0);
 }

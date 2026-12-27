@@ -2,6 +2,7 @@
 #define AETHER_NETSERVER_H
 #include <aether/net.h>
 #include <aether/ambus.h>
+#include <aether/ddi.h>
 #include <aether/bpf.h>
 #include <aether/hashmap.h>
 #include <aether/umalloc.h>
@@ -24,7 +25,6 @@
 #define NET_CONTROL_FACTORY_TAG (UINT64_MAX - 1)
 /* USB devices found to be no network card, so their sessions are left alone.
  */
-#define NET_USB_IGNORED 64U
 
 struct net_packet {
     struct net_packet *next;
@@ -151,14 +151,6 @@ static inline bool net_interface_visible(const struct netif *netif) {
 }
 void net_interface_set_up(struct netif *netif, bool up);
 
-struct net_discovery {
-    aether_handle_t queue, reply;
-    uintptr_t mapping;
-    uint64_t cookie;
-    char cursor[AMBUS_NAME_SIZE];
-    int64_t retry_at, deadline;
-    bool pending;
-};
 struct net_service {
     struct net_client *wireless_client;
     struct net_interface *interfaces;
@@ -166,9 +158,7 @@ struct net_service {
      * received buffers lwIP still holds. */
     struct net_interface *probing, *retired;
     aether_handle_t bus;
-    struct net_discovery discovery;
-    char ignored[NET_USB_IGNORED][AMBUS_NAME_SIZE];
-    size_t ignored_next;
+    struct ddi_discovery discovery;
     struct net_socket *packet_sockets;
     bool standalone_dhcp;
     struct net_client *clients;
@@ -227,7 +217,6 @@ void net_interface_stop(struct net_interface *iface);
 void net_interface_remove(struct net_service *service,
                           struct net_interface *iface);
 int net_usb_device_open(struct net_device *device, aether_handle_t endpoint);
-int net_usb_start(struct net_service *service);
 void net_link_attach(struct net_service *service,
                      const struct aether_completion *c,
                      aether_handle_t provider);
@@ -237,7 +226,7 @@ bool net_link_owned(const struct net_service *service, uint32_t index,
 bool net_link_receive_vnet(struct net_interface *iface, uint8_t *packet,
                            size_t length, uint32_t max_frame);
 void net_interface_input(struct net_interface *iface, struct pbuf *packet);
-int net_usb_poll(struct net_service *service, int64_t now);
+int net_usb_poll(struct net_service *service);
 void net_netif_name(const struct netif *netif, char name[6]);
 /* What an unsolicited link message reports: a new link, a carrier change, or
  * a link going away. */

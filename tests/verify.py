@@ -269,6 +269,8 @@ def fbcon_main(argv):
         default=Path(__file__).resolve().parents[1] / "drivers/fbcon/font.h",
         help="the console's font, which the picture is read with",
     )
+    parser.add_argument("--text", action="append", default=[], help="text required in the captured frame")
+    parser.add_argument("--forbid", action="append", default=[], help="text forbidden in the captured frame")
     options = parser.parse_args(argv)
     for path in (options.screendump, options.font):
         if not path.exists():
@@ -322,6 +324,14 @@ def fbcon_main(argv):
             file=sys.stderr,
         )
         return 1
+    for text in options.forbid:
+        if any(text in line for line in lines):
+            print(f"unexpected {text!r} in the framebuffer", file=sys.stderr)
+            return 1
+    for text in options.text:
+        if not any(text in line for line in lines):
+            print(f"expected {text!r} in the framebuffer", file=sys.stderr)
+            return 1
     print("fbcon: the letters on the screen are the ones the console drew")
     return 0
 

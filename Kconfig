@@ -17,15 +17,29 @@ config CONSOLE
 	help
 	  Provides serial output and input through the Aether console protocol.
 
+config TTY
+	bool "Native interactive terminal"
+	depends on CONSOLE || FBCON
+	default y
+	help
+	  Combine serial and keyboard input with serial and framebuffer output.
+
 endmenu
 
 menu "Storage and network"
 
 config BLOCKSERVER
-	bool "Block server (virtio-blk, USB mass storage, ext2)"
+	bool "Block server (virtio-blk, USB mass storage)"
 	default y
 	help
-	  Serves block devices and ext2 filesystems.
+	  Serves disks and their partitions through shared transfer windows.
+
+config EXT2
+	bool "ext2 filesystem driver"
+	depends on BLOCKSERVER
+	default y
+	help
+	  Probe block endpoints when a filesystem is requested.
 
 config NETSERVER
 	bool "Network server (virtio-net, USB RNDIS, lwIP)"
@@ -114,4 +128,28 @@ config NVIDIA_OPEN
 	  Build the Linux open kernel modules and their GSP firmware for
 	  supported NVIDIA devices (Turing and newer).
 
+endmenu
+
+menu "Freestanding commands"
+config PORTS
+	bool "Source compatibility for ported commands (libport)"
+	default y
+	help
+	  Install optional headers and a shared adapter library in the SDK.
+	  Native programs and drivers have no dependency on this package.
+
+config BUSYBOX
+	bool "BusyBox multi-call commands"
+	depends on PORTS
+	default y
+
+config BASH
+	bool "GNU Bash"
+	depends on PORTS
+	default y
+
+config DASH
+	bool "dash interactive shell"
+	depends on PORTS
+	default y
 endmenu

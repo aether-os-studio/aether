@@ -1,4 +1,6 @@
 #include <aether/ambus.h>
+#include <aether/ddi.h>
+#include <aether/format.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
 #include <aether/umalloc.h>
@@ -10,6 +12,7 @@ struct usb_service {
     struct usb_bus_device *device;
     aether_handle_t endpoint;
     uint64_t tag;
+    uint8_t reported;
     bool registered;
 };
 
@@ -36,11 +39,12 @@ struct usb_session {
     aether_handle_t endpoint, reply;
     uint64_t tag, id;
     struct usb_dma buffer;
-    struct usb_slot requests[USB_SESSION_TRANSFERS];
+    size_t request_count;
     struct usb_reply *responses, **tail;
     bool closing;
     unsigned int inflight, response_count;
     int64_t probe_at;
+    struct usb_slot requests[];
 };
 
 static int respond(struct usb_session *session, struct usb_control control,
@@ -57,9 +61,11 @@ static int respond(struct usb_session *session, struct usb_control control,
             return result;
         }
     }
-    struct usb_reply *reply = session->response_count < USB_PROTOCOL_DEPTH
-                                  ? ucalloc(1, sizeof(*reply))
-                                  : NULL;
+    struct usb_reply *reply =
+        session->response_count <
+                session->request_count + AETHER_QUEUE_FAST_CAPACITY
+            ? ucalloc(1, sizeof(*reply))
+            : NULL;
     if (reply == NULL) {
         session->closing = true;
         return AETHER_NO_MEMORY;
@@ -90,7 +96,7 @@ static void completed(struct usb_transfer *transfer, int status) {
 
 static struct usb_slot *busy_endpoint(struct usb_session *session,
                                       uint8_t endpoint) {
-    for (size_t i = 0; i < USB_SESSION_TRANSFERS; ++i)
+    for (size_t i = 0; i < session->request_count; ++i)
         if (session->requests[i].inflight &&
             session->requests[i].transfer.endpoint == endpoint)
             return &session->requests[i];
@@ -98,7 +104,9 @@ static struct usb_slot *busy_endpoint(struct usb_session *session,
 }
 
 static int close_session(struct usb_session *session) {
-    for (size_t i = 0; i < USB_SESSION_TRANSFERS && session->inflight; ++i) {
+    for (size_t i = 0; i < session->request_count && session->inflight &&
+                       session->service->device;
+         ++i) {
         struct usb_slot *request = &session->requests[i];
         if (!request->inflight)
             continue;
@@ -128,36 +136,6 @@ static void connect_device(struct usb_server *server,
                            const struct aether_completion *completion,
                            aether_handle_t reply, struct usb_control control) {
     int result = service->device == NULL ? AETHER_CLOSED : AETHER_OK;
-    if (control.operation == USB_DESCRIBE) {
-        struct usb_control answer = {.version = USB_PROTOCOL_VERSION,
-                                     .operation = USB_DESCRIBE,
-                                     .status = result};
-        if (service->device) {
-            const struct usb_bus_device *dev = service->device;
-            answer.device = dev->id;
-            answer.actual = dev->configuration.interface_count;
-            if (control.offset >= answer.actual) {
-                answer.status = AETHER_NOT_FOUND;
-            } else {
-                const struct usb_interface *intf =
-                    &dev->configuration.interfaces[control.offset];
-                answer.identity = (struct usb_match_info){
-                    .vendor = dev->identity.vendor,
-                    .product = dev->identity.product,
-                    .revision = dev->identity.revision,
-                    .device_class = dev->identity.class,
-                    .device_subclass = dev->identity.subclass,
-                    .device_protocol = dev->identity.protocol,
-                    .interface_class = intf->class,
-                    .interface_subclass = intf->subclass,
-                    .interface_protocol = intf->protocol,
-                    .number = intf->number};
-            }
-        }
-        (void)usb_send(reply, &answer, 0, 0, completion->cookie);
-        (void)aether_destroy_handle(reply);
-        return;
-    }
     for (struct usb_session *session = server->sessions; session != NULL;
          session = session->next)
         if (session->service == service)
@@ -169,9 +147,15 @@ static void connect_device(struct usb_server *server,
         result = AETHER_INVALID;
     struct usb_session *session = NULL;
     if (result == AETHER_OK) {
-        session = ucalloc(1, sizeof(*session));
-        if (session == NULL)
+        /* The host permits one simultaneous transfer per endpoint,
+         * including the default control pipe. */
+        size_t slots = 1U + service->device->configuration.endpoint_count;
+        session =
+            ucalloc(1, sizeof(*session) + slots * sizeof(*session->requests));
+        if (!session)
             result = AETHER_NO_MEMORY;
+        else
+            session->request_count = slots;
     }
     if (result == AETHER_OK) {
         if (server->tags == UINT64_MAX)
@@ -196,7 +180,7 @@ static void connect_device(struct usb_server *server,
         return;
     }
     session->service = service;
-    for (size_t i = 0; i < USB_SESSION_TRANSFERS; ++i)
+    for (size_t i = 0; i < session->request_count; ++i)
         session->requests[i].session = session;
     session->id = service->device->id;
     session->reply = reply;
@@ -213,7 +197,7 @@ static void process(struct usb_session *session,
     int result = AETHER_OK;
     struct usb_service *service = session->service;
     struct usb_slot *request = NULL;
-    for (size_t i = 0; i < USB_SESSION_TRANSFERS; ++i)
+    for (size_t i = 0; i < session->request_count; ++i)
         if (session->requests[i].inflight &&
             session->requests[i].cookie == completion->cookie)
             request = &session->requests[i];
@@ -263,7 +247,7 @@ static void process(struct usb_session *session,
             control.value = service->device->topology.speed;
         }
     } else if (control.operation == USB_TRANSFER) {
-        for (size_t i = 0; i < USB_SESSION_TRANSFERS && request == NULL; ++i)
+        for (size_t i = 0; i < session->request_count && request == NULL; ++i)
             if (!session->requests[i].inflight)
                 request = &session->requests[i];
         if (request == NULL) {
@@ -331,7 +315,7 @@ int usb_server_start(struct usb_server *server, aether_handle_t bus) {
     if (result != AETHER_OK)
         return result;
     *server = (struct usb_server){.bus = bus, .namespace = program.identifier};
-    int64_t handle = aether_queue_create(256);
+    int64_t handle = aether_queue_create(AETHER_QUEUE_MAX_CAPACITY);
     if (handle < 0)
         return (int)handle;
     server->queue = (aether_handle_t)handle;
@@ -415,21 +399,50 @@ static void service_name(char *name, const struct usb_server *server,
     name[at] = 0;
 }
 
-int usb_server_poll(struct usb_server *server, int64_t now) {
-    for (struct usb_service *service = server->devices; service != NULL;
-         service = service->next) {
-        if (service->device == NULL || service->registered)
-            continue;
-        char name[AMBUS_NAME_SIZE];
-        service_name(name, server, service->device->id);
+/* Report each active interface independently. Matching a composite device
+ * several times does not create duplicate instances for the same parent. */
+static int publish(struct usb_server *server, struct usb_service *service) {
+    const struct usb_bus_device *device = service->device;
+    if (!device || (service->registered &&
+                    service->reported == device->configuration.interface_count))
+        return AETHER_OK;
+    char name[AMBUS_NAME_SIZE];
+    service_name(name, server, device->id);
+    if (!service->registered) {
         int result =
             ambus_register(server->bus, service->endpoint, name, service->tag);
-        if (result == AETHER_OK)
-            service->registered = true;
-        else if (result != AETHER_BUSY)
+        if (result)
+            return result;
+        service->registered = true;
+    }
+    const struct usb_identity *id = &device->identity;
+    while (service->reported < device->configuration.interface_count) {
+        const struct usb_interface *function =
+            &device->configuration.interfaces[service->reported];
+        char alias[sizeof("usb:vFFFFpFFFFdFFFFdcFFdscFFdpFFicFFiscFFipFFinFF")];
+        usnprintf(
+            alias, sizeof(alias),
+            "usb:v%04Xp%04Xd%04Xdc%02Xdsc%02Xdp%02Xic%02Xisc%02Xip%02Xin%02X",
+            id->vendor, id->product, id->revision, id->class, id->subclass,
+            id->protocol, function->class, function->subclass,
+            function->protocol, function->number);
+        int result = ddi_report(name, alias);
+        if (result)
+            return result;
+        ++service->reported;
+    }
+    return AETHER_OK;
+}
+
+int usb_server_poll(struct usb_server *server, int64_t now) {
+    for (struct usb_service *service = server->devices; service;
+         service = service->next) {
+        int result = publish(server, service);
+        if (result && result != AETHER_BUSY)
             return result;
     }
-    for (unsigned int budget = 0; budget < 64; ++budget) {
+    const struct aether_queue_header *mapping = (void *)server->mapping;
+    for (uint32_t budget = 0; budget < mapping->capacity; ++budget) {
         struct aether_completion completion;
         aether_handle_t capability = 0;
         int result = aether_queue_receive(

@@ -1,3 +1,4 @@
+#include <aether/ddi.h>
 #include <aether/device.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
@@ -8,7 +9,7 @@ int usb_dma_create(struct usb_host *host, size_t size, struct usb_dma *buffer) {
         return AETHER_INVALID;
     *buffer = (struct usb_dma){0};
     size = (size + 4095U) & ~(size_t)4095U;
-    int64_t handle = aether_dma_create(host->device, size);
+    int64_t handle = ddi_dma_create(host->device, size);
     if (handle < 0)
         return (int)handle;
     buffer->memory = (aether_handle_t)handle;

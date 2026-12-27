@@ -3,8 +3,6 @@
 
 #include <kernel/resource.h>
 
-#define WAIT_SOURCE_LIMIT 64U
-
 struct thread;
 struct wait_link;
 struct aether_futex_wait;
@@ -43,6 +41,7 @@ bool wait_current_installed(void);
 int futex_wait(uint64_t address, uint32_t expected, uint64_t deadline);
 int futex_wait_many(const struct aether_futex_wait *words, size_t count,
                     uint64_t deadline);
+struct resource *futex_guard_create(uint64_t address, int *error);
 int64_t futex_wake(uint64_t address, uint32_t count);
 
 #endif

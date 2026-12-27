@@ -1,3 +1,4 @@
+#include <aether/ddi.h>
 #include "serial.h"
 #include <aether/io.h>
 #include <aether/syscall.h>
@@ -45,9 +46,9 @@ static void write_register(const struct serial_device *device, uint16_t offset,
 }
 
 int serial_open(struct serial_device *device, aether_handle_t authority,
-                const struct aether_device_info *info, size_t page) {
+                const struct aether_device_info *info) {
     if (info->kind == AETHER_DEVICE_PL011)
-        return pl011_open(device, authority, info, page);
+        return pl011_open(device, authority, info);
     if (info->kind != AETHER_DEVICE_NS16550)
         return AETHER_NOT_SUPPORTED;
     if (info->resource == AETHER_DEVICE_RESOURCE_MMIO) {
@@ -55,28 +56,19 @@ int serial_open(struct serial_device *device, aether_handle_t authority,
                              AETHER_DEVICE_SERIAL_SHIFT_BITS;
         bool wide = (info->flags & AETHER_DEVICE_SERIAL_WIDTH32) != 0;
         if (shift > 4 || (wide && (shift < 2 || (info->address & 3) != 0)) ||
-            page == 0 || (page & (page - 1)) != 0 ||
-            info->size < (UINT64_C(7) << shift) + (wide ? 4U : 1U) ||
-            page > SIZE_MAX / 2 || info->size > SIZE_MAX - 2 * page)
+            info->size < (UINT64_C(7) << shift) + (wide ? 4U : 1U))
             return AETHER_INVALID;
-        size_t prefix = info->address & (page - 1);
-        size_t size = (prefix + (size_t)info->size + page - 1) & ~(page - 1);
-        int64_t memory = aether_device_open(authority, info->index);
-        if (memory < 0)
-            return (int)memory;
-        int64_t address = aether_map_any(0, (uint64_t)memory, 0, size,
-                                         AETHER_PROT_READ | AETHER_PROT_WRITE);
-        if (address < 0) {
-            (void)aether_destroy_handle((uint64_t)memory);
-            return (int)address;
-        }
-        *device =
-            (struct serial_device){.memory = (uint64_t)memory,
-                                   .mapping = (uintptr_t)address,
-                                   .registers = (uintptr_t)address + prefix,
-                                   .register_shift = shift,
-                                   .registers32 = wide,
-                                   .size = size};
+        struct ddi_mapping region;
+        int status = ddi_map_region(
+            authority, info, AETHER_PROT_READ | AETHER_PROT_WRITE, &region);
+        if (status)
+            return status;
+        *device = (struct serial_device){.memory = region.device,
+                                         .mapping = region.address,
+                                         .registers = region.registers,
+                                         .register_shift = shift,
+                                         .registers32 = wide,
+                                         .size = region.mapped};
         write_register(device, UART_LINE_CONTROL,
                        read_register(device, UART_LINE_CONTROL) &
                            (uint8_t)~UART_LINE_DLAB);
@@ -88,7 +80,7 @@ int serial_open(struct serial_device *device, aether_handle_t authority,
     if (info->address > UINT16_MAX || info->size < 8 ||
         info->size > UINT16_MAX - info->address + 1)
         return AETHER_INVALID;
-    int64_t capability = aether_device_open(authority, info->index);
+    int64_t capability = ddi_open(authority, info->index);
     if (capability < 0)
         return (int)capability;
     int result = aether_device_access((uint64_t)capability, true);

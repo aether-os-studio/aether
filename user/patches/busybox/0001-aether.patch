@@ -1,0 +1,52 @@
+diff -rN -U0 busybox-1.37.0/coreutils/cat.c mod-busybox-1.37.0/coreutils/cat.c
+--- busybox-1.37.0/coreutils/cat.c
++++ mod-busybox-1.37.0/coreutils/cat.c
+@@ -72,0 +73 @@
++#if ENABLE_FEATURE_CATV
+@@ -73,0 +75 @@
++#endif
+diff -rN -U0 busybox-1.37.0/libbb/appletlib.c mod-busybox-1.37.0/libbb/appletlib.c
+--- busybox-1.37.0/libbb/appletlib.c
++++ mod-busybox-1.37.0/libbb/appletlib.c
+@@ -29,0 +30,38 @@
++#ifdef __aether__
++#include "libbb.h"
++#define APPLET(name) extern int name##_main(int, char **);
++#include "applets.inc"
++#undef APPLET
++
++static const struct {
++	const char *name;
++	int (*run)(int, char **);
++} applets[] = {
++#define APPLET(name) {#name, name##_main},
++#include "applets.inc"
++#undef APPLET
++};
++
++const char *applet_name;
++
++int port_main(int argc, char **argv, char **envp UNUSED_PARAM)
++{
++	applet_name = bb_basename(*argv);
++	if (strcmp(applet_name, "busybox") == 0) {
++		if (argc < 2 || !strcmp(argv[1], "--help") || !strcmp(argv[1], "--list")) {
++			if (argc < 2 || strcmp(argv[1], "--list"))
++				puts("BusyBox v1.37.0 (Aether) multi-call binary");
++			for (size_t i = 0; i < ARRAY_SIZE(applets); ++i)
++				puts(applets[i].name);
++			return 0;
++		}
++		applet_name = *++argv;
++		--argc;
++	}
++	for (size_t i = 0; i < ARRAY_SIZE(applets); ++i)
++		if (!strcmp(applet_name, applets[i].name))
++			return applets[i].run(argc, argv);
++	bb_error_msg("applet not found");
++	return 127;
++}
++#else
+@@ -1131,0 +1170,2 @@
++
++#endif /* __aether__ */

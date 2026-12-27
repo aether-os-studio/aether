@@ -70,6 +70,8 @@
 #define AETHER_SYS_PROGRAM_THREAD 0x44
 #define AETHER_SYS_PROGRAM_INFO 0x45
 #define AETHER_SYS_PROGRAM_THREAD_AT 0x46
+#define AETHER_SYS_PROGRAM_REPLACE 0x49
+#define AETHER_SYS_WAIT_PROGRAMS 0x4a
 
 /* IPC queues and channels: 0x50-0x5f. */
 #define AETHER_SYS_QUEUE_CREATE 0x50
@@ -91,6 +93,7 @@
 #define AETHER_SYS_FUTEX_WAIT 0x60
 #define AETHER_SYS_FUTEX_WAKE 0x61
 #define AETHER_SYS_FUTEX_WAIT_MANY 0x62
+#define AETHER_SYS_FUTEX_GUARD 0x63
 
 /* Devices and DMA: 0x70-0x7f. */
 #define AETHER_SYS_DEVICE_OPEN 0x70
@@ -106,6 +109,8 @@
 #define AETHER_SYS_MEMORY_BUSY 0x7a
 #define AETHER_SYS_MEMORY_SAME 0x7b
 #define AETHER_SYS_DISCARD 0x7c
+#define AETHER_SYS_DEVICE_IRQ 0x7d
+#define AETHER_SYS_DEVICE_CONSOLE_CLAIM 0x7e
 
 /* Inline messages carry no capability. Send: channel, cookie, length, words[3].
  * Call: channel, queue, deadline, cookie, length, word. */
@@ -206,6 +211,10 @@ int aether_memory_pager(aether_handle_t memory, aether_handle_t channel,
  * copy because the file ended first: the pages are what a hole reads as, and
  * the faults asleep on them are woken. */
 int aether_memory_ready(aether_handle_t memory, uint64_t index, uint64_t count);
+/* Atomically adopt inactive spaces and a new entry context. The caller
+ * must be its program's sole thread. The existing program and thread
+ * identities, scheduling policy and externally held handles survive. */
+int aether_program_replace(const struct aether_thread_options *options);
 int64_t aether_thread_create(const struct aether_thread_options *options);
 int aether_thread_clone(aether_handle_t source,
                         struct aether_thread_clone_result *result);
@@ -215,6 +224,10 @@ int aether_pause_program(aether_handle_t anchor);
 int aether_resume_program(aether_handle_t anchor);
 int64_t aether_program_thread(aether_handle_t anchor, uint64_t identifier);
 int64_t aether_program_thread_at(aether_handle_t anchor, uint64_t index);
+/* Wake when any anchored program has no live threads, or at the absolute
+ * deadline. Query program_info for the state and exit code after waking. */
+int aether_wait_programs(const aether_handle_t *anchors, size_t count,
+                         uint64_t deadline);
 int aether_program_info(aether_handle_t anchor,
                         struct aether_program_info *info);
 uint64_t aether_thread_entry_stack(uint64_t top);
@@ -263,6 +276,10 @@ AETHER_NORETURN void aether_log_panic(const char *message, size_t length);
 int aether_memory_seal(aether_handle_t memory);
 int aether_futex_wait(const uint32_t *word, uint32_t expected,
                       uint64_t deadline);
+/* When the last copy of this capability closes, publish 1 to an aligned
+ * word in writable shared memory and wake its waiters. Unmapping the word
+ * does not cancel the notification. */
+int64_t aether_futex_guard(uint32_t *word);
 int64_t aether_futex_wake(const uint32_t *word, uint32_t count);
 int aether_futex_wait_many(const struct aether_futex_wait *words, size_t count,
                            uint64_t deadline);

@@ -1,3 +1,4 @@
+#include <aether/ddi.h>
 #include "blk.h"
 #include <aether/string.h>
 #include <aether/syscall.h>
@@ -49,7 +50,7 @@ struct block_header {
 static int prepare_slot(struct virtio_blk *block, unsigned int slot) {
     if (block->buffers[slot].dma != 0)
         return AETHER_OK;
-    int64_t memory = aether_dma_create(block->transport.device, SLOT_SIZE);
+    int64_t memory = ddi_dma_create(block->transport.device, SLOT_SIZE);
     if (memory < 0)
         return (int)memory;
     struct aether_dma_info info;
@@ -104,7 +105,7 @@ int virtio_blk_start(struct virtio_blk *block) {
     }
     if (!stable || block->sectors == 0)
         return AETHER_INVALID;
-    int64_t memory = aether_dma_create(transport->device, DMA_SIZE);
+    int64_t memory = ddi_dma_create(transport->device, DMA_SIZE);
     if (memory < 0)
         return (int)memory;
     block->dma = (uint64_t)memory;

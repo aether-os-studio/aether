@@ -6,6 +6,7 @@
 
 struct boot_info;
 struct device_descriptor;
+struct channel;
 
 #define DEVICE_EXCLUSIVE 1U
 /* Map as write-combining memory where the architecture can: pixels, not
@@ -14,6 +15,7 @@ struct device_descriptor;
 
 /* What the kernel can do to a device without knowing what it is. */
 struct device_ops {
+    int (*route)(uint32_t interrupt, struct channel *channel, uint64_t cookie);
     bool (*present)(const struct device_descriptor *descriptor);
     bool (*quiesce)(const struct device_descriptor *descriptor);
     bool (*resume)(const struct device_descriptor *descriptor);
@@ -77,6 +79,9 @@ struct memory *device_dma_create_runs(struct memory *device, size_t size,
 int device_dma_sync(struct memory *memory, size_t offset, size_t length,
                     uint32_t direction);
 int device_access(struct memory *memory, bool enable);
+int64_t device_console_claim(struct memory *authority, struct memory *uart);
+int device_irq(struct memory *authority, uint32_t index, uint32_t line,
+               struct channel *channel, uint64_t cookie);
 int device_config_read(struct memory *authority, uint32_t index,
                        uint32_t offset, uint32_t width, uint32_t *value);
 /* Config space of a function through one of its opened BARs. */

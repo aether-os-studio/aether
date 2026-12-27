@@ -16,7 +16,7 @@ int lcompat_gpu_run_with_memory(const struct aether_bootstrap *boot,
     aether_lkl_thread_init(boot);
     struct lcompat_pci *pci;
     struct lkl_host_operations ops = lkl_host_ops;
-    int result = lcompat_pci_host_open(boot->devices, slot, &ops, &pci);
+    int result = lcompat_pci_host_open(boot->ddi, slot, &ops, &pci);
     if (result)
         return result;
     result = lcompat_firmware_host(boot, &ops);

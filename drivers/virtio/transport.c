@@ -15,22 +15,15 @@ int virtio_reset(struct virtio_transport *transport) {
 }
 
 void virtio_transport_release(struct virtio_transport *transport) {
-    if (transport->device == 0)
-        return;
-    for (size_t index = 0; index < transport->window_count; ++index) {
-        const struct virtio_window *window = &transport->windows[index];
-        if (window->size != 0)
-            (void)aether_unmap(0, window->address, window->size);
-        (void)aether_destroy_handle(window->device);
-    }
+    for (size_t i = 0; i < transport->window_count; ++i)
+        ddi_unmap_region(&transport->windows[i]);
+    ufree(transport->windows);
     ufree((void *)transport->queue_notify);
     *transport = (struct virtio_transport){0};
 }
 
 void virtio_transport_close(struct virtio_transport *transport) {
-    if (transport->device == 0)
-        return;
-    if (transport->ops != NULL)
+    if (transport->device && transport->ops)
         (void)virtio_reset(transport);
     virtio_transport_release(transport);
 }

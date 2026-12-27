@@ -36,6 +36,7 @@ struct memory {
     uint32_t protections;
     struct spinlock lock;
     unsigned int writable_mappings;
+    unsigned int futex_guards;
     void **pages;
     struct memory_pages *retired;
     enum memory_kind kind;

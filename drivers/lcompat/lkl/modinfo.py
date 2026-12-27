@@ -2,7 +2,6 @@
 """Install device matches and firmware requirements from Linux modpost."""
 
 import argparse
-import json
 from pathlib import Path
 
 parser = argparse.ArgumentParser()
@@ -25,15 +24,10 @@ for record in args.modinfo.read_bytes().split(b"\0"):
         firmware.add(value.decode("ascii"))
 if not aliases:
     parser.error(f"no device aliases for {args.family}")
-with (args.output / "include/lcompat/device-aliases.h").open("w") as header:
-    print("static const char *const device_aliases[] = {", file=header)
+with (args.output / "device-aliases.list").open("w") as manifest:
     for alias in sorted(aliases):
         if "[" in alias:
             parser.error(f"unsupported range in {args.family} alias {alias}")
-        print(f"    {json.dumps(alias)},", file=header)
-    print("    0,\n};", file=header)
-with (args.output / "device-aliases.list").open("w") as manifest:
-    for alias in sorted(aliases):
         print(alias, file=manifest)
 with (args.output / "firmware.required").open("w") as manifest:
     for name in sorted(firmware):

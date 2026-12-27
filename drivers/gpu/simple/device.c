@@ -1,3 +1,4 @@
+#include <aether/ddi.h>
 #include "device.h"
 
 #include <aether/framebuffer.h>
@@ -341,31 +342,19 @@ int simple_display_open(struct display_device *device,
     if (!aether_framebuffer_valid(&fb) || fb.address != info->address ||
         fb.size != info->size || fb.width > UINT32_MAX / 4U)
         return AETHER_INVALID;
-    struct aether_kernel_info basic;
-    result =
-        aether_get_kernel_info(AETHER_INFO_BASIC, 0, &basic, sizeof(basic));
-    if (result != sizeof(basic) || basic.page_size == 0 ||
-        (basic.page_size & (basic.page_size - 1U)) != 0)
-        return result < 0 ? (int)result : AETHER_INVALID;
-    uint64_t offset = fb.address & (basic.page_size - 1U);
-    if (fb.size > SIZE_MAX - offset - (basic.page_size - 1U))
-        return AETHER_INVALID;
     struct simple_display *state = ucalloc(1, sizeof(*state));
-    if (state == NULL)
+    if (!state)
         return AETHER_NO_MEMORY;
     state->fb = fb;
-    state->mapping_size = (size_t)(fb.size + offset + basic.page_size - 1U) &
-                          ~(size_t)(basic.page_size - 1U);
-    result = aether_device_open(authority, info->index);
-    if (result < 0)
+    struct ddi_mapping region;
+    result = ddi_map_region(authority, info,
+                            AETHER_PROT_READ | AETHER_PROT_WRITE, &region);
+    if (result)
         goto fail;
-    state->memory = (aether_handle_t)result;
-    result = aether_map_any(0, state->memory, 0, state->mapping_size,
-                            AETHER_PROT_READ | AETHER_PROT_WRITE);
-    if (result < 0)
-        goto fail;
-    state->mapping = (uintptr_t)result;
-    state->pixels = (void *)(state->mapping + offset);
+    state->memory = region.device;
+    state->mapping = region.address;
+    state->mapping_size = region.mapped;
+    state->pixels = (void *)region.registers;
     *device = (struct display_device){
         .ops = &simple_ops,
         .state = state,

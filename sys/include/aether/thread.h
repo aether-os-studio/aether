@@ -66,6 +66,9 @@ struct aether_thread_scheduler {
     uint32_t priority;
 };
 
+/* A self snapshot returns AETHER_OK in the caller. Once unblocked, the
+ * new thread returns AETHER_THREAD_CLONED with the original result buffer. */
+#define AETHER_THREAD_CLONED 1
 struct aether_thread_clone_result {
     aether_handle_t thread;
     aether_handle_t address_space;

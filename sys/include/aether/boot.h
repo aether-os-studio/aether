@@ -3,7 +3,7 @@
 
 #include <aether/types.h>
 
-#define AETHER_BOOT_VERSION 3U
+#define AETHER_BOOT_VERSION 4U
 
 struct aether_bootstrap {
     uint32_t version;
@@ -19,6 +19,10 @@ struct aether_bootstrap {
     uint64_t envp;
     uint64_t auxv;
     aether_handle_t management;
+    /* Private DDI endpoint. Only the bus receives the DKI devices authority. */
+    aether_handle_t ddi;
+    /* Optional application-specific startup capability. */
+    aether_handle_t startup;
 };
 
 /* The bootstrap the program was started with, for a library that was linked

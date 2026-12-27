@@ -4,10 +4,6 @@
 #include <aether/types.h>
 #include <stddef.h>
 
-#define AETHER_EXEC_MAX_BYTES 32768U
-#define AETHER_EXEC_MAX_VECTORS 256U
-#define AETHER_EXEC_MAX_STACK (32U * 1024U * 1024U)
-#define AETHER_EXEC_INITIAL_SIZE 40960U
 #define AETHER_AT_BOOTSTRAP UINT64_C(0xae00)
 /* Exact extent of the initial stack mapping. */
 #define AETHER_AT_STACK_BASE UINT64_C(0xae01)
@@ -24,6 +20,9 @@ struct aether_stack_layout {
 
 struct aether_spawn_options;
 
+int aether_stack_required(const char *path,
+                          const struct aether_spawn_options *options,
+                          size_t *bytes);
 int aether_initial_stack(void *buffer, size_t capacity, uint64_t top,
                          const char *path,
                          const struct aether_spawn_options *options,

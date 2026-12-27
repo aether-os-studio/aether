@@ -67,7 +67,7 @@ static void probe_devices(void) {
     assert(pci_opens == 2 && device.context == NULL && device.ops == NULL);
 }
 
-int64_t aether_dma_create(aether_handle_t device, size_t size) {
+int64_t ddi_dma_create(aether_handle_t device, size_t size) {
     (void)device;
     dma_bytes = calloc(1, size);
     assert(dma_bytes != NULL);

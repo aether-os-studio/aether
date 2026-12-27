@@ -3,7 +3,6 @@
 
 #include "device.h"
 
-#define PARTITION_LIMIT 16U
 /* Enough for an MBR, or a GPT of 128 entries with 4 KiB LBAs. */
 #define PARTITION_SCAN_BYTES 32768U
 
@@ -12,7 +11,8 @@ struct partition_entry {
     uint64_t start, sectors; /* In 512-byte sectors. */
 };
 
-/* Read the partitions from the start of a disk; none for an unpartitioned one.
+/* Pass a null entries pointer to count the required slots.
+ * Read the partitions from the start of a disk; none for an unpartitioned one.
  * GPT wins over MBR; a FAT boot sector is a filesystem, not a table. */
 size_t partition_parse(const uint8_t *head, size_t length, uint64_t sectors,
                        struct partition_entry *entries, size_t limit);

@@ -1,6 +1,5 @@
 #include <errno.h>
 #include <aether/syscall.h>
-#include <lcompat/device-aliases.h>
 #include <lcompat/host-firmware.h>
 #include <lcompat/host-thread.h>
 #include <lcompat/native.h>
@@ -38,7 +37,7 @@ static int run(const struct aether_bootstrap *boot, const char *slot) {
     aether_lkl_thread_init(boot);
     struct lkl_host_operations ops = lkl_host_ops;
     struct lcompat_pci *pci;
-    int result = lcompat_pci_host_open(boot->devices, slot, &ops, &pci);
+    int result = lcompat_pci_host_open(boot->ddi, slot, &ops, &pci);
     if (result)
         return result;
     /* Legacy interrupts are polled. Shorten the wait for RX and TX completions.
@@ -102,11 +101,9 @@ close:
 }
 
 int aether_main(const struct aether_bootstrap *boot) {
-    if (!boot->management || !boot->devices)
+    if (!boot->management || !boot->ddi)
         return -EINVAL;
     const char *const *argv = (const void *)(uintptr_t)boot->argv;
-    if (boot->argument_count == 1)
-        return lcompat_pci_discover(boot, argv[0], device_aliases);
     if (boot->argument_count != 2)
         return -EINVAL;
     int result = run(boot, argv[1]);

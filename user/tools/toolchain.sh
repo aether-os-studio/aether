@@ -99,3 +99,32 @@ export AETHER_ARCH AETHER_TRIPLE AETHER_BARE_TRIPLE AETHER_BUILTINS
 export AETHER_BARE_CFLAGS AETHER_SYSTEM_CFLAGS
 export AETHER_CC AETHER_CXX AETHER_AR AETHER_LD AETHER_OBJCOPY AETHER_STRIP
 export AETHER_OBJDUMP AETHER_BUILD_JOBS
+
+# Eager RELA relocation with SysV symbol hashes, understood by libsys.
+AETHER_PIE_FLAGS="-nostdlib -pie --no-dynamic-linker --hash-style=sysv -z now -z relro --gc-sections --build-id=none -z max-page-size=4096"
+export AETHER_PIE_FLAGS
+
+# Bounded parallel compilation. Reap every process even when one job fails.
+pool_pids=""
+pool_count=0
+
+pool_add() {
+	"$@" &
+	pool_pids="$pool_pids $!"
+	pool_count=$((pool_count + 1))
+	if [ "$pool_count" -ge "$AETHER_BUILD_JOBS" ]; then
+		pool_drain
+	fi
+}
+
+pool_drain() {
+	failed=0
+	for pid in $pool_pids; do
+		if ! wait "$pid"; then
+			failed=1
+		fi
+	done
+	pool_pids=""
+	pool_count=0
+	return "$failed"
+}

@@ -1,3 +1,4 @@
+#include <aether/ddi.h>
 #include "queue.h"
 #include <snd.h>
 #include <aether/ambus.h>
@@ -735,18 +736,14 @@ static int connect_client(struct sound *sound,
 static int scan_device(struct sound *sound,
                        const struct aether_bootstrap *boot) {
     struct aether_device_info info;
-    for (uint64_t offset = 0;; offset += sizeof(info)) {
-        int64_t bytes = aether_get_kernel_info(AETHER_INFO_DEVICES, offset,
-                                               &info, sizeof(info));
-        if (bytes == 0) {
-            return AETHER_NOT_FOUND;
-        }
-        if (bytes != sizeof(info))
-            return AETHER_FAULT;
+    for (uint64_t ordinal = 0;; ++ordinal) {
+        int probe = ddi_resource_at(ordinal, &info);
+        if (probe)
+            return probe;
         if (info.kind == AETHER_DEVICE_PCI_BAR && info.pci_vendor == 0x1af4U &&
             info.pci_device >= 0x1040U && info.pci_device <= 0x107fU &&
             info.pci_device - 0x1040U == VIRTIO_SND_ID) {
-            int result = negotiate(sound, boot->devices, &info);
+            int result = negotiate(sound, boot->ddi, &info);
             if (result == AETHER_OK)
                 return result;
             virtio_transport_close(&sound->transport);
@@ -758,7 +755,7 @@ static int scan_device(struct sound *sound,
 
 int aether_main(const struct aether_bootstrap *boot) {
     if (!boot || boot->version != AETHER_BOOT_VERSION ||
-        boot->size < sizeof(*boot) || !boot->devices || !boot->endpoint)
+        boot->size < sizeof(*boot) || !boot->ddi || !boot->endpoint)
         return AETHER_INVALID;
     struct sound *sound = ucalloc(1, sizeof(*sound));
     if (!sound)

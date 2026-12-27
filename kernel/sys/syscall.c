@@ -130,6 +130,36 @@ static int64_t create_thread(uint64_t pointer) {
     return install(&thread->resource);
 }
 
+static int replace_program(const uint64_t arguments[6]) {
+    if (arguments[1] || arguments[2] || arguments[3] || arguments[4] ||
+        arguments[5])
+        return AETHER_INVALID;
+    struct aether_thread_options options;
+    int result = copy_in(&options, arguments[0], sizeof(options));
+    if (result)
+        return result;
+    if (options.reserved || options.cpu != AETHER_CPU_ANY ||
+        !options.address_space || !options.handle_space ||
+        options.tls >= USER_LIMIT)
+        return AETHER_INVALID;
+    struct handle_query spaces[] = {
+        {options.address_space, AETHER_ADDRESS_SPACE, AETHER_RIGHT_MANAGE,
+         NULL},
+        {options.handle_space, AETHER_HANDLE_SPACE, AETHER_RIGHT_MANAGE, NULL}};
+    result = handle_lookup_many(thread_handle_space(thread_current()), spaces,
+                                ARRAY_SIZE(spaces));
+    if (result)
+        return result;
+    result =
+        program_replace((struct address_space *)spaces[0].resource,
+                        (struct handle_space *)spaces[1].resource, &options);
+    if (result) {
+        resource_put(spaces[0].resource);
+        resource_put(spaces[1].resource);
+    }
+    return result;
+}
+
 static int64_t duplicate(const uint64_t arguments[6]) {
     if (arguments[2] > UINT32_MAX)
         return AETHER_INVALID;
@@ -485,6 +515,95 @@ static bool is_ipc_syscall(uint64_t number) {
             number <= AETHER_SYS_FUTEX_WAIT_MANY);
 }
 
+static int wait_many(const uint64_t arguments[6], bool programs) {
+    const size_t stride = sizeof(struct aether_queue_wait) +
+                          sizeof(struct wait_target) +
+                          sizeof(struct handle_query) + 2 * sizeof(void *);
+    if (arguments[1] > SIZE_MAX / stride || arguments[3] || arguments[4] ||
+        arguments[5])
+        return AETHER_INVALID;
+    size_t count = (size_t)arguments[1];
+    if (!count)
+        return wait_current(NULL, 0, arguments[2]);
+    /* Small calls avoid allocation. Larger sets have one temporary
+     * allocation, separate from the wait links retained by the scheduler. */
+    union {
+        struct aether_queue_wait queues[4];
+        aether_handle_t programs[4];
+    } local;
+    struct wait_target small_targets[ARRAY_SIZE(local.queues)];
+    struct handle_query small_queries[ARRAY_SIZE(local.queues)];
+    struct resource *small_seen[ARRAY_SIZE(local.queues) * 2];
+    void *observed = &local;
+    struct wait_target *targets = small_targets;
+    struct handle_query *queries = small_queries;
+    struct resource **seen = small_seen;
+    if (count > ARRAY_SIZE(local.queues)) {
+        observed = heap_alloc(count * stride);
+        if (!observed)
+            return AETHER_NO_MEMORY;
+        targets = (void *)((struct aether_queue_wait *)observed + count);
+        queries = (void *)(targets + count);
+        seen = (void *)(queries + count);
+    }
+    const aether_handle_t *anchors = observed;
+    const struct aether_queue_wait *queues = observed;
+    size_t bytes = count * (programs ? sizeof(*anchors) : sizeof(*queues));
+    int result = copy_in(observed, arguments[0], bytes);
+    if (!result) {
+        for (size_t i = 0; i < count; ++i)
+            queries[i] =
+                programs ? (struct handle_query){anchors[i], AETHER_THREAD,
+                                                 AETHER_RIGHT_GROUP |
+                                                     AETHER_RIGHT_INSPECT,
+                                                 NULL}
+                         : (struct handle_query){queues[i].queue, AETHER_QUEUE,
+                                                 AETHER_RIGHT_READ, NULL};
+        result = handle_lookup_many(thread_handle_space(thread_current()),
+                                    queries, count);
+    }
+    if (!result) {
+        bool pending = false;
+        memset(seen, 0, count * 2 * sizeof(*seen));
+        for (size_t i = 0; i < count; ++i) {
+            struct resource *resource = queries[i].resource;
+            uintptr_t key = (uintptr_t)resource >> 4;
+            size_t slot = (key ^ (key >> 9)) % (count * 2);
+            while (seen[slot] && seen[slot] != resource)
+                slot = (slot + 1) % (count * 2);
+            if (seen[slot]) {
+                result = AETHER_INVALID;
+                break;
+            }
+            seen[slot] = resource;
+            if (programs) {
+                struct thread *thread = (struct thread *)resource;
+                targets[i] =
+                    (struct wait_target){.resource = resource,
+                                         .source = program_exit_source(thread)};
+                continue;
+            }
+            struct queue *queue = (struct queue *)resource;
+            uint64_t sequence = queues[i].sequence;
+            if (sequence == AETHER_QUEUE_WAIT_NEXT) {
+                sequence = queue_sequence(queue);
+                pending = pending || queue_pending(queue);
+            }
+            targets[i] =
+                (struct wait_target){.resource = resource,
+                                     .source = queue_wait_source(queue),
+                                     .sequence = sequence};
+        }
+        if (!result && !pending)
+            result = wait_current(targets, count, arguments[2]);
+        for (size_t i = 0; i < count; ++i)
+            resource_put(queries[i].resource);
+    }
+    if (observed != &local)
+        (void)heap_free(observed);
+    return result;
+}
+
 int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
     if (is_ipc_syscall(number))
         scheduler_note_ipc();
@@ -508,6 +627,14 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
             resource_put(resource);
         }
         return result;
+    }
+    case AETHER_SYS_FUTEX_GUARD: {
+        if (arguments[1] || arguments[2] || arguments[3] || arguments[4] ||
+            arguments[5])
+            return AETHER_INVALID;
+        int error;
+        struct resource *guard = futex_guard_create(arguments[0], &error);
+        return guard ? install(guard) : error;
     }
     case AETHER_SYS_FUTEX_WAIT_MANY: {
         if (arguments[1] == 0 ||
@@ -596,52 +723,9 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
         }
         return result;
     }
-    case AETHER_SYS_WAIT_QUEUES: {
-        if (arguments[1] > AETHER_WAIT_MAX_QUEUES || arguments[3] != 0 ||
-            arguments[4] != 0 || arguments[5] != 0)
-            return AETHER_INVALID;
-        size_t count = (size_t)arguments[1];
-        struct aether_queue_wait observed[AETHER_WAIT_MAX_QUEUES];
-        struct wait_target targets[AETHER_WAIT_MAX_QUEUES];
-        struct handle_query queries[AETHER_WAIT_MAX_QUEUES];
-        int result = count == 0 ? AETHER_OK
-                                : copy_in(observed, arguments[0],
-                                          count * sizeof(*observed));
-        size_t held = 0;
-        if (result == AETHER_OK) {
-            for (size_t index = 0; index < count; ++index)
-                queries[index] =
-                    (struct handle_query){observed[index].queue, AETHER_QUEUE,
-                                          AETHER_RIGHT_READ, NULL};
-            result = handle_lookup_many(thread_handle_space(thread_current()),
-                                        queries, count);
-        }
-        bool pending = false;
-        if (result == AETHER_OK) {
-            for (size_t index = 0; index < count; ++index) {
-                struct resource *resource = queries[index].resource;
-                struct queue *queue = (struct queue *)resource;
-                for (size_t previous = 0; previous < held; ++previous)
-                    if (targets[previous].resource == resource)
-                        result = AETHER_INVALID;
-                uint64_t sequence = observed[index].sequence;
-                if (sequence == AETHER_QUEUE_WAIT_NEXT) {
-                    sequence = queue_sequence(queue);
-                    pending = pending || queue_pending(queue);
-                }
-                targets[held++] =
-                    (struct wait_target){.resource = resource,
-                                         .source = queue_wait_source(queue),
-                                         .sequence = sequence};
-            }
-        }
-        if (result == AETHER_OK && !pending)
-            result =
-                wait_current(held != 0 ? targets : NULL, held, arguments[2]);
-        for (size_t index = 0; index < held; ++index)
-            resource_put(targets[index].resource);
-        return result;
-    }
+    case AETHER_SYS_WAIT_PROGRAMS:
+    case AETHER_SYS_WAIT_QUEUES:
+        return wait_many(arguments, number == AETHER_SYS_WAIT_PROGRAMS);
     case AETHER_SYS_QUEUE_WATCH:
     case AETHER_SYS_QUEUE_UNWATCH: {
         if (arguments[3] != 0 || arguments[4] != 0 || arguments[5] != 0 ||
@@ -758,6 +842,45 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
                 device_access((struct memory *)resource, arguments[1] != 0);
             resource_put(resource);
         }
+        return result;
+    }
+    case AETHER_SYS_DEVICE_CONSOLE_CLAIM: {
+        if (arguments[2] || arguments[3] || arguments[4] || arguments[5])
+            return AETHER_INVALID;
+        struct resource *authority, *uart;
+        int64_t result = lookup(arguments[0], AETHER_MEMORY,
+                                AETHER_RIGHT_MANAGE, &authority);
+        if (result)
+            return result;
+        result =
+            lookup(arguments[1], AETHER_MEMORY, AETHER_RIGHT_MANAGE, &uart);
+        if (!result) {
+            result = device_console_claim((struct memory *)authority,
+                                          (struct memory *)uart);
+            resource_put(uart);
+        }
+        resource_put(authority);
+        return result;
+    }
+    case AETHER_SYS_DEVICE_IRQ: {
+        if (arguments[1] > UINT32_MAX || arguments[2] > UINT32_MAX ||
+            arguments[5] || (!arguments[3] && arguments[4]))
+            return AETHER_INVALID;
+        struct resource *authority, *channel = NULL;
+        int result = lookup(arguments[0], AETHER_MEMORY, AETHER_RIGHT_MANAGE,
+                            &authority);
+        if (result)
+            return result;
+        if (arguments[3])
+            result = lookup(arguments[3], AETHER_CHANNEL, AETHER_RIGHT_WRITE,
+                            &channel);
+        if (!result)
+            result = device_irq((struct memory *)authority,
+                                (uint32_t)arguments[1], (uint32_t)arguments[2],
+                                (struct channel *)channel, arguments[4]);
+        if (channel)
+            resource_put(channel);
+        resource_put(authority);
         return result;
     }
     case AETHER_SYS_DEVICE_CONFIG: {
@@ -1143,6 +1266,8 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
         }
         return result;
     }
+    case AETHER_SYS_PROGRAM_REPLACE:
+        return replace_program(arguments);
     case AETHER_SYS_THREAD_CREATE:
         return create_thread(arguments[0]);
     case AETHER_SYS_STOP_PROGRAM:

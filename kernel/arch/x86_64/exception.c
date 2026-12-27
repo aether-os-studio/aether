@@ -1,4 +1,5 @@
 #include <arch/mmu.h>
+#include <arch/device.h>
 #include <arch/platform.h>
 #include <arch/thread.h>
 #include <kernel/cpu.h>
@@ -112,6 +113,12 @@ void arch_exception(struct arch_frame *frame) {
     if (vector == SPURIOUS_VECTOR)
         return;
     if (vector >= 32) {
+        if (x86_device_interrupt(vector)) {
+            arch_interrupt_end(vector);
+            if (user_frame(frame))
+                scheduler_exception(frame);
+            return;
+        }
         arch_interrupt_disable(vector);
         arch_interrupt_end(vector);
         log_printf(LOG_WARN, "disabled unhandled interrupt %u", vector);

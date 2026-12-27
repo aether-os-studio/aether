@@ -32,6 +32,7 @@ struct response {
  * about: every registration under that prefix is announced on the channel. */
 struct watcher {
     char prefix[AMBUS_NAME_SIZE];
+    uint64_t scope;
     aether_handle_t channel;
 };
 
@@ -131,8 +132,58 @@ static struct registration *add_registration(const char *name, uint64_t scope) {
     return entry;
 }
 
+/* Keep lifecycle events in order even if the activator's queue fills.
+ * A consumer can retry a lookup miss, so demands need no retained entry. */
+struct notification {
+    struct notification *next;
+    struct aether_message message;
+};
+static struct notification *first_notice, **notice_tail = &first_notice;
+
+static void flush_notices(void) {
+    struct registration *bus =
+        find_registration(AMBUS_ACTIVATOR, AMBUS_MANAGEMENT_TAG);
+    while (first_notice) {
+        struct notification *entry = first_notice;
+        if (bus && bus->ready &&
+            aether_channel_send(bus->channel, &entry->message) == AETHER_BUSY)
+            break;
+        first_notice = entry->next;
+        ufree(entry);
+    }
+    if (!first_notice)
+        notice_tail = &first_notice;
+}
+
+static void activate(uint32_t operation, const char *name, uint64_t owner,
+                     int status) {
+    struct registration *bus =
+        find_registration(AMBUS_ACTIVATOR, AMBUS_MANAGEMENT_TAG);
+    if (!bus || !bus->ready)
+        return;
+    struct ambus_control control = {
+        .version = AMBUS_VERSION, .operation = operation, .status = status};
+    memcpy(control.name, name, sizeof(control.name));
+    struct aether_message message = {.cookie = owner,
+                                     .control_length = sizeof(control)};
+    memcpy(message.control, &control, sizeof(control));
+    if (!first_notice &&
+        aether_channel_send(bus->channel, &message) != AETHER_BUSY)
+        return;
+    if (operation == AMBUS_DEMAND)
+        return;
+    struct notification *entry = umalloc(sizeof(*entry));
+    if (entry) {
+        *entry = (struct notification){.message = message};
+        *notice_tail = entry;
+        notice_tail = &entry->next;
+    }
+}
+
 /* Take a name out of the registry, and let go of the channel it named. */
 static void drop_registration(struct registration *entry) {
+    if (entry->ready && entry->scope == AMBUS_PUBLIC_TAG)
+        activate(AMBUS_NOTICE, entry->name, entry->owner, AETHER_CLOSED);
     for (size_t index = 0; index < response_count; ++index)
         if (responses[index].registration == entry)
             responses[index].registration = NULL;
@@ -155,7 +206,7 @@ static void drop_registration(struct registration *entry) {
 }
 
 /* Tell every watcher a name changed, and let go of the ones that are gone. */
-static void announce(const char *name) {
+static void announce(const char *name, uint64_t scope) {
     struct ambus_control control = {.version = AMBUS_VERSION,
                                     .operation = AMBUS_NOTICE,
                                     .status = AETHER_OK};
@@ -163,7 +214,8 @@ static void announce(const char *name) {
     struct aether_message message = {.control_length = sizeof(control)};
     memcpy(message.control, &control, sizeof(control));
     for (size_t index = 0; index < watcher_count;) {
-        if (name_begins(name, watchers[index].prefix) &&
+        if (scope == watchers[index].scope &&
+            name_begins(name, watchers[index].prefix) &&
             aether_channel_send(watchers[index].channel, &message) ==
                 AETHER_CLOSED) {
             (void)aether_destroy_handle(watchers[index].channel);
@@ -176,14 +228,17 @@ static void announce(const char *name) {
 
 /* Room for another subscription, or the one `channel` already holds. Several
  * programs may wait on the same prefix, so each subscription is its own. */
-static struct watcher *watcher_slot(const char *prefix,
-                                    aether_handle_t channel) {
+static struct watcher *watcher_slot(const char *prefix, aether_handle_t channel,
+                                    uint64_t scope) {
     for (size_t index = 0; index < watcher_count; ++index) {
-        if (names_equal(prefix, watchers[index].prefix) &&
+        if (scope == watchers[index].scope &&
+            names_equal(prefix, watchers[index].prefix) &&
             watchers[index].channel == channel)
             return &watchers[index];
     }
     if (watcher_count == watcher_capacity) {
+        if (watcher_capacity > SIZE_MAX / 2 / sizeof(*watchers))
+            return NULL;
         size_t capacity = watcher_capacity != 0 ? watcher_capacity * 2 : 8;
         struct watcher *grown = urealloc(watchers, capacity * sizeof(*grown));
         if (grown == NULL)
@@ -192,7 +247,7 @@ static struct watcher *watcher_slot(const char *prefix,
         watcher_capacity = capacity;
     }
     struct watcher *slot = &watchers[watcher_count++];
-    *slot = (struct watcher){0};
+    *slot = (struct watcher){.scope = scope};
     return slot;
 }
 
@@ -203,6 +258,8 @@ static struct response *free_response(void) {
             return &responses[index];
     }
     if (response_count == response_capacity) {
+        if (response_capacity > SIZE_MAX / 2 / sizeof(*responses))
+            return NULL;
         size_t capacity = response_capacity != 0 ? response_capacity * 2 : 8;
         struct response *grown = urealloc(responses, capacity * sizeof(*grown));
         if (grown == NULL)
@@ -219,7 +276,11 @@ static void finish_response(struct response *response, bool delivered) {
     if (response->registration != NULL) {
         if (delivered) {
             response->registration->ready = true;
-            announce(response->registration->name);
+            announce(response->registration->name,
+                     response->registration->scope);
+            if (response->registration->scope == AMBUS_PUBLIC_TAG)
+                activate(AMBUS_NOTICE, response->registration->name,
+                         response->registration->owner, AETHER_OK);
         } else {
             drop_registration(response->registration);
         }
@@ -234,8 +295,9 @@ static void dispatch(struct response *response,
                      const struct aether_completion *completion,
                      aether_handle_t received, int64_t now) {
     struct ambus_control control;
-    if ((completion->tag != AMBUS_PUBLIC_TAG &&
-         completion->tag != AMBUS_MANAGEMENT_TAG) ||
+    bool client = completion->tag == AMBUS_CLIENT_TAG;
+    uint64_t scope = client ? AMBUS_PUBLIC_TAG : completion->tag;
+    if ((scope != AMBUS_PUBLIC_TAG && scope != AMBUS_MANAGEMENT_TAG) ||
         completion->flags != AETHER_COMPLETION_CHANNEL ||
         ambus_decode(completion, &control) != AETHER_OK ||
         control.status != 0 || control.name[0] == 0) {
@@ -247,21 +309,23 @@ static void dispatch(struct response *response,
     response->deadline = now + RESPONSE_TIMEOUT;
     response->message.cookie = completion->cookie;
     response->message.control_length = sizeof(control);
-    struct registration *record =
-        find_registration(control.name, completion->tag);
+    struct registration *record = find_registration(control.name, scope);
     if (record != NULL &&
         aether_channel_status(record->channel) == AETHER_CLOSED) {
         if (record->ready)
-            announce(record->name);
+            announce(record->name, scope);
         drop_registration(record);
         record = NULL;
     }
     control.status = AETHER_OK;
-    if (control.operation == AMBUS_REGISTER) {
+    if (client && (control.operation == AMBUS_REGISTER ||
+                   control.operation == AMBUS_UNREGISTER)) {
+        control.status = AETHER_DENIED;
+    } else if (control.operation == AMBUS_REGISTER) {
         if (record != NULL) {
             control.status = AETHER_EXISTS;
         } else {
-            record = add_registration(control.name, completion->tag);
+            record = add_registration(control.name, scope);
             if (record == NULL) {
                 control.status = AETHER_NO_MEMORY;
             } else {
@@ -286,18 +350,21 @@ static void dispatch(struct response *response,
             bool ready = record->ready;
             drop_registration(record);
             if (ready)
-                announce(control.name);
+                announce(control.name, scope);
         }
     } else if (control.operation == AMBUS_LOOKUP ||
                control.operation == AMBUS_LOOKUP_OWNER ||
                control.operation == AMBUS_ENUMERATE) {
         if (control.operation == AMBUS_ENUMERATE) {
-            record = next_registration(&control, completion->tag);
+            record = next_registration(&control, scope);
             if (record != NULL)
                 memcpy(control.name, record->name, sizeof(control.name));
         }
         if (record == NULL || !record->ready) {
             control.status = AETHER_NOT_FOUND;
+            if (scope == AMBUS_PUBLIC_TAG &&
+                control.operation != AMBUS_ENUMERATE)
+                activate(AMBUS_DEMAND, control.name, 0, AETHER_OK);
         } else {
             int64_t copy = aether_duplicate_handle(record->channel, 0,
                                                    AMBUS_CHANNEL_RIGHTS);
@@ -318,7 +385,7 @@ static void dispatch(struct response *response,
                 ? aether_duplicate_handle(received, 0, AMBUS_CHANNEL_RIGHTS)
                 : AETHER_INVALID;
         struct watcher *slot =
-            copy >= 0 ? watcher_slot(control.name, (aether_handle_t)copy)
+            copy >= 0 ? watcher_slot(control.name, (aether_handle_t)copy, scope)
                       : NULL;
         if (copy < 0) {
             control.status = (int32_t)copy;
@@ -388,7 +455,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                     if (entry->ready &&
                         aether_channel_send(entry->channel, &message) ==
                             AETHER_CLOSED) {
-                        announce(entry->name);
+                        announce(entry->name, entry->scope);
                         drop_registration(entry);
                     }
                     entry = next;
@@ -407,7 +474,8 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             }
             probe_deadline = now + RESPONSE_TIMEOUT;
         }
-        bool pending = false;
+        flush_notices();
+        bool pending = first_notice != NULL;
         for (size_t index = 0; index < response_count; ++index)
             pending = pending || responses[index].recipient != 0;
         if (pending)

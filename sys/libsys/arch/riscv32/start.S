@@ -1,4 +1,5 @@
 .option norelax
+.option pic
 .section .text.entry, "ax"
 
 .global _start

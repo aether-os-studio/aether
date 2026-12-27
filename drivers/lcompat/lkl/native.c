@@ -1,6 +1,5 @@
 #include "native.h"
 #include <aether/ipc.h>
-#include <aether/process.h>
 #include <aether/syscall.h>
 #include <errno.h>
 
@@ -91,56 +90,4 @@ void lcompat_archive_close(const struct aether_archive *archive) {
     if (archive->data)
         (void)aether_unmap(0, (uintptr_t)archive->data,
                            archive_length(archive->size));
-}
-
-/* modpost's PCI and USB aliases use literals, '?' and '*'. */
-static bool matches(const char *text, const char *pattern) {
-    const char *star = NULL, *skip = NULL;
-    while (*text) {
-        if (*pattern == '*') {
-            star = ++pattern;
-            skip = text;
-        } else if (*pattern == *text || *pattern == '?') {
-            ++pattern;
-            ++text;
-        } else if (star) {
-            pattern = star;
-            text = ++skip;
-        } else {
-            return false;
-        }
-    }
-    while (*pattern == '*')
-        ++pattern;
-    return !*pattern;
-}
-
-bool lcompat_matches(const char *text, const char *const *aliases) {
-    for (; *aliases; ++aliases)
-        if (matches(text, *aliases))
-            return true;
-    return false;
-}
-
-int lcompat_spawn(const struct aether_bootstrap *boot,
-                  const struct aether_archive *archive, const char *path,
-                  const char *device, aether_handle_t *child) {
-    const char *arguments[] = {path, device};
-    int64_t handle = aether_process_spawn(
-        archive, path,
-        &(const struct aether_spawn_options){
-            .argument_count = sizeof(arguments) / sizeof(*arguments),
-            .argv = arguments,
-            .archive = boot->initramfs,
-            .image_memory = boot->initramfs,
-            .devices = boot->devices,
-            .management = boot->management,
-            .reserved = AETHER_SPAWN_SERVICE,
-            .endpoint = boot->endpoint,
-            .endpoint_rights = AETHER_RIGHT_WRITE | AETHER_RIGHT_TRANSFER |
-                               AETHER_RIGHT_DUPLICATE});
-    if (handle < 0)
-        return lcompat_errno(handle);
-    *child = (aether_handle_t)handle;
-    return 0;
 }

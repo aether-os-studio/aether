@@ -39,12 +39,11 @@ struct usb_client {
     uint32_t operation;
     uint8_t speed;
     bool pending;
-    struct usb_client_request requests[USB_SESSION_TRANSFERS];
+    size_t request_count;
+    struct usb_client_request *requests;
 };
 
 int usb_client_open(struct usb_client *client, aether_handle_t endpoint);
-int usb_client_describe(aether_handle_t endpoint, uint32_t ordinal,
-                        struct usb_match_info *identity, uint32_t *count);
 int usb_client_submit(struct usb_client *client,
                       const struct usb_transfer *transfer,
                       void (*complete)(void *, int, uint32_t), void *context);

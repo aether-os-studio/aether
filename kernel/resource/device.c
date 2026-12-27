@@ -214,9 +214,26 @@ static struct spinlock *device_lock(struct device *device) {
     return domain != NULL ? &domain->lock : &device->lock;
 }
 
+static bool serial_device(const struct device *device) {
+    uint32_t kind = device->descriptor.info.kind;
+    return kind == AETHER_DEVICE_NS16550 || kind == AETHER_DEVICE_PL011;
+}
+
+int64_t device_console_claim(struct memory *authority, struct memory *uart) {
+    if (authority->kind != MEMORY_DEVICE_AUTHORITY)
+        return AETHER_DENIED;
+    if ((uart->kind != MEMORY_DEVICE && uart->kind != MEMORY_DEVICE_PORT) ||
+        !uart->device || uart->slice_source || !serial_device(uart->device))
+        return AETHER_WRONG_TYPE;
+    uint64_t since = log_delegate(uart);
+    return since ? (int64_t)since : AETHER_BUSY;
+}
+
 static void io_destroy(struct resource *resource) {
     struct memory *memory = (struct memory *)resource;
     struct device *device = memory->device;
+    if (serial_device(device))
+        log_reclaim(memory);
     struct device_dma_domain *domain = device->descriptor.dma_domain;
     (void)heap_free(memory->pages);
     struct spinlock *lock = device_lock(device);
@@ -382,6 +399,20 @@ int device_access(struct memory *memory, bool enable) {
 
 /* Probing reads config space through the authority, without opening the
  * device: opening one would start it. */
+int device_irq(struct memory *authority, uint32_t index, uint32_t line,
+               struct channel *channel, uint64_t cookie) {
+    if (!authority || authority->kind != MEMORY_DEVICE_AUTHORITY)
+        return AETHER_DENIED;
+    if (!published || index >= device_count)
+        return AETHER_NOT_FOUND;
+    const struct device_descriptor *d = &devices[index]->descriptor;
+    if (line >= d->info.interrupt_count)
+        return AETHER_INVALID;
+    if (!d->ops || !d->ops->route)
+        return AETHER_NOT_SUPPORTED;
+    return d->ops->route(d->interrupts[line], channel, cookie);
+}
+
 int device_config_read(struct memory *authority, uint32_t index,
                        uint32_t offset, uint32_t width, uint32_t *value) {
     if (authority == NULL || authority->kind != MEMORY_DEVICE_AUTHORITY)

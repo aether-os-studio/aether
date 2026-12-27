@@ -4,99 +4,104 @@
 
 extern uint64_t aether_native_stack_alignment(void);
 
-static int push_string(uint8_t *buffer, size_t *cursor, const char *string,
-                       uint64_t base, uint64_t *address, size_t *total) {
-    if (string == NULL)
+/* argc, argv/envp terminators, bootstrap, stack extent and AT_NULL. */
+static size_t table_words(const struct aether_spawn_options *options) {
+    return 3 + (options->stack_size ? 4 : 2) * 2;
+}
+
+int aether_stack_required(const char *path,
+                          const struct aether_spawn_options *options,
+                          size_t *bytes) {
+    if (!path || !options || !bytes ||
+        (options->argument_count && !options->argv) ||
+        (options->environment_count && !options->envp))
         return AETHER_INVALID;
-    size_t length = 0;
-    while (length < AETHER_EXEC_MAX_BYTES - *total && string[length] != 0)
-        ++length;
-    if (length == AETHER_EXEC_MAX_BYTES - *total || length + 1 > *cursor)
+    uint32_t argc = options->argument_count ? options->argument_count : 1;
+    uint64_t words =
+        table_words(options) + (uint64_t)argc + options->environment_count;
+    if (words > SIZE_MAX / sizeof(uintptr_t))
         return AETHER_LIMIT;
-    ++length;
-    *cursor -= length;
-    *total += length;
-    memcpy(buffer + *cursor, string, length);
-    *address = base + *cursor;
+    size_t size = (size_t)words * sizeof(uintptr_t);
+    for (unsigned group = 0; group < 2; ++group) {
+        uint32_t count = group ? options->environment_count : argc;
+        const char *const *list = group                     ? options->envp
+                                  : options->argument_count ? options->argv
+                                                            : &path;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!list[i])
+                return AETHER_INVALID;
+            size_t length = strlen(list[i]);
+            if (length >= SIZE_MAX - size)
+                return AETHER_LIMIT;
+            size += length + 1;
+        }
+    }
+    size_t mask = (size_t)aether_native_stack_alignment() - 1;
+    if (size > SIZE_MAX - mask)
+        return AETHER_LIMIT;
+    *bytes = (size + mask) & ~mask;
     return AETHER_OK;
 }
 
+/* Place pointers directly in the target-sized startup table. There is no
+ * temporary pointer vector on the parent's stack. */
 int aether_initial_stack(void *buffer, size_t capacity, uint64_t top,
                          const char *path,
                          const struct aether_spawn_options *options,
                          uint64_t bootstrap,
                          struct aether_stack_layout *layout) {
-    if (buffer == NULL || path == NULL || options == NULL || layout == NULL ||
-        ((uintptr_t)buffer & (sizeof(uintptr_t) - 1)) != 0 ||
-        (options->argument_count != 0 && options->argv == NULL) ||
-        (options->environment_count != 0 && options->envp == NULL) ||
-        (top & (aether_native_stack_alignment() - 1)) != 0 ||
-        (capacity & (aether_native_stack_alignment() - 1)) != 0)
-        return AETHER_INVALID;
-    uint32_t argc = options->argument_count != 0 ? options->argument_count : 1;
-    uint32_t envc = options->environment_count;
-    if (options->stack_size > top ||
-        (options->stack_size != 0 && options->stack_size < capacity))
-        return AETHER_INVALID;
-    if (argc > AETHER_EXEC_MAX_VECTORS ||
-        envc > AETHER_EXEC_MAX_VECTORS - argc || top < capacity)
-        return AETHER_LIMIT;
-    uint64_t addresses[AETHER_EXEC_MAX_VECTORS];
-    size_t cursor = capacity;
-    size_t total = 0;
-    uint64_t base = top - capacity;
-    int result = AETHER_OK;
-    /* Push in reverse so the strings occupy increasing addresses in argv,
-     * followed immediately by the environment strings. */
-    for (uint32_t count = argc + envc; result == AETHER_OK && count != 0;) {
-        uint32_t index = --count;
-        const char *string =
-            index < argc
-                ? (options->argument_count != 0 ? options->argv[index] : path)
-                : options->envp[index - argc];
-        result = push_string(buffer, &cursor, string, base, &addresses[index],
-                             &total);
-    }
-    if (result != AETHER_OK)
+    size_t required;
+    int result = aether_stack_required(path, options, &required);
+    if (result)
         return result;
-    const uint64_t auxiliary[][2] = {
-        {AETHER_AT_BOOTSTRAP, bootstrap},
-        {AETHER_AT_STACK_BASE, top - options->stack_size},
-        {AETHER_AT_STACK_SIZE, options->stack_size},
-        {0, 0}};
-    /* The table the program is handed is one of target-sized words, because
-     * the startup code of an ilp32 program loads it a word at a time. */
-    size_t words =
-        1 + argc + 1 + envc + 1 + sizeof(auxiliary) / sizeof(auxiliary[0]) * 2;
-    if (words * sizeof(uintptr_t) > cursor)
+    size_t mask = (size_t)aether_native_stack_alignment() - 1;
+    if (!buffer || !layout || ((uintptr_t)buffer & (sizeof(uintptr_t) - 1)) ||
+        (top & mask) || (capacity & mask) || top > UINTPTR_MAX ||
+        options->stack_size > top ||
+        (options->stack_size && options->stack_size < capacity))
+        return AETHER_INVALID;
+    if (top < capacity || required > capacity)
         return AETHER_LIMIT;
-    cursor = (cursor - words * sizeof(uintptr_t)) &
-             ~(aether_native_stack_alignment() - 1);
-    uintptr_t *table = (void *)((uint8_t *)buffer + cursor);
-    size_t index = 0;
-    table[index++] = argc;
-    layout->argv = base + cursor + index * sizeof(uintptr_t);
-    for (uint32_t argument = 0; argument < argc; ++argument)
-        table[index++] = (uintptr_t)addresses[argument];
-    table[index++] = 0;
-    layout->envp = base + cursor + index * sizeof(uintptr_t);
-    for (uint32_t environment = 0; environment < envc; ++environment)
-        table[index++] = (uintptr_t)addresses[argc + environment];
-    table[index++] = 0;
-    layout->auxv = base + cursor + index * sizeof(uintptr_t);
-    for (size_t entry = 0; entry < sizeof(auxiliary) / sizeof(auxiliary[0]);
-         ++entry) {
-        /* Callers constructing only a stack image may not know the mapping
-         * extent. The process loader always supplies the resolved size. */
-        if ((auxiliary[entry][0] == AETHER_AT_STACK_BASE ||
-             auxiliary[entry][0] == AETHER_AT_STACK_SIZE) &&
-            options->stack_size == 0)
-            continue;
-        table[index++] = (uintptr_t)auxiliary[entry][0];
-        table[index++] = (uintptr_t)auxiliary[entry][1];
+    uint32_t argc = options->argument_count ? options->argument_count : 1;
+    uint32_t envc = options->environment_count;
+    *layout = (struct aether_stack_layout){.pointer = top - required,
+                                           .argument_count = argc,
+                                           .environment_count = envc};
+    uintptr_t *table = (void *)((uint8_t *)buffer + (capacity - required));
+    size_t cursor = (table_words(options) + argc + envc) * sizeof(*table);
+    size_t at = 0;
+    table[at++] = argc;
+    for (unsigned group = 0; group < 2; ++group) {
+        uint64_t address = layout->pointer + at * sizeof(*table);
+        if (group)
+            layout->envp = address;
+        else
+            layout->argv = address;
+        uint32_t count = group ? envc : argc;
+        const char *const *list = group                     ? options->envp
+                                  : options->argument_count ? options->argv
+                                                            : &path;
+        for (uint32_t i = 0; i < count; ++i) {
+            const char *value = list[i];
+            size_t length = strnlen(value, required - cursor);
+            if (length == required - cursor)
+                return AETHER_LIMIT;
+            table[at++] = (uintptr_t)layout->pointer + cursor;
+            memcpy((uint8_t *)table + cursor, value, length + 1);
+            cursor += length + 1;
+        }
+        table[at++] = 0;
     }
-    layout->pointer = base + cursor;
-    layout->argument_count = argc;
-    layout->environment_count = envc;
+    layout->auxv = layout->pointer + at * sizeof(*table);
+    table[at++] = AETHER_AT_BOOTSTRAP;
+    table[at++] = (uintptr_t)bootstrap;
+    if (options->stack_size) {
+        table[at++] = AETHER_AT_STACK_BASE;
+        table[at++] = (uintptr_t)(top - options->stack_size);
+        table[at++] = AETHER_AT_STACK_SIZE;
+        table[at++] = (uintptr_t)options->stack_size;
+    }
+    table[at++] = 0;
+    table[at] = 0;
     return AETHER_OK;
 }

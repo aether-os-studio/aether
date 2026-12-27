@@ -1,3 +1,4 @@
+#include <aether/ddi.h>
 #include "queue.h"
 #include <aether/format.h>
 #include <aether/string.h>
@@ -36,7 +37,7 @@ static int memory_open(struct vsnd_memory *memory, aether_handle_t device,
         return AETHER_LIMIT;
     size =
         (size + (size_t)AETHER_PAGE_SIZE - 1) & ~((size_t)AETHER_PAGE_SIZE - 1);
-    int64_t handle = aether_dma_create(device, size);
+    int64_t handle = ddi_dma_create(device, size);
     if (handle < 0)
         return (int)handle;
     struct vsnd_memory made = {.handle = (aether_handle_t)handle, .size = size};

@@ -5,10 +5,6 @@
 #include <aether/usb.h>
 
 #define USB_PROTOCOL_VERSION 0x55530001U
-#define USB_PROTOCOL_DEPTH 16U
-/* Transfers a session may have in flight, each on its own endpoint. */
-#define USB_SESSION_TRANSFERS 8U
-#define USB_DEVICE_CLASS_MSC 8U
 
 enum usb_operation {
     USB_CONNECT = 1,
@@ -17,14 +13,7 @@ enum usb_operation {
     USB_CANCEL,
     USB_CLEAR_HALT,
     USB_CONFIGURATION,
-    USB_CLOSE,
-    USB_DESCRIBE
-};
-
-struct usb_match_info {
-    uint16_t vendor, product, revision;
-    uint8_t device_class, device_subclass, device_protocol;
-    uint8_t interface_class, interface_subclass, interface_protocol, number;
+    USB_CLOSE
 };
 
 /* Setup fields are little endian bytes; all other fields use the native ABI. */
@@ -36,13 +25,8 @@ struct usb_control {
     uint32_t length, actual, timeout_ms;
     uint8_t endpoint, type;
     uint16_t reserved;
-    union {
-        struct {
-            uint8_t setup[8];
-            uint64_t value;
-        };
-        struct usb_match_info identity;
-    };
+    uint8_t setup[8];
+    uint64_t value;
 };
 
 _Static_assert(sizeof(struct usb_control) == AETHER_IPC_CONTROL_SIZE,

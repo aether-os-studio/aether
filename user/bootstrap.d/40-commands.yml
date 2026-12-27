@@ -1,0 +1,58 @@
+# Freestanding commands. Each recipe supplies its own entry into upstream code.
+packages:
+  - name: aether-libport
+    labels: [config-PORTS]
+    architecture: "@OPTION:arch@"
+    from_source: sys
+    pkgs_required: ["aether-libdevice"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-libport.sh"]
+  - name: aether-dash
+    labels: [config-DASH]
+    architecture: "@OPTION:arch@"
+    from_source: dash
+    pkgs_required: ["aether-libport"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-port.sh", "dash"]
+  - name: aether-busybox
+    labels: [config-BUSYBOX]
+    architecture: "@OPTION:arch@"
+    from_source: busybox
+    pkgs_required: ["aether-libport"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-port.sh", "busybox"]
+  - name: aether-bash
+    labels: [config-BASH]
+    architecture: "@OPTION:arch@"
+    from_source: bash
+    pkgs_required: ["aether-libport"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-port.sh", "bash"]

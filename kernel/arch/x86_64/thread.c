@@ -474,10 +474,21 @@ void arch_thread_activate(struct thread *thread) {
         arch_thread_fp_load(thread);
 }
 
-void arch_thread_destroy(struct thread *thread) {
+static void release_io(struct thread *thread) {
     for (size_t index = 0; index < thread->arch.io_count; ++index)
         resource_put(&thread->arch.io[index].capability->resource);
     thread->arch.io_count = 0;
+}
+
+void arch_thread_clear_io(struct thread *thread) {
+    if (thread->arch.io_count) {
+        release_io(thread);
+        arch_thread_activate(thread);
+    }
+}
+
+void arch_thread_destroy(struct thread *thread) {
+    release_io(thread);
     if (thread->arch.stack_allocation != NULL)
         (void)page_free(thread->arch.stack_allocation);
     thread->arch.stack_allocation = NULL;

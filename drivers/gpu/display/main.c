@@ -3,6 +3,7 @@
 #ifndef AETHER_SIMPLE_DISPLAY
 #include "../virtio-gpu/cdev.h"
 #endif
+#include <aether/ddi.h>
 #include "device.h"
 #include <aether/hashmap.h>
 #include <aether/umalloc.h>
@@ -12,6 +13,7 @@
 #include <aether/display.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
+#include <aether/wait-set.h>
 #include <stdatomic.h>
 
 #define TEXT_LIMIT 256U
@@ -795,16 +797,13 @@ static int set_scanout(struct buffer *buffer) {
 /* Enumerate catalog records; backend selection and safe probing belong to
  * display_device_open(), not to the service's connection policy. */
 static int scan_bus(const struct aether_bootstrap *bootstrap) {
-    for (uint64_t offset = 0;; offset += sizeof(struct aether_device_info)) {
+    for (uint64_t ordinal = 0;; ++ordinal) {
         struct aether_device_info info;
-        int64_t copied = aether_get_kernel_info(AETHER_INFO_DEVICES, offset,
-                                                &info, sizeof(info));
-        if (copied == 0)
-            return AETHER_NOT_FOUND;
-        if (copied != sizeof(info))
-            return copied < 0 ? (int)copied : AETHER_INVALID;
+        int probe = ddi_resource_at(ordinal, &info);
+        if (probe)
+            return probe;
         int result =
-            display_device_open(&display.device, bootstrap->devices, &info);
+            display_device_open(&display.device, bootstrap->ddi, &info);
         if (result == AETHER_NOT_FOUND)
             continue;
         if (result != AETHER_OK)
@@ -1565,7 +1564,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             frame_budget = bytes / 16;
     }
     if (bootstrap == NULL || bootstrap->version != AETHER_BOOT_VERSION ||
-        bootstrap->size < sizeof(*bootstrap) || bootstrap->devices == 0 ||
+        bootstrap->size < sizeof(*bootstrap) || bootstrap->ddi == 0 ||
         bootstrap->endpoint == 0) {
         /* Nothing here can be recovered from and nothing after it would mean
          * anything, so it is worth saying rather than only returning: a driver
@@ -1615,7 +1614,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     static const char ready[] = "display: ready\n";
     log_text(AETHER_LOG_INFO, ready, sizeof(ready) - 1);
 
-    struct aether_queue_wait waits[AETHER_WAIT_MAX_QUEUES];
+    struct uwait_set waits = {0};
     int64_t delay = 0;
     for (;;) {
         for (struct connection **link = &display.connections; *link != NULL;) {
@@ -1630,11 +1629,10 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         /* Send completions in this pass; retry backpressure with a deadline. */
         bool parked = false;
         bool owed = false;
-        bool overflow = false;
         const struct aether_queue_header *recent = NULL;
-        size_t count = 1;
-        waits[0] =
-            (struct aether_queue_wait){display.queue, AETHER_QUEUE_WAIT_NEXT};
+        uwait_reset(&waits);
+        if (uwait_add(&waits, display.queue, AETHER_QUEUE_WAIT_NEXT))
+            return AETHER_NO_MEMORY;
         for (struct connection **link = &display.connections; *link != NULL;) {
             struct connection *connection = *link;
             if (connection->responding) {
@@ -1652,11 +1650,9 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
             }
             if (connection->responding)
                 owed = true;
-            else if (count == AETHER_WAIT_MAX_QUEUES)
-                overflow = true;
-            else
-                waits[count++] = (struct aether_queue_wait){
-                    connection->queue, AETHER_QUEUE_WAIT_NEXT};
+            else if (uwait_add(&waits, connection->queue,
+                               AETHER_QUEUE_WAIT_NEXT))
+                return AETHER_NO_MEMORY;
         }
         collect_buffers();
         if (display.retiring && !parked && !owed) {
@@ -1667,6 +1663,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                 boot_buffer = NULL;
             }
             collect_buffers();
+            uwait_destroy(&waits);
             display_device_stop(&display.device);
             static const char released[] =
                 "simple: boot framebuffer released\n";
@@ -1685,7 +1682,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                 continue;
         }
         uint64_t deadline = AETHER_WAIT_FOREVER;
-        if (parked || owed || overflow) {
+        if (parked || owed) {
             int64_t interval = parked ? delay : COMMAND_POLL_NS;
             deadline =
                 (uint64_t)(aether_clock(AETHER_CLOCK_MONOTONIC) + interval);
@@ -1695,6 +1692,6 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                     delay = COMMAND_POLL_NS;
             }
         }
-        (void)aether_wait_queues(waits, count, deadline);
+        (void)uwait_until(&waits, deadline);
     }
 }

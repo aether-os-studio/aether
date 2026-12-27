@@ -1,3 +1,4 @@
+#include <aether/ddi.h>
 #include "../transport.h"
 #include <aether/format.h>
 #include <aether/device.h>
@@ -22,7 +23,6 @@
 #define PCI_CAP_VIRTIO_NOTIFY 2U
 #define PCI_CAP_VIRTIO_ISR 3U
 #define PCI_CAP_VIRTIO_DEVICE 4U
-#define PCI_CAP_LIST_LIMIT 48U
 
 #define COMMON_DEVICE_FEATURE_SELECT 0x00
 #define COMMON_DEVICE_FEATURE 0x04
@@ -70,7 +70,7 @@ static uint32_t read32(const uint8_t *config, size_t offset) {
 static int snapshot(aether_handle_t authority, uint32_t index,
                     uint8_t *config) {
     for (uint32_t offset = 0; offset < PCI_HEADER_SIZE; offset += 4) {
-        int64_t value = aether_device_config(authority, index, offset, 4);
+        int64_t value = ddi_config(authority, index, offset, 4);
         if (value < 0)
             return (int)value;
         for (uint32_t byte = 0; byte < 4; ++byte)
@@ -179,10 +179,11 @@ static int setup_queue(struct virtio_transport *transport, uint16_t index,
     common_write64(transport, COMMON_QUEUE_DRIVER, available);
     common_write64(transport, COMMON_QUEUE_DEVICE, used);
     uint16_t offset = common_read16(transport, COMMON_QUEUE_NOTIFY_OFF);
+    uint64_t at = (uint64_t)offset * transport->notify_off_multiplier;
+    if ((at & 1) || at + sizeof(uint16_t) > transport->notify_size)
+        return AETHER_INVALID;
     transport->queue_notify[index] =
-        (volatile uint16_t *)(transport->notify +
-                              (uint32_t)offset *
-                                  transport->notify_off_multiplier);
+        (volatile uint16_t *)(transport->notify + at);
     common_write16(transport, COMMON_QUEUE_ENABLE, 1);
     return AETHER_OK;
 }
@@ -198,11 +199,15 @@ static void notify(struct virtio_transport *transport, uint16_t index) {
 
 static void set_config(struct virtio_transport *transport, uint32_t offset,
                        uint32_t value) {
+    if ((offset & 3U) || (uint64_t)offset + 4 > transport->config_size)
+        return;
     *(volatile uint32_t *)(transport->device_config + offset) = value;
     aether_io_barrier();
 }
 
 static uint32_t config(struct virtio_transport *transport, uint32_t offset) {
+    if ((offset & 3U) || (uint64_t)offset + 4 > transport->config_size)
+        return 0;
     uint32_t value = *(volatile uint32_t *)(transport->device_config + offset);
     aether_io_barrier();
     return value;
@@ -239,11 +244,16 @@ static bool find_region(const uint8_t *config, uint8_t wanted,
     if ((read16(config, PCI_STATUS) & PCI_STATUS_CAPABILITIES) == 0)
         return false;
     uint8_t offset = (uint8_t)(read8(config, PCI_CAPABILITIES) & 0xfcU);
-    for (unsigned int steps = 0; offset != 0 && steps < PCI_CAP_LIST_LIMIT;
-         ++steps) {
+    bool visited[PCI_HEADER_SIZE / sizeof(uint32_t)] = {0};
+    while (offset && !visited[offset / sizeof(uint32_t)]) {
+        visited[offset / sizeof(uint32_t)] = true;
         uint8_t id = read8(config, offset);
         uint8_t next = (uint8_t)(read8(config, offset + 1) & 0xfcU);
         if (id == PCI_CAP_VENDOR && read8(config, offset + 3) == wanted) {
+            uint8_t length = read8(config, offset + 2);
+            if (length < (wanted == PCI_CAP_VIRTIO_NOTIFY ? 20 : 16) ||
+                (size_t)offset + length > PCI_HEADER_SIZE)
+                return false;
             out->bar = read8(config, offset + 4);
             out->offset = read32(config, offset + 8);
             out->length = read32(config, offset + 12);
@@ -258,65 +268,13 @@ static bool find_region(const uint8_t *config, uint8_t wanted,
     return false;
 }
 
-static int map_bar(struct virtio_transport *transport,
-                   aether_handle_t authority,
-                   const struct aether_device_info *function, uint8_t bar,
-                   uint64_t page, volatile uint8_t **out) {
-    for (uint64_t offset = 0;; offset += sizeof(struct aether_device_info)) {
-        struct aether_device_info candidate;
-        int64_t copied = aether_get_kernel_info(AETHER_INFO_DEVICES, offset,
-                                                &candidate, sizeof(candidate));
-        if (copied == 0)
-            return AETHER_NOT_FOUND;
-        if (copied != (int64_t)sizeof(candidate))
-            return AETHER_INVALID;
-        if (candidate.kind != AETHER_DEVICE_PCI_BAR ||
-            candidate.pci_segment != function->pci_segment ||
-            candidate.pci_bus != function->pci_bus ||
-            candidate.pci_slot != function->pci_slot ||
-            candidate.pci_function != function->pci_function ||
-            candidate.pci_bar != bar)
-            continue;
-        if (transport->window_count == VIRTIO_WINDOW_LIMIT)
-            return AETHER_LIMIT;
-        int64_t device = aether_device_open(authority, candidate.index);
-        if (device < 0)
-            return (int)device;
-        size_t prefix = (size_t)(candidate.address & (page - 1U));
-        if (candidate.size > SIZE_MAX - prefix - (size_t)page) {
-            (void)aether_destroy_handle((uint64_t)device);
-            return AETHER_INVALID;
-        }
-        size_t size = (prefix + (size_t)candidate.size + (size_t)page - 1U) &
-                      ~((size_t)page - 1U);
-        int64_t mapped = aether_map_any(0, (uint64_t)device, 0, size,
-                                        AETHER_PROT_READ | AETHER_PROT_WRITE);
-        if (mapped < 0) {
-            (void)aether_destroy_handle((uint64_t)device);
-            return (int)mapped;
-        }
-        transport->windows[transport->window_count++] =
-            (struct virtio_window){.device = (uint64_t)device,
-                                   .address = (uintptr_t)mapped,
-                                   .size = size};
-        if (transport->device == 0)
-            transport->device = (uint64_t)device;
-        *out = (volatile uint8_t *)((uintptr_t)mapped + prefix);
-        return AETHER_OK;
-    }
-}
-
 int virtio_pci_open(struct virtio_transport *transport,
                     aether_handle_t authority,
                     const struct aether_device_info *info) {
     if (transport == NULL || authority == 0 || info == NULL ||
         info->kind != AETHER_DEVICE_PCI_BAR)
         return AETHER_NOT_SUPPORTED;
-    struct aether_kernel_info kernel;
-    if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &kernel, sizeof(kernel)) !=
-        (int64_t)sizeof(kernel))
-        return AETHER_INVALID;
-    uint64_t page = kernel.page_size;
+    *transport = (struct virtio_transport){0};
     uint8_t config[PCI_HEADER_SIZE];
     int result = snapshot(authority, info->index, config);
     if (result != AETHER_OK)
@@ -353,35 +311,52 @@ int virtio_pci_open(struct virtio_transport *transport,
         goto release;
     }
     const struct pci_region *regions[] = {&common, &notify, &isr, &device};
-    uint8_t bars[4];
-    size_t bar_count = 0;
-    for (size_t index = 0; index < 4; ++index) {
-        if (!regions[index]->found)
+    volatile uint8_t **registers[] = {&transport->common, &transport->notify,
+                                      &transport->isr,
+                                      &transport->device_config};
+    size_t count = sizeof(regions) / sizeof(*regions);
+    size_t slot[sizeof(regions) / sizeof(*regions)];
+    /* One mapping per distinct BAR, shared by all of its capabilities. */
+    for (size_t i = 0; i < count; ++i) {
+        if (!regions[i]->found)
             continue;
-        uint8_t bar = regions[index]->bar;
-        bool seen = false;
-        for (size_t other = 0; other < bar_count; ++other)
-            seen |= bars[other] == bar;
-        if (!seen)
-            bars[bar_count++] = bar;
+        size_t j = 0;
+        while (j < i &&
+               (!regions[j]->found || regions[j]->bar != regions[i]->bar))
+            ++j;
+        slot[i] = j == i ? transport->window_count++ : slot[j];
     }
-    volatile uint8_t *windows[4] = {0};
-    for (size_t index = 0; index < bar_count; ++index) {
-        result = map_bar(transport, authority, info, bars[index], page,
-                         &windows[index]);
-        if (result != AETHER_OK)
+    transport->windows =
+        ucalloc(transport->window_count, sizeof(*transport->windows));
+    if (!transport->windows) {
+        transport->window_count = 0;
+        return AETHER_NO_MEMORY;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const struct pci_region *r = regions[i];
+        if (!r->found)
+            continue;
+        struct ddi_mapping *window = &transport->windows[slot[i]];
+        if (!window->device) {
+            result = ddi_map_bar(authority, info, r->bar,
+                                 AETHER_PROT_READ | AETHER_PROT_WRITE, window);
+            if (result)
+                goto release;
+        }
+        if (!r->length || r->offset > window->size ||
+            r->length > window->size - r->offset ||
+            (r == &common &&
+             (r->length < COMMON_QUEUE_DEVICE + 8 || (r->offset & 3))) ||
+            (r == &notify && (r->length < 2 || (r->offset & 1))) ||
+            (r == &device && (r->offset & 3))) {
+            result = AETHER_INVALID;
             goto release;
+        }
+        *registers[i] = (volatile uint8_t *)(window->registers + r->offset);
     }
-    for (size_t index = 0; index < bar_count; ++index) {
-        if (common.found && common.bar == bars[index])
-            transport->common = windows[index] + common.offset;
-        if (notify.found && notify.bar == bars[index])
-            transport->notify = windows[index] + notify.offset;
-        if (isr.found && isr.bar == bars[index])
-            transport->isr = windows[index] + isr.offset;
-        if (device.found && device.bar == bars[index])
-            transport->device_config = windows[index] + device.offset;
-    }
+    transport->device = transport->windows[slot[0]].device;
+    transport->notify_size = notify.length;
+    transport->config_size = device.length;
     transport->notify_off_multiplier = notify.multiplier;
     transport->ops = &pci_ops;
     transport->device_id = type;

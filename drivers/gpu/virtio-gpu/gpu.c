@@ -1,3 +1,4 @@
+#include <aether/ddi.h>
 #include "gpu.h"
 #include <aether/string.h>
 #include <aether/syscall.h>
@@ -127,7 +128,7 @@ int virtio_gpu_start(struct virtio_gpu *gpu) {
         virgl ? transport->ops->config(transport, CONFIG_CAPSETS) : 0U;
     if (gpu->scanouts == 0 || gpu->scanouts > VIRTIO_GPU_SCANOUT_LIMIT)
         return AETHER_INVALID;
-    int64_t memory = aether_dma_create(transport->device, pool_size(gpu));
+    int64_t memory = ddi_dma_create(transport->device, pool_size(gpu));
     if (memory < 0)
         return (int)memory;
     gpu->dma = (uint64_t)memory;
