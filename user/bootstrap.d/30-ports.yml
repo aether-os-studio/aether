@@ -1,0 +1,160 @@
+# Third-party packages.
+#
+packages:
+  - name: aether-rtw88-runtime
+    labels: [config-RTW88]
+    architecture: "@OPTION:arch@"
+    from_source: linux
+    sources_required: ["lkl-arch"]
+    pkgs_required: ["linux-headers", "aether-libnative", "aether-libdriver", "aether-libusb"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_OVERLAY: "@SOURCE_ROOT@/sources/lkl-arch/lkl.diff"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-lcompat-runtime.sh", "net/rtw88", "usb"]
+  - name: aether-rtw88
+    labels: [config-RTW88]
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-rtw88-runtime", "rtw88-firmware"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-lcompat-driver.sh", "net/rtw88", "-lusb"]
+  - name: rtw88-firmware
+    labels: [config-RTW88]
+    architecture: "@OPTION:arch@"
+    from_source: firmware-realtek
+    pkgs_required: ["aether-rtw88-runtime", "wireless-regdb"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_FIRMWARE: "@THIS_SOURCE_DIR@/firmware-realtek.deb"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-rtw88-firmware.sh"]
+  - name: wireless-regdb
+    architecture: "@OPTION:arch@"
+    from_source: wireless-regdb
+    build:
+      - containerless: true
+        environ:
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-wireless-regdb.sh"]
+  - name: aether-iwlwifi-runtime
+    labels: [x86_64-only, config-IWLWIFI]
+    architecture: "@OPTION:arch@"
+    from_source: linux
+    sources_required: ["lkl-arch"]
+    pkgs_required: ["linux-headers", "aether-libnative", "aether-libdriver"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_OVERLAY: "@SOURCE_ROOT@/sources/lkl-arch/lkl.diff"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-lcompat-runtime.sh", "net/iwlwifi", "pci"]
+  - name: aether-iwlwifi
+    labels: [x86_64-only, config-IWLWIFI]
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-iwlwifi-runtime", "iwlwifi-firmware", "wireless-regdb"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-lcompat-driver.sh", "net/iwlwifi"]
+  - name: iwlwifi-firmware
+    labels: [x86_64-only, config-IWLWIFI]
+    architecture: "@OPTION:arch@"
+    from_source: firmware-iwlwifi
+    build:
+      - containerless: true
+        environ:
+          AETHER_FIRMWARE: "@THIS_SOURCE_DIR@/firmware-iwlwifi.deb"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-iwlwifi-firmware.sh"]
+  - name: nvidia-firmware
+    labels: [x86_64-only, config-NVIDIA_OPEN]
+    architecture: "@OPTION:arch@"
+    from_source: nvidia-firmware
+    sources_required: ["open-gpu-kernel-modules"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_NVIDIA_SOURCE: "@SOURCE_ROOT@/sources/open-gpu-kernel-modules"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-nvidia-firmware.sh"]
+  - name: aether-nvidia-open-runtime
+    labels: [x86_64-only, config-NVIDIA_OPEN]
+    architecture: "@OPTION:arch@"
+    from_source: linux
+    sources_required: ["lkl-arch", "open-gpu-kernel-modules"]
+    pkgs_required: ["linux-headers", "aether-libdriver", "aether-libnative", "aether-libcdev"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_NVIDIA_SOURCE: "@SOURCE_ROOT@/sources/open-gpu-kernel-modules"
+          AETHER_OVERLAY: "@SOURCE_ROOT@/sources/lkl-arch/lkl.diff"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-lcompat-runtime.sh", "gpu/nvidia-open", "pci"]
+  - name: aether-nvidia-open
+    labels: [x86_64-only, config-NVIDIA_OPEN]
+    architecture: "@OPTION:arch@"
+    from_source: drivers
+    pkgs_required: ["aether-nvidia-open-runtime", "aether-libcdev", "nvidia-firmware"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-lcompat-driver.sh", "gpu/nvidia-open", "-lcdev"]
+  # The Linux UAPI headers used to build the driver adapters.
+  - name: linux-headers
+    architecture: "@OPTION:arch@"
+    from_source: linux
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-linux-headers.sh"]
+  - name: aether-lwip
+    architecture: "@OPTION:arch@"
+    from_source: lwip
+    pkgs_required: ["aether-libsys", "aether-libnative"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "liblwip"]

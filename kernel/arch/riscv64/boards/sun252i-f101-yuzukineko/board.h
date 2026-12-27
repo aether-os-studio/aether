@@ -1,0 +1,11 @@
+#ifndef RISCV_BOARD_H
+#define RISCV_BOARD_H
+
+/* SyterKit's fixed PSRAM layout; initramfs is bundled in the Image slot. */
+#define BOARD_DTB_BASE UINT64_C(0x40f40000)
+#define BOARD_INITRAMFS_BASE UINT64_C(0x40100000)
+#define BOARD_INITRAMFS_LIMIT UINT64_C(0x500000)
+#define BOARD_FIRMWARE_BASE UINT64_C(0x40f80000)
+#define BOARD_FIRMWARE_SIZE UINT64_C(0x80000)
+
+#endif

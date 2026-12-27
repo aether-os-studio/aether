@@ -1,0 +1,77 @@
+[
+  {
+    "after": "xhci: controller ready",
+    "delay": 0.5,
+    "execute": "device_add",
+    "arguments": {
+      "driver": "usb-hub",
+      "id": "hub",
+      "bus": "xhci.0",
+      "port": "1"
+    }
+  },
+  {
+    "after": "usb: device configured id=1",
+    "execute": "device_add",
+    "arguments": {
+      "driver": "usb-hub",
+      "id": "hub2",
+      "bus": "xhci.0",
+      "port": "1.1"
+    }
+  },
+  {
+    "after": "usb: device configured id=2",
+    "execute": "device_add",
+    "arguments": {
+      "driver": "usb-kbd",
+      "id": "kbd",
+      "bus": "xhci.0",
+      "port": "1.1.2"
+    }
+  },
+  {
+    "after": "usb: device configured id=3",
+    "execute": "device_del",
+    "arguments": {
+      "id": "kbd"
+    }
+  },
+  {
+    "after": "usb: device disconnected id=3",
+    "execute": "device_add",
+    "arguments": {
+      "driver": "usb-kbd",
+      "id": "kbd",
+      "bus": "xhci.0",
+      "port": "1.1.2"
+    }
+  },
+  {
+    "after": "usb: device configured id=4",
+    "execute": "device_del",
+    "arguments": {
+      "id": "hub"
+    }
+  },
+  {
+    "after": "usb: device disconnected id=1",
+    "execute": "device_add",
+    "arguments": {
+      "driver": "usb-hub",
+      "id": "hub_new",
+      "bus": "xhci.0",
+      "port": "1"
+    }
+  },
+  {
+    "after": "usb: device configured id=5",
+    "execute": "device_add",
+    "arguments": {
+      "driver": "usb-kbd",
+      "id": "kbd_new",
+      "bus": "xhci.0",
+      "port": "1.2"
+    }
+  }
+]

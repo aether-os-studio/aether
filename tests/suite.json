@@ -1,0 +1,1460 @@
+{
+  "host": {
+    "serial": {
+      "sources": [
+        "tests/host/serial_test.c",
+        "drivers/console/ns16550.c",
+        "drivers/console/pl011.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libdriver/include",
+        "drivers/console"
+      ]
+    },
+    "riscv_board": {
+      "sources": [
+        "tests/host/riscv_board_test.c",
+        "kernel/arch/riscv64/board.c",
+        "sys/libsys/archive.c",
+        "kernel/lib/string.c"
+      ],
+      "includes": [
+        "kernel/include",
+        "kernel/arch/riscv64/include",
+        "kernel/arch/riscv64/boards/sun252i-f101-yuzukineko",
+        "sys/include"
+      ]
+    },
+    "fdt": {
+      "sources": [
+        "tests/host/fdt_test.c",
+        "kernel/boot/fdt.c",
+        "kernel/lib/string.c"
+      ],
+      "includes": [
+        "kernel/include",
+        "sys/include"
+      ]
+    },
+    "page": {
+      "sources": [
+        "tests/host/page_test.c",
+        "kernel/mm/page.c",
+        "kernel/lib/string.c"
+      ],
+      "includes": [
+        "kernel/include",
+        "tests/include",
+        "kernel/arch/{arch}/include",
+        "sys/include"
+      ]
+    },
+    "resource": {
+      "sources": [
+        "tests/host/resource_test.c",
+        "@resource",
+        "kernel/resource/device.c",
+        "kernel/sched/wait.c"
+      ],
+      "includes": [
+        "tests/include",
+        "kernel/include",
+        "kernel/arch/{arch}/include",
+        "sys/include"
+      ]
+    },
+    "ipc": {
+      "sources": [
+        "tests/host/ipc_test.c",
+        "@resource",
+        "tests/host/wait_mock.c"
+      ],
+      "includes": [
+        "tests/include",
+        "kernel/include",
+        "kernel/arch/{arch}/include",
+        "sys/include"
+      ]
+    },
+    "libsys_ipc": {
+      "sources": [
+        "tests/host/libsys_ipc_test.c"
+      ],
+      "includes": [
+        "sys/include"
+      ]
+    },
+    "drmdrv_card": {
+      "sources": [
+        "tests/host/drmdrv_card_test.c",
+        "sys/libnative/hashmap.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libdriver/include",
+        "sys/libnative/include",
+        "drivers/gpu/libdrmdrv/include"
+      ]
+    },
+    "fbcon": {
+      "sources": [
+        "tests/host/fbcon_test.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libdriver/include",
+        "sys/libnative/include"
+      ]
+    },
+    "console_log": {
+      "sources": [
+        "tests/host/console_log_test.c"
+      ],
+      "includes": [
+        "kernel/include",
+        "kernel/arch/x86_64/include",
+        "sys/include"
+      ]
+    },
+    "simple_display": {
+      "sources": [
+        "tests/host/simple_display_test.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libdriver/include",
+        "sys/libnative/include",
+        "drivers"
+      ]
+    },
+    "boot_framebuffer": {
+      "sources": [
+        "tests/host/boot_framebuffer_test.c"
+      ],
+      "includes": [
+        "kernel/include",
+        "kernel/arch/x86_64/include",
+        "sys/include"
+      ]
+    },
+    "format": {
+      "sources": [
+        "tests/host/format_test.c",
+        "sys/libnative/format.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include"
+      ]
+    },
+    "gpu_queue": {
+      "sources": [
+        "tests/host/gpu_queue_test.c"
+      ],
+      "includes": [
+        "sys/include",
+        "drivers"
+      ]
+    },
+    "blk_queue": {
+      "sources": [
+        "tests/host/blk_queue_test.c"
+      ],
+      "includes": [
+        "sys/include",
+        "drivers"
+      ]
+    },
+    "blockfs": {
+      "sources": [
+        "tests/host/blockfs_test.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libdriver/include",
+        "drivers/block/libblockfs/include"
+      ]
+    },
+    "block_cache": {
+      "sources": [
+        "tests/host/block_cache_test.c",
+        "drivers/block/blockserver/cache.c",
+        "drivers/block/blockserver/device.c",
+        "sys/libnative/hashmap.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "drivers"
+      ]
+    },
+    "hashmap": {
+      "sources": [
+        "tests/host/hashmap_test.c",
+        "sys/libnative/hashmap.c"
+      ],
+      "includes": [
+        "sys/libnative/include"
+      ]
+    },
+    "bpf": {
+      "sources": [
+        "tests/host/bpf_test.c",
+        "sys/libnative/bpf.c"
+      ],
+      "includes": [
+        "sys/libnative/include"
+      ]
+    },
+    "net_queue": {
+      "sources": [
+        "tests/host/net_queue_test.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "drivers"
+      ]
+    },
+    "net_device": {
+      "sources": [
+        "tests/host/net_device_test.c",
+        "drivers/net/netserver/device.c"
+      ],
+      "includes": [
+        "sys/include",
+        "drivers",
+        "sys/libnative/include"
+      ]
+    },
+    "riscv_random": {
+      "sources": [
+        "tests/host/riscv_random_test.c"
+      ],
+      "includes": [
+        "kernel/include",
+        "kernel/arch/riscv64/include",
+        "sys/include"
+      ]
+    },
+    "riscv_entropy": {
+      "sources": [
+        "tests/host/riscv_entropy_test.c"
+      ],
+      "includes": [
+        "kernel/include",
+        "kernel/arch/riscv64/include",
+        "sys/include"
+      ]
+    },
+    "package_tree": {
+      "python": "tests/host/checks.py",
+      "class": "PackageImages"
+    },
+    "framework": {
+      "python": "tests/host/checks.py",
+      "class": "FrameworkTests"
+    },
+    "umalloc": {
+      "sources": [
+        "tests/host/umalloc_test.c",
+        "sys/libnative/umalloc.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include"
+      ]
+    },
+    "gpu_device": {
+      "sources": [
+        "tests/host/gpu_device_test.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "drivers",
+        "drivers/gpu/display",
+        "sys/libdriver/include"
+      ]
+    },
+    "display": {
+      "sources": [
+        "tests/host/display_test.c",
+        "drivers/gpu/display/device.c",
+        "sys/libnative/hashmap.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include",
+        "drivers"
+      ]
+    },
+    "usb_descriptor": {
+      "sources": [
+        "tests/host/usb_descriptor_test.c",
+        "drivers/usb/libusb/descriptor.c",
+        "tests/host/usb_alloc_mock.c"
+      ],
+      "includes": [
+        "sys/include",
+        "drivers/usb/include",
+        "drivers",
+        "sys/libdriver/include",
+        "sys/libnative/include"
+      ]
+    },
+    "usb_bus": {
+      "sources": [
+        "tests/host/usb_bus_test.c",
+        "drivers/usb/libusb/descriptor.c",
+        "drivers/usb/libusb/bus.c",
+        "sys/libnative/format.c",
+        "tests/host/usb_alloc_mock.c",
+        "drivers/usb/libusb/hub.c"
+      ],
+      "includes": [
+        "sys/include",
+        "drivers/usb/include",
+        "drivers",
+        "sys/libdriver/include",
+        "sys/libnative/include"
+      ]
+    },
+    "xhci_ring": {
+      "sources": [
+        "tests/host/xhci_ring_test.c",
+        "drivers/usb/controllers/xhci/ring.c"
+      ],
+      "includes": [
+        "sys/include",
+        "drivers/usb/include",
+        "drivers",
+        "sys/libdriver/include"
+      ]
+    },
+    "xhci_controller": {
+      "sources": [
+        "tests/host/xhci_controller_test.c",
+        "drivers/usb/controllers/xhci/ring.c",
+        "sys/libnative/format.c",
+        "drivers/usb/libusb/descriptor.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include",
+        "drivers/usb/include",
+        "drivers"
+      ]
+    },
+    "block_identity": {
+      "sources": [
+        "tests/host/block_identity_test.c",
+        "drivers/block/blockserver/identity.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "drivers"
+      ]
+    },
+    "block_partition": {
+      "sources": [
+        "tests/host/block_partition_test.c",
+        "drivers/block/blockserver/partition.c",
+        "sys/libdriver/block.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include",
+        "drivers"
+      ]
+    },
+    "ambus_registry": {
+      "sources": [
+        "tests/host/ambus_registry_test.c",
+        "sys/libnative/hashmap.c",
+        "sys/libdriver/ambus.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include"
+      ]
+    },
+    "usb_msc": {
+      "sources": [
+        "tests/host/usb_msc_test.c",
+        "drivers/usb/libusb/descriptor.c",
+        "sys/libnative/format.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include",
+        "drivers/usb/include",
+        "drivers"
+      ]
+    },
+    "usbhid": {
+      "sources": [
+        "tests/host/usbhid_test.c",
+        "drivers/input/usbhid/hid.c",
+        "drivers/input/usbhid/hidinput.c"
+      ],
+      "includes": [
+        "sys/include",
+        "sys/libnative/include",
+        "sys/libdriver/include",
+        "drivers"
+      ]
+    },
+    "snd_protocol": {
+      "sources": [
+        "tests/host/snd_protocol_test.c",
+        "drivers/sound/libsnd/protocol.c"
+      ],
+      "includes": [
+        "sys/include",
+        "drivers/sound/libsnd/include"
+      ]
+    }
+  },
+  "kernel": [
+    "boot",
+    "release"
+  ],
+  "tsan": [
+    "resource",
+    "ipc"
+  ],
+  "checks": {
+    "user-boot": {
+      "mode": "smoke",
+      "expect": "init: initramfs mounted; native services started",
+      "image": "$(USER_INITRAMFS)"
+    },
+    "block": {
+      "mode": "smoke",
+      "disk_required": true,
+      "expect": "block: read/write/flush and ring wrap passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/block.elf @build/tests/block.elf"
+        ],
+        "boot": "block"
+      },
+      "disk_spec": {
+        "size": "16M"
+      }
+    },
+    "fs": {
+      "mode": "smoke",
+      "disk_required": true,
+      "expect": "fs: ext2 lookup/read/readdir/symlink passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/fs.elf @build/tests/fs.elf"
+        ],
+        "boot": "fs"
+      },
+      "disk_spec": {
+        "filesystem": "ext2",
+        "payload": true,
+        "size": "16M"
+      }
+    },
+    "fs-write": {
+      "mode": "smoke",
+      "disk_required": true,
+      "expect": "fs: ext2 create/write/mkdir/unlink/truncate passed",
+      "verify": "tests/run.py verify ext2",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/fswrite.elf @build/tests/fswrite.elf"
+        ],
+        "boot": "fs-write"
+      },
+      "disk_spec": {
+        "filesystem": "ext2",
+        "payload": false,
+        "size": "32M"
+      }
+    },
+    "display": {
+      "mode": "smoke",
+      "expect": "display: ready",
+      "verify": "tests/run.py verify display",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_display_screendump)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "display"
+      }
+    },
+    "simple-fbcon": {
+      "mode": "smoke",
+      "expect": "fbcon: the log is on the screen",
+      "gpu": "-device virtio-vga",
+      "verify": "tests/run.py verify fbcon",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_simple-fbcon_screendump)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/simple.elf @sysroot/drivers/simple.elf",
+          "file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "simple-fbcon"
+      }
+    },
+    "fbcon-handover": {
+      "mode": "smoke",
+      "expect": "simple: boot framebuffer released",
+      "gpu": "-device virtio-vga",
+      "verify": "tests/run.py verify fbcon",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_fbcon-handover_screendump)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/simple.elf @sysroot/drivers/simple.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "fbcon-handover"
+      }
+    },
+    "fbcon": {
+      "mode": "smoke",
+      "expect": "fbcon: the log is on the screen",
+      "verify": "tests/run.py verify fbcon",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_fbcon_screendump)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "fbcon"
+      }
+    },
+    "drm": {
+      "mode": "smoke",
+      "expect": "drm: resources, dumb buffers and page flip passed",
+      "verify": "tests/run.py verify drm",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_drm_screendump)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /tests/drm.elf @build/tests/drm.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "drm"
+      }
+    },
+    "scroll": {
+      "mode": "smoke",
+      "expect": "scroll: the log is long enough to scroll",
+      "verify": "tests/run.py verify scroll",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_scroll_screendump)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf",
+          "file /tests/scroll.elf @build/tests/scroll.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "scroll"
+      }
+    },
+    "virgl": {
+      "mode": "smoke",
+      "gl": "1",
+      "expect": "virgl: the machine described its renderer to a client",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /tests/virgl.elf @build/tests/virgl.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "virgl"
+      }
+    },
+    "ps2": {
+      "mode": "smoke",
+      "expect": "input: a client read a keystroke through the protocol",
+      "sendkey": "a",
+      "image_spec": {
+        "files": [
+          "file /sbin/init.elf @sysroot/sbin/init.elf",
+          "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+          "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
+          "file /tests/input.elf @build/tests/input.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "ps2"
+      },
+      "sendkey_after": "ps2: mouse reporting on, with a wheel",
+      "mousemove": "-5,0",
+      "mousewheel": "-1",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'input: the pointer moved, x -5' --marker 'input: the wheel turned, -1' --marker 'input: a client read a keystroke through the protocol'",
+      "artifact": "$(BUILD)/$(CHECK).log"
+    },
+    "lcompat": {
+      "mode": "smoke",
+      "architectures": [
+        "x86_64"
+      ],
+      "expect": "lcompat: probe rollback and removal released driver resources",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'lcompat: probe rollback and removal released driver resources'",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "qemu_extra": "-device pci-testdev -device pci-testdev",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /tests/lcompat-lifetime.elf @build/tests/lcompat-lifetime.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "lcompat"
+      }
+    },
+    "ambus-watch": {
+      "mode": "smoke",
+      "expect": "ambus: notice for a late registration woke the waiter",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/ambuswatch.elf @build/tests/ambuswatch.elf",
+          "file /tests/ambuslate.elf @build/tests/ambuslate.elf"
+        ],
+        "boot": "ambus-watch"
+      }
+    },
+    "device-unplug": {
+      "mode": "smoke",
+      "timeout": "60",
+      "expect": "drm: display/0 is gone",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --unordered --marker 'block: block/id/01000000000000000000000000000000 is gone' --marker 'input: the input service is gone' --marker 'drm: display/0 is gone'",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@console",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/blockgone.elf @build/tests/blockgone.elf",
+          "file /tests/inputgone.elf @build/tests/inputgone.elf",
+          "file /tests/displaygone.elf @build/tests/displaygone.elf"
+        ],
+        "boot": "device-unplug"
+      }
+    },
+    "net-late": {
+      "mode": "smoke",
+      "network": "echo",
+      "expect": "net-late: the network service was waited for",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/netwait.elf @build/tests/netwait.elf",
+          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf"
+        ],
+        "boot": "net-late"
+      }
+    },
+    "usb-enumeration": {
+      "mode": "smoke",
+      "expect": "usb: device configured",
+      "timeout": "30",
+      "architectures": [
+        "x86_64"
+      ],
+      "qemu_extra": "-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/xhci.elf @sysroot/drivers/xhci.elf"
+        ],
+        "boot": "usb-enumeration"
+      }
+    },
+    "rtw88-runtime": {
+      "mode": "smoke",
+      "architectures": [
+        "x86_64"
+      ],
+      "expect": "rtw88: upstream bus drivers registered and boot firmware verified",
+      "timeout": "60",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/rtw88-runtime.elf @build/tests/rtw88-runtime.elf",
+          "tree /lib/firmware/rtw88 @sysroot/usr/lib/firmware/rtw88",
+          "file /lib/firmware/regulatory.db @sysroot/usr/lib/firmware/regulatory.db",
+          "file /lib/firmware/regulatory.db.p7s @sysroot/usr/lib/firmware/regulatory.db.p7s",
+          "file /usr/lib/lcompat/rtw88/firmware.list @sysroot/usr/lib/lcompat/rtw88/firmware.list"
+        ],
+        "boot": "rtw88-runtime"
+      }
+    },
+    "lcompat-usb": {
+      "mode": "smoke",
+      "architectures": [
+        "x86_64"
+      ],
+      "timeout": "90",
+      "expect": "SerialNumber: lcompat-reinsert",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'New USB device found, idVendor=0627, idProduct=0001' --marker 'usb: device disconnected id=1' --marker 'usb: device configured id=2' --marker 'SerialNumber: lcompat-reinsert' --forbid 'fault: thread'",
+      "qmp_actions": "tests/fixtures/lcompat-usb.json",
+      "qemu_extra": "-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,port=1,id=kbd",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/xhci.elf @sysroot/drivers/xhci.elf",
+          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf",
+          "file /tests/lcompat-usb-driver.elf @build/tests/lcompat-usb-driver.elf",
+          "tree /lib/firmware/rtw88 @sysroot/usr/lib/firmware/rtw88",
+          "file /lib/firmware/regulatory.db @sysroot/usr/lib/firmware/regulatory.db",
+          "file /lib/firmware/regulatory.db.p7s @sysroot/usr/lib/firmware/regulatory.db.p7s",
+          "file /usr/lib/lcompat/rtw88/firmware.list @sysroot/usr/lib/lcompat/rtw88/firmware.list"
+        ],
+        "boot": "lcompat-usb"
+      }
+    },
+    "usb-hotplug": {
+      "mode": "smoke",
+      "expect": "usb: device configured id=2",
+      "timeout": "30",
+      "architectures": [
+        "x86_64"
+      ],
+      "qemu_extra": "-device qemu-xhci,id=xhci",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/xhci.elf @sysroot/drivers/xhci.elf"
+        ],
+        "boot": "usb-enumeration"
+      },
+      "qmp_actions": "tests/fixtures/usb-hotplug.json"
+    },
+    "usb-hub": {
+      "mode": "smoke",
+      "expect": "usb: device configured id=6",
+      "timeout": "30",
+      "architectures": [
+        "x86_64"
+      ],
+      "qemu_extra": "-device qemu-xhci,id=xhci",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/xhci.elf @sysroot/drivers/xhci.elf"
+        ],
+        "boot": "usb-enumeration"
+      },
+      "qmp_actions": "tests/fixtures/usb-hub.json"
+    },
+    "usb-msc": {
+      "mode": "smoke",
+      "expect": "block: read/write/flush and ring wrap passed",
+      "timeout": "30",
+      "architectures": [
+        "x86_64"
+      ],
+      "disk_required": true,
+      "disk_device": "usb-storage,bus=xhci.0",
+      "disk_spec": {
+        "size": "16M"
+      },
+      "qemu_extra": "-device qemu-xhci,id=xhci",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/xhci.elf @sysroot/drivers/xhci.elf",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /tests/block.elf @build/tests/block.elf"
+        ],
+        "boot": "usb-msc"
+      }
+    },
+    "usb-rndis": {
+      "mode": "smoke",
+      "expect": "net: en3 address 10.0.2.",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'net: en2 attached' --marker 'net: en2 address 10.0.2.15' --marker 'net: en2 removed' --marker 'net: en3 attached' --marker 'net: en3 address 10.0.2.'",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "timeout": "60",
+      "architectures": [
+        "x86_64"
+      ],
+      "qemu_extra": "-device qemu-xhci,id=xhci -netdev user,id=usbnet",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /drivers/xhci.elf @sysroot/drivers/xhci.elf",
+          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf"
+        ],
+        "boot": "usb-rndis"
+      },
+      "qmp_actions": "tests/fixtures/usb-rndis.json"
+    },
+    "sound": {
+      "mode": "smoke",
+      "expect": "sound: PCM protocol playback transfers passed",
+      "sound": "-audiodev none,id=snd0 -device virtio-sound-pci,audiodev=snd0",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/virtio-sound.elf @sysroot/drivers/virtio-sound.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/sound.elf @build/tests/sound.elf"
+        ],
+        "boot": "sound"
+      }
+    }
+  },
+  "native": {
+    "block": {
+      "check": "block",
+      "architectures": [
+        "riscv32",
+        "riscv64"
+      ],
+      "image_name": "block",
+      "qemu_extra": [
+        "-object",
+        "rng-random,id=rng,filename=/dev/urandom",
+        "-device",
+        "virtio-rng-device,rng=rng"
+      ]
+    },
+    "fs": {
+      "check": "fs",
+      "architectures": [
+        "riscv32",
+        "riscv64"
+      ],
+      "image_name": "fs",
+      "qemu_extra": [
+        "-object",
+        "rng-random,id=rng,filename=/dev/urandom",
+        "-device",
+        "virtio-rng-device,rng=rng"
+      ]
+    },
+    "fs-write": {
+      "check": "fs-write",
+      "architectures": [
+        "riscv32",
+        "riscv64"
+      ],
+      "image_name": "fs-write",
+      "qemu_extra": [
+        "-object",
+        "rng-random,id=rng,filename=/dev/urandom",
+        "-device",
+        "virtio-rng-device,rng=rng"
+      ]
+    },
+    "entropy": {
+      "expect": "entropy: bounded reads and SMP passed",
+      "architectures": [
+        "riscv32",
+        "riscv64"
+      ],
+      "image_name": "entropy",
+      "qemu_extra": [
+        "-object",
+        "rng-random,id=rng,filename=/dev/urandom",
+        "-device",
+        "virtio-rng-device,rng=rng"
+      ]
+    },
+    "entropy-absent": {
+      "expect": "entropy: absent source rejected",
+      "architectures": [
+        "riscv32",
+        "riscv64"
+      ],
+      "image_name": "entropy",
+      "qemu_extra": []
+    },
+    "entropy-throttled": {
+      "expect": "entropy: throttled short completions and retry passed",
+      "architectures": [
+        "riscv32",
+        "riscv64"
+      ],
+      "image_name": "entropy",
+      "qemu_extra": [
+        "-object",
+        "rng-random,id=rng,filename=/dev/urandom",
+        "-device",
+        "virtio-rng-device,rng=rng,max-bytes=32,period=30",
+        "-append",
+        "entropy-throttled"
+      ]
+    }
+  },
+  "images": {
+    "entropy": {
+      "files": [
+        "file /sbin/init.elf @sysroot/sbin/init.elf",
+        "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+        "file /etc/aether/boot.conf @generated/boot.conf",
+        "file /tests/entropy.elf @build/tests/entropy.elf"
+      ],
+      "boot": "entropy"
+    }
+  },
+  "profiles": {
+    "files": {
+      "native": [
+        "file /sbin/init.elf @sysroot/sbin/init.elf",
+        "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
+        "file /drivers/dtb.elf @sysroot/drivers/dtb.elf"
+      ],
+      "console": [
+        "file /drivers/console.elf @sysroot/drivers/console.elf"
+      ]
+    },
+    "boot": {
+      "native": [
+        "bus /sbin/ambus.elf",
+        "dtb service /drivers/dtb.elf",
+        "dtb await platform/dtb"
+      ],
+      "console": [
+        "admin driver /drivers/console.elf",
+        "await console/0"
+      ]
+    }
+  },
+  "boots": {
+    "block": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await block/0",
+      "service /tests/block.elf"
+    ],
+    "lcompat": [
+      "@native",
+      "driver /tests/lcompat-lifetime.elf",
+      "wait /tests/lcompat-lifetime.elf"
+    ],
+    "fs-write": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await fs/0",
+      "service /tests/fswrite.elf"
+    ],
+    "fs": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "await fs/0",
+      "service /tests/fs.elf"
+    ],
+    "simple-fbcon": [
+      "@native",
+      "driver /drivers/simple.elf",
+      "service /drivers/fbcon.elf"
+    ],
+    "fbcon-handover": [
+      "@native",
+      "driver /drivers/simple.elf",
+      "service /drivers/fbcon.elf",
+      "await console/framebuffer",
+      "driver /drivers/display.elf"
+    ],
+    "fbcon": [
+      "@native",
+      "driver /drivers/display.elf",
+      "service /drivers/fbcon.elf"
+    ],
+    "display": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "driver /drivers/display.elf"
+    ],
+    "drm": [
+      "@native",
+      "driver /drivers/display.elf",
+      "await display/0",
+      "service /tests/drm.elf"
+    ],
+    "scroll": [
+      "@native",
+      "driver /drivers/display.elf",
+      "service /drivers/fbcon.elf",
+      "service /tests/scroll.elf"
+    ],
+    "virgl": [
+      "@native",
+      "driver /drivers/blockserver.elf",
+      "driver /drivers/display.elf",
+      "await display/0",
+      "service /tests/virgl.elf"
+    ],
+    "ps2": [
+      "bus /sbin/ambus.elf",
+      "driver /drivers/ps2.elf",
+      "service /tests/input.elf all"
+    ],
+    "entropy": [
+      "bus /sbin/ambus.elf",
+      "service /tests/entropy.elf"
+    ],
+    "ambus-watch": [
+      "@native",
+      "service /tests/ambuswatch.elf",
+      "service /tests/ambuslate.elf"
+    ],
+    "device-unplug": [
+      "@native",
+      "@console",
+      "service /tests/blockgone.elf",
+      "service /tests/inputgone.elf",
+      "service /tests/displaygone.elf"
+    ],
+    "net-late": [
+      "@native",
+      "service /tests/netwait.elf",
+      "await netwait/ready",
+      "driver /drivers/netserver.elf"
+    ],
+    "rtw88-runtime": [
+      "@native",
+      "driver /tests/rtw88-runtime.elf"
+    ],
+    "usb-enumeration": [
+      "@native",
+      "driver /drivers/xhci.elf"
+    ],
+    "usb-msc": [
+      "bus /sbin/ambus.elf",
+      "driver /drivers/xhci.elf",
+      "driver /drivers/blockserver.elf",
+      "service /tests/block.elf"
+    ],
+    "usb-rndis": [
+      "@native",
+      "driver /drivers/xhci.elf",
+      "driver /drivers/netserver.elf --dhcp"
+    ],
+    "lcompat-usb": [
+      "@native",
+      "driver /drivers/xhci.elf",
+      "admin driver /drivers/netserver.elf",
+      "await net/0",
+      "admin driver /tests/lcompat-usb-driver.elf"
+    ],
+    "sound": [
+      "@native",
+      "driver /drivers/virtio-sound.elf",
+      "await sound/0",
+      "service /tests/sound.elf"
+    ]
+  },
+  "source_groups": {
+    "resource": [
+      "tests/host/user_memory_mock.c",
+      "kernel/mm/page.c",
+      "kernel/mm/heap.c",
+      "kernel/mm/address_space.c",
+      "kernel/resource/resource.c",
+      "kernel/resource/handle.c",
+      "kernel/resource/memory.c",
+      "kernel/resource/clone.c",
+      "kernel/resource/ipc.c",
+      "kernel/lib/string.c"
+    ]
+  },
+  "programs": {
+    "rtw88-runtime": {
+      "profile": "native",
+      "sources": [
+        "tests/user/rtw88-runtime.c"
+      ],
+      "cflags": [
+        "-Idrivers/lcompat/lkl/include",
+        "-include",
+        "drivers/lcompat/lkl/include/lkl-build.h",
+        "-isystem",
+        "{sysroot}/usr/lib/lcompat/rtw88/include",
+        "-isystem",
+        "{sysroot}/usr/include"
+      ],
+      "libraries": [
+        "lcompat-rtw88",
+        "driver",
+        "native",
+        "sys"
+      ]
+    },
+    "block": {
+      "profile": "native",
+      "sources": [
+        "tests/user/block.c"
+      ],
+      "libraries": [
+        "driver",
+        "sys"
+      ]
+    },
+    "fs": {
+      "profile": "native",
+      "sources": [
+        "tests/user/fs.c"
+      ],
+      "libraries": [
+        "driver",
+        "sys"
+      ]
+    },
+    "fswrite": {
+      "profile": "native",
+      "sources": [
+        "tests/user/fswrite.c"
+      ],
+      "libraries": [
+        "driver",
+        "sys"
+      ]
+    },
+    "drm": {
+      "profile": "native",
+      "sources": [
+        "tests/user/drm.c"
+      ],
+      "libraries": [
+        "drmdrv",
+        "native",
+        "driver",
+        "sys"
+      ]
+    },
+    "virgl": {
+      "profile": "native",
+      "sources": [
+        "tests/user/virgl.c"
+      ],
+      "libraries": [
+        "drmdrv",
+        "native",
+        "driver",
+        "sys"
+      ]
+    },
+    "input": {
+      "profile": "native",
+      "sources": [
+        "tests/user/input.c"
+      ],
+      "libraries": [
+        "driver",
+        "sys"
+      ]
+    },
+    "entropy": {
+      "profile": "native",
+      "sources": [
+        "tests/user/entropy.c"
+      ],
+      "libraries": [
+        "driver",
+        "sys"
+      ]
+    },
+    "scroll": {
+      "profile": "native",
+      "sources": [
+        "tests/user/scroll.c"
+      ],
+      "libraries": [
+        "sys"
+      ]
+    },
+    "lcompat-lifetime": {
+      "profile": "native",
+      "sources": [
+        "tests/user/lcompat_lifetime.c"
+      ],
+      "cflags": [
+        "-I{sysroot}/usr/include/lcompat",
+        "-I{sysroot}/usr/include/lcompat/uapi",
+        "-idirafter",
+        "{sysroot}/usr/include"
+      ],
+      "libraries": [
+        "lcompat",
+        "native",
+        "driver",
+        "sys"
+      ]
+    },
+    "main": {
+      "profile": "main",
+      "sources": [
+        "tests/user/main.c",
+        "tests/arch/{arch}/user.S"
+      ]
+    },
+    "ambuswatch": {
+      "profile": "native",
+      "sources": [
+        "tests/user/ambuswatch.c"
+      ],
+      "libraries": [
+        "driver",
+        "sys"
+      ]
+    },
+    "ambuslate": {
+      "profile": "native",
+      "sources": [
+        "tests/user/ambuslate.c"
+      ],
+      "libraries": [
+        "driver",
+        "sys"
+      ]
+    },
+    "blockgone": {
+      "profile": "native",
+      "sources": [
+        "tests/user/blockgone.c"
+      ],
+      "libraries": [
+        "driver",
+        "sys"
+      ]
+    },
+    "inputgone": {
+      "profile": "native",
+      "sources": [
+        "tests/user/inputgone.c"
+      ],
+      "libraries": [
+        "driver",
+        "sys"
+      ]
+    },
+    "displaygone": {
+      "profile": "native",
+      "sources": [
+        "tests/user/displaygone.c"
+      ],
+      "libraries": [
+        "driver",
+        "sys"
+      ]
+    },
+    "netwait": {
+      "profile": "native",
+      "sources": [
+        "tests/user/netwait.c"
+      ],
+      "libraries": [
+        "driver",
+        "sys"
+      ]
+    },
+    "lcompat-usb-driver": {
+      "profile": "native",
+      "sources": [
+        "drivers/net/rtw88/main.c"
+      ],
+      "cflags": [
+        "-Idrivers/lcompat/lkl/include",
+        "-include",
+        "drivers/lcompat/lkl/include/lkl-build.h",
+        "-Itests/fixtures/lcompat-usb/include",
+        "-Idrivers/usb/include",
+        "-isystem",
+        "{sysroot}/usr/lib/lcompat/rtw88/include",
+        "-isystem",
+        "{sysroot}/usr/include",
+        "-Wno-sign-conversion"
+      ],
+      "libraries": [
+        "lcompat-rtw88",
+        "usb",
+        "driver",
+        "native",
+        "sys"
+      ]
+    },
+    "sound": {
+      "profile": "native",
+      "sources": [
+        "tests/user/sound.c"
+      ],
+      "libraries": [
+        "snd",
+        "driver",
+        "sys"
+      ],
+      "cflags": [
+        "-Idrivers/sound/libsnd/include"
+      ]
+    }
+  },
+  "platforms": {
+    "x86_64": {},
+    "aarch64": {},
+    "riscv32": {
+      "native": {
+        "components": [
+          "libsys",
+          "libnative",
+          "libdriver",
+          "libvirtio",
+          "virtio-blk",
+          "ambus",
+          "init",
+          "dtb",
+          "blockserver"
+        ],
+        "programs": [
+          "block",
+          "fs",
+          "fswrite",
+          "entropy"
+        ],
+        "output": "build/{arch}/native-check",
+        "kernel_build": "build/{arch}/native-kernel",
+        "qemu": [
+          "-machine",
+          "virt",
+          "-cpu",
+          "{cpu}",
+          "-bios",
+          "default",
+          "-kernel",
+          "{kernel}",
+          "-initrd",
+          "{image}",
+          "-smp",
+          "{cpus}",
+          "-m",
+          "512M",
+          "-serial",
+          "mon:stdio",
+          "-display",
+          "none",
+          "-no-reboot",
+          "-global",
+          "virtio-mmio.force-legacy=false"
+        ],
+        "disk_device": [
+          "-drive",
+          "if=none,id=blk,file={disk},format=raw",
+          "-device",
+          "virtio-blk-device,drive=blk"
+        ],
+        "emulator": "qemu-system-riscv32",
+        "cpu": "rv32"
+      }
+    },
+    "riscv64": {
+      "mmu_arguments": [
+        "RISCV_MMU={mode}",
+        "SELFTEST_BUILD=build/{arch}/test-{mode}"
+      ],
+      "mmu_modes": [
+        "sv39",
+        "sv48",
+        "sv57"
+      ],
+      "native": {
+        "components": [
+          "libsys",
+          "libnative",
+          "libdriver",
+          "libvirtio",
+          "virtio-blk",
+          "ambus",
+          "init",
+          "dtb",
+          "blockserver"
+        ],
+        "programs": [
+          "block",
+          "fs",
+          "fswrite",
+          "entropy"
+        ],
+        "output": "build/{arch}/native-check",
+        "kernel_build": "build/{arch}/native-kernel",
+        "qemu": [
+          "-machine",
+          "virt",
+          "-cpu",
+          "{cpu}",
+          "-bios",
+          "default",
+          "-kernel",
+          "{kernel}",
+          "-initrd",
+          "{image}",
+          "-smp",
+          "{cpus}",
+          "-m",
+          "2G",
+          "-serial",
+          "mon:stdio",
+          "-display",
+          "none",
+          "-no-reboot",
+          "-global",
+          "virtio-mmio.force-legacy=false"
+        ],
+        "disk_device": [
+          "-drive",
+          "if=none,id=blk,file={disk},format=raw",
+          "-device",
+          "virtio-blk-device,drive=blk"
+        ],
+        "emulator": "qemu-system-riscv64",
+        "cpu": "rv64"
+      }
+    }
+  }
+}

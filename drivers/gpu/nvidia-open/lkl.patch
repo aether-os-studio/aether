@@ -1,0 +1,30 @@
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -198,3 +198,17 @@
+ 	help
+ 	  Set to "y" if LKL should call the host memmove hook instead of
+ 	  performing memory moves manually.
++
++config LKL_NVIDIA_OPEN
++	def_bool y
++	depends on DRM && PCI
++	select DRM_KMS_HELPER
++	select DRM_DISPLAY_HELPER
++	select DRM_DISPLAY_DP_HELPER
++	select DRM_DISPLAY_HDCP_HELPER
++	select DRM_DISPLAY_HDMI_HELPER
++	select DRM_TTM_HELPER
++	select DRM_CLIENT_SELECTION
++	select APERTURE_HELPERS
++	select I2C
++	select SYNC_FILE
+--- a/arch/lkl/drivers/Makefile
++++ b/arch/lkl/drivers/Makefile
+@@ -4,3 +4,7 @@
+ obj-$(CONFIG_LKL_PCI_KUNIT_TEST) += pci_test.o
+ obj-$(CONFIG_PCI_MSI) += pci-msi.o
+ obj-$(CONFIG_LKL_PCI_MSI_KUNIT_TEST) += pci-msi-test.o
++
++# The upstream Kbuild links each component before modpost. Keep its private
++# symbols local when adding its initcalls to this device's Linux instance.
++obj-$(AETHER_NVIDIA_BUILTIN) += nvidia-init.o nvidia.o nvidia-modeset.o nvidia-drm.o nvidia-uvm.o

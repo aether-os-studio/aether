@@ -1,0 +1,37 @@
+Subject: [PATCH] Preserve RM security context during client teardown
+
+Deferred file release can run with different credentials from the client
+that created the mappings. Pass on the security context already used to
+validate the outer free request, as clientFreeResource does.
+
+Log the failing plane geometry when NVKMS rejects a surface.
+
+diff --git a/src/nvidia/src/libraries/resserv/src/rs_server.c b/src/nvidia/src/libraries/resserv/src/rs_server.c
+--- a/src/nvidia/src/libraries/resserv/src/rs_server.c
++++ b/src/nvidia/src/libraries/resserv/src/rs_server.c
+@@ -1302,6 +1302,8 @@ serverFreeResourceTree
+             callContext.pServer = pServer;
+             callContext.pClient = pClient;
+             callContext.pLockInfo = pLockInfo;
++            if (pParams->pSecInfo != NULL)
++                callContext.secInfo = *pParams->pSecInfo;
+ 
+             it = clientRefIter(pClient, NULL, 0, RS_ITERATE_DESCENDANTS, NV_TRUE);
+             while (clientRefIterNext(pClient, &it))
+diff --git a/src/nvidia-modeset/src/nvkms-surface.c b/src/nvidia-modeset/src/nvkms-surface.c
+--- a/src/nvidia-modeset/src/nvkms-surface.c
++++ b/src/nvidia-modeset/src/nvkms-surface.c
+@@ -210,7 +210,12 @@ static NvBool ValidatePlaneProperties(
+ 
+         if ((planePitch == 0U) || (rmObjectSizeInBytes == 0U))
+         {
+-            nvEvoLog(EVO_LOG_ERROR, "Invalid request parameters, planePitch or rmObjectSizeInBytes, passed during surface registration");
++            nvEvoLog(EVO_LOG_ERROR,
++                     "Invalid surface plane %u, format %u, layout %u, %ux%u: "
++                     "pitch=%" NvU64_fmtu " offset=%" NvU64_fmtu " size=%" NvU64_fmtu,
++                     (NvU32)planeIndex, (NvU32)pRequest->format,
++                     (NvU32)pRequest->layout, pRequest->widthInPixels,
++                     pRequest->heightInPixels, planePitch, planeOffset, rmObjectSizeInBytes);
+             return FALSE;
+         }
+ 

@@ -1,0 +1,20 @@
+diff --git a/src/core/tcp_in.c b/src/core/tcp_in.c
+--- a/src/core/tcp_in.c
++++ b/src/core/tcp_in.c
+@@ -296,6 +296,16 @@ tcp_input(struct pbuf *p, struct netif *inp)
+           pcb->local_port == tcphdr->dest &&
+           ip_addr_eq(&pcb->remote_ip, ip_current_src_addr()) &&
+           ip_addr_eq(&pcb->local_ip, ip_current_dest_addr())) {
++        /* RFC 1122: both new sequence spaces must exclude old data. */
++        if ((flags & (TCP_SYN | TCP_ACK | TCP_RST | TCP_FIN)) == TCP_SYN &&
++            ip_addr_isloopback(ip_current_src_addr()) &&
++            ip_addr_isloopback(ip_current_dest_addr()) &&
++            TCP_SEQ_GT(seqno, pcb->rcv_nxt) &&
++            TCP_SEQ_GT(tcp_next_iss(pcb), pcb->snd_nxt)) {
++          tcp_abort(pcb);
++          pcb = NULL;
++          break;
++        }
+         /* We don't really care enough to move this PCB to the front
+            of the list since we are not very likely to receive that
+            many segments for connections in TIME-WAIT. */

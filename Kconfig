@@ -1,0 +1,117 @@
+# Which drivers are built and which go into the images.
+# Edit with `make menuconfig`; without a .config every default applies.
+
+mainmenu "Aether configuration"
+
+menu "Platform services"
+
+config DTB
+	bool "Device tree platform service"
+	default y
+	help
+	  Publishes the devices a firmware device tree describes on the bus.
+
+config CONSOLE
+	bool "Serial console (NS16550, PL011)"
+	default y
+	help
+	  Provides serial output and input through the Aether console protocol.
+
+endmenu
+
+menu "Storage and network"
+
+config BLOCKSERVER
+	bool "Block server (virtio-blk, USB mass storage, ext2)"
+	default y
+	help
+	  Serves block devices and ext2 filesystems.
+
+config NETSERVER
+	bool "Network server (virtio-net, USB RNDIS, lwIP)"
+	default y
+	help
+	  The network stack with its virtio-net backend and, given a USB
+	  host controller, hotplugged RNDIS network devices such as a
+	  phone sharing its connection.
+
+config SOUND
+	bool "Sound drivers"
+	default y
+	help
+	  Enable sound support and its configured drivers.
+
+config VIRTIO_SOUND
+	bool "Virtio sound driver"
+	depends on SOUND
+	default y
+	help
+	  Enable the virtio-sound driver using the Aether sound protocol.
+
+endmenu
+
+menu "Graphics"
+
+config SIMPLE
+	bool "Firmware framebuffer display"
+	default y
+	help
+	  Drives the framebuffer the boot firmware left behind.
+
+config DISPLAY
+	bool "virtio-gpu display"
+	default y
+	help
+	  The display service over a virtio-gpu device.
+
+config FBCON
+	bool "Framebuffer console"
+	depends on SIMPLE
+	default y
+	help
+	  A text console drawn on the firmware framebuffer.
+
+endmenu
+
+menu "Input"
+
+config PS2
+	bool "PS/2 keyboard and mouse"
+	default y
+
+config XHCI
+	bool "USB host controller (xHCI)"
+	default y
+
+config USBHID
+	bool "USB keyboards and mice"
+	depends on XHCI
+	default y
+
+endmenu
+
+menu "Linux drivers"
+
+config LINUX_DRIVERS
+	bool "Enable Linux drivers"
+	default y
+
+config RTW88
+	bool "Realtek rtw88 wireless family"
+	depends on LINUX_DRIVERS && NETSERVER && XHCI
+	default y
+
+config IWLWIFI
+	bool "Intel iwlwifi (MVM)"
+	depends on LINUX_DRIVERS && NETSERVER && ARCH_X86_64
+	default y
+
+config NVIDIA_OPEN
+	bool "NVIDIA open GPU driver (RM, NVKMS, DRM)"
+	depends on LINUX_DRIVERS && ARCH_X86_64
+	default n
+	help
+	  Build the Linux open kernel modules and their GSP firmware for
+	  supported NVIDIA devices (Turing and newer).
+
+endmenu

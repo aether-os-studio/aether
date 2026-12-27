@@ -1,0 +1,20 @@
+[
+  {
+    "after": "New USB device found, idVendor=0627, idProduct=0001",
+    "execute": "device_del",
+    "arguments": {
+      "id": "kbd"
+    }
+  },
+  {
+    "after": "usb: device disconnected id=1",
+    "execute": "device_add",
+    "arguments": {
+      "driver": "usb-kbd",
+      "bus": "xhci.0",
+      "port": "1",
+      "id": "kbd",
+      "serial": "lcompat-reinsert"
+    }
+  }
+]

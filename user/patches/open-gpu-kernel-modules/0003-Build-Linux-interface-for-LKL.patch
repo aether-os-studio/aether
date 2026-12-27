@@ -1,0 +1,75 @@
+From: Aether <aether@localhost>
+Date: Fri, 4 Dec 2026 12:00:00 +0000
+Subject: [PATCH] Build Linux interfaces for LKL and out-of-tree objects
+
+diff --git a/kernel-open/nvidia/nv-vm.c b/kernel-open/nvidia/nv-vm.c
+--- a/kernel-open/nvidia/nv-vm.c
++++ b/kernel-open/nvidia/nv-vm.c
+@@ -968,7 +968,7 @@
+     }
+ #if defined(NV_PERCPU_MM_COUNTER)
+     // This should never happen, but certain kernels are buggy so add this check
+-    if (mm->rss_stat[MM_SHMEMPAGES].counters == NULL)
++    if (!percpu_counter_initialized(&mm->rss_stat[MM_SHMEMPAGES]))
+     {
+         return NULL;
+     }
+diff --git a/kernel-open/common/inc/nv-pgprot.h b/kernel-open/common/inc/nv-pgprot.h
+--- a/kernel-open/common/inc/nv-pgprot.h
++++ b/kernel-open/common/inc/nv-pgprot.h
+@@ -33,8 +33,12 @@
+ #if defined(NVCPU_X86_64)
+ static inline pgprot_t pgprot_modify_writecombine(pgprot_t old_prot)
+ {
++#if defined(CONFIG_LKL)
++    return pgprot_writecombine(old_prot);
++#else
+     return __pgprot((pgprot_val(old_prot) & ~_PAGE_CACHE_MASK) |
+                     cachemode2protval(_PAGE_CACHE_MODE_WC));
++#endif
+ }
+ #endif /* defined(NVCPU_X86_64) */
+ #endif /* !defined(NV_VMWARE) */
+diff --git a/kernel-open/nvidia/os-interface.c b/kernel-open/nvidia/os-interface.c
+--- a/kernel-open/nvidia/os-interface.c
++++ b/kernel-open/nvidia/os-interface.c
+@@ -1445,7 +1445,9 @@
+     NV_SPIN_LOCK_IRQSAVE(&os_spinlock->lock, eflags);
+     os_spinlock->eflags = eflags;
+ 
+-#if defined(NVCPU_X86_64)
++#if defined(CONFIG_LKL)
++    eflags = !arch_irqs_disabled_flags(eflags);
++#elif defined(NVCPU_X86_64)
+     eflags &= X86_EFLAGS_IF;
+ #elif defined(NVCPU_AARCH64)
+     eflags &= PSR_I_BIT;
+diff --git a/kernel-open/nvidia/nv.c b/kernel-open/nvidia/nv.c
+--- a/kernel-open/nvidia/nv.c
++++ b/kernel-open/nvidia/nv.c
+@@ -300,6 +300,14 @@
+ 
+ #if defined(NVCPU_X86_64)
+ #define NV_AMD_SME_BIT BIT(0)
++
++#if defined(CONFIG_LKL)
++static inline void native_cpuid(unsigned int *eax, unsigned int *ebx,
++                                unsigned int *ecx, unsigned int *edx)
++{
++    asm volatile("cpuid" : "+a" (*eax), "=b" (*ebx), "+c" (*ecx), "=d" (*edx));
++}
++#endif
+ 
+ static
+ NvBool nv_is_sme_supported(
+diff --git a/kernel-open/Kbuild b/kernel-open/Kbuild
+--- a/kernel-open/Kbuild
++++ b/kernel-open/Kbuild
+@@ -102,6 +102,7 @@
+  $(eval include $(src)/$(_module)/$(_module).Kbuild))
+ 
+ 
++ccflags-y += -I$(abspath $(obj))
+ ccflags-y += -I$(src)/common/inc
+ ccflags-y += -I$(src)
+ ccflags-y += -Wall $(DEFINES) $(INCLUDES) -Wno-cast-qual -Wno-format-extra-args

@@ -1,0 +1,25 @@
+From: Aether <aether@localhost>
+Date: Fri, 23 Oct 2026 12:00:00 +0800
+Subject: [PATCH] Link RM with a response file
+
+Absolute xbstrap output paths can exceed the shell's argument length.
+
+---
+ src/nvidia/Makefile | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/nvidia/Makefile b/src/nvidia/Makefile
+--- a/src/nvidia/Makefile
++++ b/src/nvidia/Makefile
+@@ -226,9 +226,10 @@ endif
+ 
+ 
+ $(NV_KERNEL_O): $(OBJS) $(EXPORTS_LINK_COMMAND) $(LINKER_SCRIPT) nv-kernel.patchable.ld
++	$(file >$@.objects,$(OBJS))
+ 	$(call quiet_cmd,LD) \
+ 	  $(NV_KERNEL_O_LDFLAGS) \
+-	  -r -o $(NV_KERNEL_O) $(OBJS) @$(EXPORTS_LINK_COMMAND)
++	  -r -o $(NV_KERNEL_O) @$@.objects @$(EXPORTS_LINK_COMMAND)
+ 	$(call quiet_cmd,OBJCOPY) \
+ 	  --localize-symbol=memset \
+ 	  --localize-symbol=memcpy \

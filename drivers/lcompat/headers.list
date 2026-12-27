@@ -1,0 +1,5 @@
+include/linux/pci_ids.h
+include/uapi/linux/watchdog.h
+include/uapi/asm-generic/errno.h
+include/uapi/asm-generic/errno-base.h
+include/uapi/asm-generic/ioctl.h
