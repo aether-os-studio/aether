@@ -146,7 +146,7 @@ static void drawing(uint32_t red, uint32_t green, uint32_t blue) {
     struct aether_device_info info = device_info();
     struct display_device device = {0};
     assert(simple_display_open(&device, 1, &info) == AETHER_OK);
-    assert(device.info.boot_framebuffer && !device.info.renderer.present);
+    assert(device.info.boot_framebuffer && !device.info.renderer_count);
     struct display_mode mode;
     const struct display_device_ops *ops = device.ops;
     void *state = device.state;

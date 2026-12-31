@@ -366,6 +366,50 @@ def drm_sample_points(width, height):
     return sorted(points)
 
 
+def xwayland_main(argv):
+    parser = argparse.ArgumentParser(description="Check X11 pixels on Weston scanout")
+    parser.add_argument("screendump", type=Path)
+    picture = read_ppm(parser.parse_args(argv).screendump)
+    if not picture:
+        return 1
+    width, height, pixels = picture
+    # The WM chooses the position and scale. Check for a two-colour rectangle
+    # with the same horizontal ordering over many independent scanlines.
+    colors = (bytes.fromhex("159c87"), bytes.fromhex("e05236"))
+    rows = 0
+    for y in range(height):
+        row = pixels[3 * y * width:3 * (y + 1) * width]
+        a, b = (row.find(rgb * max(1, width // 16)) for rgb in colors)
+        if 0 <= a < b:
+            rows += 1
+    if rows < height // 8:
+        print(f"Xwayland rectangle found on only {rows} of {height} scanlines")
+        return 1
+    print(f"Weston displayed X11 pixels on {rows} scanlines at {width}x{height}")
+    return 0
+
+
+def weston_main(argv):
+    parser = argparse.ArgumentParser(description="Check the Weston SHM client scanout")
+    parser.add_argument("screendump", type=Path)
+    picture = read_ppm(parser.parse_args(argv).screendump)
+    if not picture:
+        return 1
+    width, height, pixels = picture
+    colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (127, 127, 127)]
+    for band, expected in enumerate(colors):
+        for y in range((band * 4 + 1) * height // 16,
+                       (band * 4 + 3) * height // 16, 13):
+            for x in range(width // 8, width * 7 // 8, 17):
+                offset = (y * width + x) * 3
+                actual = tuple(pixels[offset:offset + 3])
+                if actual != expected:
+                    print(f"Weston pixel ({x}, {y}) was {actual}, expected {expected}")
+                    return 1
+    print(f"Weston presented all four SHM color bands at {width}x{height}")
+    return 0
+
+
 def drm_main(argv):
     parser = argparse.ArgumentParser(
         description="Check a screendump of the DRM check's guest"
@@ -614,6 +658,8 @@ CHECKERS = {
     "display": display_main,
     "fbcon": fbcon_main,
     "drm": drm_main,
+    "weston": weston_main,
+    "xwayland": xwayland_main,
     "scroll": scroll_main,
     "markers": markers_main,
 }

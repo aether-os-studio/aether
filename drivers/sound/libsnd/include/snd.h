@@ -121,6 +121,8 @@ struct snd_client {
 
 int snd_client_open(struct snd_client *client, aether_handle_t endpoint);
 void snd_client_close(struct snd_client *client);
+int snd_client_pcm_info(struct snd_client *client, uint32_t stream,
+                        struct aether_snd_pcm_info *info);
 int snd_client_send(struct snd_client *client, uint32_t operation,
                     const uint64_t *arguments, aether_handle_t memory,
                     uint32_t rights, uint64_t offset, uint64_t length,

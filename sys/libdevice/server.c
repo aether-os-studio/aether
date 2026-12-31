@@ -117,16 +117,7 @@ static int attach(struct device_server *server, struct device_peer *peer,
     int status = server->ops->attach(peer, key, direction, capacity);
     if (status)
         return status;
-    int64_t memory = aether_memory_create_shared(mapped, AETHER_PROT_READ |
-                                                             AETHER_PROT_WRITE);
-    if (memory < 0)
-        return (int)memory;
-    *result = (struct device_cap){
-        .handle = (aether_handle_t)memory,
-        .length = mapped,
-        .rights = AETHER_RIGHT_READ | AETHER_RIGHT_WRITE | AETHER_RIGHT_MAP};
-    return device_lane_map(&peer->lanes, key, direction, false, capacity,
-                           result->handle);
+    return device_lane_create(&peer->lanes, key, direction, capacity, result);
 }
 
 int device_complete(struct device_peer *peer, int status,

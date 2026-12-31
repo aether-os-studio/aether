@@ -6,8 +6,9 @@ struct drm_display_ops {
     int (*start)(void (*entry)(void *), void *argument);
     uint32_t (*hold)(aether_handle_t memory);
     void (*release)(uint32_t lease);
-    int (*console)(aether_handle_t session, uint32_t op, const uint64_t *args,
-                   uint64_t *out, aether_handle_t *memory);
+    int (*framebuffer)(aether_handle_t session, uint32_t role, uint32_t op,
+                       const uint64_t *args, uint64_t *out,
+                       aether_handle_t *memory);
 };
 int drm_display_publish(aether_handle_t bus,
                         const struct aether_display_identity *identity,

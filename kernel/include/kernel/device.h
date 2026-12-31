@@ -97,6 +97,5 @@ struct memory *device_gather(struct memory *source,
                              int *error);
 struct memory *device_slice(struct memory *source, size_t offset, size_t length,
                             uint32_t protections, uint32_t cache, int *error);
-bool device_write_combine(const struct memory *memory);
 
 #endif

@@ -1,0 +1,1475 @@
+--- a/src/modules/module-protocol-native.c
++++ b/src/modules/module-protocol-native.c
+@@ -8,23 +8,8 @@
+ #include <stdio.h>
+ #include <unistd.h>
+ #include <errno.h>
+-#include <sys/socket.h>
+-#include <sys/types.h>
+-#include <sys/un.h>
+-#include <sys/stat.h>
+ #include <fcntl.h>
+-#include <sys/file.h>
+-#include <ctype.h>
+-#include <limits.h>
+-#ifdef HAVE_PWD_H
+-#include <pwd.h>
+-#endif
+-#ifdef HAVE_GRP_H
+-#include <grp.h>
+-#endif
+-#if defined(__FreeBSD__) || defined(__MidnightBSD__)
+-#include <sys/ucred.h>
+-#endif
++#include <port-ipc.h>
+ 
+ #include <spa/pod/parser.h>
+ #include <spa/pod/builder.h>
+@@ -41,7 +26,6 @@
+ #include <pipewire/impl.h>
+ #include <pipewire/extensions/protocol-native.h>
+ 
+-#include "network-utils.h"
+ #include "pipewire/private.h"
+ 
+ #include "modules/module-protocol-native/connection.h"
+@@ -173,29 +157,17 @@
+ 
+ static const struct spa_dict_item module_props[] = {
+ 	{ PW_KEY_MODULE_AUTHOR, "Wim Taymans <wim.taymans@gmail.com>" },
+-	{ PW_KEY_MODULE_DESCRIPTION, "Native protocol using unix sockets" },
++	{ PW_KEY_MODULE_DESCRIPTION, "Native protocol using Aether channels" },
+ 	{ PW_KEY_MODULE_VERSION, PACKAGE_VERSION },
+ };
+ 
+-/* Required for s390x */
+-#ifndef SO_PEERSEC
+-#define SO_PEERSEC 31
+-#endif
+-
+-#define LOCK_SUFFIX     ".lock"
+-#define LOCK_SUFFIXLEN  5
+-
+ void pw_protocol_native_init(struct pw_protocol *protocol);
+-void *protocol_native_security_context_init(struct pw_impl_module *module, struct pw_protocol *protocol);
+-void protocol_native_security_context_free(void *data);
+-
+ struct protocol_data {
+ 	struct pw_impl_module *module;
+ 	struct spa_hook module_listener;
+ 	struct pw_protocol *protocol;
+ 
+ 	struct pw_properties *props;
+-	void *security;
+ 
+ 	struct server *local;
+ };
+@@ -213,7 +185,6 @@
+ 
+ 	struct footer_core_global_state footer_state;
+ 
+-	unsigned int connected:1;
+ 	unsigned int disconnecting:1;
+ 	unsigned int need_flush:1;
+ 	unsigned int paused:1;
+@@ -225,31 +196,14 @@
+ 		free(impl);
+ }
+ 
+-struct socket_info {
+-	char *name;
+-	uid_t uid;
+-	gid_t gid;
+-	int mode;
+-	char *selinux_context;
+-	unsigned int has_owner:1;
+-	unsigned int has_mode:1;
+-};
+-
+ struct server {
+ 	struct pw_protocol_server this;
+-
+-	int fd_lock;
+-	struct sockaddr_un addr;
+-	char lock_addr[UNIX_PATH_MAX + LOCK_SUFFIXLEN];
+ 
+ 	struct pw_properties *props;
+ 
+ 	struct pw_loop *loop;
+ 	struct spa_source *source;
+ 	struct spa_source *resume;
+-	struct spa_source *close;
+-	unsigned int activated:1;
+-	unsigned int bound:1;		/* successfully bound sun_path */
+ };
+ 
+ struct client_data {
+@@ -583,31 +537,13 @@
+ 	.need_flush = on_server_need_flush,
+ };
+ 
+-static bool check_print(const uint8_t *buffer, int len)
+-{
+-	int i;
+-	while (len > 1 && buffer[len-1] == 0)
+-		len--;
+-	for (i = 0; i < len; i++)
+-		if (!isprint(buffer[i]))
+-			return false;
+-	return true;
+-}
+-
+ static struct client_data *client_new(struct server *s, int fd)
+ {
+ 	struct client_data *this;
+ 	struct pw_impl_client *client;
+ 	struct pw_protocol *protocol = s->this.protocol;
+-	socklen_t len;
+-#if defined(__FreeBSD__) || defined(__MidnightBSD__)
+-	struct xucred xucred;
+-#else
+-	struct ucred ucred;
+-#endif
+ 	struct pw_context *context = protocol->context;
+ 	struct pw_properties *props;
+-	uint8_t buffer[1024];
+ 	struct protocol_data *d = pw_protocol_get_user_data(protocol);
+ 	int i, res;
+ 
+@@ -615,55 +551,7 @@
+ 	if (props == NULL)
+ 		goto exit;
+ 
+-#if defined(__linux__)
+-	len = sizeof(ucred);
+-	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &ucred, &len) < 0) {
+-		pw_log_warn("server %p: no peercred: %m", s);
+-	} else {
+-		pw_properties_setf(props, PW_KEY_SEC_PID, "%d", ucred.pid);
+-		pw_properties_setf(props, PW_KEY_SEC_UID, "%d", ucred.uid);
+-		pw_properties_setf(props, PW_KEY_SEC_GID, "%d", ucred.gid);
+-	}
+-
+-	len = sizeof(buffer);
+-	if (getsockopt(fd, SOL_SOCKET, SO_PEERSEC, buffer, &len) < 0) {
+-		if (errno == ENOPROTOOPT)
+-			pw_log_info("server %p: security label not available", s);
+-		else
+-			pw_log_warn("server %p: security label error: %m", s);
+-	} else {
+-		if (!check_print(buffer, len)) {
+-			char *hex, *p;
+-			static const char *ch = "0123456789abcdef";
+-
+-			p = hex = alloca(len * 2 + 10);
+-			p += snprintf(p, 5, "hex:");
+-			for(i = 0; i < (int)len; i++)
+-				p += snprintf(p, 3, "%c%c",
+-						ch[buffer[i] >> 4], ch[buffer[i] & 0xf]);
+-			pw_properties_set(props, PW_KEY_SEC_LABEL, hex);
+-
+-		} else {
+-			/* buffer is not null terminated, must use length explicitly */
+-			pw_properties_setf(props, PW_KEY_SEC_LABEL, "%.*s",
+-					(int)len, buffer);
+-		}
+-	}
+-#elif defined(__FreeBSD__) || defined(__MidnightBSD__)
+-	len = sizeof(xucred);
+-	if (getsockopt(fd, 0, LOCAL_PEERCRED, &xucred, &len) < 0) {
+-		pw_log_warn("server %p: no peercred: %m", s);
+-	} else {
+-#if __FreeBSD__ >= 13
+-		pw_properties_setf(props, PW_KEY_SEC_PID, "%d", xucred.cr_pid);
+-#endif
+-		pw_properties_setf(props, PW_KEY_SEC_UID, "%d", xucred.cr_uid);
+-		pw_properties_setf(props, PW_KEY_SEC_GID, "%d", xucred.cr_gid);
+-		// this is what Linuxulator does at the moment, see sys/compat/linux/linux_socket.c
+-		pw_properties_set(props, PW_KEY_SEC_LABEL, "unconfined");
+-	}
+-#endif
+-
++	pw_properties_setf(props, PW_KEY_SEC_PID, "%"PRIu64, port_peer(fd));
+ 	pw_properties_setf(props, PW_KEY_MODULE_ID, "%d", d->module->global->id);
+ 
+ 	client = pw_context_create_client(s->this.core,
+@@ -708,295 +596,58 @@
+ 	return this;
+ 
+ cleanup_client:
++	if (!this->source)
++		close(fd);
+ 	pw_impl_client_destroy(client);
+ 	errno = -res;
++	return NULL;
+ exit:
++	close(fd);
+ 	return NULL;
+ }
+ 
+-static const char *
+-get_runtime_dir(void)
+-{
+-	const char *runtime_dir;
+-
+-	runtime_dir = getenv("PIPEWIRE_RUNTIME_DIR");
+-	if (runtime_dir == NULL)
+-		runtime_dir = getenv("XDG_RUNTIME_DIR");
+-	if (runtime_dir == NULL)
+-		runtime_dir = getenv("USERPROFILE");
+-	return runtime_dir;
+-}
+-
+-
+-static int init_socket_name(struct server *s, const char *name)
+-{
+-	int name_size;
+-	const char *runtime_dir;
+-	bool path_is_absolute;
+-
+-	path_is_absolute = name[0] == '/' || name[0] == '@';
+-
+-	runtime_dir = get_runtime_dir();
+-
+-	pw_log_debug("name:%s runtime_dir:%s", name, runtime_dir);
+-
+-	if (runtime_dir == NULL && !path_is_absolute) {
+-		pw_log_error("server %p: name %s is not an absolute path and no runtime dir found. "
+-				"Set one of PIPEWIRE_RUNTIME_DIR, XDG_RUNTIME_DIR or "
+-				"USERPROFILE in the environment", s, name);
+-		return -ENOENT;
+-	}
+-
+-	s->addr.sun_family = AF_LOCAL;
+-	if (path_is_absolute)
+-		name_size = snprintf(s->addr.sun_path, sizeof(s->addr.sun_path),
+-			     "%s", name) + 1;
+-	else
+-		name_size = snprintf(s->addr.sun_path, sizeof(s->addr.sun_path),
+-			     "%s/%s", runtime_dir, name) + 1;
+-
+-	if (name_size > (int) sizeof(s->addr.sun_path)) {
+-		if (path_is_absolute)
+-			pw_log_error("server %p: socket path \"%s\" plus null terminator exceeds %i bytes",
+-				s, name, (int) sizeof(s->addr.sun_path));
+-		else
+-			pw_log_error("server %p: socket path \"%s/%s\" plus null terminator exceeds %i bytes",
+-				s, runtime_dir, name, (int) sizeof(s->addr.sun_path));
+-		*s->addr.sun_path = 0;
+-		return -ENAMETOOLONG;
+-	}
+-	return 0;
+-}
+-
+-static int lock_socket(struct server *s)
+-{
+-	int res;
+-
+-	if (s->addr.sun_path[0] == '\0')
+-		return 0;
+-
+-	snprintf(s->lock_addr, sizeof(s->lock_addr), "%s%s", s->addr.sun_path, LOCK_SUFFIX);
+-
+-	s->fd_lock = open(s->lock_addr, O_CREAT | O_CLOEXEC,
+-			  (S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP));
+-
+-	if (s->fd_lock < 0) {
+-		res = -errno;
+-		pw_log_error("server %p: unable to open lockfile '%s': %m", s, s->lock_addr);
+-		goto err;
+-	}
+-
+-	if (flock(s->fd_lock, LOCK_EX | LOCK_NB) < 0) {
+-		res = -errno;
+-		pw_log_error("server %p: unable to lock lockfile '%s': %m"
+-				" (maybe another daemon is running)",
+-				s, s->lock_addr);
+-		goto err_fd;
+-	}
+-	return 0;
+-
+-err_fd:
+-	close(s->fd_lock);
+-	s->fd_lock = -1;
+-err:
+-	*s->lock_addr = 0;
+-	*s->addr.sun_path = 0;
++static void accept_client(void *data, int fd, uint32_t mask)
++{
++	struct server *s = data;
++	int peer = port_accept(fd);
++	if (peer >= 0)
++		client_new(s, peer);
++}
++
++static int connect_channel(struct pw_protocol_client *client,
++		const struct spa_dict *props, void (*done)(void *, int), void *data)
++{
++	const char *name = getenv("PIPEWIRE_REMOTE");
++	if ((!name || !*name) && props)
++		name = spa_dict_lookup(props, PW_KEY_REMOTE_NAME);
++	if (!name || !*name)
++		name = PW_DEFAULT_REMOTE;
++
++	struct spa_json iter;
++	bool array = spa_json_begin_array(&iter, name, strlen(name)) > 0;
++	spa_autofree char *item = array ? strdup(name) : NULL;
++	if (array && !item)
++		return -ENOMEM;
++	int res = -EINVAL;
++	do {
++		if (array && spa_json_get_string(&iter, item, strlen(name) + 1) <= 0)
++			break;
++		spa_autofree char *path = spa_aprintf("pipewire/%s", array ? item : name);
++		if (!path)
++			return -ENOMEM;
++		int fd = port_connect(path);
++		if (fd < 0) {
++			res = -errno;
++			continue;
++		}
++		res = pw_protocol_client_connect_fd(client, fd, true);
++		if (res < 0)
++			close(fd);
++		if (done)
++			done(data, res);
++		return res;
++	} while (array);
+ 	return res;
+-}
+-
+-static void
+-socket_data(void *data, int fd, uint32_t mask)
+-{
+-	struct server *s = data;
+-	struct client_data *client;
+-	struct sockaddr_un name;
+-	socklen_t length;
+-	int client_fd;
+-
+-	length = sizeof(name);
+-	client_fd = accept4(fd, (struct sockaddr *) &name, &length, SOCK_CLOEXEC);
+-	if (client_fd < 0) {
+-		pw_log_error("server %p: failed to accept: %m", s);
+-		return;
+-	}
+-
+-	client = client_new(s, client_fd);
+-	if (client == NULL) {
+-		pw_log_error("server %p: failed to create client", s);
+-		close(client_fd);
+-		return;
+-	}
+-}
+-
+-static void
+-close_data(void *data, int fd, uint32_t mask)
+-{
+-	struct server *s = data;
+-
+-	if (mask & (SPA_IO_HUP | SPA_IO_ERR)) {
+-		pw_log_info("server %p: closed socket %d %08x", s, fd, mask);
+-		pw_protocol_server_destroy(&s->this);
+-	}
+-}
+-
+-static int write_socket_address(struct server *s)
+-{
+-	long v;
+-	int fd, res = 0;
+-	char *endptr;
+-	const char *env = getenv("PIPEWIRE_NOTIFICATION_FD");
+-
+-	if (env == NULL || env[0] == '\0')
+-		return 0;
+-
+-	errno = 0;
+-	v = strtol(env, &endptr, 10);
+-	if (endptr[0] != '\0')
+-		errno = EINVAL;
+-	if (errno != 0) {
+-		res = -errno;
+-		pw_log_error("server %p: strtol() failed with error: %m", s);
+-		goto error;
+-	}
+-	fd = (int)v;
+-	if (v != fd) {
+-		res = -ERANGE;
+-		pw_log_error("server %p: invalid fd %ld: %s", s, v, spa_strerror(res));
+-		goto error;
+-	}
+-	if (dprintf(fd, "%s\n", s->addr.sun_path) < 0) {
+-		res = -errno;
+-		pw_log_error("server %p: dprintf() failed with error: %m", s);
+-		goto error;
+-	}
+-	close(fd);
+-	unsetenv("PIPEWIRE_NOTIFICATION_FD");
+-	return 0;
+-
+-error:
+-	return res;
+-}
+-
+-static int set_socket_permissions(struct server *s, struct socket_info *info)
+-{
+-	const char *path = s->addr.sun_path;
+-
+-	if (info->has_owner)
+-		if (chown(path, info->uid, info->gid) < 0)
+-			return -errno;
+-
+-	if (info->has_mode)
+-		if (chmod(path, info->mode) < 0)
+-			return -errno;
+-
+-	if (info->selinux_context) {
+-#ifdef HAVE_SELINUX
+-		if (setfilecon(path, info->selinux_context) < 0)
+-			return -errno;
+-#else
+-		return -EOPNOTSUPP;
+-#endif
+-	}
+-
+-	return 0;
+-}
+-
+-static int add_socket(struct pw_protocol *protocol, struct server *s, struct socket_info *info)
+-{
+-	socklen_t size;
+-	int fd = -1, res;
+-	bool activated = false;
+-
+-	{
+-		int i, n = listen_fds();
+-		for (i = 0; i < n; ++i) {
+-			if (is_socket_unix(LISTEN_FDS_START + i, SOCK_STREAM,
+-						s->addr.sun_path) > 0) {
+-				fd = LISTEN_FDS_START + i;
+-				activated = true;
+-				pw_log_info("server %p: Found socket activation socket for '%s'",
+-						s, s->addr.sun_path);
+-				break;
+-			}
+-		}
+-	}
+-
+-	if (fd < 0) {
+-		struct stat socket_stat;
+-
+-		if ((fd = socket(PF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)) < 0) {
+-			res = -errno;
+-			goto error;
+-		}
+-		if (s->addr.sun_path[0] == '@') {
+-			s->addr.sun_path[0] = 0;
+-			size = (socklen_t) (strlen(&s->addr.sun_path[1]) + 1);
+-		} else {
+-			if (stat(s->addr.sun_path, &socket_stat) < 0) {
+-				if (errno != ENOENT) {
+-					res = -errno;
+-					pw_log_error("server %p: stat %s failed with error: %m",
+-							s, s->addr.sun_path);
+-					goto error_close;
+-				}
+-			} else if (socket_stat.st_mode & S_IWUSR || socket_stat.st_mode & S_IWGRP) {
+-				unlink(s->addr.sun_path);
+-			}
+-			size = (socklen_t) (strlen(s->addr.sun_path) + 1);
+-		}
+-
+-		size += offsetof(struct sockaddr_un, sun_path);
+-		if (bind(fd, (struct sockaddr *) &s->addr, size) < 0) {
+-			res = -errno;
+-			pw_log_error("server %p: bind() failed with error: %m", s);
+-			goto error_close;
+-		}
+-		/* From here on sun_path is ours.  Set this before the remaining
+-		 * fallible steps so that destroy_server() still unlinks it when
+-		 * one of them fails. */
+-		s->bound = true;
+-
+-		if ((res = set_socket_permissions(s, info)) < 0) {
+-			errno = -res;
+-			pw_log_error("server %p: failed to set socket %s permissions: %m",
+-					s, info->name);
+-			goto error_close;
+-		}
+-
+-		if (listen(fd, 128) < 0) {
+-			res = -errno;
+-			pw_log_error("server %p: listen() failed with error: %m", s);
+-			goto error_close;
+-		}
+-	} else {
+-		if (info->has_owner || info->has_mode || info->selinux_context)
+-			pw_log_info("server %p: permissions ignored for socket %s from systemd",
+-					s, info->name);
+-	}
+-
+-	s->activated = activated;
+-	s->loop = pw_context_get_main_loop(protocol->context);
+-	if (s->loop == NULL) {
+-		res = -errno;
+-		goto error_close;
+-	}
+-	s->source = pw_loop_add_io(s->loop, fd, SPA_IO_IN, true, socket_data, s);
+-	if (s->source == NULL) {
+-		res = -errno;
+-		goto error_close;
+-	}
+-	res = write_socket_address(s);
+-	if (res < 0) {
+-		pw_log_warn("server %p: failed to write socket address: %s", s,
+-				spa_strerror(res));
+-	}
+-	return 0;
+-
+-error_close:
+-	close(fd);
+-error:
+-	return res;
+-
+ }
+ 
+ static int impl_steal_fd(struct pw_protocol_client *client)
+@@ -1120,21 +771,6 @@
+ 			goto error;
+ 	}
+ 	if (mask & SPA_IO_OUT || impl->need_flush) {
+-		if (!impl->connected) {
+-			socklen_t len = sizeof res;
+-
+-			if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &res, &len) < 0) {
+-				res = -errno;
+-				pw_log_error("getsockopt: %m");
+-				goto error;
+-			}
+-			if (res != 0) {
+-				res = -res;
+-				goto error;
+-			}
+-			impl->connected = true;
+-			pw_log_debug("%p: connected, fd %d", impl, fd);
+-		}
+ 		impl->need_flush = false;
+ 		res = pw_protocol_native_connection_flush(conn);
+ 		if (res >= 0) {
+@@ -1165,7 +801,6 @@
+ {
+ 	struct client *impl = SPA_CONTAINER_OF(client, struct client, this);
+ 
+-	impl->connected = false;
+ 	impl->disconnecting = false;
+ 
+ 	pw_protocol_native_connection_set_fd(impl->connection, fd);
+@@ -1240,9 +875,9 @@
+ 
+ 	pw_log_debug("server %p: internal connect", s);
+ 
+-	if (socketpair(PF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sv) < 0) {
++	if (port_pair(sv) < 0) {
+ 		res = -errno;
+-		pw_log_error("server %p: socketpair() failed with error: %m", s);
++		pw_log_error("server %p: port_pair() failed with error: %m", s);
+ 		goto error;
+ 	}
+ 
+@@ -1262,7 +897,6 @@
+ 	return res;
+ 
+ error_close:
+-	close(sv[0]);
+ 	close(sv[1]);
+ error:
+ 	goto done;
+@@ -1337,12 +971,8 @@
+ 
+ 	pw_log_debug("%p: connect %s", protocol, str);
+ 
+-	if (spa_streq(str, "screencast"))
+-		this->connect = pw_protocol_native_connect_portal_screencast;
+-	else if (spa_streq(str, "internal"))
+-		this->connect = pw_protocol_native_connect_internal;
+-	else
+-		this->connect = pw_protocol_native_connect_local_socket;
++	this->connect = spa_streq(str, "internal") ?
++		pw_protocol_native_connect_internal : connect_channel;
+ 
+ 	this->steal_fd = impl_steal_fd;
+ 	this->connect_fd = impl_connect_fd;
+@@ -1376,14 +1006,6 @@
+ 		pw_loop_destroy_source(s->loop, s->source);
+ 	if (s->resume)
+ 		pw_loop_destroy_source(s->loop, s->resume);
+-	if (s->close)
+-		pw_loop_destroy_source(s->loop, s->close);
+-	if (s->addr.sun_path[0] && !s->activated && s->bound)
+-		unlink(s->addr.sun_path);
+-	if (s->lock_addr[0])
+-		unlink(s->lock_addr);
+-	if (s->fd_lock != -1)
+-		close(s->fd_lock);
+ 	pw_properties_free(s->props);
+ 	free(s);
+ }
+@@ -1436,7 +1058,6 @@
+ 		return NULL;
+ 	}
+ 	pw_properties_update(s->props, props);
+-	s->fd_lock = -1;
+ 
+ 	this = &s->this;
+ 	this->protocol = protocol;
+@@ -1451,10 +1072,8 @@
+ }
+ 
+ static struct pw_protocol_server *
+-add_server(struct pw_protocol *protocol,
+-		struct pw_impl_core *core,
+-		const struct spa_dict *props,
+-		struct socket_info *socket_info)
++impl_add_server(struct pw_protocol *protocol,
++		struct pw_impl_core *core, const struct spa_dict *props)
+ {
+ 	struct pw_protocol_server *this;
+ 	struct server *s;
+@@ -1466,22 +1085,21 @@
+ 
+ 	this = &s->this;
+ 
+-	if (socket_info)
+-		name = socket_info->name;
+-	else
+-		name = get_server_name(props);
+-
++	name = get_server_name(props);
+ 	pw_properties_set(s->props, PW_KEY_SEC_SOCKET, name);
+-
+-	if ((res = init_socket_name(s, name)) < 0)
++	s->loop = pw_context_get_main_loop(protocol->context);
++	spa_autofree char *path = spa_aprintf("pipewire/%s", name);
++	int fd = path ? port_listen(path) : -1;
++	if (fd < 0) {
++		res = path ? -errno : -ENOMEM;
+ 		goto error;
+-
+-	if ((res = lock_socket(s)) < 0)
++	}
++	s->source = pw_loop_add_io(s->loop, fd, SPA_IO_IN, true, accept_client, s);
++	if (!s->source) {
++		res = -errno;
++		close(fd);
+ 		goto error;
+-
+-	if ((res = add_socket(protocol, s, socket_info)) < 0)
+-		goto error;
+-
++	}
+ 	if ((s->resume = pw_loop_add_event(s->loop, do_resume, s)) == NULL) {
+ 		res = -errno;
+ 		goto error;
+@@ -1497,66 +1115,10 @@
+ 	return NULL;
+ }
+ 
+-static struct pw_protocol_server *
+-impl_add_server(struct pw_protocol *protocol,
+-		struct pw_impl_core *core,
+-                const struct spa_dict *props)
+-{
+-	return add_server(protocol, core, props, NULL);
+-}
+-
+-static struct pw_protocol_server *
+-impl_add_fd_server(struct pw_protocol *protocol,
+-		struct pw_impl_core *core,
+-		int listen_fd, int close_fd,
+-                const struct spa_dict *props)
+-{
+-	struct pw_protocol_server *this;
+-	struct server *s;
+-	int res;
+-
+-	if ((s = create_server(protocol, core, props)) == NULL)
+-		return NULL;
+-
+-	this = &s->this;
+-
+-	pw_properties_setf(s->props, PW_KEY_SEC_SOCKET, "pipewire-fd-%d", listen_fd);
+-
+-	s->loop = pw_context_get_main_loop(protocol->context);
+-	if (s->loop == NULL) {
+-		res = -errno;
+-		goto error;
+-	}
+-	s->source = pw_loop_add_io(s->loop, listen_fd, SPA_IO_IN, true, socket_data, s);
+-	if (s->source == NULL) {
+-		res = -errno;
+-		goto error;
+-	}
+-	s->close = pw_loop_add_io(s->loop, close_fd, 0, true, close_data, s);
+-	if (s->close == NULL) {
+-		res = -errno;
+-		goto error;
+-	}
+-	if ((s->resume = pw_loop_add_event(s->loop, do_resume, s)) == NULL) {
+-		res = -errno;
+-		goto error;
+-	}
+-
+-	pw_log_info("%p: Listening on fd:%d", protocol, listen_fd);
+-
+-	return this;
+-
+-error:
+-	destroy_server(this);
+-	errno = -res;
+-	return NULL;
+-}
+-
+ static const struct pw_protocol_implementation protocol_impl = {
+ 	PW_VERSION_PROTOCOL_IMPLEMENTATION,
+ 	.new_client = impl_new_client,
+ 	.add_server = impl_add_server,
+-	.add_fd_server = impl_add_fd_server,
+ };
+ 
+ static struct spa_pod_builder *
+@@ -1646,8 +1208,6 @@
+ {
+ 	struct protocol_data *d = data;
+ 
+-	if (d->security)
+-		protocol_native_security_context_free(d->security);
+ 	spa_hook_remove(&d->module_listener);
+ 	pw_properties_free(d->props);
+ 
+@@ -1669,127 +1229,6 @@
+ 	if (val && pw_properties_parse_bool(val))
+ 		return 1;
+ 	return 0;
+-}
+-
+-static int create_servers(struct pw_protocol *this, struct pw_impl_core *core,
+-		const struct pw_properties *props, const struct pw_properties *args)
+-{
+-	const char *sockets = args ? pw_properties_get(args, "sockets") : NULL;
+-	struct spa_json it[2];
+-	spa_autoptr(pw_properties) p = pw_properties_copy(props);
+-
+-	if (sockets == NULL) {
+-		struct socket_info info = {0};
+-		spa_autofree char *manager_name = NULL;
+-
+-		info.name = (char *)get_server_name(&p->dict);
+-		if (add_server(this, core, &p->dict, &info) == NULL)
+-			return -errno;
+-
+-		manager_name = spa_aprintf("%s-manager", info.name);
+-		if (manager_name == NULL)
+-			return -ENOMEM;
+-
+-		info.name = manager_name;
+-		if (add_server(this, core, &p->dict, &info) == NULL)
+-			return -errno;
+-
+-		return 0;
+-	}
+-
+-	if (spa_json_begin_array(&it[0], sockets, strlen(sockets)) <= 0)
+-		goto error_invalid;
+-
+-	while (spa_json_enter_object(&it[0], &it[1]) > 0) {
+-		struct socket_info info = {0};
+-		char key[256];
+-		char name[PATH_MAX];
+-		char selinux_context[PATH_MAX];
+-		const char *value;
+-		int len;
+-
+-		info.uid = getuid();
+-		info.gid = getgid();
+-
+-		pw_properties_clear(p);
+-		pw_properties_update(p, &props->dict);
+-
+-		while ((len = spa_json_object_next(&it[1], key, sizeof(key), &value)) > 0) {
+-			if (spa_streq(key, "name")) {
+-				if (spa_json_parse_stringn(value, len, name, sizeof(name)) < 0)
+-					goto error_invalid;
+-				info.name = name;
+-			} else if (spa_streq(key, "selinux.context")) {
+-				if (spa_json_parse_stringn(value, len, selinux_context, sizeof(selinux_context)) < 0)
+-					goto error_invalid;
+-				info.selinux_context = selinux_context;
+-			} else if (spa_streq(key, "owner")) {
+-				char buffer[16384];
+-				char owner[PATH_MAX];
+-				struct passwd pwd, *result = NULL;
+-				int64_t val;
+-
+-				if (spa_json_parse_stringn(value, len, owner, sizeof(owner)) < 0)
+-					goto error_invalid;
+-
+-				if (spa_atoi64(owner, &val, 10))
+-					info.uid = val;
+-				else if (getpwnam_r(owner, &pwd, buffer, sizeof(buffer), &result) == 0 && result)
+-					info.uid = result->pw_uid;
+-				else
+-					goto error_invalid;
+-
+-				info.has_owner = true;
+-			} else if (spa_streq(key, "group")) {
+-				char buffer[16384];
+-				char group[PATH_MAX];
+-				struct group grp, *result = NULL;
+-				int64_t val;
+-
+-				if (spa_json_parse_stringn(value, len, group, sizeof(group)) < 0)
+-					goto error_invalid;
+-
+-				if (spa_atoi64(group, &val, 10))
+-					info.gid = val;
+-				else if (getgrnam_r(group, &grp, buffer, sizeof(buffer), &result) == 0 && result)
+-					info.gid = result->gr_gid;
+-				else
+-					goto error_invalid;
+-
+-				info.has_owner = true;
+-			} else if (spa_streq(key, "mode")) {
+-				char mode[PATH_MAX];
+-				int64_t val;
+-
+-				if (spa_json_parse_stringn(value, len, mode, sizeof(mode)) < 0)
+-					goto error_invalid;
+-
+-				if (spa_atoi64(mode, &val, 0))
+-					info.mode = val;
+-				else
+-					goto error_invalid;
+-
+-				info.has_mode = true;
+-			} else if (spa_streq(key, "props")) {
+-				if (spa_json_is_container(value, len))
+-	                                len = spa_json_container_len(&it[1], value, len);
+-
+-				pw_properties_update_string(p, value, len);
+-			}
+-		}
+-
+-		if (info.name == NULL)
+-			goto error_invalid;
+-
+-		if (add_server(this, core, &p->dict, &info) == NULL)
+-			return -errno;
+-	}
+-
+-	return 0;
+-
+-error_invalid:
+-	pw_log_error("invalid module 'sockets' argument: %s", sockets);
+-	return -EINVAL;
+ }
+ 
+ SPA_EXPORT
+@@ -1841,21 +1280,17 @@
+ 		goto error_cleanup;
+ 	}
+ 
+-	d->security = protocol_native_security_context_init(module, this);
+-	if (d->security == NULL) {
++	props = pw_context_get_properties(context);
++	pw_properties_update_keys(d->props, &props->dict, keys);
++
++	d->local = create_server(this, core, &d->props->dict);
++
++	if (!d->local || (need_server(context, &props->dict) &&
++			!impl_add_server(this, core, &d->props->dict))) {
+ 		res = -errno;
+ 		goto error_cleanup;
+ 	}
+ 
+-	props = pw_context_get_properties(context);
+-	pw_properties_update_keys(d->props, &props->dict, keys);
+-
+-	d->local = create_server(this, core, &d->props->dict);
+-
+-	if (need_server(context, &props->dict))
+-		if ((res = create_servers(this, core, d->props, args)) < 0)
+-			goto error_cleanup;
+-
+ 	pw_impl_module_add_listener(module, &d->module_listener, &module_events, d);
+ 
+ 	pw_impl_module_update_properties(module, &SPA_DICT_INIT_ARRAY(module_props));
+@@ -1864,8 +1299,6 @@
+ 
+ error_cleanup:
+ 	pw_properties_free(d->props);
+-	if (d->security)
+-		protocol_native_security_context_free(d->security);
+ 	pw_protocol_destroy(this);
+ 	return res;
+ }
+--- a/src/modules/module-protocol-native/connection.c
++++ b/src/modules/module-protocol-native/connection.c
+@@ -9,7 +9,7 @@
+ #include <errno.h>
+ #include <unistd.h>
+ #include <fcntl.h>
+-#include <sys/socket.h>
++#include <port-ipc.h>
+ 
+ #include <spa/utils/result.h>
+ #include <spa/pod/builder.h>
+@@ -28,17 +28,14 @@
+ #include "defs.h"
+ 
+ #define MAX_BUFFER_SIZE (1024 * 32)
+-#define MAX_FDS 1024u
+-#define MAX_FDS_MSG 28
+-
+-#define HDR_SIZE_V0	8
+ #define HDR_SIZE	16
+ 
+ struct buffer {
+ 	uint8_t *buffer_data;
+ 	size_t buffer_size;
+ 	size_t buffer_maxsize;
+-	int fds[MAX_FDS];
++	int *fds;
++	size_t capacity;
+ 	uint32_t n_fds;
+ 
+ 	uint32_t seq;
+@@ -99,6 +96,20 @@
+  *
+  * \memberof pw_protocol_native_connection
+  */
++static int reserve_fd(struct buffer *buf, size_t count)
++{
++	if (count <= buf->capacity)
++		return 0;
++	if (count > SIZE_MAX / sizeof(int) / 2)
++		return -EOVERFLOW;
++	int *p = realloc(buf->fds, count * 2 * sizeof(int));
++	if (!p)
++		return -ENOMEM;
++	buf->fds = p;
++	buf->capacity = count * 2;
++	return 0;
++}
++
+ uint32_t pw_protocol_native_connection_add_fd(struct pw_protocol_native_connection *conn, int fd)
+ {
+ 	struct impl *impl = SPA_CONTAINER_OF(conn, struct impl, this);
+@@ -114,11 +125,10 @@
+ 	}
+ 
+ 	index = buf->msg.n_fds;
+-	if (index + buf->n_fds >= MAX_FDS) {
+-		pw_log_error("connection %p: too many fds (%d)", conn, MAX_FDS);
++	if (index >= UINT32_MAX - buf->n_fds ||
++	    reserve_fd(buf, buf->n_fds + index + 1) < 0)
+ 		return SPA_IDX_INVALID;
+-	}
+-
++	buf->msg.fds = buf->fds + buf->n_fds;
+ 	buf->msg.fds[index] = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+ 	if (buf->msg.fds[index] == -1) {
+ 		pw_log_error("connection %p: can't DUP fd:%d %m", conn, fd);
+@@ -161,116 +171,23 @@
+ 	return (uint8_t *) buf->buffer_data + buf->buffer_size;
+ }
+ 
+-static void handle_connection_error(struct pw_protocol_native_connection *conn, int res)
+-{
+-	if (res == EPIPE || res == ECONNRESET)
+-		pw_log_info("connection %p: could not recvmsg on fd:%d: %s", conn, conn->fd, strerror(res));
+-	else
+-		pw_log_error("connection %p: could not recvmsg on fd:%d: %s", conn, conn->fd, strerror(res));
+-}
+-
+-static size_t cmsg_data_length(const struct cmsghdr *cmsg)
+-{
+-	const void *begin = CMSG_DATA(cmsg);
+-	const void *end = SPA_PTROFF(cmsg, cmsg->cmsg_len, void);
+-
+-	spa_assert(begin <= end);
+-
+-	return SPA_PTRDIFF(end, begin);
+-}
+-
+-static void close_all_fds(struct msghdr *msg, struct cmsghdr *from)
+-{
+-	for (; from != NULL; from = CMSG_NXTHDR(msg, from)) {
+-		if (from->cmsg_level != SOL_SOCKET || from->cmsg_type != SCM_RIGHTS)
+-			continue;
+-
+-		size_t n_fds = cmsg_data_length(from) / sizeof(int);
+-		for (size_t i = 0; i < n_fds; i++) {
+-			const void *p = SPA_PTROFF(CMSG_DATA(from), sizeof(int) * i, void);
+-			int fd;
+-
+-			memcpy(&fd, p, sizeof(fd));
+-			pw_log_debug("%p: close fd:%d", msg, fd);
+-			close(fd);
++static int refill_buffer(struct pw_protocol_native_connection *conn, struct buffer *buf)
++{
++	struct port_packet packet;
++	int res = port_receive(conn->fd, &packet);
++	if (res <= 0)
++		return res ? -errno : -EPIPE;
++	if (packet.fd >= 0) {
++		if (buf->n_fds == UINT32_MAX ||
++		    (res = reserve_fd(buf, buf->n_fds + 1)) < 0) {
++			close(packet.fd);
++			return res < 0 ? res : -EOVERFLOW;
+ 		}
+-	}
+-}
+-
+-static int refill_buffer(struct pw_protocol_native_connection *conn, struct buffer *buf)
+-{
+-	ssize_t len;
+-	struct cmsghdr *cmsg = NULL;
+-	struct msghdr msg = { 0 };
+-	struct iovec iov[1];
+-	union {
+-		char cmsgbuf[CMSG_SPACE(MAX_FDS_MSG * sizeof(int))];
+-		struct cmsghdr align;
+-	} cmsgbuf;
+-	int i, n_fds = 0, *fds;
+-	size_t avail;
+-
+-	avail = buf->buffer_maxsize - buf->buffer_size;
+-
+-	iov[0].iov_base = buf->buffer_data + buf->buffer_size;
+-	iov[0].iov_len = avail;
+-	msg.msg_iov = iov;
+-	msg.msg_iovlen = 1;
+-	msg.msg_control = &cmsgbuf;
+-	msg.msg_controllen = sizeof(cmsgbuf);
+-	msg.msg_flags = MSG_CMSG_CLOEXEC | MSG_DONTWAIT;
+-
+-	while (true) {
+-		len = recvmsg(conn->fd, &msg, msg.msg_flags);
+-		if (msg.msg_flags & MSG_CTRUNC)
+-			goto cmsgs_truncated;
+-		if (len == 0 && avail != 0)
+-			return -EPIPE;
+-		else if (len < 0) {
+-			if (errno == EINTR)
+-				continue;
+-			if (errno != EAGAIN && errno != EWOULDBLOCK)
+-				goto recv_error;
+-			return -EAGAIN;
+-		}
+-		break;
+-	}
+-
+-	buf->buffer_size += len;
+-
+-	/* handle control messages */
+-	for (cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+-		if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS)
+-			continue;
+-
+-		n_fds = cmsg_data_length(cmsg) / sizeof(int);
+-		fds = (int*)CMSG_DATA(cmsg);
+-		if (n_fds + buf->n_fds > MAX_FDS)
+-			goto too_many_fds;
+-		for (i = 0; i < n_fds; i++) {
+-			pw_log_debug("connection %p: buffer:%p got fd:%d", conn, buf, fds[i]);
+-			buf->fds[buf->n_fds++] = fds[i];
+-		}
+-	}
+-	pw_log_trace("connection %p: %d read %zd bytes and %d fds", conn, conn->fd, len,
+-		     n_fds);
+-
++		buf->fds[buf->n_fds++] = packet.fd;
++	}
++	memcpy(buf->buffer_data + buf->buffer_size, packet.data, packet.size);
++	buf->buffer_size += packet.size;
+ 	return 0;
+-
+-	/* ERRORS */
+-recv_error:
+-	handle_connection_error(conn, errno);
+-	return -errno;
+-
+-cmsgs_truncated:
+-	pw_log_debug("connection %p: cmsg truncated", conn);
+-	close_all_fds(&msg, CMSG_FIRSTHDR(&msg));
+-	return -EPROTO;
+-
+-too_many_fds:
+-	pw_log_debug("connection %p: too many fds", conn);
+-	close_all_fds(&msg, cmsg);
+-	return -EPROTO;
+ }
+ 
+ static void clear_buffer(struct buffer *buf, bool fds)
+@@ -279,7 +196,7 @@
+ 
+ 	pw_log_debug("%p clear fds:%d n_fds:%d", buf, fds, buf->n_fds);
+ 	if (fds) {
+-		for (i = 0; i < buf->n_fds; i++) {
++		for (i = buf->fds_offset; i < buf->n_fds; i++) {
+ 			pw_log_debug("%p: close fd:%d", buf, buf->fds[i]);
+ 			close(buf->fds[i]);
+ 		}
+@@ -287,7 +204,8 @@
+ 		buf->fds_offset = 0;
+ 	} else {
+ 		buf->n_fds -= SPA_MIN(buf->fds_offset, buf->n_fds);
+-		memmove(buf->fds, &buf->fds[buf->fds_offset], buf->n_fds * sizeof(int));
++		if (buf->n_fds)
++			memmove(buf->fds, buf->fds + buf->fds_offset, buf->n_fds * sizeof(int));
+ 		buf->fds_offset = 0;
+ 	}
+ 	buf->buffer_size = 0;
+@@ -393,14 +311,6 @@
+ 	if (new_item == NULL)
+ 		return -EIO;
+ 
+-	/* Ensure fds buffer is allocated */
+-	if (SPA_UNLIKELY(new_item->return_msg.fds == NULL)) {
+-		data = calloc(MAX_FDS, sizeof(int));
+-		if (data == NULL)
+-			return -ENOMEM;
+-		new_item->return_msg.fds = data;
+-	}
+-
+ 	*msg = &new_item->return_msg;
+ 
+ 	return 0;
+@@ -451,6 +361,8 @@
+ 	return this;
+ 
+ no_mem:
++	free(impl->out.fds);
++	free(impl->in.fds);
+ 	free(impl->out.buffer_data);
+ 	free(impl->in.buffer_data);
+ 	free(reenter_item);
+@@ -483,6 +395,8 @@
+ 
+ 	clear_buffer(&impl->out, true);
+ 	clear_buffer(&impl->in, true);
++	free(impl->out.fds);
++	free(impl->in.fds);
+ 	free(impl->out.buffer_data);
+ 	free(impl->in.buffer_data);
+ 
+@@ -513,38 +427,25 @@
+ 	buf->msg.opcode = p[1] >> 24;
+ 	len = p[1] & 0xffffff;
+ 
+-	if (buf->msg.id == 0 && buf->msg.opcode == 1) {
+-		if (p[3] >= 4) {
+-			pw_log_warn("old version detected");
+-			impl->version = 0;
+-			impl->hdr_size = HDR_SIZE_V0;
+-		} else {
+-			impl->version = 3;
+-			impl->hdr_size = HDR_SIZE;
+-		}
++	if (size - HDR_SIZE < len)
++		return len - (size - HDR_SIZE);
++	buf->msg.seq = p[2];
++	buf->msg.n_fds = p[3];
++	if (buf->msg.n_fds > buf->n_fds - buf->fds_offset)
++		return -EPROTO;
++	if (buf->msg.n_fds) {
++		fds = realloc(msg->fds, sizeof(int) * buf->msg.n_fds);
++		if (!fds)
++			return -ENOMEM;
++		msg->fds = fds;
++		buf->msg.fds = buf->fds + buf->fds_offset;
++	}
++	if (buf->msg.id == 0 && buf->msg.opcode == 1)
+ 		spa_hook_list_call(&conn->listener_list,
+ 				struct pw_protocol_native_connection_events,
+ 				start, 0, impl->version);
+-	}
+-	if (impl->version >= 3) {
+-		buf->msg.seq = p[2];
+-		buf->msg.n_fds = p[3];
+-	} else {
+-		buf->msg.seq = 0;
+-		buf->msg.n_fds = 0;
+-	}
+-
+-	data += impl->hdr_size;
+-	size -= impl->hdr_size;
+-	buf->msg.fds = &buf->fds[buf->fds_offset];
+-
+-	if (buf->msg.n_fds > MAX_FDS ||
+-	    buf->msg.n_fds + buf->fds_offset > buf->n_fds)
+-		return -EPROTO;
+-
+-	if (size < len)
+-		return len;
+-
++
++	data += HDR_SIZE;
+ 	buf->msg.size = len;
+ 	buf->msg.data = data;
+ 
+@@ -598,7 +499,7 @@
+ 		if (len == 0)
+ 			break;
+ 
+-		if (connection_ensure_size(conn, buf, len) == NULL)
++		if (connection_ensure_size(conn, buf, AETHER_IPC_CONTROL_SIZE) == NULL)
+ 			return -errno;
+ 		if ((res = refill_buffer(conn, buf)) < 0)
+ 			return res;
+@@ -682,14 +583,8 @@
+ 	buf->msg.opcode = opcode;
+ 	impl->builder = SPA_POD_BUILDER_INIT(NULL, 0);
+ 	spa_pod_builder_set_callbacks(&impl->builder, &builder_callbacks, impl);
+-	if (impl->version >= 3) {
+-		buf->msg.n_fds = 0;
+-		buf->msg.fds = &buf->fds[buf->n_fds];
+-	} else {
+-		buf->msg.n_fds = buf->n_fds;
+-		buf->msg.fds = &buf->fds[0];
+-	}
+-
++	buf->msg.n_fds = 0;
++	buf->msg.fds = NULL;
+ 	buf->msg.seq = buf->seq;
+ 	if (msg)
+ 		*msg = &buf->msg;
+@@ -755,93 +650,23 @@
+ int pw_protocol_native_connection_flush(struct pw_protocol_native_connection *conn)
+ {
+ 	struct impl *impl = SPA_CONTAINER_OF(conn, struct impl, this);
+-	ssize_t sent, outsize;
+-	struct msghdr msg = { 0 };
+-	struct iovec iov[1];
+-	struct cmsghdr *cmsg;
+-	union {
+-		char cmsgbuf[CMSG_SPACE(MAX_FDS_MSG * sizeof(int))];
+-		struct cmsghdr align;
+-	} cmsgbuf;
+-	int res = 0, *fds;
+-	uint32_t fds_len, to_close, n_fds, outfds, i;
+-	struct buffer *buf;
+-	void *data;
+-	size_t size;
+-
+-	buf = &impl->out;
+-	data = buf->buffer_data;
+-	size = buf->buffer_size;
+-	fds = buf->fds;
+-	n_fds = buf->n_fds;
+-	to_close = 0;
+-
+-	while (size > 0) {
+-		if (n_fds > MAX_FDS_MSG) {
+-			outfds = MAX_FDS_MSG;
+-			outsize = SPA_MIN(sizeof(uint32_t), size);
+-		} else {
+-			outfds = n_fds;
+-			outsize = size;
++	struct buffer *buf = &impl->out;
++	/* Hand off capabilities in order before publishing the corresponding
++	 * headers. Keep both cursors intact if the peer's queue is full. */
++	while (buf->offset < buf->buffer_size || buf->fds_offset < buf->n_fds) {
++		int fd = buf->fds_offset < buf->n_fds ? buf->fds[buf->fds_offset] : -1;
++		size_t n = buf->n_fds - buf->fds_offset > 1 ? 0 :
++			SPA_MIN(buf->buffer_size - buf->offset, (size_t)AETHER_IPC_CONTROL_SIZE);
++		if (port_send(conn->fd, buf->buffer_data + buf->offset, n, fd) < 0)
++			return -errno;
++		if (fd >= 0) {
++			close(fd);
++			buf->fds_offset++;
+ 		}
+-
+-		fds_len = outfds * sizeof(int);
+-
+-		iov[0].iov_base = data;
+-		iov[0].iov_len = outsize;
+-		msg.msg_iov = iov;
+-		msg.msg_iovlen = 1;
+-
+-		if (outfds > 0) {
+-			msg.msg_control = &cmsgbuf;
+-			msg.msg_controllen = CMSG_SPACE(fds_len);
+-			cmsg = CMSG_FIRSTHDR(&msg);
+-			cmsg->cmsg_level = SOL_SOCKET;
+-			cmsg->cmsg_type = SCM_RIGHTS;
+-			cmsg->cmsg_len = CMSG_LEN(fds_len);
+-			memcpy(CMSG_DATA(cmsg), fds, fds_len);
+-			msg.msg_controllen = cmsg->cmsg_len;
+-		} else {
+-			msg.msg_control = NULL;
+-			msg.msg_controllen = 0;
+-		}
+-
+-		while (true) {
+-			sent = sendmsg(conn->fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+-			if (sent < 0) {
+-				if (errno == EINTR)
+-					continue;
+-				else {
+-					res = -errno;
+-					goto exit;
+-				}
+-			}
+-			break;
+-		}
+-		pw_log_trace("connection %p: %d written %zd bytes and %u fds", conn, conn->fd, sent,
+-			     outfds);
+-
+-		size -= sent;
+-		data = SPA_PTROFF(data, sent, void);
+-		n_fds -= outfds;
+-		fds += outfds;
+-		to_close += outfds;
+-	}
+-
+-	res = 0;
+-
+-exit:
+-	if (size > 0)
+-		memmove(buf->buffer_data, data, size);
+-	buf->buffer_size = size;
+-	for (i = 0; i < to_close; i++) {
+-		pw_log_debug("%p: close fd:%d", conn, buf->fds[i]);
+-		close(buf->fds[i]);
+-	}
+-	if (n_fds > 0)
+-		memmove(buf->fds, fds, n_fds * sizeof(int));
+-	buf->n_fds = n_fds;
+-	return res;
++		buf->offset += n;
++	}
++	clear_buffer(buf, false);
++	return 0;
+ }
+ 
+ /** Clear the connection object
+--- a/src/modules/module-adapter.c
++++ b/src/modules/module-adapter.c
+@@ -7,7 +7,6 @@
+ #include <string.h>
+ #include <stdio.h>
+ #include <errno.h>
+-#include <dlfcn.h>
+ 
+ #include <spa/node/node.h>
+ #include <spa/utils/hook.h>
+--- a/src/modules/module-client-node.c
++++ b/src/modules/module-client-node.c
+@@ -7,7 +7,6 @@
+ #include <string.h>
+ #include <stdio.h>
+ #include <errno.h>
+-#include <dlfcn.h>
+ 
+ #include <spa/utils/result.h>
+ 
+--- a/src/modules/module-client-device.c
++++ b/src/modules/module-client-device.c
+@@ -7,7 +7,6 @@
+ #include <string.h>
+ #include <stdio.h>
+ #include <errno.h>
+-#include <dlfcn.h>
+ 
+ #include <spa/utils/result.h>
+ 
+--- a/src/modules/module-link-factory.c
++++ b/src/modules/module-link-factory.c
+@@ -7,7 +7,6 @@
+ #include <string.h>
+ #include <stdio.h>
+ #include <errno.h>
+-#include <dlfcn.h>
+ 
+ #include <spa/utils/result.h>
+ #include <spa/utils/string.h>
+--- a/src/modules/module-metadata.c
++++ b/src/modules/module-metadata.c
+@@ -7,7 +7,6 @@
+ #include <string.h>
+ #include <stdio.h>
+ #include <errno.h>
+-#include <dlfcn.h>
+ 
+ #include <spa/utils/result.h>
+ #include <spa/utils/json.h>
+--- a/src/modules/module-spa-device-factory.c
++++ b/src/modules/module-spa-device-factory.c
+@@ -7,7 +7,6 @@
+ #include <string.h>
+ #include <stdio.h>
+ #include <errno.h>
+-#include <dlfcn.h>
+ 
+ #include <spa/utils/result.h>
+ 
+--- a/src/modules/module-spa-node-factory.c
++++ b/src/modules/module-spa-node-factory.c
+@@ -7,7 +7,6 @@
+ #include <string.h>
+ #include <stdio.h>
+ #include <errno.h>
+-#include <dlfcn.h>
+ 
+ #include <spa/utils/result.h>
+ 
+--- a/src/modules/module-client-node/remote-node.c
++++ b/src/modules/module-client-node/remote-node.c
+@@ -4,8 +4,6 @@
+ 
+ #include <stdio.h>
+ #include <unistd.h>
+-#include <sys/socket.h>
+-#include <sys/un.h>
+ #include <errno.h>
+ #include <time.h>
+ #include <sys/mman.h>
+@@ -632,17 +630,6 @@
+ 		bid->id = i;
+ 		bid->mem = mm;
+ 
+-		if (data->allow_mlock && mlock(mm->ptr, mm->size) < 0)
+-			if (errno != ENOMEM || !mlock_warned) {
+-				pw_log(data->warn_mlock ? SPA_LOG_LEVEL_WARN : SPA_LOG_LEVEL_DEBUG,
+-						"Failed to mlock memory %p %u: %s",
+-						mm->ptr, mm->size,
+-						errno == ENOMEM ?
+-						"This is not a problem but for best performance, "
+-						"consider increasing RLIMIT_MEMLOCK" : strerror(errno));
+-				mlock_warned |= errno == ENOMEM;
+-			}
+-
+ 		size = sizeof(struct spa_buffer);
+ 		for (j = 0; j < buffers[i].buffer->n_metas; j++)
+ 			size += sizeof(struct spa_meta);
+--- a/src/modules/spa/spa-node.c
++++ b/src/modules/spa/spa-node.c
+@@ -6,7 +6,6 @@
+ 
+ #include <string.h>
+ #include <stdio.h>
+-#include <dlfcn.h>
+ 
+ #include <spa/node/node.h>
+ #include <spa/node/utils.h>
+--- a/src/modules/spa/spa-device.c
++++ b/src/modules/spa/spa-device.c
+@@ -6,7 +6,6 @@
+ 
+ #include <string.h>
+ #include <stdio.h>
+-#include <dlfcn.h>
+ 
+ #include <spa/utils/result.h>
+ #include <spa/param/props.h>

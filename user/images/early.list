@@ -1,0 +1,4 @@
+include runtime.list
+template /etc/aether/boot.conf @repo/user/images/early.conf 0644
+template /etc/aether/drivers.conf @repo/user/images/drivers.conf 0644
+include drivers.list

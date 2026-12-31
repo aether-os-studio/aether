@@ -1,0 +1,207 @@
+--- a/glx/glx_dri/glxdricommon.h
++++ b/glx/glx_dri/glxdricommon.h
+@@ -35,9 +35,6 @@
+ __GLXconfig *glxConvertConfigs(const __DRIcoreExtension * core,
+                                const __DRIconfig ** configs);
+ 
+-void *glxProbeDriver(const char *name,
+-                     void **coreExt, const char *coreName, int coreVersion,
+-                     void **renderExt, const char *renderName,
+-                     int renderVersion);
++const __DRIextension *glxFindExtension(const char *name, int version);
+ 
+ #endif
+--- a/glx/glx_dri/glxdricommon.c
++++ b/glx/glx_dri/glxdricommon.c
+@@ -30,7 +30,6 @@
+ #include <ctype.h>
+ #include <stdint.h>
+ #include <errno.h>
+-#include <dlfcn.h>
+ #include <sys/time.h>
+ #include <GL/gl.h>
+ #include <GL/glxtokens.h>
+@@ -278,117 +277,16 @@
+     return head.next;
+ }
+ 
+-static const char dri_driver_path[] = DRI_DRIVER_PATH;
+-
+-/* Temporary define to allow building without a dri_interface.h from
+- * updated Mesa.  Some day when we don't care about Mesa that old any
+- * more this can be removed.
+- */
+-#ifndef __DRI_DRIVER_GET_EXTENSIONS
+-#define __DRI_DRIVER_GET_EXTENSIONS "__driDriverGetExtensions"
+-#endif
+-
+-void *
+-glxProbeDriver(const char *driverName,
+-               void **coreExt, const char *coreName, int coreVersion,
+-               void **renderExt, const char *renderName, int renderVersion)
+-{
+-    int i;
+-    void *driver;
+-    char filename[PATH_MAX];
+-    char *get_extensions_name;
+-    const __DRIextension **extensions = NULL;
+-    const char *path = NULL;
+-
+-    /* Search in LIBGL_DRIVERS_PATH if we're not setuid. */
+-    if (!PrivsElevated())
+-        path = getenv("LIBGL_DRIVERS_PATH");
+-
+-    if (!path)
+-        path = dri_driver_path;
+-
+-    do {
+-        const char *next;
+-        int path_len;
+-
+-        next = strchr(path, ':');
+-        if (next) {
+-            path_len = next - path;
+-            next++;
+-        } else {
+-            path_len = strlen(path);
+-            next = NULL;
+-        }
+-
+-        snprintf(filename, sizeof filename, "%.*s/%s_dri.so", path_len, path,
+-                 driverName);
+-
+-        driver = dlopen(filename, RTLD_LAZY | RTLD_LOCAL);
+-        if (driver != NULL)
+-            break;
+-
+-        LogMessage(X_ERROR, "AIGLX error: dlopen of %s failed (%s)\n",
+-                   filename, dlerror());
+-
+-        path = next;
+-    } while (path);
+-
+-    if (driver == NULL) {
+-        LogMessage(X_ERROR, "AIGLX error: unable to load driver %s\n",
+-                  driverName);
+-        goto cleanup_failure;
+-    }
+-
+-    if (asprintf(&get_extensions_name, "%s_%s",
+-                 __DRI_DRIVER_GET_EXTENSIONS, driverName) != -1) {
+-        const __DRIextension **(*get_extensions)(void);
+-
+-        for (i = 0; i < strlen(get_extensions_name); i++) {
+-            /* Replace all non-alphanumeric characters with underscore,
+-             * since they are not allowed in C symbol names. That fixes up
+-             * symbol name for drivers with '-drm' suffix
+-             */
+-            if (!isalnum(get_extensions_name[i]))
+-                get_extensions_name[i] = '_';
+-        }
+-
+-        get_extensions = dlsym(driver, get_extensions_name);
+-        if (get_extensions)
+-            extensions = get_extensions();
+-        free(get_extensions_name);
+-    }
+-
+-    if (!extensions)
+-        extensions = dlsym(driver, __DRI_DRIVER_EXTENSIONS);
+-    if (extensions == NULL) {
+-        LogMessage(X_ERROR, "AIGLX error: %s exports no extensions (%s)\n",
+-                   driverName, dlerror());
+-        goto cleanup_failure;
+-    }
+-
+-    for (i = 0; extensions[i]; i++) {
+-        if (strcmp(extensions[i]->name, coreName) == 0 &&
+-            extensions[i]->version >= coreVersion) {
+-            *coreExt = (void *) extensions[i];
+-        }
+-
+-        if (strcmp(extensions[i]->name, renderName) == 0 &&
+-            extensions[i]->version >= renderVersion) {
+-            *renderExt = (void *) extensions[i];
+-        }
+-    }
+-
+-    if (*coreExt == NULL || *renderExt == NULL) {
+-        LogMessage(X_ERROR,
+-                   "AIGLX error: %s does not export required DRI extension\n",
+-                   driverName);
+-        goto cleanup_failure;
+-    }
+-    return driver;
+-
+- cleanup_failure:
+-    if (driver)
+-        dlclose(driver);
+-    *coreExt = *renderExt = NULL;
++/* Mesa is a normal Aether dependency. Negotiate the same versioned
++ * interfaces as other DRI loaders without loading a second copy of it. */
++const __DRIextension **__driDriverGetExtensions_swrast(void);
++
++const __DRIextension *
++glxFindExtension(const char *name, int version)
++{
++    const __DRIextension **extensions = __driDriverGetExtensions_swrast();
++    for (; *extensions; ++extensions)
++        if (strcmp((*extensions)->name, name) == 0 && (*extensions)->version >= version)
++            return *extensions;
+     return NULL;
+ }
+--- a/glx/glx_dri/glxdriswrast.c
++++ b/glx/glx_dri/glxdriswrast.c
+@@ -33,7 +33,6 @@
+ #include <string.h>
+ #include <errno.h>
+ #include <sys/time.h>
+-#include <dlfcn.h>
+ 
+ #include <GL/gl.h>
+ #include <GL/internal/dri_interface.h>
+@@ -64,7 +63,6 @@
+ struct __GLXDRIscreen {
+     __GLXscreen base;
+     __DRIscreen *driScreen;
+-    void *driver;
+ 
+     const __DRIcoreExtension *core;
+     const __DRIswrastExtension *swrast;
+@@ -404,8 +402,6 @@
+ 
+     (*screen->core->destroyScreen) (screen->driScreen);
+ 
+-    dlclose(screen->driver);
+-
+     __glXScreenDestroy(baseScreen);
+ 
+     if (screen->driConfigs) {
+@@ -435,14 +431,10 @@
+ 
+     __glXInitExtensionEnableBits(screen->base.glx_enable_bits);
+ 
+-    screen->driver = glxProbeDriver(driverName,
+-                                    (void **) &screen->core,
+-                                    __DRI_CORE, 1,
+-                                    (void **) &screen->swrast,
+-                                    __DRI_SWRAST, 1);
+-    if (screen->driver == NULL) {
++    screen->core = (const __DRIcoreExtension *)glxFindExtension(__DRI_CORE, 1);
++    screen->swrast = (const __DRIswrastExtension *)glxFindExtension(__DRI_SWRAST, 1);
++    if (!screen->core || !screen->swrast)
+         goto handle_error;
+-    }
+ 
+     screen->driScreen =
+         (*screen->swrast->createNewScreen) (pScreen->myNum,
+@@ -471,9 +463,6 @@
+     return &screen->base;
+ 
+  handle_error:
+-    if (screen->driver)
+-        dlclose(screen->driver);
+-
+     free(screen);
+ 
+     LogMessage(X_ERROR, "GLX: could not load software renderer\n");

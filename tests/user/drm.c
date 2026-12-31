@@ -5,8 +5,9 @@
 #include <aether/display.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
+#include <aether/umalloc.h>
 #include <drmdrv.h>
-#include <drmioctl.h>
+#include <gpu/virtio-gpu/drm.h>
 #include <stdbool.h>
 
 /* How long to wait for the device to report that a flip has happened. */
@@ -15,6 +16,7 @@
 /* How far the time an event carries may be from the time it was read. */
 #define FLIP_STAMP_WINDOW_NS INT64_C(1000000000)
 #define SETTLE_YIELDS 4096U
+#define EVENT_STRESS_COUNT 48U
 
 /* What the caller is told a flip was, which is DRM's way of letting a
  * compositor keep its own bookkeeping: the number comes back untouched, and
@@ -48,7 +50,7 @@ static void say(const char *text, size_t length) {
 /* Waits for the flip to complete. */
 static int await_flip(void) {
     int64_t deadline = aether_clock(AETHER_CLOCK_MONOTONIC) + FLIP_TIMEOUT_NS;
-    while (drmdrv_poll(&drm) == 0) {
+    while (!drmdrv_event_count(&drm) && drmdrv_poll(&drm) == 0) {
         if (aether_clock(AETHER_CLOCK_MONOTONIC) >= deadline)
             return AETHER_TIMED_OUT;
         (void)aether_yield();
@@ -56,8 +58,8 @@ static int await_flip(void) {
     struct drmdrv_event event;
     if (!drmdrv_event_read(&drm, &event))
         return AETHER_INVALID;
-    if (event.type != 2U || event.user_data != FLIP_MARK ||
-        event.crtc != DRMDRV_CRTC_ID)
+    if (event.status != AETHER_OK || event.type != 2U ||
+        event.user_data != FLIP_MARK || event.crtc != DRMDRV_CRTC_ID)
         return AETHER_INVALID;
     /* And when it happened, which the device answers
      * `DRM_CAP_TIMESTAMP_MONOTONIC` about and a compositor reports to its
@@ -120,6 +122,34 @@ static int check_dpms(void) {
     if (drmdrv_ioctl(&drm, DRM_IOCTL_MODE_SETPROPERTY, &set) != AETHER_INVALID)
         return AETHER_FAULT;
     return AETHER_OK;
+}
+
+static int check_event_queue_growth(uint32_t first, uint32_t second) {
+    for (uint64_t index = 0; index < EVENT_STRESS_COUNT; ++index) {
+        uint64_t mark = UINT64_C(0xD00000) + index;
+        uint32_t framebuffer = index & 1U ? second : first;
+        int result =
+            drmdrv_page_flip(&drm, DRMDRV_CRTC_ID, framebuffer, NULL, mark);
+        if (result != AETHER_OK)
+            return result;
+        int64_t deadline =
+            aether_clock(AETHER_CLOCK_MONOTONIC) + FLIP_TIMEOUT_NS;
+        while (drmdrv_poll(&drm) == 0) {
+            if (aether_clock(AETHER_CLOCK_MONOTONIC) >= deadline)
+                return AETHER_TIMED_OUT;
+            (void)aether_yield();
+        }
+    }
+    if (drmdrv_event_count(&drm) != EVENT_STRESS_COUNT)
+        return AETHER_FAULT;
+    for (uint64_t index = 0; index < EVENT_STRESS_COUNT; ++index) {
+        struct drmdrv_event event;
+        if (!drmdrv_event_read(&drm, &event) || event.type != 2U ||
+            event.user_data != UINT64_C(0xD00000) + index ||
+            event.crtc != DRMDRV_CRTC_ID)
+            return AETHER_FAULT;
+    }
+    return drmdrv_event_count(&drm) == 0 ? AETHER_OK : AETHER_FAULT;
 }
 
 /* The card node, as a compositor reaches it: the same requests, through the
@@ -202,30 +232,51 @@ static int check_ioctls(uint32_t width, uint32_t height,
         return AETHER_FAULT;
 
     /* Second phase: the same request with room to write the names into. */
-    uint32_t fb_ids[256U];
-    uint32_t crtc_ids[DRMDRV_CRTC_LIMIT];
-    uint32_t connector_ids[DRMDRV_CONNECTOR_LIMIT];
-    uint32_t encoder_ids[DRMDRV_ENCODER_LIMIT];
-    for (unsigned int index = 0; index < 256U; ++index)
+    uint32_t *fb_ids =
+        ucalloc((size_t)resources.count_fbs + 1, sizeof(*fb_ids));
+    uint32_t *crtc_ids = ucalloc(resources.count_crtcs, sizeof(*crtc_ids));
+    uint32_t *connector_ids =
+        ucalloc(resources.count_connectors, sizeof(*connector_ids));
+    uint32_t *encoder_ids =
+        ucalloc(resources.count_encoders, sizeof(*encoder_ids));
+    if (!fb_ids || !crtc_ids || !connector_ids || !encoder_ids) {
+        ufree(fb_ids);
+        ufree(crtc_ids);
+        ufree(connector_ids);
+        ufree(encoder_ids);
+        return AETHER_NO_MEMORY;
+    }
+    for (uint32_t index = 0; index <= resources.count_fbs; ++index)
         fb_ids[index] = 0xDEADBEEFU;
     resources = (struct drm_mode_card_res){
         .fb_id_ptr = (uint64_t)(uintptr_t)fb_ids,
         .crtc_id_ptr = (uint64_t)(uintptr_t)crtc_ids,
         .connector_id_ptr = (uint64_t)(uintptr_t)connector_ids,
         .encoder_id_ptr = (uint64_t)(uintptr_t)encoder_ids,
-        .count_fbs = 256U,
-        .count_crtcs = DRMDRV_CRTC_LIMIT,
-        .count_connectors = DRMDRV_CONNECTOR_LIMIT,
-        .count_encoders = DRMDRV_ENCODER_LIMIT};
-    if (drmdrv_ioctl(&drm, DRM_IOCTL_MODE_GETRESOURCES, &resources) !=
-        AETHER_OK)
-        return AETHER_FAULT;
-    if (resources.count_crtcs != 1U || crtc_ids[0] != DRMDRV_CRTC_ID ||
-        connector_ids[0] != DRMDRV_CONNECTOR_ID ||
-        encoder_ids[0] != DRMDRV_ENCODER_ID)
-        return AETHER_FAULT;
+        .count_fbs = resources.count_fbs + 1,
+        .count_crtcs = resources.count_crtcs,
+        .count_connectors = resources.count_connectors,
+        .count_encoders = resources.count_encoders};
+    int listed = drmdrv_ioctl(&drm, DRM_IOCTL_MODE_GETRESOURCES, &resources);
+    bool listed_ok =
+        listed == AETHER_OK && resources.count_fbs == expected_framebuffers &&
+        fb_ids[expected_framebuffers] == 0xDEADBEEFU &&
+        resources.count_crtcs == 1U && resources.count_connectors == 1U &&
+        resources.count_encoders == 1U && crtc_ids[0] == DRMDRV_CRTC_ID &&
+        connector_ids[0] == DRMDRV_CONNECTOR_ID &&
+        encoder_ids[0] == DRMDRV_ENCODER_ID;
+    uint32_t crtc_id = listed_ok ? crtc_ids[0] : 0;
+    for (uint32_t index = 0; listed_ok && index < resources.count_fbs; ++index)
+        listed_ok = fb_ids[index] != 0xDEADBEEFU;
+    ufree(crtc_ids);
+    ufree(connector_ids);
+    ufree(encoder_ids);
+    ufree(fb_ids);
+    if (!listed_ok) {
+        return listed == AETHER_OK ? AETHER_FAULT : listed;
+    }
 
-    struct drm_mode_crtc crtc = {.crtc_id = crtc_ids[0]};
+    struct drm_mode_crtc crtc = {.crtc_id = crtc_id};
     struct drm_mode_crtc_lut lut = {.crtc_id = crtc.crtc_id};
     if (drmdrv_ioctl(&drm, DRM_IOCTL_MODE_GETCRTC, &crtc) != AETHER_OK ||
         crtc.gamma_size != 0 ||
@@ -239,17 +290,6 @@ static int check_ioctls(uint32_t width, uint32_t height,
     lut = (struct drm_mode_crtc_lut){0};
     if (drmdrv_ioctl(&drm, DRM_IOCTL_MODE_SETGAMMA, &lut) != AETHER_NOT_FOUND)
         return AETHER_FAULT;
-    /* The counts come back as what there *is* and not what was offered, so the
-     * names past the end were never written -- a compositor walks the array for
-     * `count_fbs` and would otherwise read a name that is not there. */
-    if (resources.count_fbs != expected_framebuffers)
-        return AETHER_FAULT;
-    for (unsigned int index = 0; index < 256U; ++index) {
-        bool written = index < expected_framebuffers;
-        if (written == (fb_ids[index] == 0xDEADBEEFU))
-            return AETHER_FAULT;
-    }
-
     struct drm_mode_get_connector connector = {.connector_id =
                                                    DRMDRV_CONNECTOR_ID};
     if (drmdrv_ioctl(&drm, DRM_IOCTL_MODE_GETCONNECTOR, &connector) !=
@@ -354,6 +394,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     if (endpoint < 0)
         return (int)endpoint;
     int result = drmdrv_open(&drm, (aether_handle_t)endpoint, 1);
+    drm.driver_ioctl = virtgpu_drm_ioctl;
     if (result != AETHER_OK)
         return result;
 
@@ -426,17 +467,37 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     /* A second flip while the first is still in the air is refused, the way the
      * device refuses it: the compositor is the one that knows what comes next
      * and it has not said yet. */
-    result =
-        drmdrv_page_flip(&drm, DRMDRV_CRTC_ID, back.framebuffer, FLIP_MARK);
+    result = drmdrv_page_flip(&drm, DRMDRV_CRTC_ID, back.framebuffer, NULL,
+                              FLIP_MARK);
     if (result != AETHER_OK)
         return result;
-    if (drmdrv_page_flip(&drm, DRMDRV_CRTC_ID, front.framebuffer, FLIP_MARK) !=
-        AETHER_BUSY)
+    if (drmdrv_page_flip(&drm, DRMDRV_CRTC_ID, front.framebuffer, NULL,
+                         FLIP_MARK) != AETHER_BUSY)
+        return AETHER_FAULT;
+    /* A synchronous resource request can consume the scanout completion. */
+    result = drmdrv_screen(&drm, NULL, NULL, NULL, NULL);
+    if (result != AETHER_OK || drmdrv_wait(&drm) != AETHER_OK)
         return AETHER_FAULT;
     result = await_flip();
     if (result != AETHER_OK)
         return result;
+    if (drm.staged_scanout) {
+        struct drmdrv_rect damage = {width / 2, height / 2, width, height};
+        if (drmdrv_page_flip(&drm, DRMDRV_CRTC_ID, back.framebuffer, &damage,
+                             FLIP_MARK) != AETHER_INVALID)
+            return AETHER_FAULT;
+        damage.width = width - damage.x;
+        damage.height = height - damage.y;
+        if (drmdrv_page_flip(&drm, DRMDRV_CRTC_ID, back.framebuffer, &damage,
+                             FLIP_MARK) != AETHER_OK ||
+            drmdrv_screen(&drm, NULL, NULL, NULL, NULL) != AETHER_OK ||
+            await_flip() != AETHER_OK)
+            return AETHER_FAULT;
+    }
     result = check_dpms();
+    if (result != AETHER_OK)
+        return result;
+    result = check_event_queue_growth(front.framebuffer, back.framebuffer);
     if (result != AETHER_OK)
         return result;
     /* The flip is done, so the buffer it replaced is the caller's to give

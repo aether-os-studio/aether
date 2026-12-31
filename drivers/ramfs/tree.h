@@ -10,10 +10,26 @@ struct node {
     char *name;
     const uint8_t *source;
     aether_handle_t memory;
-    bool resolving;
+    uint64_t inode;
+    char *target;
+    bool resolving, scanned;
 };
 
-int mount_archive(const struct aether_bootstrap *boot);
+struct node *create_node(struct node *parent, const char *name, uint32_t mode);
+void orphan_node(struct node *node);
+int find_child(struct node *dir, const char *name, struct node **out);
+int volume_open(struct node *root, aether_handle_t bus, const char *name);
+bool volume_writable(void);
+int volume_child(struct node *dir, const char *name, struct node **out);
+int volume_scan(struct node *dir);
+int volume_load(struct node *node);
+int volume_commit(struct node *node, uint64_t offset, uint64_t length);
+int volume_create(struct node *node);
+int volume_remove(struct node *node);
+int volume_move(struct node *node, struct node *dir, const char *name);
+int volume_resize(struct node *node, uint64_t size);
+int volume_chmod(struct node *node, uint64_t mode);
+int mount_root(const struct aether_bootstrap *boot);
 int change_path(uint32_t method, char *path, uint64_t arg, struct node **out);
 struct node *by_id(uint64_t id);
 void reclaim_nodes(void);

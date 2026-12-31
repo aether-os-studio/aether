@@ -11,8 +11,8 @@
 #include <aether/umalloc.h>
 #include <stdatomic.h>
 
-/* DRM clients use cdev. The display endpoint also serves fbcon and the
- * identity and dma-buf requests from clients. */
+/* Native clients use this endpoint for staged presentation, identification
+ * and dma-buf leases. Driver-specific DRM ioctls remain on cdev. */
 
 #define DISPLAY_QUEUE 16U
 #define CONNECTION_QUEUE 8U
@@ -24,7 +24,8 @@ struct connection {
     /* The dma-buf leases the client took through this connection. */
     uint32_t *leases;
     size_t lease_count;
-    bool console, drawing;
+    uint32_t role;
+    bool drawing;
 };
 
 static struct {
@@ -41,8 +42,8 @@ static struct {
 static void connection_drop(size_t index) {
     struct connection *connection = &display.connections[index];
     if (connection->drawing)
-        display.ops->console(connection->session, AETHER_DISPLAY_CLOSE, NULL,
-                             NULL, NULL);
+        display.ops->framebuffer(connection->session, connection->role,
+                                 AETHER_DISPLAY_CLOSE, NULL, NULL, NULL);
     if (connection->mapping != NULL)
         (void)aether_unmap(0, (uintptr_t)connection->mapping,
                            connection->mapping->mapping_size);
@@ -82,8 +83,7 @@ static int send_control(aether_handle_t channel, uint32_t operation,
 
 static void connect(const struct aether_completion *completion,
                     aether_handle_t reply, uint32_t role) {
-    struct connection connection = {.reply = reply,
-                                    .console = role == AETHER_DISPLAY_CONSOLE};
+    struct connection connection = {.reply = reply, .role = role};
     int64_t handle = aether_queue_create(CONNECTION_QUEUE);
     int result = (int)handle;
     if (handle >= 0) {
@@ -194,11 +194,12 @@ static void serve(size_t index) {
             } else if (control.operation == AETHER_DISPLAY_DESTROY &&
                        !connection->drawing) {
                 result = let_go(connection, (uint32_t)control.arguments[0]);
-            } else if (connection->console && !connection->lease_count &&
-                       display.ops->console) {
-                result =
-                    display.ops->console(connection->session, control.operation,
-                                         control.arguments, out, &memory);
+            } else if ((connection->role == AETHER_DISPLAY_CONSOLE ||
+                        connection->role == AETHER_DISPLAY_MASTER) &&
+                       !connection->lease_count && display.ops->framebuffer) {
+                result = display.ops->framebuffer(
+                    connection->session, connection->role, control.operation,
+                    control.arguments, out, &memory);
                 if (result == AETHER_OK &&
                     control.operation == AETHER_DISPLAY_CREATE) {
                     connection->drawing = true;

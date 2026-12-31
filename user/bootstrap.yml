@@ -18,3 +18,4 @@ imports:
   - file: bootstrap.d/20-native.yml
   - file: bootstrap.d/30-ports.yml
   - file: bootstrap.d/40-commands.yml
+  - file: bootstrap.d/50-media.yml

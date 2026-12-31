@@ -22,6 +22,7 @@ void ulock_init(struct ulock *lock);
 
 /* Take the lock, waiting until it is free. */
 void ulock_lock(struct ulock *lock);
+int ulock_lock_until(struct ulock *lock, uint64_t deadline);
 
 /* Take the lock if it is free, and say whether it was. */
 bool ulock_try(struct ulock *lock);

@@ -19,6 +19,7 @@ struct terminal {
     struct buffer edit, input, output;
     uint32_t mode;
     uint64_t focus;
+    struct device_peer *watcher;
     uint32_t columns, rows;
 };
 

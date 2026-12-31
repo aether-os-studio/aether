@@ -7,6 +7,11 @@ int optind = 1, opterr = 1, optopt, optreset;
 char *optarg;
 
 int getopt(int argc, char *const *argv, const char *options) {
+    return getopt_long(argc, argv, options, NULL, NULL);
+}
+
+int getopt_long(int argc, char *const *argv, const char *options,
+                const struct option *longs, int *index) {
     static const char *next;
     if (optreset || !optind) {
         next = NULL;
@@ -21,6 +26,40 @@ int getopt(int argc, char *const *argv, const char *options) {
         if (!strcmp(argv[optind], "--")) {
             ++optind;
             return -1;
+        }
+        if (longs && argv[optind][1] == '-') {
+            char *name = argv[optind++] + 2;
+            size_t length = strcspn(name, "=");
+            int match = -1;
+            optopt = 0;
+            for (int i = 0; longs[i].name; ++i) {
+                if (strncmp(name, longs[i].name, length))
+                    continue;
+                if (!longs[i].name[length]) {
+                    match = i;
+                    break;
+                }
+                match = match == -1 ? i : -2;
+            }
+            if (match < 0 || !length)
+                return '?';
+            const struct option *entry = &longs[match];
+            if (name[length]) {
+                if (entry->has_arg == no_argument)
+                    return '?';
+                optarg = name + length + 1;
+            } else if (entry->has_arg == required_argument) {
+                if (optind >= argc)
+                    return *options == ':' ? ':' : '?';
+                optarg = argv[optind++];
+            }
+            if (index)
+                *index = match;
+            if (entry->flag) {
+                *entry->flag = entry->val;
+                return 0;
+            }
+            return entry->val;
         }
         next = argv[optind++] + 1;
     }

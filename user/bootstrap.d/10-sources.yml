@@ -84,3 +84,285 @@ sources:
     extract_path: bash-5.2.37
     patch-path-strip: 1
     checksum: sha256:9599b22ecd1d5787ad7d3b7bf0c59f312b3396d1e281175dd1f8a4014da621ff
+  - name: wayland
+    subdir: sources/wayland-1.26.0
+    url: https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.26.0/downloads/wayland-1.26.0.tar.xz
+    format: tar.xz
+    extract_path: wayland-1.26.0
+    checksum: sha256:64176eaa46e4969903e286f8e5ef8331affc17fdf03ac9b58381d2b23162b7a3
+  - name: wayland-protocols
+    subdir: sources/wayland-protocols-1.50
+    url: https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.50/downloads/wayland-protocols-1.50.tar.xz
+    format: tar.xz
+    extract_path: wayland-protocols-1.50
+    checksum: sha256:4460c20cfcf68b994a5ee206ed15fc19ad312f16c96075186e83b0e3f4aa48a5
+  - name: weston
+    subdir: sources/weston-16.0.2
+    url: https://gitlab.freedesktop.org/wayland/weston/-/releases/16.0.2/downloads/weston-16.0.2.tar.xz
+    format: tar.xz
+    extract_path: weston-16.0.2
+    checksum: sha256:49dd87d18cb229384264d2f69cb5a51f14f61a111e9227bfedb91b3ca8c39643
+  - name: pipewire
+    subdir: sources/pipewire-1.6.12
+    url: https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/1.6.12/pipewire-1.6.12.tar.bz2
+    format: tar.bz2
+    extract_path: pipewire-1.6.12
+    checksum: sha256:21f8e48f8cd0eaf9ade514c5088c267317d2e99c947277841a8480e721147e23
+  - name: musl
+    subdir: sources/musl-1.2.6
+    url: https://musl.libc.org/releases/musl-1.2.6.tar.gz
+    format: tar.gz
+    extract_path: musl-1.2.6
+    checksum: sha256:d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a
+  - name: libffi
+    subdir: sources/libffi-3.8.3
+    url: https://github.com/libffi/libffi/releases/download/v3.8.3/libffi-3.8.3.tar.gz
+    format: tar.gz
+    extract_path: libffi-3.8.3
+    checksum: sha256:ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2
+  - name: pixman
+    subdir: sources/pixman-0.46.4
+    url: https://www.cairographics.org/releases/pixman-0.46.4.tar.gz
+    format: tar.gz
+    extract_path: pixman-0.46.4
+    checksum: sha256:d09c44ebc3bd5bee7021c79f922fe8fb2fb57f7320f55e97ff9914d2346a591c
+  - name: libxkbcommon
+    subdir: sources/libxkbcommon-1.13.3
+    url: https://codeload.github.com/xkbcommon/libxkbcommon/tar.gz/refs/tags/xkbcommon-1.13.3
+    format: tar.gz
+    extract_path: libxkbcommon-xkbcommon-1.13.3
+    checksum: sha256:b50339154ec5351fe985cfa874cd3367e1e656b2688a1f23f3ed856fbb94d6f2
+  - name: xkeyboard-config
+    subdir: sources/xkeyboard-config-2.48
+    url: https://www.x.org/releases/individual/data/xkeyboard-config/xkeyboard-config-2.48.tar.xz
+    format: tar.xz
+    extract_path: xkeyboard-config-2.48
+    checksum: sha256:b77041324f0109f77161ee43743fe04baa485866af8460d31e476ad3f7648fd5
+  - name: mesa
+    subdir: sources/mesa-26.3.3
+    url: https://archive.mesa3d.org/mesa-26.3.3.tar.xz
+    format: tar.xz
+    extract_path: mesa-26.3.3
+    checksum: sha256:36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025
+  - name: lua
+    subdir: sources/lua-5.5.1
+    url: https://www.lua.org/ftp/lua-5.5.1.tar.gz
+    format: tar.gz
+    extract_path: lua-5.5.1
+    checksum: sha256:1c4b4068d67061f2a2231ad2b5422e77acea1487ea9890f6320af614f4373dce
+  - name: xwayland
+    subdir: sources/xwayland-26.1.0
+    url: https://www.x.org/releases/individual/xserver/xwayland-26.1.0.tar.xz
+    format: tar.xz
+    extract_path: xwayland-26.1.0
+    checksum: sha256:3ae08c201dd7fcdb6bb4f34a9dda502431b3b4159fa5f7ddc5dd78af43445850
+  - name: xorgproto
+    subdir: sources/xorgproto-2026.1
+    url: https://www.x.org/releases/individual/proto/xorgproto-2026.1.tar.xz
+    format: tar.xz
+    extract_path: xorgproto-2026.1
+    checksum: sha256:f9bfe4a9ed8c8ab9d2a3b0d49797f046052dadd06b7a8b45dbffaffb137e8290
+  - name: libX11
+    subdir: sources/libX11-1.8.14
+    url: https://www.x.org/releases/individual/lib/libX11-1.8.14.tar.xz
+    format: tar.xz
+    extract_path: libX11-1.8.14
+    checksum: sha256:bbc78c46217174655c2b32b138ad119f3ac15f50808b4d0b3a2677a4b1afc950
+  - name: libXfont2
+    subdir: sources/libXfont2-2.0.10
+    url: https://www.x.org/releases/individual/lib/libXfont2-2.0.10.tar.xz
+    format: tar.xz
+    extract_path: libXfont2-2.0.10
+    checksum: sha256:cef1f4ad9cd69f439bb1ac484bdc8f9d7f8e70215b92d8ca86b96e31513e5f9c
+  - name: libxkbfile
+    subdir: sources/libxkbfile-1.2.0
+    url: https://www.x.org/releases/individual/lib/libxkbfile-1.2.0.tar.xz
+    format: tar.xz
+    extract_path: libxkbfile-1.2.0
+    checksum: sha256:7f71884e5faf56fb0e823f3848599cf9b5a9afce51c90982baeb64f635233ebf
+  - name: libxcvt
+    subdir: sources/libxcvt-0.1.3
+    url: https://www.x.org/releases/individual/lib/libxcvt-0.1.3.tar.xz
+    format: tar.xz
+    extract_path: libxcvt-0.1.3
+    checksum: sha256:a929998a8767de7dfa36d6da4751cdbeef34ed630714f2f4a767b351f2442e01
+  - name: libmd
+    subdir: sources/libmd-1.3.0
+    url: https://libbsd.freedesktop.org/releases/libmd-1.3.0.tar.xz
+    format: tar.xz
+    extract_path: libmd-1.3.0
+    checksum: sha256:fc0f1eb6b6766470326f2c014693809190e67dba84274a6fbae9d4912d066706
+  - name: libxcb
+    subdir: sources/libxcb-1.17.0
+    url: https://www.x.org/releases/individual/lib/libxcb-1.17.0.tar.xz
+    format: tar.xz
+    extract_path: libxcb-1.17.0
+    checksum: sha256:599ebf9996710fea71622e6e184f3a8ad5b43d0e5fa8c4e407123c88a59a6d55
+  - name: xcb-proto
+    subdir: sources/xcb-proto-1.17.0
+    url: https://www.x.org/releases/individual/proto/xcb-proto-1.17.0.tar.xz
+    format: tar.xz
+    extract_path: xcb-proto-1.17.0
+    checksum: sha256:2c1bacd2110f4799f74de6ebb714b94cf6f80fb112316b1219480fd22562148c
+  - name: compiler-rt
+    subdir: sources/compiler-rt-21.1.8.src
+    url: https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/compiler-rt-21.1.8.src.tar.xz
+    format: tar.xz
+    extract_path: compiler-rt-21.1.8.src
+    checksum: sha256:dd54ae21aee1780fac59445b51ebff601ad016b31ac3a7de3b21126fd3ccb229
+  - name: zlib
+    subdir: sources/zlib-1.4
+    url: https://zlib.net/zlib-1.4.tar.xz
+    format: tar.xz
+    extract_path: zlib-1.4
+    checksum: sha256:4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c
+  - name: libpng
+    subdir: sources/libpng-1.6.59
+    url: https://downloads.sourceforge.net/libpng/libpng-1.6.59.tar.xz
+    format: tar.xz
+    extract_path: libpng-1.6.59
+    checksum: sha256:d80dd2a38a37f803cb9b6ac7b14bd6e74ddc3b654780a8380bdf93523fdb4389
+  - name: freetype
+    subdir: sources/freetype-2.15.0
+    url: https://download.savannah.gnu.org/releases/freetype/freetype-2.15.0.tar.xz
+    format: tar.xz
+    extract_path: freetype-2.15.0
+    checksum: sha256:93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5
+  - name: expat
+    subdir: sources/expat-2.11.0
+    url: https://github.com/libexpat/libexpat/releases/download/R_2_11_0/expat-2.11.0.tar.xz
+    format: tar.xz
+    extract_path: expat-2.11.0
+    checksum: sha256:61e7614b602201c28a189dafee78f5bceaee192bbde46a930752ff09cf5542fa
+  - name: gperf
+    subdir: sources/gperf-3.3
+    url: https://ftp.gnu.org/gnu/gperf/gperf-3.3.tar.gz
+    format: tar.gz
+    extract_path: gperf-3.3
+    checksum: sha256:fd87e0aba7e43ae054837afd6cd4db03a3f2693deb3619085e6ed9d8d9604ad8
+  - name: fontconfig
+    subdir: sources/fontconfig-2.19.0
+    url: https://gitlab.freedesktop.org/fontconfig/fontconfig/-/archive/2.19.0/fontconfig-2.19.0.tar.bz2
+    format: tar.bz2
+    extract_path: fontconfig-2.19.0
+    checksum: sha256:43e992d973ba35fe36f6499b0de8d65b9778e22ffa6cd7fc48af4a4ef871a48b
+  - name: dejavu
+    subdir: sources/dejavu-fonts-ttf-2.37
+    url: https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2
+    format: tar.bz2
+    extract_path: dejavu-fonts-ttf-2.37
+    checksum: sha256:fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7
+  - name: cairo
+    subdir: sources/cairo-1.18.6
+    url: https://www.cairographics.org/releases/cairo-1.18.6.tar.xz
+    format: tar.xz
+    extract_path: cairo-1.18.6
+    checksum: sha256:1c767308174337a74694da0f3ec069c271452163a1ef4540964c50c301f157d4
+  - name: adwaita-cursors
+    subdir: sources/adwaita-icon-theme-51.0
+    url: https://download.gnome.org/sources/adwaita-icon-theme/51/adwaita-icon-theme-51.0.tar.xz
+    format: tar.xz
+    extract_path: adwaita-icon-theme-51.0
+    checksum: sha256:ba561cf3c96305a47179fa5605856ad695c9238ea07f7093aebd9ba80c4e323b
+  - name: mesa-demos
+    subdir: sources/mesa-demos-9.0.0
+    url: https://archive.mesa3d.org/demos/mesa-demos-9.0.0.tar.xz
+    format: tar.xz
+    extract_path: mesa-demos-9.0.0
+    checksum: sha256:3046a3d26a7b051af7ebdd257a5f23bfeb160cad6ed952329cdff1e9f1ed496b
+  - name: libcxxabi
+    subdir: sources/libcxxabi-21.1.8.src
+    url: https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/libcxxabi-21.1.8.src.tar.xz
+    format: tar.xz
+    extract_path: libcxxabi-21.1.8.src
+    checksum: sha256:709c9a63bde1e36a80d8675becc38073b85f0fa1b4111e34542b885c9e1239da
+  - name: libcxx
+    subdir: sources/libcxx-21.1.8.src
+    url: https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/libcxx-21.1.8.src.tar.xz
+    format: tar.xz
+    extract_path: libcxx-21.1.8.src
+    checksum: sha256:6422a58a5c29b7f4fda224cfdc07842be8a208a61301bbba7a219116e3351809
+  - name: glslang
+    subdir: sources/glslang-16.6.0
+    url: https://codeload.github.com/KhronosGroup/glslang/tar.gz/refs/tags/16.6.0
+    format: tar.gz
+    extract_path: glslang-16.6.0
+    checksum: sha256:9c09b901149c729df745057dafa815278aaa101b84d2b6e14f16a42de52f97f2
+  - name: swiftshader
+    subdir: sources/swiftshader-8c473a111d30c193683b93600b6f571940800d08
+    url: https://codeload.github.com/google/swiftshader/tar.gz/8c473a111d30c193683b93600b6f571940800d08
+    format: tar.gz
+    extract_path: swiftshader-8c473a111d30c193683b93600b6f571940800d08
+    checksum: sha256:e3edf388d6cfea0b9aa04a591e222d2aed4b37facaf35ed74d830bee33d7566f
+  - name: libXau
+    subdir: sources/libXau-1.0.12
+    url: https://www.x.org/releases/individual/lib/libXau-1.0.12.tar.xz
+    format: tar.xz
+    extract_path: libXau-1.0.12
+    checksum: sha256:74d0e4dfa3d39ad8939e99bda37f5967aba528211076828464d2777d477fc0fb
+  - name: libXext
+    subdir: sources/libXext-1.3.7
+    url: https://www.x.org/releases/individual/lib/libXext-1.3.7.tar.xz
+    format: tar.xz
+    extract_path: libXext-1.3.7
+    checksum: sha256:6c643c7035cdacf67afd68f25d01b90ef889d546c9fcd7c0adf7c2cf91e3a32d
+  - name: libXxf86vm
+    subdir: sources/libXxf86vm-1.1.7
+    url: https://www.x.org/releases/individual/lib/libXxf86vm-1.1.7.tar.xz
+    format: tar.xz
+    extract_path: libXxf86vm-1.1.7
+    checksum: sha256:ae50c0f669e0af5a67cc4cd0f54f21d64a64d2660af883e80e95d3fe51b945d8
+  - name: glu
+    subdir: sources/glu-9.0.3
+    url: https://archive.mesa3d.org/glu/glu-9.0.3.tar.xz
+    format: tar.xz
+    extract_path: glu-9.0.3
+    checksum: sha256:bd43fe12f374b1192eb15fe20e45ff456b9bc26ab57f0eee919f96ca0f8a330f
+  - name: libXi
+    subdir: sources/libXi-1.8.4
+    url: https://www.x.org/releases/individual/lib/libXi-1.8.4.tar.xz
+    format: tar.xz
+    extract_path: libXi-1.8.4
+    checksum: sha256:ddd6057b89a91903bc2f884d55c8467440906945e482c36547260dff28661afc
+  - name: libXfixes
+    subdir: sources/libXfixes-6.0.2
+    url: https://www.x.org/releases/individual/lib/libXfixes-6.0.2.tar.xz
+    format: tar.xz
+    extract_path: libXfixes-6.0.2
+    checksum: sha256:39f115d72d9c5f8111e4684164d3d68cc1fd21f9b27ff2401b08fddfc0f409ba
+  - name: libXrender
+    subdir: sources/libXrender-0.9.13
+    url: https://www.x.org/releases/individual/lib/libXrender-0.9.13.tar.xz
+    format: tar.xz
+    extract_path: libXrender-0.9.13
+    checksum: sha256:3fe88c609df6782e1e7af2e4de36b2563d70cd70ff7dcb1cda561ad64912bb64
+  - name: libXrandr
+    subdir: sources/libXrandr-1.5.5
+    url: https://www.x.org/releases/individual/lib/libXrandr-1.5.5.tar.xz
+    format: tar.xz
+    extract_path: libXrandr-1.5.5
+    checksum: sha256:72b922c2e765434e9e9f0960148070bd4504b288263e2868a4ccce1b7cf2767a
+  - name: freeglut
+    subdir: sources/freeglut-3.8.0
+    url: https://codeload.github.com/freeglut/freeglut/tar.gz/refs/tags/v3.8.0
+    format: tar.gz
+    extract_path: freeglut-3.8.0
+    checksum: sha256:bc3d5ab1439769f53ce648657227d6f2f6de84d429cb1dbe0e98e0a2e61c4c49
+  - name: vulkan-headers
+    subdir: sources/Vulkan-Headers-1.4.372
+    url: https://codeload.github.com/KhronosGroup/Vulkan-Headers/tar.gz/refs/tags/v1.4.372
+    format: tar.gz
+    extract_path: Vulkan-Headers-1.4.372
+    checksum: sha256:836b7b577972bbc7b263a0f42471dae3763f73b1c9936c07995abf53daaaa182
+  - name: vulkan-loader
+    subdir: sources/Vulkan-Loader-1.4.372
+    url: https://codeload.github.com/KhronosGroup/Vulkan-Loader/tar.gz/refs/tags/v1.4.372
+    format: tar.gz
+    extract_path: Vulkan-Loader-1.4.372
+    checksum: sha256:0a400b745d61499acf28d91094ecd6123bbc893df5dcee835284d9a9eea17880
+  - name: venus-protocol
+    subdir: sources/venus-protocol-v1.1.3
+    url: https://gitlab.freedesktop.org/virgl/venus-protocol/-/archive/v1.1.3/venus-protocol-v1.1.3.tar.gz
+    format: tar.gz
+    extract_path: venus-protocol-v1.1.3
+    checksum: sha256:c5a362ca28e0a35042db1baeadaf9183500b216841e49d72714b80bae50b4445

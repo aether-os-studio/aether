@@ -26,12 +26,12 @@ bool ulock_try(struct ulock *lock) {
     return taken;
 }
 
-void ulock_lock(struct ulock *lock) {
+int ulock_lock_until(struct ulock *lock, uint64_t deadline) {
     unsigned int expected = 0;
     if (atomic_compare_exchange_strong_explicit(&lock->word, &expected, 1,
                                                 memory_order_acquire,
                                                 memory_order_relaxed)) {
-        return;
+        return AETHER_OK;
     }
     /* Let short critical sections on another CPU finish before parking. */
     if (aether_online_cpus() > 1) {
@@ -39,7 +39,7 @@ void ulock_lock(struct ulock *lock) {
             aether_cpu_relax();
             if (atomic_load_explicit(&lock->word, memory_order_relaxed) == 0 &&
                 ulock_try(lock))
-                return;
+                return AETHER_OK;
         }
     }
     /* Held. */
@@ -47,10 +47,18 @@ void ulock_lock(struct ulock *lock) {
         expected =
             atomic_exchange_explicit(&lock->word, 2, memory_order_acquire);
     while (expected != 0) {
-        (void)aether_futex_wait(word_of(lock), 2, ULOCK_FOREVER);
+        int status = aether_futex_wait(word_of(lock), 2, deadline);
+        if (status != AETHER_OK && status != AETHER_BUSY &&
+            status != AETHER_INTERRUPTED)
+            return status;
         expected =
             atomic_exchange_explicit(&lock->word, 2, memory_order_acquire);
     }
+    return AETHER_OK;
+}
+
+void ulock_lock(struct ulock *lock) {
+    (void)ulock_lock_until(lock, ULOCK_FOREVER);
 }
 
 void ulock_unlock(struct ulock *lock) {

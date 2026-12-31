@@ -6,7 +6,7 @@
 #include <aether/string.h>
 #include <aether/syscall.h>
 #include <drmdrv.h>
-#include <drmioctl.h>
+#include <gpu/virtio-gpu/drm.h>
 #include <stdbool.h>
 
 /* Enough for the description this machine's device has, with room to spare: a
@@ -143,6 +143,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     if (endpoint < 0)
         return (int)endpoint;
     int result = drmdrv_open(&drm, (aether_handle_t)endpoint, 1);
+    drm.driver_ioctl = virtgpu_drm_ioctl;
     if (result != AETHER_OK)
         return result;
 
@@ -163,7 +164,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     static uint8_t blob[CAPSET_LIMIT];
     struct drmdrv_renderer renderer;
     size_t written = 0;
-    result = drmdrv_capset(&drm, &renderer, blob, sizeof(blob), &written);
+    result = drmdrv_capset(&drm, 0, &renderer, blob, sizeof(blob), &written);
     if (result != AETHER_OK) {
         say("virgl: this machine has no renderer\n");
         return result;

@@ -6,6 +6,7 @@
 #include <aether/string.h>
 #include <aether/syscall.h>
 #include <aether/umalloc.h>
+#include <aether/tree.h>
 
 struct child {
     struct child *next;
@@ -16,6 +17,57 @@ struct child {
 static struct child *children;
 static struct aether_archive archive;
 static aether_handle_t bus, management, client;
+static struct device_session root;
+
+static char **environment;
+static size_t variables;
+
+static int set_variable(const char *entry) {
+    size_t key = 0;
+    while (entry[key] && entry[key] != '=')
+        ++key;
+    if (!key || entry[key] != '=')
+        return AETHER_INVALID;
+    size_t i = 0;
+    while (i < variables && (strlen(environment[i]) <= key ||
+                             memcmp(entry, environment[i], key + 1)))
+        ++i;
+    if (i == variables) {
+        if (variables >= SIZE_MAX / sizeof(*environment) ||
+            variables == UINT32_MAX)
+            return AETHER_LIMIT;
+        void *next =
+            urealloc(environment, (variables + 1) * sizeof(*environment));
+        if (!next)
+            return AETHER_NO_MEMORY;
+        environment = next;
+        environment[variables++] = NULL;
+    }
+    size_t length = strlen(entry) + 1;
+    char *value = umalloc(length);
+    if (!value)
+        return AETHER_NO_MEMORY;
+    memcpy(value, entry, length);
+    ufree(environment[i]);
+    environment[i] = value;
+    return AETHER_OK;
+}
+
+static int64_t spawn_from_root(const char *path,
+                               const struct aether_spawn_options *options) {
+    struct tree_images images;
+    struct aether_image_source source = tree_images_open(&images, &root);
+    int64_t handle = aether_process_prepare_source(&source, path, options);
+    if (handle < 0)
+        return handle;
+    int status = aether_unblock_thread((aether_handle_t)handle);
+    if (status) {
+        (void)aether_stop_thread((aether_handle_t)handle, status);
+        (void)aether_destroy_handle((aether_handle_t)handle);
+        return status;
+    }
+    return handle;
+}
 
 static void report(const char *action, const char *path, int64_t code) {
     char text[AETHER_LOG_LIMIT];
@@ -59,7 +111,8 @@ static int supervise(const char *path) {
         size_t i = 0;
         for (struct child *child = children; child; child = child->next)
             anchors[i++] = child->handle;
-        int result = aether_wait_programs(anchors, count, AETHER_WAIT_FOREVER);
+        int result = aether_wait_programs(anchors, count, NULL, 0,
+                                          AETHER_WAIT_FOREVER);
         ufree(anchors);
         if (result && result != AETHER_INTERRUPTED)
             return result;
@@ -96,6 +149,8 @@ static int launch(const struct aether_bootstrap *boot, struct uline *line) {
     if (line->count < 2 || line->count - 1 > UINT32_MAX)
         return AETHER_INVALID;
     const char *action = line->words[0], *path = line->words[1];
+    if (uequal(action, "env"))
+        return line->count == 2 ? set_variable(path) : AETHER_INVALID;
     bool is_bus = uequal(action, "bus");
     if (!is_bus && !bus)
         return AETHER_NOT_FOUND;
@@ -107,7 +162,17 @@ static int launch(const struct aether_bootstrap *boot, struct uline *line) {
     if (uequal(action, "wait"))
         return supervise(path);
     bool platform = uequal(action, "platform");
-    bool app = uequal(action, "program");
+    bool switching = uequal(action, "switch-root");
+    bool app = switching || uequal(action, "program");
+    if (root.channel && (is_bus || platform || switching))
+        return AETHER_DENIED;
+    if (switching) {
+        if (*path != '/')
+            return AETHER_INVALID;
+        int status = tree_connect(&root, bus, "fs/root", 0);
+        if (status)
+            return status;
+    }
     if (!is_bus && !platform && !app && !uequal(action, "service"))
         return AETHER_INVALID;
     int64_t endpoint = is_bus ? registry() : (int64_t)(app ? client : bus);
@@ -117,23 +182,25 @@ static int launch(const struct aether_bootstrap *boot, struct uline *line) {
     struct child *child = umalloc(sizeof(*child) + length);
     if (!child)
         return AETHER_NO_MEMORY;
-    const char *env[] = {"PATH=/bin:/usr/bin", "HOME=/", "TERM=dumb",
-                         "USER=root", "PWD=/"};
     const struct aether_spawn_options options = {
         .argument_count = (uint32_t)line->count - 1,
         .argv = (const char *const *)(line->words + 1),
-        .environment_count = app ? sizeof(env) / sizeof(*env) : 0,
-        .envp = app ? env : NULL,
-        .stack_size = app ? 2U * 1024 * 1024 : 0,
+        .environment_count = app ? (uint32_t)variables : 0,
+        .envp = app ? (const char *const *)environment : NULL,
+        .stack_size = app || root.channel ? 2U * 1024 * 1024 : 0,
         .image_memory = boot->initramfs,
         .archive = platform ? boot->initramfs : 0,
         .devices = platform ? boot->devices : 0,
-        .management = platform ? management : 0,
+        .management = platform    ? management
+                      : switching ? bus
+                                  : 0,
         .reserved = app ? 0 : AETHER_SPAWN_SERVICE,
         .endpoint = (aether_handle_t)endpoint,
         .endpoint_rights = is_bus ? AETHER_RIGHT_READ | AETHER_RIGHT_MAP
                                   : AMBUS_CHANNEL_RIGHTS};
-    int64_t handle = aether_process_spawn(&archive, path, &options);
+    int64_t handle = root.channel
+                         ? spawn_from_root(path, &options)
+                         : aether_process_spawn(&archive, path, &options);
     if (is_bus)
         (void)aether_destroy_handle((aether_handle_t)endpoint);
     if (handle < 0) {
@@ -150,14 +217,58 @@ static int launch(const struct aether_bootstrap *boot, struct uline *line) {
 int aether_main(const struct aether_bootstrap *boot) {
     if (boot->version != AETHER_BOOT_VERSION || boot->size != sizeof(*boot))
         return AETHER_NOT_SUPPORTED;
-    int status = uarchive_map(boot, &archive);
-    struct aether_archive_entry configuration;
-    if (!status)
-        status = aether_archive_find(&archive, "etc/aether/boot.conf",
-                                     &configuration);
+    struct aether_archive_entry configuration = {0};
+    int status;
+    const char *path = "/etc/aether/boot.conf";
+    bool second = !boot->initramfs;
+    if (second) {
+        if (!boot->endpoint || !boot->management)
+            return AETHER_DENIED;
+        bus = boot->management;
+        client = boot->endpoint;
+        path = "/etc/aether/init.conf";
+        status = tree_connect(&root, bus, "fs/root", 0);
+        struct tree_info info;
+        if (!status)
+            status = tree_lookup(&root, path, true, &info);
+        if (!status) {
+            int64_t memory = tree_snapshot(&root, info.id, &info);
+            if (memory < 0)
+                status = (int)memory;
+            else {
+                if (!info.size || info.size > SIZE_MAX - AETHER_PAGE_SIZE)
+                    status = AETHER_INVALID;
+                else {
+                    size_t length = ((size_t)info.size + AETHER_PAGE_SIZE - 1) &
+                                    ~(size_t)(AETHER_PAGE_SIZE - 1);
+                    int64_t address =
+                        aether_map_any(0, (aether_handle_t)memory, 0, length,
+                                       AETHER_PROT_READ);
+                    if (address < 0)
+                        status = (int)address;
+                    else {
+                        configuration.data = (const void *)(uintptr_t)address;
+                        configuration.size = (size_t)info.size;
+                    }
+                }
+                (void)aether_destroy_handle((aether_handle_t)memory);
+            }
+        }
+    } else {
+        status = uarchive_map(boot, &archive);
+        if (!status)
+            status = aether_archive_find(&archive, path + 1, &configuration);
+    }
     if (status) {
-        report("cannot load", "/etc/aether/boot.conf", status);
+        report("cannot load", path, status);
         return status;
+    }
+    const char *defaults[] = {"PATH=/bin:/usr/bin", "HOME=/", "TERM=dumb",
+                              "USER=root", "PWD=/"};
+    for (size_t i = 0; i < sizeof(defaults) / sizeof(*defaults); ++i) {
+        status = set_variable(defaults[i]);
+        if (status)
+            return status;
     }
     size_t cursor = 0;
     struct uline line;
@@ -168,17 +279,35 @@ int aether_main(const struct aether_bootstrap *boot) {
         uline_free(&line);
         if (status)
             return status;
+        if (!second && root.channel) {
+            status = AETHER_NOT_FOUND;
+            break;
+        }
     }
+    for (size_t i = 0; i < variables; ++i)
+        ufree(environment[i]);
+    ufree(environment);
     if (status != AETHER_NOT_FOUND)
         return status;
-    uarchive_unmap(&archive);
+    if (root.channel)
+        device_disconnect(&root);
+    if (second)
+        (void)aether_unmap(0, (uintptr_t)configuration.data,
+                           (configuration.size + AETHER_PAGE_SIZE - 1) &
+                               ~(size_t)(AETHER_PAGE_SIZE - 1));
+    else {
+        uarchive_unmap(&archive);
+        (void)aether_destroy_handle(boot->initramfs);
+    }
     if (bus)
         (void)aether_destroy_handle(bus);
     if (client)
         (void)aether_destroy_handle(client);
     if (management)
         (void)aether_destroy_handle(management);
-    const char ready[] = "init: initramfs mounted; native services started";
-    (void)aether_log_print(AETHER_LOG_INFO, ready, sizeof(ready) - 1);
+    const char *ready =
+        second ? "init: root filesystem services started"
+               : "init: initramfs mounted; native services started";
+    (void)aether_log_print(AETHER_LOG_INFO, ready, strlen(ready));
     return supervise(NULL);
 }

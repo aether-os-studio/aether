@@ -1,0 +1,258 @@
+--- a/meson.build
++++ b/meson.build
+@@ -52,39 +52,9 @@
+   required : get_option('libdrm'),
+   disabler : true
+ )
+-dep_x11 = dependency('x11, xext',
+-  required : get_option('x11'),
+-  disabler : true
+-)
+-dep_wayland = dependency('wayland-client, wayland-egl, xkbcommon',
+-  required : get_option('wayland'),
+-  disabler : true
+-)
+-
+-if dep_vulkan.found()
+-  dep_xcb = dependency('xcb, xkbcommon, xkbcommon-x11',
+-    required : get_option('x11'),
+-    disabler : true
+-  )
+-endif
+-
+-dep_libdecor = null_dep
+-if dep_wayland.found()
+-  dep_wl_scanner = dependency('wayland-scanner', native: true)
+-  prog_wl_scanner = find_program(dep_wl_scanner.get_variable(pkgconfig : 'wayland_scanner'))
+-  if dep_wl_scanner.version().version_compare('>= 1.15')
+-    wl_scanner_arg = 'private-code'
+-  else
+-    wl_scanner_arg = 'code'
+-  endif
+-  dep_wl_protocols = dependency('wayland-protocols', version : '>= 1.12')
+-  wayland_xdg_shell_xml = join_paths(
+-    dep_wl_protocols.get_variable(pkgconfig : 'pkgdatadir'), 'stable',
+-    'xdg-shell', 'xdg-shell.xml'
+-  )
+-  dep_libdecor = dependency('libdecor-0', version : '>= 0.1')
+-endif
+-
++dep_x11 = declare_dependency(dependencies: [dependency('x11'), dependency('xext')])
++dep_wayland = dependency('weston-toolkit')
++dep_xcb = dependency('xcb')
+ dep_threads = dependency('threads')
+ 
+ dep_glu = dependency('glu', required : false)
+@@ -110,10 +80,7 @@
+ # GBM is needed for EGL on KMS
+ dep_gbm = dependency('gbm', required : false, disabler : true)
+ 
+-dep_dl = null_dep
+-if not cc.has_function('dlopen')
+-  dep_dl = cc.find_library('dl', required : host_machine.system() != 'windows')
+-endif
++dep_dl = dep_egl
+ 
+ with_glut = get_option('with-glut')
+ if with_glut != ''
+--- a/src/glad/src/glad.c
++++ b/src/glad/src/glad.c
+@@ -866,136 +866,10 @@
+ #include <string.h>
+ #include <glad/glad.h>
+ 
+-static void* get_proc(const char *namez);
+-
+-#if defined(_WIN32) || defined(__CYGWIN__)
+-#ifndef _WINDOWS_
+-#undef APIENTRY
+-#endif
+-#include <windows.h>
+-static HMODULE libGL;
+-
+-typedef void* (APIENTRYP PFNWGLGETPROCADDRESSPROC_PRIVATE)(const char*);
+-static PFNWGLGETPROCADDRESSPROC_PRIVATE gladGetProcAddressPtr;
+-
+-#ifdef _MSC_VER
+-#ifdef __has_include
+-  #if __has_include(<winapifamily.h>)
+-    #define HAVE_WINAPIFAMILY 1
+-  #endif
+-#elif _MSC_VER >= 1700 && !_USING_V110_SDK71_
+-  #define HAVE_WINAPIFAMILY 1
+-#endif
+-#endif
+-
+-#ifdef HAVE_WINAPIFAMILY
+-  #include <winapifamily.h>
+-  #if !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP) && WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_APP)
+-    #define IS_UWP 1
+-  #endif
+-#endif
+-
+-static
+-int open_gl(void) {
+-#ifndef IS_UWP
+-    libGL = LoadLibraryW(L"opengl32.dll");
+-    if(libGL != NULL) {
+-        void (* tmp)(void);
+-        tmp = (void(*)(void)) GetProcAddress(libGL, "wglGetProcAddress");
+-        gladGetProcAddressPtr = (PFNWGLGETPROCADDRESSPROC_PRIVATE) tmp;
+-        return gladGetProcAddressPtr != NULL;
+-    }
+-#endif
+-
+-    return 0;
+-}
+-
+-static
+-void close_gl(void) {
+-    if(libGL != NULL) {
+-        FreeLibrary((HMODULE) libGL);
+-        libGL = NULL;
+-    }
+-}
+-#else
+-#include <dlfcn.h>
+-static void* libGL;
+-
+-#if !defined(__APPLE__) && !defined(__HAIKU__)
+-typedef void* (APIENTRYP PFNGLXGETPROCADDRESSPROC_PRIVATE)(const char*);
+-static PFNGLXGETPROCADDRESSPROC_PRIVATE gladGetProcAddressPtr;
+-#endif
+-
+-static
+-int open_gl(void) {
+-#ifdef __APPLE__
+-    static const char *NAMES[] = {
+-        "../Frameworks/OpenGL.framework/OpenGL",
+-        "/Library/Frameworks/OpenGL.framework/OpenGL",
+-        "/System/Library/Frameworks/OpenGL.framework/OpenGL",
+-        "/System/Library/Frameworks/OpenGL.framework/Versions/Current/OpenGL"
+-    };
+-#else
+-    static const char *NAMES[] = {"libGL.so.1", "libGL.so"};
+-#endif
+-
+-    unsigned int index = 0;
+-    for(index = 0; index < (sizeof(NAMES) / sizeof(NAMES[0])); index++) {
+-        libGL = dlopen(NAMES[index], RTLD_NOW | RTLD_GLOBAL);
+-
+-        if(libGL != NULL) {
+-#if defined(__APPLE__) || defined(__HAIKU__)
+-            return 1;
+-#else
+-            gladGetProcAddressPtr = (PFNGLXGETPROCADDRESSPROC_PRIVATE)dlsym(libGL,
+-                "glXGetProcAddressARB");
+-            return gladGetProcAddressPtr != NULL;
+-#endif
+-        }
+-    }
+-
+-    return 0;
+-}
+-
+-static
+-void close_gl(void) {
+-    if(libGL != NULL) {
+-        dlclose(libGL);
+-        libGL = NULL;
+-    }
+-}
+-#endif
+-
+-static
+-void* get_proc(const char *namez) {
+-    void* result = NULL;
+-    if(libGL == NULL) return NULL;
+-
+-#if !defined(__APPLE__) && !defined(__HAIKU__)
+-    if(gladGetProcAddressPtr != NULL) {
+-        result = gladGetProcAddressPtr(namez);
+-    }
+-#endif
+-    if(result == NULL) {
+-#if defined(_WIN32) || defined(__CYGWIN__)
+-        result = (void*)GetProcAddress((HMODULE) libGL, namez);
+-#else
+-        result = dlsym(libGL, namez);
+-#endif
+-    }
+-
+-    return result;
+-}
++#include <EGL/egl.h>
+ 
+ int gladLoadGL(void) {
+-    int status = 0;
+-
+-    if(open_gl()) {
+-        status = gladLoadGLLoader(&get_proc);
+-        close_gl();
+-    }
+-
+-    return status;
++    return gladLoadGLLoader((GLADloadproc) eglGetProcAddress);
+ }
+ 
+ struct gladGLversionStruct GLVersion = { 0, 0 };
+--- a/src/egl/eglut/meson.build
++++ b/src/egl/eglut/meson.build
+@@ -23,6 +23,7 @@
+ _libeglut_x11 = static_library(
+   'eglut_x11',
+   files('eglut.c', 'eglut_x11.c'),
++  c_args: ['-DUSE_X11'],
+   dependencies: [dep_x11, dep_egl])
+ 
+ idep_eglut_x11 = declare_dependency(
+@@ -33,7 +34,8 @@
+ 
+ _libeglut_wayland = static_library(
+   'eglut_wayland', _wayland_sources,
+-  dependencies: [dep_wayland, dep_egl, dep_epoll, dep_libdecor]
++  dependencies: [dep_wayland, dep_egl],
++  c_args: ['-DWL_EGL_PLATFORM']
+ )
+ 
+ idep_eglut_wayland = declare_dependency(
+--- a/src/egl/opengles1/meson.build
++++ b/src/egl/opengles1/meson.build
+@@ -56,7 +56,15 @@
+     ])
+ endforeach
+ 
+-if host_machine.system() == 'linux'
++foreach p : progs_x11 + ['clear']
++  executable(
++    p + '_wayland', files(p + '.c'),
++    dependencies: [dep_gles1, dep_m, idep_glad, idep_util, idep_eglut_wayland],
++    install: true
++  )
++endforeach
++
++if host_machine.system() == 'linux'
+ executable(
+   'eglfbdev', files('eglfbdev.c'),
+   dependencies: [
+--- a/src/glsl/gsraytrace.cpp
++++ b/src/glsl/gsraytrace.cpp
+@@ -918,7 +918,7 @@
+ }
+ 
+ 
+-int
++extern "C" int
+ main(int argc, char *argv[])
+ {
+    glutInitWindowSize(WinWidth, WinHeight);
+--- a/src/xdemos/glsync.c
++++ b/src/xdemos/glsync.c
+@@ -49,6 +49,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <getopt.h>
+ #include <GL/gl.h>
+ #include <GL/glx.h>
+ #include <GL/glxext.h>

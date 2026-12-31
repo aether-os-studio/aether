@@ -211,9 +211,10 @@ int aether_resume_program(aether_handle_t anchor) {
     return (int)aether_call6(AETHER_SYS_RESUME_PROGRAM, anchor, 0, 0, 0, 0, 0);
 }
 int aether_wait_programs(const aether_handle_t *anchors, size_t count,
+                         const struct aether_futex_wait *words, size_t n_words,
                          uint64_t deadline) {
     return (int)aether_call6(AETHER_SYS_WAIT_PROGRAMS, (uintptr_t)anchors,
-                             count, deadline, 0, 0, 0);
+                             count, deadline, (uintptr_t)words, n_words, 0);
 }
 
 int aether_program_info(aether_handle_t anchor,
@@ -275,8 +276,10 @@ int aether_futex_wait(const uint32_t *word, uint32_t expected,
 
 int aether_futex_wait_many(const struct aether_futex_wait *words, size_t count,
                            uint64_t deadline) {
-    return (int)aether_call6(AETHER_SYS_FUTEX_WAIT_MANY, (uintptr_t)words,
-                             count, deadline, 0, 0, 0);
+    if (!count)
+        return AETHER_INVALID;
+    return (int)aether_call6(AETHER_SYS_WAIT_SOURCES, 0, 0, deadline,
+                             (uintptr_t)words, count, 0);
 }
 
 int64_t aether_futex_guard(uint32_t *word) {

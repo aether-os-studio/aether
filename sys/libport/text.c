@@ -1,6 +1,8 @@
 #include "port.h"
 #include <ctype.h>
 #include <limits.h>
+#include <locale.h>
+#include <stdatomic.h>
 
 void *memchr(const void *data, int c, size_t n) {
     const unsigned char *s = data;
@@ -131,113 +133,9 @@ char *strtok(char *s, const char *set) {
     return strtok_r(s, set, &cursor);
 }
 
-/* Saturate at the destination type’s bounds while consuming all digits. */
-static uintmax_t number(const char *text, char **end, int base,
-                        uintmax_t positive, uintmax_t negative) {
-    const char *s = text;
-    while (isspace(*s))
-        ++s;
-    bool minus = *s == '-';
-    if (minus || *s == '+')
-        ++s;
-    if ((base == 0 || base == 16) && s[0] == '0' && tolower(s[1]) == 'x' &&
-        isxdigit(s[2])) {
-        base = 16;
-        s += 2;
-    }
-    if (!base)
-        base = *s == '0' ? 8 : 10;
-    if (end)
-        *end = (char *)text;
-    if (base < 2 || base > 36) {
-        errno = EINVAL;
-        return 0;
-    }
-    const char *start = s;
-    uintmax_t result = 0, limit = minus ? negative : positive;
-    bool overflow = false;
-    while (isalnum(*s)) {
-        unsigned digit =
-            (unsigned)(isdigit(*s) ? *s - '0' : tolower(*s) - 'a' + 10);
-        if (digit >= (unsigned)base)
-            break;
-        if (result > (limit - digit) / (unsigned)base)
-            overflow = true;
-        result = result * (unsigned)base + digit;
-        ++s;
-    }
-    if (end && s != start)
-        *end = (char *)s;
-    if (overflow) {
-        errno = ERANGE;
-        return minus && negative != positive ? 0 - limit : limit;
-    }
-    return minus ? 0 - result : result;
-}
-
-intmax_t strtoimax(const char *s, char **end, int base) {
-    return (intmax_t)number(s, end, base, INTMAX_MAX,
-                            (uintmax_t)INTMAX_MAX + 1);
-}
-uintmax_t strtoumax(const char *s, char **end, int base) {
-    return number(s, end, base, UINTMAX_MAX, UINTMAX_MAX);
-}
-long strtol(const char *s, char **end, int base) {
-    return (long)number(s, end, base, LONG_MAX, (uintmax_t)LONG_MAX + 1);
-}
-unsigned long strtoul(const char *s, char **end, int base) {
-    return (unsigned long)number(s, end, base, ULONG_MAX, ULONG_MAX);
-}
-long long strtoll(const char *s, char **end, int base) {
-    return strtoimax(s, end, base);
-}
-unsigned long long strtoull(const char *s, char **end, int base) {
-    return strtoumax(s, end, base);
-}
 int atoi(const char *s) { return (int)strtol(s, NULL, 10); }
 long atol(const char *s) { return strtol(s, NULL, 10); }
 int abs(int n) { return n < 0 ? -n : n; }
-
-double strtod(const char *text, char **end) {
-    const char *s = text;
-    while (isspace(*s))
-        ++s;
-    bool minus = *s == '-';
-    if (minus || *s == '+')
-        ++s;
-    double value = 0, scale = 1;
-    bool digits = false;
-    while (isdigit(*s)) {
-        digits = true;
-        value = value * 10 + (*s++ - '0');
-    }
-    if (*s == '.') {
-        ++s;
-        while (isdigit(*s)) {
-            digits = true;
-            scale *= 0.1;
-            value += (*s++ - '0') * scale;
-        }
-    }
-    if (digits && tolower(*s) == 'e') {
-        char *tail;
-        long exponent = strtol(s + 1, &tail, 10);
-        if (tail != s + 1) {
-            s = tail;
-            double power = exponent < 0 ? 0.1 : 10;
-            for (unsigned long n = exponent < 0 ? 0UL - (unsigned long)exponent
-                                                : (unsigned long)exponent;
-                 n; n >>= 1) {
-                if (n & 1)
-                    value *= power;
-                power *= power;
-            }
-        }
-    }
-    if (end)
-        *end = (char *)(digits ? s : text);
-    return minus ? -value : value;
-}
 
 void qsort(void *data, size_t count, size_t size,
            int (*compare)(const void *, const void *)) {
@@ -286,3 +184,64 @@ void *bsearch(const void *key, const void *data, size_t count, size_t size,
     }
     return NULL;
 }
+
+/* C and C.UTF-8 share all categories except the character encoding. */
+struct port_locale {
+    char *name;
+    size_t max_bytes;
+};
+static struct port_locale ascii = {"C", 1}, utf8 = {"C.UTF-8", 4};
+static _Atomic(locale_t) global_ctype = &ascii;
+
+static locale_t lookup_locale(const char *name) {
+    if (!*name) {
+        name = getenv("LC_ALL");
+        if (!name || !*name)
+            name = getenv("LC_CTYPE");
+        if (!name || !*name)
+            name = getenv("LANG");
+        if (!name || !*name)
+            return &utf8;
+    }
+    if (!strcmp(name, "C") || !strcmp(name, "POSIX"))
+        return &ascii;
+    if (!strcasecmp(name, "C.UTF-8") || !strcasecmp(name, "C.utf8"))
+        return &utf8;
+    return NULL;
+}
+
+char *setlocale(int category, const char *name) {
+    if (category < LC_CTYPE || category > LC_ALL)
+        return NULL;
+    bool ctype = category == LC_CTYPE || category == LC_ALL;
+    if (name) {
+        locale_t locale = lookup_locale(name);
+        if (!locale)
+            return NULL;
+        if (ctype)
+            atomic_store(&global_ctype, locale);
+    }
+    return ctype ? atomic_load(&global_ctype)->name : ascii.name;
+}
+
+size_t __port_mb_cur_max(void) {
+    locale_t locale = uselocale(NULL);
+    if (locale == LC_GLOBAL_LOCALE)
+        locale = atomic_load(&global_ctype);
+    return locale->max_bytes;
+}
+
+locale_t newlocale(int mask, const char *name, locale_t base) {
+    if (!name || (mask & ~LC_ALL_MASK) || base == LC_GLOBAL_LOCALE) {
+        errno = EINVAL;
+        return NULL;
+    }
+    locale_t locale = lookup_locale(name);
+    if (!locale) {
+        errno = ENOENT;
+        return NULL;
+    }
+    return mask & LC_CTYPE_MASK ? locale : (base ? base : &ascii);
+}
+
+void freelocale(locale_t locale) { (void)locale; }

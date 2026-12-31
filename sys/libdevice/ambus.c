@@ -24,7 +24,17 @@ static int request(aether_handle_t bus, aether_handle_t endpoint,
                                                    ? AMBUS_CHANNEL_RIGHTS
                                                    : AETHER_RIGHT_WRITE};
     memcpy(message.control, &control, sizeof(control));
-    return aether_channel_send(bus, &message);
+    if (operation != AMBUS_REGISTER && operation != AMBUS_UNREGISTER)
+        return aether_channel_send(bus, &message);
+    /* A concurrent publisher or a claim of the transferred channel can
+     * briefly own the queue even when there is room for this registration. */
+    int64_t deadline =
+        aether_clock(AETHER_CLOCK_MONOTONIC) + INT64_C(1000000000);
+    int result;
+    while ((result = aether_channel_send(bus, &message)) == AETHER_BUSY &&
+           aether_clock(AETHER_CLOCK_MONOTONIC) < deadline)
+        (void)aether_yield();
+    return result;
 }
 
 int ambus_register(aether_handle_t bus, aether_handle_t endpoint,
@@ -49,16 +59,7 @@ int ambus_watch(aether_handle_t bus, aether_handle_t notices,
 
 int ambus_unregister(aether_handle_t bus, aether_handle_t reply,
                      const char *name, uint64_t cookie) {
-    int64_t deadline =
-        aether_clock(AETHER_CLOCK_MONOTONIC) + INT64_C(1000000000);
-    int result;
-    do {
-        result = request(bus, reply, name, cookie, AMBUS_UNREGISTER);
-        if (result == AETHER_BUSY)
-            (void)aether_yield();
-    } while (result == AETHER_BUSY &&
-             aether_clock(AETHER_CLOCK_MONOTONIC) < deadline);
-    return result;
+    return request(bus, reply, name, cookie, AMBUS_UNREGISTER);
 }
 
 int ambus_enumerate(aether_handle_t bus, aether_handle_t reply,

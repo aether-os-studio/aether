@@ -508,23 +508,22 @@ static int user_log(uint64_t level, uint64_t pointer, uint64_t length,
  * server. */
 static bool is_ipc_syscall(uint64_t number) {
     return (number >= AETHER_SYS_CHANNEL_SEND &&
-            number <= AETHER_SYS_WAIT_QUEUES) ||
+            number <= AETHER_SYS_WAIT_SOURCES) ||
            number == AETHER_SYS_CHANNEL_STATUS ||
            number == AETHER_SYS_CHANNEL_NOTIFY ||
-           (number >= AETHER_SYS_FUTEX_WAIT &&
-            number <= AETHER_SYS_FUTEX_WAIT_MANY);
+           (number >= AETHER_SYS_FUTEX_WAIT && number <= AETHER_SYS_FUTEX_WAKE);
 }
 
-static int wait_many(const uint64_t arguments[6], bool programs) {
+static int wait_handles(const uint64_t arguments[6], bool programs,
+                        const struct aether_futex_wait *words, size_t n_words) {
     const size_t stride = sizeof(struct aether_queue_wait) +
                           sizeof(struct wait_target) +
                           sizeof(struct handle_query) + 2 * sizeof(void *);
-    if (arguments[1] > SIZE_MAX / stride || arguments[3] || arguments[4] ||
-        arguments[5])
+    if (arguments[1] > SIZE_MAX / stride)
         return AETHER_INVALID;
     size_t count = (size_t)arguments[1];
     if (!count)
-        return wait_current(NULL, 0, arguments[2]);
+        return wait_sources(NULL, 0, words, n_words, arguments[2]);
     /* Small calls avoid allocation. Larger sets have one temporary
      * allocation, separate from the wait links retained by the scheduler. */
     union {
@@ -595,12 +594,32 @@ static int wait_many(const uint64_t arguments[6], bool programs) {
                                      .sequence = sequence};
         }
         if (!result && !pending)
-            result = wait_current(targets, count, arguments[2]);
+            result = wait_sources(targets, count, words, n_words, arguments[2]);
         for (size_t i = 0; i < count; ++i)
             resource_put(queries[i].resource);
     }
     if (observed != &local)
         (void)heap_free(observed);
+    return result;
+}
+
+static int wait_many(const uint64_t arguments[6], bool programs) {
+    if (arguments[5] || (!arguments[4] && arguments[3]) ||
+        arguments[4] > SIZE_MAX / sizeof(struct aether_futex_wait))
+        return AETHER_INVALID;
+    size_t count = (size_t)arguments[4];
+    if (count == 0)
+        return wait_handles(arguments, programs, NULL, 0);
+    struct aether_futex_wait local[8];
+    struct aether_futex_wait *words =
+        count <= ARRAY_SIZE(local) ? local : heap_alloc(count * sizeof(*words));
+    if (words == NULL)
+        return AETHER_NO_MEMORY;
+    int result = copy_in(words, arguments[3], count * sizeof(*words));
+    if (result == AETHER_OK)
+        result = wait_handles(arguments, programs, words, count);
+    if (words != local)
+        heap_free(words);
     return result;
 }
 
@@ -635,26 +654,6 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
         int error;
         struct resource *guard = futex_guard_create(arguments[0], &error);
         return guard ? install(guard) : error;
-    }
-    case AETHER_SYS_FUTEX_WAIT_MANY: {
-        if (arguments[1] == 0 ||
-            arguments[1] > SIZE_MAX / sizeof(struct aether_futex_wait) ||
-            arguments[3] != 0 || arguments[4] != 0 || arguments[5] != 0)
-            return AETHER_INVALID;
-        struct aether_futex_wait local[8];
-        size_t count = (size_t)arguments[1];
-        struct aether_futex_wait *words =
-            count <= ARRAY_SIZE(local) ? local
-                                       : heap_alloc(count * sizeof(*words));
-        if (words == NULL)
-            return AETHER_NO_MEMORY;
-        int result =
-            copy_in(words, arguments[0], (size_t)arguments[1] * sizeof(*words));
-        if (result == AETHER_OK)
-            result = futex_wait_many(words, count, arguments[2]);
-        if (words != local)
-            heap_free(words);
-        return result;
     }
     case AETHER_SYS_FUTEX_WAIT:
     case AETHER_SYS_FUTEX_WAKE:
@@ -724,7 +723,7 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
         return result;
     }
     case AETHER_SYS_WAIT_PROGRAMS:
-    case AETHER_SYS_WAIT_QUEUES:
+    case AETHER_SYS_WAIT_SOURCES:
         return wait_many(arguments, number == AETHER_SYS_WAIT_PROGRAMS);
     case AETHER_SYS_QUEUE_WATCH:
     case AETHER_SYS_QUEUE_UNWATCH: {

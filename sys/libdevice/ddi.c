@@ -160,9 +160,8 @@ int64_t ddi_dma_create_runs(aether_handle_t device, size_t size) {
     return allocate(device, size, AETHER_DMA_ANY_RUNS);
 }
 
-int ddi_map_bar(aether_handle_t parent,
-                const struct aether_device_info *function, uint8_t bar,
-                uint32_t protections, struct ddi_mapping *out) {
+int ddi_find_bar(const struct aether_device_info *function, uint8_t bar,
+                 struct aether_device_info *out) {
     if (!function || (function->kind != AETHER_DEVICE_PCI_BAR &&
                       function->kind != AETHER_DEVICE_PCI_FUNCTION))
         return AETHER_INVALID;
@@ -176,7 +175,17 @@ int ddi_map_bar(aether_handle_t parent,
             candidate.pci_bus == function->pci_bus &&
             candidate.pci_slot == function->pci_slot &&
             candidate.pci_function == function->pci_function &&
-            candidate.pci_bar == bar)
-            return ddi_map_region(parent, &candidate, protections, out);
+            candidate.pci_bar == bar) {
+            *out = candidate;
+            return AETHER_OK;
+        }
     }
+}
+
+int ddi_map_bar(aether_handle_t parent,
+                const struct aether_device_info *function, uint8_t bar,
+                uint32_t protections, struct ddi_mapping *out) {
+    struct aether_device_info region;
+    int status = ddi_find_bar(function, bar, &region);
+    return status ? status : ddi_map_region(parent, &region, protections, out);
 }

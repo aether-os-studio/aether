@@ -3,7 +3,10 @@
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <aether/format.h>
+#define usnprintf snprintf
 #include "../../drivers/gpu/libdrmdrv/card.c"
+#undef usnprintf
 
 static atomic_uint opened, closed, active;
 static atomic_bool started, release_ioctl, waiting, event_ready;
@@ -74,11 +77,11 @@ int drmdrv_ioctl(struct drmdrv *drm, unsigned long request, void *argument) {
     assert(atomic_fetch_sub(&active, 1) == 1);
     return AETHER_OK;
 }
-unsigned int drmdrv_poll(struct drmdrv *drm) {
+size_t drmdrv_poll(struct drmdrv *drm) {
     assert(drm->session == 1 && atomic_load(&active) == 0);
     return 0;
 }
-unsigned int drmdrv_event_count(struct drmdrv *drm) { return drm->event_count; }
+size_t drmdrv_event_count(struct drmdrv *drm) { return drm->event_count; }
 bool drmdrv_event_read(struct drmdrv *drm, struct drmdrv_event *event) {
     if (!drm->event_count)
         return false;
@@ -86,9 +89,11 @@ bool drmdrv_event_read(struct drmdrv *drm, struct drmdrv_event *event) {
     *event = (struct drmdrv_event){.user_data = 42};
     return true;
 }
-int drmdrv_capset(struct drmdrv *drm, struct drmdrv_renderer *info, void *blob,
-                  size_t length, size_t *written) {
+int drmdrv_capset(struct drmdrv *drm, uint32_t selector,
+                  struct drmdrv_renderer *info, void *blob, size_t length,
+                  size_t *written) {
     (void)drm;
+    (void)selector;
     (void)info;
     (void)blob;
     (void)length;

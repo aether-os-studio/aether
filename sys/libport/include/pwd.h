@@ -8,3 +8,5 @@ struct passwd {
 };
 struct passwd *getpwnam(const char *);
 struct passwd *getpwuid(uid_t);
+int getpwuid_r(uid_t, struct passwd *, char *, size_t, struct passwd **);
+int getpwnam_r(const char *, struct passwd *, char *, size_t, struct passwd **);

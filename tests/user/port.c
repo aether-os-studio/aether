@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <libgen.h>
 #include <poll.h>
+#include <port-ipc.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -98,6 +99,64 @@ static void streams(void) {
     CHECK(!unlink(temp));
     CHECK(!fseek(file, 1, SEEK_SET) && fgetc(file) == 'i');
     CHECK(!fclose(file));
+}
+
+static void channel_stream(void) {
+    int fds[2];
+    CHECK(port_pair(fds) == 0);
+    size_t length = AETHER_PAGE_SIZE * 3 + 37;
+    unsigned char *data = malloc(length), *received = malloc(length);
+    CHECK(data && received);
+    for (size_t i = 0; i < length; ++i)
+        data[i] = (unsigned char)(i * 17 + i / 251);
+
+    /* Leave a partially consumed packet in front of an inline write and
+     * a larger mapping. POLLIN must cover bytes outside the IPC queue. */
+    size_t first = AETHER_PAGE_SIZE - 19;
+    struct iovec parts[] = {{data, first},
+                            {data + first, 7},
+                            {data + first + 7, length - first - 7}};
+    CHECK(port_stream_writev(fds[0], parts, 1) == (ssize_t)first);
+    CHECK(port_stream_read(fds[1], received, 13) == 13);
+    struct pollfd reader = {fds[1], POLLIN, 0};
+    CHECK(poll(&reader, 1, 0) == 1 && (reader.revents & POLLIN));
+    int a = port_memory_create(AETHER_PAGE_SIZE);
+    int b = port_memory_create(2 * AETHER_PAGE_SIZE);
+    CHECK(a >= 0 && b >= 0);
+    CHECK(port_send(fds[0], NULL, 0, a) == 0 && !close(a));
+    CHECK(port_stream_writev(fds[0], parts + 1, 1) == 7);
+    CHECK(port_send(fds[0], NULL, 0, b) == 0 && !close(b));
+    CHECK(port_stream_writev(fds[0], parts + 2, 1) ==
+          (ssize_t)parts[2].iov_len);
+    CHECK(port_stream_read(fds[1], received + 13, length - 13) ==
+          (ssize_t)(length - 13));
+    CHECK(!memcmp(received, data, length));
+    struct stat st;
+    a = port_stream_take_fd(fds[1]);
+    b = port_stream_take_fd(fds[1]);
+    CHECK(a >= 0 && b >= 0 && a != b);
+    CHECK(!fstat(a, &st) && st.st_size == AETHER_PAGE_SIZE);
+    CHECK(!fstat(b, &st) && st.st_size == 2 * AETHER_PAGE_SIZE);
+    CHECK(!close(a) && !close(b));
+    CHECK(port_stream_take_fd(fds[1]) == -1 && errno == EAGAIN);
+
+    /* Reuse a wrapping lane with mismatched read and write boundaries. */
+    for (size_t i = 1; i < 19; ++i) {
+        data[first] = (unsigned char)i;
+        CHECK(port_stream_writev(fds[0], parts, 3) == (ssize_t)length);
+        CHECK(port_stream_read(fds[1], received, i) == (ssize_t)i);
+        CHECK(port_stream_read(fds[1], received + i, length - i) ==
+              (ssize_t)(length - i));
+        CHECK(!memcmp(received, data, length));
+    }
+    CHECK(port_stream_writev(fds[0], parts, 3) == (ssize_t)length);
+    CHECK(!close(fds[0]));
+    CHECK(port_stream_read(fds[1], received, length) == (ssize_t)length);
+    CHECK(!memcmp(received, data, length));
+    CHECK(!port_stream_read(fds[1], received, 1));
+    CHECK(!close(fds[1]));
+    free(received);
+    free(data);
 }
 
 static void channels(void) {
@@ -321,6 +380,7 @@ int port_main(int argc, char **argv, char **envp) {
     CHECK(mkdtemp(temp) && !chdir(temp));
     streams();
     channels();
+    channel_stream();
     abrupt_close();
     images();
     timers();

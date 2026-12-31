@@ -148,3 +148,30 @@ int snd_client_call(struct snd_client *client, uint32_t operation,
         result = AETHER_INVALID;
     return result == AETHER_OK ? reply->status : result;
 }
+
+int snd_client_pcm_info(struct snd_client *client, uint32_t stream,
+                        struct aether_snd_pcm_info *info) {
+    uint64_t arguments[SND_SLOTS] = {stream};
+    uint64_t cookie;
+    int status =
+        snd_client_send(client, SND_PCM_INFO, arguments, 0, 0, 0, 0, &cookie);
+    if (status)
+        return status;
+    struct snd_control reply;
+    aether_handle_t memory;
+    uint64_t received, length;
+    status = snd_client_receive_object(
+        client, &reply, &received, &memory, &length,
+        (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + SND_TIMEOUT);
+    if (!status && (received != cookie || reply.operation != SND_PCM_INFO))
+        status = AETHER_INVALID;
+    if (!status)
+        status = reply.status;
+    if (!status)
+        status = !memory || length < sizeof(*info)
+                     ? AETHER_INVALID
+                     : aether_memory_read(memory, 0, info, sizeof(*info));
+    if (memory)
+        (void)aether_destroy_handle(memory);
+    return status;
+}

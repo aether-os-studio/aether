@@ -14,6 +14,8 @@ struct tm {
 #define CLOCK_THREAD_CPUTIME_ID 3
 #define CLOCKS_PER_SEC 1000000
 time_t time(time_t *);
+double difftime(time_t, time_t);
+char *ctime_r(const time_t *, char *);
 int clock_gettime(int, struct timespec *);
 int nanosleep(const struct timespec *, struct timespec *);
 struct tm *localtime(const time_t *);
@@ -24,3 +26,10 @@ struct tm *localtime_r(const time_t *, struct tm *);
 time_t timegm(struct tm *);
 time_t mktime(struct tm *);
 clock_t clock(void);
+typedef int clockid_t;
+#define CLOCK_MONOTONIC_RAW 4
+#define CLOCK_MONOTONIC_COARSE 6
+struct itimerspec {
+    struct timespec it_interval, it_value;
+};
+int clock_getres(clockid_t, struct timespec *);

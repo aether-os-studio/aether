@@ -53,34 +53,60 @@ def configured(fields, number, config):
 _generated = None
 
 
-def render_template(source, config):
+def volume_service(image):
+    """Name the volume exactly as the ext2 driver will advertise it."""
+    with image.open("rb") as disk:
+        disk.seek(1024)
+        sb = disk.read(1024)
+    if sb[56:58] != b"\x53\xef" or len(sb) != 1024 or not any(sb[104:120]):
+        raise ManifestError(f"{image}: expected an ext2 volume with a UUID")
+    return "volume/id/" + sb[104:120].hex()
+
+
+def template_lines(source, config, volume, parents=()):
+    source = source.resolve()
+    if source in parents:
+        raise ManifestError(f"recursive include of {source}")
+    for number, raw in enumerate(source.read_text().splitlines(), start=1):
+        fields = raw.split(None, 2)
+        if fields and fields[0] == "config":
+            active = configured(fields, number, config)
+            if not active:
+                continue
+            raw = active[0]
+            fields = raw.split(None, 2)
+        if fields and fields[0] == "include":
+            if len(fields) != 2:
+                raise ManifestError(f"{source}:{number}: expected a template path")
+            yield from template_lines(source.parent / fields[1], config, volume,
+                                      (*parents, source))
+            continue
+        if "@root-volume@" in raw:
+            if not volume:
+                raise ManifestError(f"{source}:{number}: missing root volume")
+            raw = raw.replace("@root-volume@", volume)
+        yield raw
+
+
+def render_template(source, config, volume=None):
     """Write `source` with its closed `config` lines dropped; return the copy."""
     global _generated
     if _generated is None:
         _generated = Path(tempfile.mkdtemp(prefix="mkimage-", dir="/tmp"))
         atexit.register(shutil.rmtree, _generated, True)
-    lines = []
-    for number, raw in enumerate(source.read_text().splitlines(), start=1):
-        fields = raw.split(None, 2)
-        if fields and fields[0] == "config":
-            if len(fields) < 3:
-                raise ManifestError(f"{source}:{number}: incomplete configuration gate")
-            try:
-                if not kconfig.selects(fields[1], config):
-                    continue
-            except kconfig.ConfigError as error:
-                raise ManifestError(f"{source}:{number}: {error}") from None
-            raw = fields[2]
-        lines.append(raw)
+    lines = template_lines(source, config, volume)
     output = _generated / f"{len(list(_generated.iterdir()))}-{source.name}"
     output.write_text("\n".join(lines) + "\n")
     return output
 
 
-def parse_manifest(path, roots, arch="x86_64", config=None):
+def parse_manifest(path, roots, arch="x86_64", config=None, volume=None, parents=()):
     """Return a list of (kind, destination, payload, mode) tuples."""
     if config is None:
         config = kconfig.values_for(arch)
+    path = path.resolve()
+    if path in parents:
+        raise ManifestError(f"recursive include of {path}")
     entries = []
     for number, raw in enumerate(path.read_text().splitlines(), start=1):
         line = raw.split("#", 1)[0].strip()
@@ -97,6 +123,10 @@ def parse_manifest(path, roots, arch="x86_64", config=None):
         if fields is None:
             continue
         kind = fields[0]
+        if kind == "include" and len(fields) == 2:
+            entries.extend(parse_manifest(path.parent / fields[1], roots, arch,
+                                          config, volume, (*parents, path)))
+            continue
         try:
             if kind == "dir" and len(fields) == 3:
                 entries.append((kind, fields[1], None, int(fields[2], 8)))
@@ -109,7 +139,7 @@ def parse_manifest(path, roots, arch="x86_64", config=None):
                 )
             elif kind == "template" and len(fields) in (3, 4):
                 mode = int(fields[3], 8) if len(fields) == 4 else 0o644
-                source = render_template(resolve_source(fields[2], roots), config)
+                source = render_template(resolve_source(fields[2], roots), config, volume)
                 entries.append(("file", fields[1], source, mode))
             elif kind == "tree" and len(fields) in (2, 3, 4):
                 destination = fields[1]
@@ -232,23 +262,27 @@ def write_cpio_entry(output, name, data, mode, inode):
     output.write(b"\0" * (-output.tell() % 4))
 
 
+def strip_runtime(root, strip):
+    # Non-runtime symbols are never loaded, but every archive byte occupies RAM.
+    # Strip only these staged copies, retaining symbols in the build tree.
+    firmware = root / "lib/firmware"
+    for path in sorted(root.rglob("*")):
+        # Firmware may be ELF too, but its sections are the device's to read.
+        if firmware in path.parents:
+            continue
+        if path.is_file() and not path.is_symlink():
+            with path.open("rb") as stream:
+                is_elf = stream.read(4) == b"\x7fELF"
+            if is_elf:
+                subprocess.run([strip, "--strip-unneeded", str(path)], check=True)
+
+
 def build_initramfs(entries, output, strip="llvm-strip"):
     """Write a deterministic uncompressed newc archive."""
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         stage(entries, root)
-        # Non-runtime symbols are never loaded, but every archive byte occupies RAM.
-        # Strip only these staged copies, retaining symbols in the build tree.
-        firmware = root / "lib/firmware"
-        for path in sorted(root.rglob("*")):
-            # Firmware may be ELF too, but its sections are the device's to read.
-            if firmware in path.parents:
-                continue
-            if path.is_file() and not path.is_symlink():
-                with path.open("rb") as stream:
-                    is_elf = stream.read(4) == b"\x7fELF"
-                if is_elf:
-                    subprocess.run([strip, "--strip-unneeded", str(path)], check=True)
+        strip_runtime(root, strip)
         records = {}
         for path in sorted(root.rglob("*")):
             name = path.relative_to(root).as_posix()
@@ -333,11 +367,13 @@ def normalize_rootfs_ownership(root, output, debugfs, restored_modes=()):
 
 
 def build_rootfs(entries, output, block_size, minimum_blocks, mkfs, e2fsck,
-                 debugfs="debugfs", package_trees=()):
+                 debugfs="debugfs", package_trees=(), strip=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
         root = Path(temporary)
         stage(entries, root, package_trees)
+        if strip:
+            strip_runtime(root, strip)
         normalize_timestamps(root)
         used = sum(path.lstat().st_size for path in root.rglob("*") if path.is_file())
         # Triple the payload and add room for metadata and inodes, then round up
@@ -421,6 +457,9 @@ def main():
     parser.add_argument("--arch", choices=kconfig.ARCHITECTURES, default="x86_64")
     parser.add_argument("--config", type=Path,
                         help="the resolved Kconfig options (default: every default)")
+    location = parser.add_mutually_exclusive_group()
+    location.add_argument("--root-volume", type=Path)
+    location.add_argument("--root-service")
     parser.add_argument("--block-size", type=int, default=1024)
     parser.add_argument(
         "--minimum-blocks",
@@ -450,7 +489,10 @@ def main():
         config = kconfig.values_for(options.arch, options.config)
     except kconfig.ConfigError as error:
         parser.error(str(error))
-    entries = parse_manifest(options.manifest, roots, options.arch, config)
+    volume = volume_service(options.root_volume) if options.root_volume else options.root_service
+    if volume and any(c.isspace() for c in volume):
+        parser.error("invalid root volume service name")
+    entries = parse_manifest(options.manifest, roots, options.arch, config, volume)
     package_trees = []
     if options.package_list is not None:
         if options.packages_root is None:
@@ -478,7 +520,7 @@ def main():
             image = Path(temporary) / 'rootfs.ext2'
             blocks = build_rootfs(
                 entries, image, options.block_size, options.minimum_blocks,
-                options.mkfs, options.e2fsck, options.debugfs, package_trees)
+                options.mkfs, options.e2fsck, options.debugfs, package_trees, options.strip)
             image.chmod(0o644)
             install_sparse_image(image, options.output)
         print(f"{options.output}: {len(entries)} directives, {blocks * options.block_size} bytes")

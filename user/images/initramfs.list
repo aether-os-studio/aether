@@ -1,53 +1,5 @@
-file /lib/libsys.so.1 @sysroot/usr/lib/libsys.so.1 0755
-file /lib/libnative.so.1 @sysroot/usr/lib/libnative.so.1 0755
-file /lib/libdevice.so.1 @sysroot/usr/lib/libdevice.so.1 0755
-file /lib/libdriver.so.1 @sysroot/usr/lib/libdriver.so.1 0755
-file /lib/libusb.so.1 @sysroot/usr/lib/libusb.so.1 0755
-file /lib/libvirtio.so.1 @sysroot/usr/lib/libvirtio.so.1 0755
-
+include runtime.list
 template /etc/aether/boot.conf @repo/user/images/boot.conf 0644
-
 template /etc/aether/drivers.conf @repo/user/images/drivers.conf 0644
-file /drivers/ramfs.elf @sysroot/drivers/ramfs.elf
-file /sbin/bus.elf @sysroot/sbin/bus.elf
-config IWLWIFI&&ARCH_X86_64 file /etc/drivers.d/iwlwifi.aliases @sysroot/usr/lib/lcompat/iwlwifi/device-aliases.list 0644
-config NVIDIA_OPEN&&ARCH_X86_64 file /etc/drivers.d/nvidia-open.aliases @sysroot/usr/lib/lcompat/nvidia-open/device-aliases.list 0644
-
-config RTW88 file /etc/drivers.d/rtw88.aliases @sysroot/usr/lib/lcompat/rtw88/device-aliases.list 0644
-
-# Native services and hardware drivers.
-file /sbin/init.elf         @sysroot/sbin/init.elf
-file /sbin/ambus.elf        @sysroot/sbin/ambus.elf
-config DTB         file /drivers/dtb.elf @sysroot/drivers/dtb.elf
-config TTY         file /drivers/tty.elf @sysroot/drivers/tty.elf
-config CONSOLE     file /drivers/console.elf @sysroot/drivers/console.elf
-config EXT2        file /drivers/ext2.elf @sysroot/drivers/ext2.elf
-config BLOCKSERVER file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf
-config XHCI        file /drivers/xhci.elf @sysroot/drivers/xhci.elf
-config USBHID      file /drivers/usbhid.elf @sysroot/drivers/usbhid.elf
-config NETSERVER   file /drivers/netserver.elf @sysroot/drivers/netserver.elf
-config VIRTIO_SOUND file /drivers/virtio-sound.elf @sysroot/drivers/virtio-sound.elf
-config DISPLAY     file /drivers/display.elf @sysroot/drivers/display.elf
-config SIMPLE      file /drivers/simple.elf @sysroot/drivers/simple.elf
-config FBCON       file /drivers/fbcon.elf @sysroot/drivers/fbcon.elf
-config PS2         file /drivers/ps2.elf @sysroot/drivers/ps2.elf
-
-# LKL drivers obtain their firmware from the boot archive.
-config IWLWIFI&&ARCH_X86_64 file /drivers/iwlwifi.elf @sysroot/drivers/iwlwifi.elf
-config RTW88       file /drivers/rtw88.elf @sysroot/drivers/rtw88.elf
-config NVIDIA_OPEN&&ARCH_X86_64 file /drivers/nvidia-open.elf @sysroot/drivers/nvidia-open.elf
-config RTW88||IWLWIFI&&ARCH_X86_64 file /lib/firmware/regulatory.db @sysroot/usr/lib/firmware/regulatory.db 0644
-config RTW88||IWLWIFI&&ARCH_X86_64 file /lib/firmware/regulatory.db.p7s @sysroot/usr/lib/firmware/regulatory.db.p7s 0644
-config IWLWIFI&&ARCH_X86_64 tree /lib/firmware/intel/iwlwifi @sysroot/usr/lib/firmware/intel/iwlwifi
-config RTW88       tree /lib/firmware/rtw88 @sysroot/usr/lib/firmware/rtw88
-config RTW88       file /usr/lib/lcompat/rtw88/firmware.list @sysroot/usr/lib/lcompat/rtw88/firmware.list 0644
-config NVIDIA_OPEN&&ARCH_X86_64 tree /lib/firmware/nvidia @sysroot/lib/firmware/nvidia
-
-# Freestanding commands.
-config PORTS file /lib/libport.so.1 @sysroot/usr/lib/libport.so.1 0755
-config DASH file /bin/dash @sysroot/bin/dash
-config DASH link /bin/sh dash
-config BUSYBOX file /bin/busybox @sysroot/bin/busybox
-config BUSYBOX tree /bin @sysroot/usr/share/busybox/bin
-config BASH file /bin/bash @sysroot/bin/bash
-config BASH&&!DASH link /bin/sh bash
+include drivers.list
+include applications.list

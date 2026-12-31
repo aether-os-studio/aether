@@ -1,0 +1,513 @@
+--- a/HeadlessSurfaceKHR.cpp
++++ b/HeadlessSurfaceKHR.cpp
+@@ -39,15 +39,7 @@
+ 	return VK_SUCCESS;
+ }
+ 
+-void HeadlessSurfaceKHR::attachImage(PresentImage *image)
+-{
+-}
+-
+-void HeadlessSurfaceKHR::detachImage(PresentImage *image)
+-{
+-}
+-
+-VkResult HeadlessSurfaceKHR::present(PresentImage *image)
++VkResult HeadlessSurfaceKHR::present(PresentImage *image, VkPresentModeKHR mode)
+ {
+ 	return VK_SUCCESS;
+ }
+--- a/HeadlessSurfaceKHR.hpp
++++ b/HeadlessSurfaceKHR.hpp
+@@ -28,9 +28,7 @@
+ 
+ 	void destroySurface(const VkAllocationCallbacks *pAllocator) override;
+ 	VkResult getSurfaceCapabilities(const void *pSurfaceInfoPNext, VkSurfaceCapabilitiesKHR *pSurfaceCapabilities, void *pSurfaceCapabilitiesPNext) const override;
+-	void attachImage(PresentImage *image) override;
+-	void detachImage(PresentImage *image) override;
+-	VkResult present(PresentImage *image) override;
++	VkResult present(PresentImage *image, VkPresentModeKHR mode) override;
+ };
+ 
+ }  // namespace vk
+--- a/VkSurfaceKHR.cpp
++++ b/VkSurfaceKHR.cpp
+@@ -88,6 +88,19 @@
+ 	}
+ 
+ 	imageStatus = NONEXISTENT;
++}
++
++VkResult SurfaceKHR::acquire(PresentImage *images, uint32_t count, uint64_t timeout, uint32_t *index)
++{
++	for(uint32_t i = 0; i < count; ++i)
++	{
++		if(images[i].isAvailable())
++		{
++			*index = i;
++			return VK_SUCCESS;
++		}
++	}
++	return timeout ? VK_TIMEOUT : VK_NOT_READY;
+ }
+ 
+ VkImage PresentImage::asVkImage() const
+--- a/VkSurfaceKHR.hpp
++++ b/VkSurfaceKHR.hpp
+@@ -47,6 +47,7 @@
+ 	DeviceMemory *getImageMemory() const { return imageMemory; }
+ 	bool isAvailable() const { return (imageStatus == AVAILABLE); }
+ 	bool exists() const { return (imageStatus != NONEXISTENT); }
++	void *platform = nullptr;
+ 	void setStatus(PresentImageStatus status) { imageStatus = status; }
+ 
+ private:
+@@ -88,11 +89,14 @@
+ 
+ 	VkResult getPresentRectangles(uint32_t *pRectCount, VkRect2D *pRects) const;
+ 
+-	virtual void* allocateImageMemory(PresentImage *image, const VkMemoryAllocateInfo &allocateInfo) { return nullptr; }
+-	virtual void releaseImageMemory(PresentImage *image) {}
+-	virtual void attachImage(PresentImage *image) = 0;
+-	virtual void detachImage(PresentImage *image) = 0;
+-	virtual VkResult present(PresentImage *image) = 0;
++	virtual VkResult prepareImage(PresentImage *, const VkMemoryAllocateInfo &, void **memory)
++	{
++		*memory = nullptr;
++		return VK_SUCCESS;
++	}
++	virtual void releaseImageMemory(PresentImage *) {}
++	virtual VkResult acquire(PresentImage *images, uint32_t count, uint64_t timeout, uint32_t *index);
++	virtual VkResult present(PresentImage *image, VkPresentModeKHR mode) = 0;
+ 
+ 	void associateSwapchain(SwapchainKHR *swapchain);
+ 	void disassociateSwapchain();
+--- a/VkSwapchainKHR.cpp
++++ b/VkSwapchainKHR.cpp
+@@ -28,6 +28,7 @@
+     : surface(vk::Cast(pCreateInfo->surface))
+     , images(reinterpret_cast<PresentImage *>(mem))
+     , imageCount(pCreateInfo->minImageCount)
++    , mode(pCreateInfo->presentMode)
+     , retired(false)
+ {
+ 	memset(reinterpret_cast<void *>(images), 0, imageCount * sizeof(PresentImage));
+@@ -40,7 +41,6 @@
+ 		PresentImage &currentImage = images[i];
+ 		if(currentImage.exists())
+ 		{
+-			surface->detachImage(&currentImage);
+ 			currentImage.release();
+ 			surface->releaseImageMemory(&currentImage);
+ 		}
+@@ -71,8 +71,8 @@
+ 			PresentImage &currentImage = images[i];
+ 			if(currentImage.isAvailable())
+ 			{
+-				surface->detachImage(&currentImage);
+ 				currentImage.release();
++				surface->releaseImageMemory(&currentImage);
+ 			}
+ 		}
+ 	}
+@@ -140,7 +140,14 @@
+ 		}
+ 
+ 		allocInfo.allocationSize = currentImage.getImage()->getMemoryRequirements().size;
+-		void* memory = vk::Cast(pCreateInfo->surface)->allocateImageMemory(&currentImage, allocInfo);
++		void *memory = nullptr;
++		allocInfo.pNext = nullptr;
++		status = surface->prepareImage(&currentImage, allocInfo, &memory);
++		if(status != VK_SUCCESS)
++		{
++			currentImage.release();
++			return status;
++		}
+ 
+ 		VkImportMemoryHostPointerInfoEXT importMemoryHostPointerInfo = {};
+ 		if (memory)
+@@ -157,8 +164,6 @@
+ 			vk::Cast(pCreateInfo->surface)->releaseImageMemory(&currentImage);
+ 			return status;
+ 		}
+-
+-		surface->attachImage(&currentImage);
+ 	}
+ 
+ 	return VK_SUCCESS;
+@@ -189,36 +194,25 @@
+ 
+ VkResult SwapchainKHR::getNextImage(uint64_t timeout, BinarySemaphore *semaphore, Fence *fence, uint32_t *pImageIndex)
+ {
+-	for(uint32_t i = 0; i < imageCount; i++)
+-	{
+-		PresentImage &currentImage = images[i];
+-		if(currentImage.isAvailable())
+-		{
+-			currentImage.setStatus(DRAWING);
+-			*pImageIndex = i;
+-
+-			if(semaphore)
+-			{
+-				semaphore->signal();
+-			}
+-
+-			if(fence)
+-			{
+-				fence->complete();
+-			}
+-
+-			return VK_SUCCESS;
+-		}
+-	}
+-
+-	return (timeout > 0) ? VK_TIMEOUT : VK_NOT_READY;
++	if(retired)
++		return VK_ERROR_OUT_OF_DATE_KHR;
++	VkResult result = surface->acquire(images, imageCount, timeout, pImageIndex);
++	if(result != VK_SUCCESS)
++		return result;
++
++	images[*pImageIndex].setStatus(DRAWING);
++	if(semaphore)
++		semaphore->signal();
++	if(fence)
++		fence->complete();
++	return VK_SUCCESS;
+ }
+ 
+ VkResult SwapchainKHR::present(uint32_t index)
+ {
+ 	auto &image = images[index];
+ 	image.setStatus(PRESENTING);
+-	VkResult result = surface->present(&image);
++	VkResult result = surface->present(&image, mode);
+ 
+ 	releaseImage(index);
+ 	return result;
+@@ -240,7 +234,6 @@
+ 
+ 	if(retired)
+ 	{
+-		surface->detachImage(&image);
+ 		image.release();
+ 		surface->releaseImageMemory(&image);
+ 	}
+--- a/VkSwapchainKHR.hpp
++++ b/VkSwapchainKHR.hpp
+@@ -55,6 +55,7 @@
+ 	SurfaceKHR *surface = nullptr;
+ 	PresentImage *images = nullptr;
+ 	uint32_t imageCount = 0;
++	VkPresentModeKHR mode;
+ 	bool retired = false;
+ 
+ 	void resetImages();
+--- a/WaylandSurfaceKHR.hpp
++++ b/WaylandSurfaceKHR.hpp
+@@ -21,29 +21,7 @@
+ #include <vulkan/vulkan_wayland.h>
+ #include <wayland-client.h>
+ 
+-#include <unordered_map>
+-
+ namespace vk {
+-
+-struct WaylandBuffer
+-{
+-	struct wl_buffer *buffer = nullptr;
+-	uint8_t *data = nullptr;  // mmap'd shm pointer, or MAP_FAILED on failure
+-	size_t size = 0;          // length of the mmap'd region, for munmap
+-	bool busy = false;        // true while the compositor still holds this buffer
+-};
+-
+-struct WaylandImage
+-{
+-	// Two buffers per presentable image so a present can always commit a buffer
+-	// the compositor isn't reading. SwiftShader's swapchain marks an image
+-	// AVAILABLE as soon as it is presented, so a client may re-present the same
+-	// image every frame; committing the same wl_buffer each time would deadlock
+-	// (the compositor only releases a buffer once a different one is committed)
+-	// and overwriting it would tear.
+-	WaylandBuffer buffers[2];
+-	int next = 0;
+-};
+ 
+ class WaylandSurfaceKHR : public SurfaceKHR, public ObjectBase<WaylandSurfaceKHR, VkSurfaceKHR>
+ {
+@@ -57,9 +35,10 @@
+ 
+ 	VkResult getSurfaceCapabilities(const void *pSurfaceInfoPNext, VkSurfaceCapabilitiesKHR *pSurfaceCapabilities, void *pSurfaceCapabilitiesPNext) const override;
+ 
+-	virtual void attachImage(PresentImage *image) override;
+-	virtual void detachImage(PresentImage *image) override;
+-	VkResult present(PresentImage *image) override;
++	VkResult prepareImage(PresentImage *image, const VkMemoryAllocateInfo &info, void **memory) override;
++	void releaseImageMemory(PresentImage *image) override;
++	VkResult acquire(PresentImage *images, uint32_t count, uint64_t timeout, uint32_t *index) override;
++	VkResult present(PresentImage *image, VkPresentModeKHR mode) override;
+ 
+ private:
+ 	struct wl_display *display = nullptr;
+@@ -70,9 +49,7 @@
+ 	struct wl_event_queue *queue = nullptr;
+ 	struct wl_registry *registry = nullptr;
+ 	struct wl_shm *shm = nullptr;
+-	std::unordered_map<PresentImage *, WaylandImage *> imageMap;
+-
+-	bool createBuffer(WaylandBuffer *out, const VkExtent3D &extent, int stride, uint32_t shmFormat);
++	struct wl_callback *frame = nullptr;
+ };
+ 
+ }  // namespace vk
+--- a/XcbSurfaceKHR.cpp
++++ b/XcbSurfaceKHR.cpp
+@@ -14,12 +14,10 @@
+ 
+ #include "XcbSurfaceKHR.hpp"
+ 
+-#include "libXCB.hpp"
+ #include "Vulkan/VkDeviceMemory.hpp"
+ #include "Vulkan/VkImage.hpp"
+ 
+-#include <sys/ipc.h>
+-#include <sys/shm.h>
++#include <algorithm>
+ 
+ #include <memory>
+ 
+@@ -27,8 +25,8 @@
+ 
+ bool getWindowSizeAndDepth(xcb_connection_t *connection, xcb_window_t window, VkExtent2D *windowExtent, int *depth)
+ {
+-	auto cookie = libXCB->xcb_get_geometry(connection, window);
+-	if(auto *geom = libXCB->xcb_get_geometry_reply(connection, cookie, nullptr))
++	auto cookie = xcb_get_geometry(connection, window);
++	if(auto *geom = xcb_get_geometry_reply(connection, cookie, nullptr))
+ 	{
+ 		windowExtent->width = static_cast<uint32_t>(geom->width);
+ 		windowExtent->height = static_cast<uint32_t>(geom->height);
+@@ -41,7 +39,7 @@
+ 
+ bool XcbSurfaceKHR::isSupported()
+ {
+-	return libXCB.isPresent();
++	return true;
+ }
+ 
+ XcbSurfaceKHR::XcbSurfaceKHR(const VkXcbSurfaceCreateInfoKHR *pCreateInfo, void *mem)
+@@ -50,36 +48,16 @@
+ {
+ 	ASSERT(isSupported());
+ 
+-	gc = libXCB->xcb_generate_id(connection);
++	gc = xcb_generate_id(connection);
+ 	uint32_t values[2] = { 0, 0xFFFFFFFF };
+-	libXCB->xcb_create_gc(connection, gc, window, XCB_GC_FOREGROUND | XCB_GC_BACKGROUND, values);
++	xcb_create_gc(connection, gc, window, XCB_GC_FOREGROUND | XCB_GC_BACKGROUND, values);
+ 
+-	auto shmQuery = libXCB->xcb_get_extension_data(connection, libXCB->xcb_shm_id);
+-	if(shmQuery->present)
+-	{
+-		auto shmCookie = libXCB->xcb_shm_query_version(connection);
+-		if(auto *reply = libXCB->xcb_shm_query_version_reply(connection, shmCookie, nullptr))
+-		{
+-			mitSHM = reply && reply->shared_pixmaps;
+-			free(reply);
+-		}
+-	}
+ 
+-	auto geomCookie = libXCB->xcb_get_geometry(connection, window);
+-	if(auto *reply = libXCB->xcb_get_geometry_reply(connection, geomCookie, nullptr))
+-	{
+-		windowDepth = reply->depth;
+-		free(reply);
+-	}
+-	else
+-	{
+-		surfaceLost = true;
+-	}
+ }
+ 
+ void XcbSurfaceKHR::destroySurface(const VkAllocationCallbacks *pAllocator)
+ {
+-	libXCB->xcb_free_gc(connection, gc);
++	xcb_free_gc(connection, gc);
+ }
+ 
+ size_t XcbSurfaceKHR::ComputeRequiredAllocationSize(const VkXcbSurfaceCreateInfoKHR *pCreateInfo)
+@@ -110,61 +88,9 @@
+ 	return VK_SUCCESS;
+ }
+ 
+-void *XcbSurfaceKHR::allocateImageMemory(PresentImage *image, const VkMemoryAllocateInfo &allocateInfo)
++VkResult XcbSurfaceKHR::present(PresentImage *image, VkPresentModeKHR mode)
+ {
+-	if(!mitSHM)
+-	{
+-		return nullptr;
+-	}
+ 
+-	SHMPixmap &pixmap = pixmaps[image];
+-	int shmid = shmget(IPC_PRIVATE, allocateInfo.allocationSize, IPC_CREAT | SHM_R | SHM_W);
+-	pixmap.shmaddr = shmat(shmid, 0, 0);
+-	pixmap.shmseg = libXCB->xcb_generate_id(connection);
+-	libXCB->xcb_shm_attach(connection, pixmap.shmseg, shmid, false);
+-	shmctl(shmid, IPC_RMID, 0);
+-
+-	int stride = image->getImage()->rowPitchBytes(VK_IMAGE_ASPECT_COLOR_BIT, 0);
+-	int bytesPerPixel = static_cast<int>(image->getImage()->getFormat(VK_IMAGE_ASPECT_COLOR_BIT).bytes());
+-	int width = stride / bytesPerPixel;
+-	int height = allocateInfo.allocationSize / stride;
+-
+-	pixmap.pixmap = libXCB->xcb_generate_id(connection);
+-	libXCB->xcb_shm_create_pixmap(
+-	    connection,
+-	    pixmap.pixmap,
+-	    window,
+-	    width, height,
+-	    windowDepth,
+-	    pixmap.shmseg,
+-	    0);
+-
+-	return pixmap.shmaddr;
+-}
+-
+-void XcbSurfaceKHR::releaseImageMemory(PresentImage *image)
+-{
+-	if(mitSHM)
+-	{
+-		auto it = pixmaps.find(image);
+-		assert(it != pixmaps.end());
+-		libXCB->xcb_shm_detach(connection, it->second.shmseg);
+-		shmdt(it->second.shmaddr);
+-		libXCB->xcb_free_pixmap(connection, it->second.pixmap);
+-		pixmaps.erase(it);
+-	}
+-}
+-
+-void XcbSurfaceKHR::attachImage(PresentImage *image)
+-{
+-}
+-
+-void XcbSurfaceKHR::detachImage(PresentImage *image)
+-{
+-}
+-
+-VkResult XcbSurfaceKHR::present(PresentImage *image)
+-{
+ 	VkExtent2D windowExtent;
+ 	int depth;
+ 	// TODO(penghuang): getWindowSizeAndDepth() call needs a sync IPC, try to remove it.
+@@ -181,49 +107,26 @@
+ 		return VK_ERROR_OUT_OF_DATE_KHR;
+ 	}
+ 
+-	if(!mitSHM)
++	if(depth != 24 && depth != 32)
++		return VK_ERROR_FORMAT_NOT_SUPPORTED;
++
++	// XCB transfers each request as an Aether memory capability. Respect
++	// the negotiated X request size, including a possible BigRequests word.
++	size_t stride = image->getImage()->rowPitchBytes(VK_IMAGE_ASPECT_COLOR_BIT, 0);
++	size_t limit = static_cast<size_t>(xcb_get_maximum_request_length(connection)) * 4;
++	size_t header = sizeof(xcb_put_image_request_t) + sizeof(uint32_t);
++	if(limit <= header || stride > limit - header || !stride)
++		return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++	size_t rows = (limit - header) / stride;
++	auto bytes = static_cast<uint8_t *>(image->getImageMemory()->getOffsetPointer(0));
++	for(size_t y = 0; y < extent.height; y += rows)
+ 	{
+-		// TODO: Convert image if not RGB888.
+-		int stride = image->getImage()->rowPitchBytes(VK_IMAGE_ASPECT_COLOR_BIT, 0);
+-		int bytesPerPixel = static_cast<int>(image->getImage()->getFormat(VK_IMAGE_ASPECT_COLOR_BIT).bytes());
+-		int width = stride / bytesPerPixel;
+-		auto buffer = reinterpret_cast<uint8_t *>(image->getImageMemory()->getOffsetPointer(0));
+-		size_t max_request_size = static_cast<size_t>(libXCB->xcb_get_maximum_request_length(connection)) * 4;
+-		size_t max_strides = (max_request_size - sizeof(xcb_put_image_request_t)) / stride;
+-		for(size_t y = 0; y < extent.height; y += max_strides)
+-		{
+-			size_t num_strides = std::min(max_strides, extent.height - y);
+-			libXCB->xcb_put_image(
+-			    connection,
+-			    XCB_IMAGE_FORMAT_Z_PIXMAP,
+-			    window,
+-			    gc,
+-			    width,
+-			    num_strides,
+-			    0, y,                  // dst x, y
+-			    0,                     // left_pad
+-			    depth,
+-			    num_strides * stride,  // data_len
+-			    buffer + y * stride    // data
+-			);
+-		}
+-		assert(libXCB->xcb_connection_has_error(connection) == 0);
++		size_t height = std::min(rows, extent.height - y);
++		xcb_put_image(connection, XCB_IMAGE_FORMAT_Z_PIXMAP, window, gc,
++		              stride / 4, height, 0, y, 0, depth, height * stride, bytes + y * stride);
+ 	}
+-	else
+-	{
+-		auto it = pixmaps.find(image);
+-		assert(it != pixmaps.end());
+-		libXCB->xcb_copy_area(
+-		    connection,
+-		    it->second.pixmap,
+-		    window,
+-		    gc,
+-		    0, 0,  // src x, y
+-		    0, 0,  // dst x, y
+-		    extent.width,
+-		    extent.height);
+-	}
+-	libXCB->xcb_flush(connection);
++	if(xcb_flush(connection) <= 0)
++		return VK_ERROR_SURFACE_LOST_KHR;
+ 
+ 	return VK_SUCCESS;
+ }
+--- a/XcbSurfaceKHR.hpp
++++ b/XcbSurfaceKHR.hpp
+@@ -18,12 +18,10 @@
+ #include "VkSurfaceKHR.hpp"
+ #include "Vulkan/VkObject.hpp"
+ 
+-#include <xcb/shm.h>
+ #include <xcb/xcb.h>
+ // XCB headers must be included before the Vulkan header.
+ #include <vulkan/vulkan_xcb.h>
+ 
+-#include <unordered_map>
+ 
+ namespace vk {
+ 
+@@ -39,27 +37,13 @@
+ 
+ 	VkResult getSurfaceCapabilities(const void *pSurfaceInfoPNext, VkSurfaceCapabilitiesKHR *pSurfaceCapabilities, void *pSurfaceCapabilitiesPNext) const override;
+ 
+-	virtual void *allocateImageMemory(PresentImage *image, const VkMemoryAllocateInfo &allocateInfo) override;
+-	virtual void releaseImageMemory(PresentImage *image) override;
+-	virtual void attachImage(PresentImage *image) override;
+-	virtual void detachImage(PresentImage *image) override;
+-	VkResult present(PresentImage *image) override;
++	VkResult present(PresentImage *image, VkPresentModeKHR mode) override;
+ 
+ private:
+ 	xcb_connection_t *connection = nullptr;
+ 	xcb_window_t window = XCB_NONE;
+-	bool mitSHM = false;
+ 	xcb_gcontext_t gc = XCB_NONE;
+-	int windowDepth = 0;
+ 	mutable bool surfaceLost = false;
+-	struct SHMPixmap
+-	{
+-		xcb_shm_seg_t shmseg = XCB_NONE;
+-		void *shmaddr = nullptr;
+-		xcb_pixmap_t pixmap = XCB_NONE;
+-	};
+-	std::unordered_map<PresentImage *, SHMPixmap> pixmaps;
+-	// std::unordered_map<PresentImage *, uint32_t> graphicsContexts;
+ };
+ 
+ }  // namespace vk

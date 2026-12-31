@@ -4,12 +4,14 @@ packages:
     labels: [config-PORTS]
     architecture: "@OPTION:arch@"
     from_source: sys
-    pkgs_required: ["aether-libdevice"]
+    sources_required: ["musl"]
+    pkgs_required: ["aether-libdevice", "compiler-rt"]
     build:
       - containerless: true
         environ:
           AETHER_ARCH: "@OPTION:arch@"
           AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          MUSL: "@SOURCE_ROOT@/sources/musl-1.2.6/musl"
           AETHER_SYSROOT: "@SYSROOT_DIR@"
           AETHER_BUILD: "@THIS_BUILD_DIR@"
           DESTDIR: "@THIS_COLLECT_DIR@"

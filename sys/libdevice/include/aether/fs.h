@@ -7,6 +7,7 @@
 #define AETHER_FS_NAME_MAX 255U
 #define AETHER_FS_MUTATE UINT64_C(1)
 #define AETHER_FS_DATA 1U
+#define AETHER_FS_ROOT UINT64_C(2)
 
 enum aether_fs_operation {
     AETHER_FS_STAT = DEVICE_FIRST_METHOD,

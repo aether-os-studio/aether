@@ -2,6 +2,9 @@
 
 #include <drmdrv.h>
 #include <drmioctl.h>
+#include <aether/boot.h>
+#include <aether/lock.h>
+#include <aether/monitor.h>
 #include <aether/umalloc.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
@@ -13,14 +16,13 @@
  */
 #define REPLY_TIMEOUT_NS INT64_C(2000000000)
 
-static struct drmdrv_buffer *buffer_of(struct drmdrv *drm, uint32_t handle) {
+struct drmdrv_buffer *drmdrv_buffer_lookup(struct drmdrv *drm,
+                                           uint32_t handle) {
     return uhashmap_get(&drm->handles, handle);
 }
 
 static struct drmdrv_buffer *buffer_with_identifier(struct drmdrv *drm,
                                                     uint32_t identifier) {
-    if (drm->scratch.used && drm->scratch.identifier == identifier)
-        return &drm->scratch;
     return uhashmap_get(&drm->identifiers, identifier);
 }
 
@@ -107,11 +109,11 @@ static int take(struct drmdrv *drm, struct aether_display_control *control,
 }
 
 /* A flip the device has finished. */
-static void finish_flip(struct drmdrv *drm, bool presented) {
+static void finish_flip(struct drmdrv *drm, int status) {
     if (drm->pending_flip == 0)
         return;
-    if (presented) {
-        for (unsigned int index = 0; index < DRMDRV_CRTC_LIMIT; ++index) {
+    if (status == AETHER_OK) {
+        for (size_t index = 0; index < drm->crtc_count; ++index) {
             struct drmdrv_crtc *state = &drm->crtcs[index];
             if (state->used && state->id == drm->pending_crtc) {
                 state->framebuffer = drm->pending_flip;
@@ -120,14 +122,11 @@ static void finish_flip(struct drmdrv *drm, bool presented) {
             }
         }
     }
-    if (drm->event_count == DRMDRV_EVENT_LIMIT) {
-        /* The reader has stopped reading. */
-        drm->event_head = (drm->event_head + 1U) % DRMDRV_EVENT_LIMIT;
-        --drm->event_count;
-    }
-    unsigned int index =
-        (drm->event_head + drm->event_count) % DRMDRV_EVENT_LIMIT;
+    /* A flip reserves room before it is submitted. Its completion therefore
+     * cannot be silently lost when a reader is slow. */
+    size_t index = (drm->event_head + drm->event_count) % drm->event_capacity;
     struct drmdrv_event *event = &drm->events[index];
+    event->status = status;
     event->type = 2U; /* DRM_EVENT_FLIP_COMPLETE */
     event->user_data = drm->pending_user_data;
     event->sequence = drm->flip_sequence++;
@@ -155,8 +154,9 @@ static int await(struct drmdrv *drm, uint32_t operation,
         if (result != AETHER_OK)
             return result;
         if (control->operation != operation) {
-            if (control->operation == AETHER_DISPLAY_SCANOUT)
-                finish_flip(drm, control->status == AETHER_OK);
+            if (control->operation == AETHER_DISPLAY_SCANOUT ||
+                control->operation == AETHER_DISPLAY_PRESENT)
+                finish_flip(drm, control->status);
             if (*capability != 0) {
                 (void)aether_destroy_handle(*capability);
                 *capability = 0;
@@ -175,7 +175,10 @@ static int ask(struct drmdrv *drm, uint32_t operation,
     int result = aether_display_request(drm->session, operation, 0, arguments);
     if (result != AETHER_OK)
         return result;
-    return await(drm, operation, control, capability);
+    result = await(drm, operation, control, capability);
+    if (!result && !control->status)
+        drm->completed = drm->queued;
+    return result;
 }
 
 /* The same, with a memory object travelling beside the numbers. */
@@ -202,14 +205,19 @@ static void read_screen(struct drmdrv *drm,
     drm->width = (uint32_t)control->arguments[1];
     drm->height = (uint32_t)control->arguments[2];
     drm->format = (uint32_t)control->arguments[3];
+    drm->max_stream_bytes = (uint32_t)control->arguments[4];
+    drm->boot_framebuffer =
+        (control->arguments[5] & AETHER_DISPLAY_BOOT_FRAMEBUFFER) != 0;
+    drm->staged_scanout =
+        (control->arguments[5] & AETHER_DISPLAY_STAGED_SCANOUT) != 0;
 }
 
 int drmdrv_open(struct drmdrv *drm, aether_handle_t endpoint, uint64_t cookie) {
-    return drmdrv_open_for(drm, endpoint, cookie, 0);
+    return drmdrv_open_for(drm, endpoint, cookie, 0, AETHER_DISPLAY_MASTER);
 }
 
 int drmdrv_open_for(struct drmdrv *drm, aether_handle_t endpoint,
-                    uint64_t cookie, uint64_t program) {
+                    uint64_t cookie, uint64_t program, uint32_t role) {
     if (drm == NULL || endpoint == 0)
         return AETHER_INVALID;
     *drm = (struct drmdrv){0};
@@ -231,13 +239,12 @@ int drmdrv_open_for(struct drmdrv *drm, aether_handle_t endpoint,
         return (int)channel;
     }
     int result =
-        program
-            ? aether_display_connect_for(endpoint, (aether_handle_t)channel,
-                                         AETHER_DISPLAY_MASTER, cookie, program)
-            : aether_display_connect(endpoint, (aether_handle_t)channel,
-                                     AETHER_DISPLAY_MASTER, cookie);
+        program ? aether_display_connect_for(endpoint, (aether_handle_t)channel,
+                                             role, cookie, program)
+                : aether_display_connect(endpoint, (aether_handle_t)channel,
+                                         role, cookie);
+    (void)aether_destroy_handle((aether_handle_t)channel);
     if (result != AETHER_OK) {
-        (void)aether_destroy_handle((aether_handle_t)channel);
         drmdrv_close(drm);
         return result;
     }
@@ -269,8 +276,13 @@ int drmdrv_open_for(struct drmdrv *drm, aether_handle_t endpoint,
     /* The names DRM hands out start at one so that zero keeps meaning "none",
      * and the CRTC exists whether or not anything is on it -- a compositor asks
      * what is there before it decides what to show. */
-    drm->crtcs[0].used = true;
-    drm->crtcs[0].id = DRMDRV_CRTC_ID;
+    drm->crtcs = ucalloc(1, sizeof(*drm->crtcs));
+    if (drm->crtcs == NULL) {
+        drmdrv_close(drm);
+        return AETHER_NO_MEMORY;
+    }
+    drm->crtc_count = 1;
+    drm->crtcs[0] = (struct drmdrv_crtc){.used = true, .id = DRMDRV_CRTC_ID};
     drm->next_handle = 1;
     drm->next_mmap_offset = AETHER_PAGE_SIZE;
     drm->next_framebuffer = DRMDRV_FIRST_FRAMEBUFFER_ID;
@@ -310,8 +322,12 @@ void drmdrv_close(struct drmdrv *drm) {
     /* The session is a capability the server handed over, and destroying it is
      * how the server is told the compositor is gone: it takes the screen back
      * and gives it to whatever was waiting for it. */
+    if (drm->command_channel)
+        (void)aether_destroy_handle(drm->command_channel);
     if (drm->session != 0)
         (void)aether_destroy_handle(drm->session);
+    ufree(drm->crtcs);
+    ufree(drm->events);
     uhashmap_destroy(&drm->handles);
     uhashmap_destroy(&drm->framebuffers);
     uhashmap_destroy(&drm->native_framebuffers);
@@ -354,13 +370,76 @@ int drmdrv_screen(struct drmdrv *drm, uint32_t *width, uint32_t *height,
 
 /* --- The renderer --------------------------------------------------------- */
 
-int drmdrv_capset(struct drmdrv *drm, struct drmdrv_renderer *info, void *blob,
-                  size_t length, size_t *written) {
+static int request_status(struct drmdrv *drm, uint32_t op, uint32_t value) {
+    if (!drm || !drm->session)
+        return AETHER_INVALID;
+    uint64_t args[AETHER_DISPLAY_SLOTS] = {value};
+    struct aether_display_control control;
+    aether_handle_t reply = 0;
+    int result = ask(drm, op, args, &control, &reply);
+    if (reply)
+        aether_destroy_handle(reply);
+    return result ? result : control.status;
+}
+
+int drmdrv_select_renderer(struct drmdrv *drm, uint32_t selector) {
+    return request_status(drm, AETHER_DISPLAY_SELECT_RENDERER, selector);
+}
+
+int drmdrv_release(struct drmdrv *drm, struct drmdrv_allocation *allocation) {
+    if (!allocation || !allocation->resource)
+        return AETHER_INVALID;
+    if (allocation->mapping)
+        aether_unmap(0, (uintptr_t)allocation->mapping, allocation->size);
+    uint32_t resource = allocation->resource;
+    *allocation = (struct drmdrv_allocation){0};
+    return request_status(drm, AETHER_DISPLAY_DESTROY, resource);
+}
+
+int drmdrv_allocate(struct drmdrv *drm,
+                    const struct aether_display_allocation *settings,
+                    struct drmdrv_allocation *out) {
+    if (!drm || !drm->session || !settings || !out)
+        return AETHER_INVALID;
+    uint64_t args[AETHER_DISPLAY_SLOTS] = {0};
+    memcpy(args, settings, sizeof(*settings));
+    struct aether_display_control control;
+    aether_handle_t handle = 0;
+    int status = ask(drm, AETHER_DISPLAY_ALLOCATE, args, &control, &handle);
+    if (!status)
+        status = control.status;
+    if (status) {
+        if (handle)
+            aether_destroy_handle(handle);
+        return status;
+    }
+    *out =
+        (struct drmdrv_allocation){.resource = (uint32_t)control.arguments[0],
+                                   .size = (size_t)control.arguments[1]};
+    if (handle) {
+        int64_t address = aether_map_any(0, handle, 0, out->size,
+                                         AETHER_PROT_READ | AETHER_PROT_WRITE);
+        aether_destroy_handle(handle);
+        if (address < 0)
+            status = (int)address;
+        else
+            out->mapping = (void *)(uintptr_t)address;
+    } else if (settings->flags & AETHER_DISPLAY_MAPPABLE) {
+        status = AETHER_FAULT;
+    }
+    if (status)
+        drmdrv_release(drm, out);
+    return status;
+}
+
+int drmdrv_capset(struct drmdrv *drm, uint32_t selector,
+                  struct drmdrv_renderer *info, void *blob, size_t length,
+                  size_t *written) {
     if (drm == NULL || drm->session == 0)
         return AETHER_INVALID;
     if (written != NULL)
         *written = 0;
-    uint64_t arguments[AETHER_DISPLAY_SLOTS] = {0};
+    uint64_t arguments[AETHER_DISPLAY_SLOTS] = {selector};
     struct aether_display_control control;
     aether_handle_t capability = 0;
     int result =
@@ -376,7 +455,8 @@ int drmdrv_capset(struct drmdrv *drm, struct drmdrv_renderer *info, void *blob,
      * landed in, and the two have to agree: the memory is a whole number of
      * pages because that is what memory is made of, and the description is
      * however long the device said. */
-    struct drmdrv_renderer found = {.version = (uint32_t)control.arguments[0],
+    struct drmdrv_renderer found = {.id = (uint32_t)control.arguments[3],
+                                    .version = (uint32_t)control.arguments[0],
                                     .bytes = (uint32_t)control.arguments[1]};
     size_t mapped = (size_t)control.arguments[2];
     if (capability == 0 || mapped < found.bytes) {
@@ -499,11 +579,9 @@ int drmdrv_resource(struct drmdrv *drm,
     struct drmdrv_buffer *buffer =
         buffer_with_identifier(drm, settings->buffer);
     if (buffer != NULL) {
-        if (buffer != &drm->scratch) {
-            if (buffer->resource != 0)
-                (void)uhashmap_remove(&drm->resources, buffer->resource);
-            (void)uhashmap_put(&drm->resources, made, buffer);
-        }
+        if (buffer->resource != 0)
+            (void)uhashmap_remove(&drm->resources, buffer->resource);
+        (void)uhashmap_put(&drm->resources, made, buffer);
         buffer->resource = made;
     }
     if (resource != NULL)
@@ -532,33 +610,68 @@ int drmdrv_transfer(struct drmdrv *drm,
     return control.status;
 }
 
+/* The first queued frame obtains its own IPC channel. Its packets carry
+ * only command ranges and image IDs; the actual bytes stay in DMA memory. */
+static int queue_stream(struct drmdrv *drm,
+                        const struct aether_display_submit *settings) {
+    if (!settings->length || !settings->output || !settings->buffer ||
+        ((settings->length | settings->offset) & 3U))
+        return AETHER_INVALID;
+    if (settings->length > drm->max_stream_bytes || drm->queued == UINT64_MAX)
+        return AETHER_LIMIT;
+    if (!drm->command_channel) {
+        uint64_t args[AETHER_DISPLAY_SLOTS] = {0};
+        struct aether_display_control reply;
+        aether_handle_t channel = 0;
+        int status = ask(drm, AETHER_DISPLAY_STREAM, args, &reply, &channel);
+        if (status || reply.status || !channel) {
+            if (channel)
+                (void)aether_destroy_handle(channel);
+            return status         ? status
+                   : reply.status ? reply.status
+                                  : AETHER_INVALID;
+        }
+        drm->command_channel = channel;
+    }
+    struct aether_message message = {.cookie = drm->queued + 1,
+                                     .control_length = sizeof(*settings)};
+    memcpy(message.control, settings, sizeof(*settings));
+    int status = aether_channel_send(drm->command_channel, &message);
+    if (status == AETHER_BUSY) {
+        /* No part of a failed send is visible. Apply backpressure via the
+         * control queue before retrying, without doubling the submission. */
+        const struct aether_display_submit sync = {
+            .flags = AETHER_DISPLAY_SUBMIT_DRAIN};
+        status = drmdrv_submit(drm, &sync);
+        if (!status)
+            status = aether_channel_send(drm->command_channel, &message);
+    }
+    if (!status)
+        drm->queued++;
+    return status;
+}
+
 int drmdrv_submit(struct drmdrv *drm,
                   const struct aether_display_submit *settings) {
-    if (drm == NULL || drm->session == 0 || settings == NULL)
+    if (!drm || !drm->session || !settings)
         return AETHER_INVALID;
-    /* Copied into the slots the same way a resource and a transfer are: the
-     * four numbers fit as numbers, but the request is the operation's and the
-     * struct is the shape both ends read it by. */
+    if (settings->flags == AETHER_DISPLAY_SUBMIT_APPEND)
+        return queue_stream(drm, settings);
     uint64_t arguments[AETHER_DISPLAY_SLOTS] = {0};
     memcpy(arguments, settings, sizeof(*settings));
     struct aether_display_control control;
     aether_handle_t capability = 0;
     int result =
         ask(drm, AETHER_DISPLAY_SUBMIT, arguments, &control, &capability);
-    if (capability != 0)
+    if (capability)
         (void)aether_destroy_handle(capability);
-    if (result != AETHER_OK)
-        return result;
-    /* The status and nothing else, for the same reason a transfer answers with
-     * only that: what a submit learns from the device is whether the stream
-     * ran, and that is what the status is. */
-    return control.status;
+    return result ? result : control.status;
 }
 
 int drmdrv_map(struct drmdrv *drm, uint32_t handle, uint64_t *offset) {
     if (drm == NULL || offset == NULL)
         return AETHER_INVALID;
-    struct drmdrv_buffer *buffer = buffer_of(drm, handle);
+    struct drmdrv_buffer *buffer = drmdrv_buffer_lookup(drm, handle);
     if (buffer == NULL)
         return AETHER_NOT_FOUND;
     if (drm->copy_out) {
@@ -667,6 +780,81 @@ int drmdrv_buffer_create_sized(struct drmdrv *drm, uint32_t width,
     return AETHER_OK;
 }
 
+struct drmdrv_image {
+    struct drmdrv drm;
+    struct aether_display_transfer readback;
+    struct ulock lock;
+};
+
+struct image_lookup {
+    struct drmdrv_image *image;
+    aether_handle_t memory;
+    size_t length;
+};
+
+static int find_image(void *data, const char *name, aether_handle_t endpoint) {
+    (void)name;
+    struct image_lookup *query = data;
+    struct drmdrv_image *image = query->image;
+    struct drmdrv *drm = &image->drm;
+    if (drmdrv_open_for(drm, endpoint, 1, 0, AETHER_DISPLAY_RENDER))
+        return 0;
+    struct aether_display_control reply;
+    if (ask_memory(drm, AETHER_DISPLAY_HOLD, query->memory, query->length,
+                   &reply) ||
+        reply.status || !reply.arguments[AETHER_DISPLAY_IMPORT_SLOT_RESOURCE] ||
+        reply.arguments[AETHER_DISPLAY_IMPORT_SLOT_SIZE] != query->length) {
+        drmdrv_close(drm);
+        return 0;
+    }
+    image->readback = (struct aether_display_transfer){
+        .buffer =
+            (uint32_t)reply.arguments[AETHER_DISPLAY_IMPORT_SLOT_IDENTIFIER],
+        .direction = AETHER_DISPLAY_FROM_HOST,
+        .w = (uint32_t)reply.arguments[AETHER_DISPLAY_IMPORT_SLOT_WIDTH],
+        .h = (uint32_t)reply.arguments[AETHER_DISPLAY_IMPORT_SLOT_HEIGHT],
+        .d = 1,
+        .stride = (uint32_t)reply.arguments[AETHER_DISPLAY_IMPORT_SLOT_STRIDE]};
+    return 1;
+}
+
+struct drmdrv_image *drmdrv_image_open(aether_handle_t memory, size_t length,
+                                       struct drmdrv_image_info *info) {
+    struct drmdrv_image *image = ucalloc(1, sizeof(*image));
+    if (!image)
+        return NULL;
+    struct image_lookup query = {image, memory, length};
+    if (ambus_visit(aether_entry_bootstrap()->endpoint, "display/", find_image,
+                    &query) != 1) {
+        ufree(image);
+        return NULL;
+    }
+    const struct aether_display_transfer *box = &image->readback;
+    if (!box->w || !box->h || box->w > box->stride / 4 ||
+        box->h > length / box->stride) {
+        drmdrv_image_close(image);
+        return NULL;
+    }
+    ulock_init(&image->lock);
+    if (info)
+        *info = (struct drmdrv_image_info){box->w, box->h, box->stride};
+    return image;
+}
+
+int drmdrv_image_acquire(struct drmdrv_image *image) {
+    ulock_lock(&image->lock);
+    int status = drmdrv_transfer(&image->drm, &image->readback);
+    ulock_unlock(&image->lock);
+    return status;
+}
+
+void drmdrv_image_close(struct drmdrv_image *image) {
+    if (image) {
+        drmdrv_close(&image->drm);
+        ufree(image);
+    }
+}
+
 int drmdrv_buffer_import(struct drmdrv *drm, aether_handle_t memory,
                          uint64_t length, struct drmdrv_buffer *out) {
     if (drm == NULL || drm->session == 0 || memory == 0 || length == 0)
@@ -751,13 +939,13 @@ int drmdrv_buffer_import(struct drmdrv *drm, aether_handle_t memory,
 }
 
 void *drmdrv_buffer_pixels(struct drmdrv *drm, uint32_t handle) {
-    struct drmdrv_buffer *buffer = buffer_of(drm, handle);
+    struct drmdrv_buffer *buffer = drmdrv_buffer_lookup(drm, handle);
     return buffer != NULL ? (void *)buffer->address : NULL;
 }
 
 int drmdrv_buffer_memory(struct drmdrv *drm, uint32_t handle,
                          aether_handle_t *memory, uint64_t *size) {
-    struct drmdrv_buffer *buffer = buffer_of(drm, handle);
+    struct drmdrv_buffer *buffer = drmdrv_buffer_lookup(drm, handle);
     if (buffer == NULL)
         return AETHER_NOT_FOUND;
     if (memory != NULL)
@@ -824,7 +1012,7 @@ static int discard_buffer(struct drmdrv *drm, struct drmdrv_buffer *buffer) {
 }
 
 int drmdrv_buffer_destroy(struct drmdrv *drm, uint32_t handle) {
-    struct drmdrv_buffer *buffer = buffer_of(drm, handle);
+    struct drmdrv_buffer *buffer = drmdrv_buffer_lookup(drm, handle);
     if (buffer == NULL)
         return AETHER_NOT_FOUND;
     if (drm->pending_flip == buffer->framebuffer)
@@ -846,7 +1034,7 @@ int drmdrv_framebuffer_add(struct drmdrv *drm, uint32_t handle,
 int drmdrv_framebuffer_add_view(struct drmdrv *drm, uint32_t handle,
                                 uint32_t width, uint32_t height,
                                 uint32_t *framebuffer) {
-    struct drmdrv_buffer *buffer = buffer_of(drm, handle);
+    struct drmdrv_buffer *buffer = drmdrv_buffer_lookup(drm, handle);
     if (buffer == NULL || framebuffer == NULL)
         return AETHER_NOT_FOUND;
     if ((width == 0) != (height == 0) || width > buffer->width ||
@@ -879,7 +1067,7 @@ int drmdrv_framebuffer_remove(struct drmdrv *drm, uint32_t framebuffer) {
         return AETHER_NOT_FOUND;
     if (drm->pending_flip == framebuffer)
         return AETHER_BUSY;
-    for (unsigned int index = 0; index < DRMDRV_CRTC_LIMIT; ++index) {
+    for (size_t index = 0; index < drm->crtc_count; ++index) {
         struct drmdrv_crtc *state = &drm->crtcs[index];
         if (state->used && state->framebuffer == framebuffer) {
             int result = drmdrv_set_crtc(drm, state->id, 0);
@@ -904,9 +1092,6 @@ int drmdrv_framebuffer_remove(struct drmdrv *drm, uint32_t framebuffer) {
 
 /* --- Running a command stream --------------------------------------------- */
 
-/* How wide the scratch command buffer is made. */
-#define DRMDRV_SCRATCH_WIDTH 1024U
-
 /* The scratch buffer, made or grown to hold `length` bytes, with the client's
  * stream copied into it. */
 static int scratch_fill(struct drmdrv *drm, const void *command, size_t length,
@@ -915,47 +1100,15 @@ static int scratch_fill(struct drmdrv *drm, const void *command, size_t length,
     if (!scratch->used || scratch->size < length) {
         if (scratch->used)
             (void)discard_buffer(drm, scratch);
-        uint32_t height = (uint32_t)((length + DRMDRV_SCRATCH_WIDTH * 4U - 1U) /
-                                     (DRMDRV_SCRATCH_WIDTH * 4U));
-        if (height == 0)
-            height = 1;
-        int result =
-            drmdrv_buffer_create(drm, DRMDRV_SCRATCH_WIDTH, height,
-                                 AETHER_DISPLAY_FORMAT_XRGB8888, scratch, NULL);
-        if (result != AETHER_OK)
+        /* The command stream only needs linear storage. The driver reads
+         * its bytes directly without allocating a texture or a render target.
+         */
+        int result = drmdrv_buffer_create_sized(
+            drm, 1, 1, AETHER_DISPLAY_FORMAT_XRGB8888, length, scratch, NULL);
+        if (result)
             return result;
-        struct drmdrv_buffer *record = buffer_of(drm, scratch->handle);
-        unpublish_buffer(drm, record);
-        scratch->next = NULL;
-        scratch->previous = NULL;
-        struct aether_display_resource settings = {
-            .buffer = scratch->identifier,
-            .target = VIRGL_TARGET_2D,
-            .format = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
-            /* The bind a texture is made with rather than the one a vertex
-               buffer is, because the stream is read out of this memory by the
-               display service and never sampled by the renderer -- so the bind
-               says nothing that matters here, and this is the pair the rest of
-               the driver already makes resources with and the device is known
-               to accept. */
-            .bind = VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW,
-            .width = DRMDRV_SCRATCH_WIDTH,
-            .height = height,
-            .depth = 1,
-            .array_size = 1,
-            .last_level = 0,
-            .nr_samples = 0,
-            .flags = 0};
-        uint32_t resource = 0;
-        result = drmdrv_resource(drm, &settings, &resource);
-        if (result != AETHER_OK) {
-            (void)discard_buffer(drm, scratch);
-            return result;
-        }
-        /* Recorded here because the resource call's own bookkeeping looks the
-         * buffer up in the table, and this one is not in it -- see the note on
-         * the field. */
-        scratch->resource = resource;
+        unpublish_buffer(drm, drmdrv_buffer_lookup(drm, scratch->handle));
+        scratch->next = scratch->previous = NULL;
     }
     if (drm->copy_in) {
         int result =
@@ -972,6 +1125,9 @@ static int scratch_fill(struct drmdrv *drm, const void *command, size_t length,
 int drmdrv_execbuffer(struct drmdrv *drm, const void *command, size_t length) {
     if (drm == NULL || drm->session == 0 || command == NULL || length == 0)
         return AETHER_INVALID;
+    if (length > UINT32_MAX || (length & 3U) ||
+        (drm->max_stream_bytes && length > drm->max_stream_bytes))
+        return AETHER_INVALID;
     struct drmdrv_buffer *buffer = NULL;
     size_t offset = 0;
     /* A stream that already lives in one of this device's buffers is submitted
@@ -987,29 +1143,28 @@ int drmdrv_execbuffer(struct drmdrv *drm, const void *command, size_t length) {
     const struct aether_display_submit settings = {.buffer = buffer->identifier,
                                                    .offset = (uint32_t)offset,
                                                    .length = (uint32_t)length,
-                                                   .reserved = 0};
+                                                   .flags = 0};
     return drmdrv_submit(drm, &settings);
 }
 
 /* --- Modesetting ---------------------------------------------------------- */
 
-static bool scanout_arguments(struct drmdrv *drm, uint32_t framebuffer,
-                              uint64_t arguments[AETHER_DISPLAY_SLOTS]) {
-    if (framebuffer == 0)
-        return true;
+static const struct drmdrv_buffer *
+scanout_arguments(struct drmdrv *drm, uint32_t framebuffer,
+                  uint64_t arguments[AETHER_DISPLAY_SLOTS]) {
     const struct drmdrv_framebuffer *record =
         uhashmap_get(&drm->framebuffers, framebuffer);
     const struct drmdrv_buffer *buffer =
         record != NULL ? record->buffer
                        : uhashmap_get(&drm->native_framebuffers, framebuffer);
     if (buffer == NULL)
-        return false;
+        return NULL;
     arguments[0] = buffer->identifier;
     if (record != NULL) {
         arguments[1] = record->width;
         arguments[2] = record->height;
     }
-    return true;
+    return buffer;
 }
 
 static int set_scanout(struct drmdrv *drm,
@@ -1023,6 +1178,14 @@ static int set_scanout(struct drmdrv *drm,
     return result != AETHER_OK ? result : control.status;
 }
 
+int drmdrv_retire_boot_framebuffer(struct drmdrv *drm) {
+    if (!drm || !drm->boot_framebuffer)
+        return AETHER_INVALID;
+    if (drm->pending_flip)
+        return AETHER_BUSY;
+    return request_status(drm, AETHER_DISPLAY_RETIRE, 0);
+}
+
 int drmdrv_set_dpms(struct drmdrv *drm, uint32_t value) {
     if (drm == NULL || drm->session == 0 || value > DRM_MODE_DPMS_OFF)
         return AETHER_INVALID;
@@ -1032,7 +1195,7 @@ int drmdrv_set_dpms(struct drmdrv *drm, uint32_t value) {
         return AETHER_BUSY;
     uint64_t arguments[AETHER_DISPLAY_SLOTS] = {0};
     if (value == DRM_MODE_DPMS_ON) {
-        for (unsigned int index = 0; index < DRMDRV_CRTC_LIMIT; ++index) {
+        for (size_t index = 0; index < drm->crtc_count; ++index) {
             const struct drmdrv_crtc *state = &drm->crtcs[index];
             if (!state->used || !state->active)
                 continue;
@@ -1052,7 +1215,7 @@ int drmdrv_set_crtc(struct drmdrv *drm, uint32_t crtc, uint32_t framebuffer) {
     if (drm == NULL || drm->session == 0)
         return AETHER_INVALID;
     struct drmdrv_crtc *state = NULL;
-    for (unsigned int index = 0; index < DRMDRV_CRTC_LIMIT; ++index)
+    for (size_t index = 0; index < drm->crtc_count; ++index)
         if (drm->crtcs[index].used && drm->crtcs[index].id == crtc)
             state = &drm->crtcs[index];
     if (state == NULL)
@@ -1064,7 +1227,7 @@ int drmdrv_set_crtc(struct drmdrv *drm, uint32_t crtc, uint32_t framebuffer) {
     if (drm->pending_flip != 0)
         return AETHER_BUSY;
     uint64_t arguments[AETHER_DISPLAY_SLOTS] = {0};
-    if (!scanout_arguments(drm, framebuffer, arguments))
+    if (framebuffer && !scanout_arguments(drm, framebuffer, arguments))
         return AETHER_NOT_FOUND;
     if (drm->dpms != DRM_MODE_DPMS_ON)
         memset(arguments, 0, sizeof(arguments));
@@ -1082,7 +1245,7 @@ int drmdrv_set_crtc(struct drmdrv *drm, uint32_t crtc, uint32_t framebuffer) {
 }
 
 int drmdrv_page_flip(struct drmdrv *drm, uint32_t crtc, uint32_t framebuffer,
-                     uint64_t user_data) {
+                     const struct drmdrv_rect *damage, uint64_t user_data) {
     if (drm == NULL || drm->session == 0)
         return AETHER_INVALID;
     if (drm->dpms != DRM_MODE_DPMS_ON)
@@ -1094,16 +1257,57 @@ int drmdrv_page_flip(struct drmdrv *drm, uint32_t crtc, uint32_t framebuffer,
     if (drm->pending_flip != 0)
         return AETHER_BUSY;
     struct drmdrv_crtc *state = NULL;
-    for (unsigned int index = 0; index < DRMDRV_CRTC_LIMIT; ++index)
+    for (size_t index = 0; index < drm->crtc_count; ++index)
         if (drm->crtcs[index].used && drm->crtcs[index].id == crtc)
             state = &drm->crtcs[index];
     if (state == NULL)
         return AETHER_NOT_FOUND;
+    if (drm->event_count == drm->event_capacity) {
+        size_t capacity = drm->event_capacity ? drm->event_capacity * 2 : 8;
+        if (capacity < drm->event_capacity ||
+            capacity > SIZE_MAX / sizeof(*drm->events))
+            return AETHER_NO_MEMORY;
+        struct drmdrv_event *events = ucalloc(capacity, sizeof(*events));
+        if (events == NULL)
+            return AETHER_NO_MEMORY;
+        if (drm->event_count != 0 && drm->event_head != 0) {
+            size_t first = drm->event_capacity - drm->event_head;
+            if (first > drm->event_count)
+                first = drm->event_count;
+            memcpy(events, drm->events + drm->event_head,
+                   first * sizeof(*events));
+            memcpy(events + first, drm->events,
+                   (drm->event_count - first) * sizeof(*events));
+        } else if (drm->event_count != 0) {
+            memcpy(events, drm->events + drm->event_head,
+                   drm->event_count * sizeof(*events));
+        }
+        ufree(drm->events);
+        drm->events = events;
+        drm->event_capacity = capacity;
+        drm->event_head = 0;
+    }
     uint64_t arguments[AETHER_DISPLAY_SLOTS] = {0};
-    if (framebuffer == 0 || !scanout_arguments(drm, framebuffer, arguments))
+    const struct drmdrv_buffer *buffer =
+        scanout_arguments(drm, framebuffer, arguments);
+    if (!buffer)
         return AETHER_NOT_FOUND;
-    int result = aether_display_request(drm->session, AETHER_DISPLAY_SCANOUT, 0,
-                                        arguments);
+    uint32_t operation = AETHER_DISPLAY_SCANOUT;
+    if (damage && drm->staged_scanout && !buffer->resource && state->active &&
+        state->framebuffer == framebuffer) {
+        uint64_t width = arguments[1] ? arguments[1] : buffer->width;
+        uint64_t height = arguments[2] ? arguments[2] : buffer->height;
+        if (!damage->width || !damage->height || damage->x >= width ||
+            damage->y >= height || damage->width > width - damage->x ||
+            damage->height > height - damage->y)
+            return AETHER_INVALID;
+        operation = AETHER_DISPLAY_PRESENT;
+        arguments[1] = damage->x;
+        arguments[2] = damage->y;
+        arguments[3] = damage->width;
+        arguments[4] = damage->height;
+    }
+    int result = aether_display_request(drm->session, operation, 0, arguments);
     if (result != AETHER_OK)
         return result;
     /* Deliberately not waited for. */
@@ -1113,10 +1317,10 @@ int drmdrv_page_flip(struct drmdrv *drm, uint32_t crtc, uint32_t framebuffer,
     return AETHER_OK;
 }
 
-unsigned int drmdrv_poll(struct drmdrv *drm) {
+size_t drmdrv_poll(struct drmdrv *drm) {
     if (drm == NULL || drm->session == 0)
         return 0;
-    unsigned int before = drm->event_count;
+    size_t before = drm->event_count;
     for (;;) {
         struct aether_display_control control;
         aether_handle_t capability = 0;
@@ -1125,19 +1329,22 @@ unsigned int drmdrv_poll(struct drmdrv *drm) {
             /* A closed connection has no more answers, and the flip that was
              * out will never be reported. */
             if (result == AETHER_CLOSED)
-                finish_flip(drm, false);
+                finish_flip(drm, AETHER_CLOSED);
             return drm->event_count - before;
         }
         if (capability != 0)
             (void)aether_destroy_handle(capability);
-        if (control.operation == AETHER_DISPLAY_SCANOUT)
-            finish_flip(drm, control.status == AETHER_OK);
+        if (control.operation == AETHER_DISPLAY_SCANOUT ||
+            control.operation == AETHER_DISPLAY_PRESENT)
+            finish_flip(drm, control.status);
     }
 }
 
 int drmdrv_wait(struct drmdrv *drm) {
     if (drm == NULL || drm->session == 0)
         return AETHER_INVALID;
+    if (drm->event_count)
+        return AETHER_OK;
     /* Waiting on the queue and not taking from it. */
     int result = aether_queue_wait(
         drm->queue, (const struct aether_queue_header *)drm->mapping,
@@ -1147,7 +1354,7 @@ int drmdrv_wait(struct drmdrv *drm) {
     return result == AETHER_BUSY ? AETHER_OK : result;
 }
 
-unsigned int drmdrv_event_count(struct drmdrv *drm) {
+size_t drmdrv_event_count(struct drmdrv *drm) {
     return drm == NULL ? 0 : drm->event_count;
 }
 
@@ -1156,7 +1363,7 @@ bool drmdrv_event_read(struct drmdrv *drm, struct drmdrv_event *out) {
         return false;
     if (out != NULL)
         *out = drm->events[drm->event_head];
-    drm->event_head = (drm->event_head + 1U) % DRMDRV_EVENT_LIMIT;
+    drm->event_head = (drm->event_head + 1U) % drm->event_capacity;
     --drm->event_count;
     return true;
 }

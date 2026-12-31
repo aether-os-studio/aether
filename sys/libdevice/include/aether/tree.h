@@ -1,9 +1,11 @@
 #ifndef AETHER_TREE_H
 #define AETHER_TREE_H
 #include <aether/libdevice.h>
+#include <aether/process.h>
 
 #define TREE_PROTOCOL UINT32_C(0x54520001)
 #define TREE_MUTATE UINT64_C(1)
+#define TREE_WRITEBACK UINT64_C(2)
 #define TREE_NAMES 1U
 #define TREE_ENTRIES 2U
 #define TREE_DIRECTORY 0040000U
@@ -21,7 +23,8 @@ enum tree_method {
     TREE_REMOVE,
     TREE_MOVE,
     TREE_SET_MODE,
-    TREE_SNAPSHOT
+    TREE_SNAPSHOT,
+    TREE_COMMIT
 };
 
 struct tree_info {
@@ -51,4 +54,12 @@ int tree_move(struct device_session *tree, uint64_t id, const char *path);
 int64_t tree_snapshot(struct device_session *tree, uint64_t id,
                       struct tree_info *info);
 int64_t tree_map(struct device_session *tree, uint64_t id, bool writable);
+struct tree_images {
+    struct device_session *tree;
+    struct executable *head;
+};
+struct aether_image_source tree_images_open(struct tree_images *images,
+                                            struct device_session *tree);
+int tree_commit(struct device_session *tree, uint64_t id, uint64_t offset,
+                size_t length);
 #endif

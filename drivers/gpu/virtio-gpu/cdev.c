@@ -6,7 +6,7 @@
 #include <aether/umalloc.h>
 #include <cdev-server.h>
 #include <drmdrv.h>
-#include <drmioctl.h>
+#include "drm.h"
 #include <asm-generic/errno.h>
 #include <asm-generic/fcntl.h>
 
@@ -60,12 +60,15 @@ static int open_file(void *context, struct cdev_file *client, uint32_t minor,
     struct open_file *file = ucalloc(1, sizeof(*file));
     if (!file)
         return AETHER_NO_MEMORY;
+    uint32_t role =
+        minor == card->number ? AETHER_DISPLAY_MASTER : AETHER_DISPLAY_RENDER;
     int result = drmdrv_open_for(&file->drm, card->display, 1,
-                                 cdev_file_program(client));
+                                 cdev_file_program(client), role);
     if (result != AETHER_OK) {
         ufree(file);
         return result;
     }
+    file->drm.driver_ioctl = virtgpu_drm_ioctl;
     file->drm.copy_in = cdev_copy_in;
     file->drm.copy_out = cdev_copy_out;
     *out = file;

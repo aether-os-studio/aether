@@ -1,0 +1,645 @@
+packages:
+  - name: aether-libm
+    labels: [config-PORTS]
+    architecture: "@OPTION:arch@"
+    from_source: musl
+    pkgs_required: ["aether-libport"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "musl"]
+  - name: aether-libffi
+    labels: [config-WAYLAND]
+    architecture: "@OPTION:arch@"
+    from_source: libffi
+    pkgs_required: ["aether-libport"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "libffi"]
+  - name: wayland
+    labels: [config-WAYLAND]
+    architecture: "@OPTION:arch@"
+    from_source: wayland
+    pkgs_required: ["aether-libffi", "aether-libm", "aether-libdrmdrv"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "wayland"]
+  - name: wayland-protocols
+    labels: [config-WAYLAND]
+    architecture: "@OPTION:arch@"
+    from_source: wayland-protocols
+    pkgs_required: ["wayland"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "wayland-protocols"]
+  - name: pixman
+    labels: [config-WESTON]
+    architecture: "@OPTION:arch@"
+    from_source: pixman
+    pkgs_required: ["aether-libm"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "pixman"]
+  - name: xkeyboard-config
+    labels: [config-WESTON]
+    architecture: "@OPTION:arch@"
+    from_source: xkeyboard-config
+    pkgs_required: []
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "xkeyboard-config"]
+  - name: libxkbcommon
+    labels: [config-WESTON]
+    architecture: "@OPTION:arch@"
+    from_source: libxkbcommon
+    sources_required: ["libX11"]
+    pkgs_required: ["aether-libm", "xkeyboard-config", "libxcb"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          XLIB: "@SOURCE_ROOT@/sources/libX11-1.8.14/libX11"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "libxkbcommon"]
+  - name: mesa-virgl-headers
+    labels: [config-WESTON]
+    architecture: "@OPTION:arch@"
+    from_source: mesa
+    pkgs_required: []
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "mesa-virgl-headers"]
+  - name: lua
+    labels: [config-WESTON]
+    architecture: "@OPTION:arch@"
+    from_source: lua
+    pkgs_required: ["aether-libm"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "lua"]
+  - name: pipewire
+    labels: [config-PIPEWIRE]
+    architecture: "@OPTION:arch@"
+    from_source: pipewire
+    pkgs_required: ["aether-libsnd", "aether-libm", "aether-libdriver"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "pipewire"]
+  - name: xwayland
+    labels: [config-XWAYLAND, no-config-MESA]
+    architecture: "@OPTION:arch@"
+    from_source: xwayland
+    sources_required: ["xorgproto", "libX11", "libXfont2", "libxkbfile", "libxcvt", "libmd"]
+    pkgs_required: ["wayland-protocols", "pixman", "xkeyboard-config", "libxcb", "aether-libdrmdrv"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+          XORGPROTO: "@SOURCE_ROOT@/sources/xorgproto-2026.1/xorgproto"
+          XLIB: "@SOURCE_ROOT@/sources/libX11-1.8.14/libX11"
+          XFONT: "@SOURCE_ROOT@/sources/libXfont2-2.0.10/libXfont2"
+          XKBFILE: "@SOURCE_ROOT@/sources/libxkbfile-1.2.0/libxkbfile"
+          XCVT: "@SOURCE_ROOT@/sources/libxcvt-0.1.3/libxcvt"
+          LIBMD: "@SOURCE_ROOT@/sources/libmd-1.3.0/libmd"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "xwayland"]
+  - name: xwayland-glx
+    labels: [config-XWAYLAND, config-MESA]
+    architecture: "@OPTION:arch@"
+    from_source: xwayland
+    sources_required: ["xorgproto", "libX11", "libXfont2", "libxkbfile", "libxcvt", "libmd"]
+    pkgs_required: ["wayland-protocols", "pixman", "xkeyboard-config", "mesa", "libxcb", "aether-libdrmdrv"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+          AETHER_GLX: "1"
+          XORGPROTO: "@SOURCE_ROOT@/sources/xorgproto-2026.1/xorgproto"
+          XLIB: "@SOURCE_ROOT@/sources/libX11-1.8.14/libX11"
+          XFONT: "@SOURCE_ROOT@/sources/libXfont2-2.0.10/libXfont2"
+          XKBFILE: "@SOURCE_ROOT@/sources/libxkbfile-1.2.0/libxkbfile"
+          XCVT: "@SOURCE_ROOT@/sources/libxcvt-0.1.3/libxcvt"
+          LIBMD: "@SOURCE_ROOT@/sources/libmd-1.3.0/libmd"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "xwayland"]
+  - name: libxcb
+    labels: [config-WESTON]
+    architecture: "@OPTION:arch@"
+    from_source: libxcb
+    sources_required: ["xcb-proto"]
+    pkgs_required: ["aether-libport"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+          XCBPROTO: "@SOURCE_ROOT@/sources/xcb-proto-1.17.0/xcb-proto"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "libxcb"]
+  - name: compiler-rt
+    labels: [config-PORTS]
+    architecture: "@OPTION:arch@"
+    from_source: compiler-rt
+    pkgs_required: []
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "compiler-rt"]
+  - name: zlib
+    labels: [config-WESTON]
+    architecture: "@OPTION:arch@"
+    from_source: zlib
+    pkgs_required: ["aether-libport"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "zlib"]
+  - name: libpng
+    labels: [config-WESTON]
+    architecture: "@OPTION:arch@"
+    from_source: libpng
+    pkgs_required: ["zlib", "aether-libm"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "libpng"]
+  - name: freetype
+    labels: [config-WESTON]
+    architecture: "@OPTION:arch@"
+    from_source: freetype
+    pkgs_required: ["libpng"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "freetype"]
+  - name: expat
+    labels: [config-WESTON]
+    architecture: "@OPTION:arch@"
+    from_source: expat
+    pkgs_required: ["aether-libm"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "expat"]
+  - name: fontconfig
+    labels: [config-WESTON]
+    architecture: "@OPTION:arch@"
+    from_source: fontconfig
+    sources_required: ["gperf"]
+    pkgs_required: ["freetype", "expat"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+          GPERF_SOURCE: "@SOURCE_ROOT@/sources/gperf-3.3/gperf"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "fontconfig"]
+  - name: dejavu
+    labels: [config-WESTON]
+    architecture: "@OPTION:arch@"
+    from_source: dejavu
+    pkgs_required: []
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "dejavu"]
+  - name: cairo
+    labels: [config-WESTON]
+    architecture: "@OPTION:arch@"
+    from_source: cairo
+    pkgs_required: ["pixman", "fontconfig", "libxcb"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "cairo"]
+  - name: adwaita-cursors
+    labels: [config-WESTON]
+    architecture: "@OPTION:arch@"
+    from_source: adwaita-cursors
+    pkgs_required: []
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "adwaita-cursors"]
+  - name: libcxx
+    labels: [config-WESTON, x86_64-only]
+    architecture: "@OPTION:arch@"
+    from_source: libcxx
+    sources_required: ["libcxxabi"]
+    pkgs_required: ["aether-libm"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+          LIBCXXABI: "@SOURCE_ROOT@/sources/libcxxabi-21.1.8.src/libcxxabi"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "libcxx"]
+  - name: glslang
+    labels: [config-VULKAN]
+    architecture: "@OPTION:arch@"
+    from_source: glslang
+    pkgs_required: []
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "glslang"]
+  - name: swiftshader
+    labels: [config-VULKAN]
+    architecture: "@OPTION:arch@"
+    from_source: swiftshader
+    pkgs_required: ["libcxx", "wayland", "libxcb"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "swiftshader"]
+  - name: vulkan-headers
+    labels: [config-VULKAN]
+    architecture: "@OPTION:arch@"
+    from_source: vulkan-headers
+    pkgs_required: []
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "vulkan-headers"]
+  - name: venus-protocol
+    labels: [config-VULKAN]
+    architecture: "@OPTION:arch@"
+    from_source: venus-protocol
+    pkgs_required: []
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "venus-protocol"]
+  - name: mesa-venus
+    labels: [config-VULKAN]
+    architecture: "@OPTION:arch@"
+    from_source: mesa
+    pkgs_required: ["aether-libdrmdrv", "libcxx", "zlib", "expat", "venus-protocol", "wayland-protocols", "libX11", "libxcb"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "mesa-venus"]
+  - name: vulkan-loader
+    labels: [config-VULKAN]
+    architecture: "@OPTION:arch@"
+    from_source: vulkan-loader
+    pkgs_required: ["vulkan-headers", "swiftshader", "mesa-venus", "wayland", "libX11", "libxcb"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "vulkan-loader"]
+  - name: weston-clients
+    labels: [config-WESTON]
+    architecture: "@OPTION:arch@"
+    from_source: weston
+    pkgs_required: ["cairo", "libxkbcommon", "wayland-protocols", "linux-headers"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "weston", "clients"]
+  - name: weston
+    labels: [config-WESTON, no-config-VULKAN]
+    architecture: "@OPTION:arch@"
+    from_source: weston
+    pkgs_required: ["weston-clients", "dejavu", "adwaita-cursors", "lua", "mesa-virgl-headers", "aether-libdrmdrv", "linux-headers", "pixman", "libxkbcommon", "wayland-protocols"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "weston"]
+  - name: weston-vulkan
+    labels: [config-VULKAN]
+    architecture: "@OPTION:arch@"
+    from_source: weston
+    pkgs_required: ["weston-clients", "dejavu", "adwaita-cursors", "lua", "mesa-virgl-headers", "aether-libdrmdrv", "linux-headers", "pixman", "libxkbcommon", "wayland-protocols", "vulkan-headers", "vulkan-loader", "glslang"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+          AETHER_VULKAN: "1"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "weston"]
+  - name: libX11
+    labels: [config-WESTON, x86_64-only]
+    architecture: "@OPTION:arch@"
+    from_source: libX11
+    sources_required: ["xorgproto"]
+    pkgs_required: ["libxcb", "aether-libm"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+          XORGPROTO: "@SOURCE_ROOT@/sources/xorgproto-2026.1/xorgproto"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "libx11"]
+  - name: libXext
+    labels: [config-MESA]
+    architecture: "@OPTION:arch@"
+    from_source: libXext
+    sources_required: ["libXau"]
+    pkgs_required: ["libX11"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+          XAU: "@SOURCE_ROOT@/sources/libXau-1.0.12/libXau"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "xext", "libXext.so.6"]
+  - name: libXxf86vm
+    labels: [config-MESA]
+    architecture: "@OPTION:arch@"
+    from_source: libXxf86vm
+    pkgs_required: ["libX11", "libXext"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "xext", "libXxf86vm.so.1", "-l:libXext.so.6"]
+  - name: libXfixes
+    labels: [config-MESA_DEMOS]
+    architecture: "@OPTION:arch@"
+    from_source: libXfixes
+    pkgs_required: ["libX11"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "xext", "libXfixes.so.3"]
+  - name: libXrender
+    labels: [config-MESA_DEMOS]
+    architecture: "@OPTION:arch@"
+    from_source: libXrender
+    pkgs_required: ["libX11"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "xext", "libXrender.so.1"]
+  - name: libXi
+    labels: [config-MESA_DEMOS]
+    architecture: "@OPTION:arch@"
+    from_source: libXi
+    pkgs_required: ["libX11", "libXext", "libXfixes"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "xext", "libXi.so.6", "-l:libXext.so.6", "-l:libXfixes.so.3"]
+  - name: libXrandr
+    labels: [config-MESA_DEMOS]
+    architecture: "@OPTION:arch@"
+    from_source: libXrandr
+    pkgs_required: ["libX11", "libXext", "libXrender"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "xext", "libXrandr.so.2", "-l:libXext.so.6", "-l:libXrender.so.1"]
+  - name: mesa
+    labels: [config-MESA]
+    architecture: "@OPTION:arch@"
+    from_source: mesa
+    pkgs_required: ["aether-libdrmdrv", "libcxx", "wayland-protocols", "expat", "zlib", "libX11", "libXext", "libXxf86vm", "libxcb"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "mesa"]
+  - name: glu
+    labels: [config-MESA_DEMOS]
+    architecture: "@OPTION:arch@"
+    from_source: glu
+    pkgs_required: ["mesa"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "glu"]
+  - name: freeglut
+    labels: [config-MESA_DEMOS]
+    architecture: "@OPTION:arch@"
+    from_source: freeglut
+    pkgs_required: ["glu", "libXi", "libXrandr", "libXxf86vm"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "freeglut"]
+  - name: mesa-demos
+    labels: [config-MESA_DEMOS]
+    architecture: "@OPTION:arch@"
+    from_source: mesa-demos
+    pkgs_required: ["freeglut", "weston-clients"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "mesa-demos"]
+  - name: vkgears
+    labels: [config-VULKAN, config-MESA_DEMOS]
+    architecture: "@OPTION:arch@"
+    from_source: mesa-demos
+    pkgs_required: ["vulkan-loader", "glslang", "weston-clients"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "vkgears"]

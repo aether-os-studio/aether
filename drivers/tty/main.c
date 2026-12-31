@@ -5,9 +5,11 @@
 
 static int attach(struct device_peer *peer, uint32_t key,
                   enum device_direction direction, size_t capacity) {
-    (void)capacity;
     if (direction == DEVICE_WINDOW)
-        return AETHER_DENIED;
+        return key == TTY_EVENTS && (peer->features & TTY_EVENTS) &&
+                       capacity >= sizeof(struct tty_events)
+                   ? AETHER_OK
+                   : AETHER_DENIED;
     uint32_t feature = direction == DEVICE_FROM_DRIVER ? TTY_INPUT : TTY_OUTPUT;
     return key == feature && (peer->features & key) ? AETHER_OK : AETHER_DENIED;
 }
@@ -15,6 +17,8 @@ static int attach(struct device_peer *peer, uint32_t key,
 static void disconnect(struct device_peer *peer) {
     if (tty.focus == peer->tag)
         tty.focus = 0;
+    if (tty.watcher == peer)
+        tty.watcher = NULL;
 }
 
 static int flush(struct device_peer *peer) {
@@ -79,6 +83,17 @@ static int control(struct device_peer *peer, struct device_rpc *rpc,
         if (tty.focus == peer->tag)
             tty.focus = 0;
         return AETHER_OK;
+    case TTY_WATCH:
+        if (!device_lane_find(peer->lanes, TTY_EVENTS))
+            return AETHER_DENIED;
+        if (rpc->arg[0]) {
+            if (tty.watcher && tty.watcher != peer)
+                return AETHER_BUSY;
+            tty.watcher = peer;
+        } else if (tty.watcher == peer) {
+            tty.watcher = NULL;
+        }
+        return AETHER_OK;
     case TTY_FLUSH:
         return flush(peer);
     default:
@@ -120,7 +135,7 @@ static void deliver(struct device_peer *peer) {
 int aether_main(const struct aether_bootstrap *boot) {
     static const struct device_ops ops = {.protocol = TTY_PROTOCOL,
                                           .features = TTY_INPUT | TTY_OUTPUT |
-                                                      TTY_SETTINGS,
+                                                      TTY_SETTINGS | TTY_EVENTS,
                                           .disconnect = disconnect,
                                           .attach = attach,
                                           .control = control};

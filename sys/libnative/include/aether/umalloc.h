@@ -7,6 +7,7 @@
 
 /* Room for `size` bytes, or NULL when the kernel would not give more memory. */
 void *umalloc(size_t size);
+void *umemalign(size_t alignment, size_t size);
 
 /* The same, zeroed. `count * size` that does not fit in a size_t is refused
  * rather than wrapped into a smaller request. */

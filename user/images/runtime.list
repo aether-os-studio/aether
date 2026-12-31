@@ -1,0 +1,7 @@
+file /lib/libsys.so.1 @sysroot/usr/lib/libsys.so.1 0755
+file /lib/libnative.so.1 @sysroot/usr/lib/libnative.so.1 0755
+file /lib/libdevice.so.1 @sysroot/usr/lib/libdevice.so.1 0755
+file /lib/libdriver.so.1 @sysroot/usr/lib/libdriver.so.1 0755
+file /lib/libusb.so.1 @sysroot/usr/lib/libusb.so.1 0755
+file /lib/libvirtio.so.1 @sysroot/usr/lib/libvirtio.so.1 0755
+

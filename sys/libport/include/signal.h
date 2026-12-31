@@ -3,8 +3,18 @@
 typedef uint64_t sigset_t;
 typedef int sig_atomic_t;
 typedef void (*sighandler_t)(int);
+typedef struct siginfo {
+    int si_signo, si_code, si_errno;
+    pid_t si_pid;
+    uid_t si_uid;
+    void *si_addr;
+} siginfo_t;
+#define SI_USER 0
 struct sigaction {
-    sighandler_t sa_handler;
+    union {
+        sighandler_t sa_handler;
+        void (*sa_sigaction)(int, siginfo_t *, void *);
+    };
     sigset_t sa_mask;
     int sa_flags;
 };
@@ -16,6 +26,7 @@ struct sigaction {
 #define SIG_SETMASK 2
 #define SA_RESTART 1
 #define SA_NOCLDSTOP 2
+#define SA_SIGINFO 4
 #define SIGHUP 1
 #define SIGINT 2
 #define SIGQUIT 3
@@ -47,6 +58,7 @@ struct sigaction {
 #define SIGSYS 31
 #define NSIG 65
 int sigaction(int, const struct sigaction *, struct sigaction *);
+int pthread_sigmask(int, const sigset_t *, sigset_t *);
 int sigprocmask(int, const sigset_t *, sigset_t *);
 int sigsuspend(const sigset_t *);
 int sigpending(sigset_t *);

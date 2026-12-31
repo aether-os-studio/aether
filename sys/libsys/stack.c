@@ -6,7 +6,7 @@ extern uint64_t aether_native_stack_alignment(void);
 
 /* argc, argv/envp terminators, bootstrap, stack extent and AT_NULL. */
 static size_t table_words(const struct aether_spawn_options *options) {
-    return 3 + (options->stack_size ? 4 : 2) * 2;
+    return 3 + (options->stack_size ? 5 : 3) * 2;
 }
 
 int aether_stack_required(const char *path,
@@ -48,7 +48,7 @@ int aether_stack_required(const char *path,
 int aether_initial_stack(void *buffer, size_t capacity, uint64_t top,
                          const char *path,
                          const struct aether_spawn_options *options,
-                         uint64_t bootstrap,
+                         uint64_t bootstrap, uintptr_t modules,
                          struct aether_stack_layout *layout) {
     size_t required;
     int result = aether_stack_required(path, options, &required);
@@ -95,6 +95,8 @@ int aether_initial_stack(void *buffer, size_t capacity, uint64_t top,
     layout->auxv = layout->pointer + at * sizeof(*table);
     table[at++] = AETHER_AT_BOOTSTRAP;
     table[at++] = (uintptr_t)bootstrap;
+    table[at++] = AETHER_AT_MODULES;
+    table[at++] = modules;
     if (options->stack_size) {
         table[at++] = AETHER_AT_STACK_BASE;
         table[at++] = (uintptr_t)(top - options->stack_size);

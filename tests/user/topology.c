@@ -179,6 +179,10 @@ static int client(const struct aether_bootstrap *boot) {
     struct ambus_control reply;
     CHECK(answer(&port, AMBUS_REGISTER, "probe/spoof", NULL, &reply) ==
           AETHER_DENIED);
+    CHECK(!answer(&port, AMBUS_REGISTER, AMBUS_SESSION_PREFIX "probe/spoof",
+                  NULL, &reply));
+    CHECK(!answer(&port, AMBUS_LOOKUP, AMBUS_SESSION_PREFIX "probe/spoof", NULL,
+                  &reply));
     CHECK(answer(&port, AMBUS_ENUMERATE, "probe/", NULL, &reply) ==
           AETHER_NOT_FOUND);
     /* Repeated demand for a family must not duplicate existing children. */

@@ -575,6 +575,89 @@
         "boot": "fbcon"
       }
     },
+    "wayland": {
+      "mode": "smoke",
+      "expect": "wayland: ordered IPC and shared buffers passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@wayland",
+          "file /tests/wayland-server.elf @build/tests/wayland-server.elf",
+          "file /tests/wayland-client.elf @build/tests/wayland-client.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "wayland"
+      }
+    },
+    "weston": {
+      "mode": "smoke",
+      "expect": "weston-simple-shm: format presented",
+      "verify": "tests/run.py verify weston",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_weston_screendump)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@wayland",
+          "@weston"
+        ],
+        "boot": "weston"
+      }
+    },
+    "weston-desktop": {
+      "mode": "smoke",
+      "expect": "weston-simple-shm: format presented",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'with desktop-shell.so' --marker 'weston-simple-shm: format presented'",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@wayland",
+          "@weston"
+        ],
+        "boot": "weston-desktop"
+      }
+    },
+    "weston-ivi": {
+      "mode": "smoke",
+      "expect": "weston-simple-shm: format presented",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'with ivi-shell.so' --marker 'weston-simple-shm: format presented'",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@wayland",
+          "@weston"
+        ],
+        "boot": "weston-ivi"
+      }
+    },
+    "weston-lua": {
+      "mode": "smoke",
+      "expect": "weston-simple-shm: format presented",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'with lua-shell.so' --marker 'weston-simple-shm: format presented'",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@wayland",
+          "@weston"
+        ],
+        "boot": "weston-lua"
+      }
+    },
+    "weston-virgl": {
+      "mode": "smoke",
+      "gl": "1",
+      "expect": "weston: captured four SHM color bands from the framebuffer",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'VirGL composited Wayland buffers' --marker 'weston: captured four SHM color bands'",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@wayland",
+          "@weston",
+          "file /tests/weston-capture.elf @build/tests/weston-capture.elf"
+        ],
+        "boot": "weston-virgl"
+      }
+    },
     "drm": {
       "mode": "smoke",
       "expect": "drm: resources, dumb buffers and page flip passed",
@@ -851,6 +934,26 @@
       },
       "qmp_actions": "tests/fixtures/usb-rndis.json"
     },
+    "pipewire": {
+      "mode": "smoke",
+      "expect": "pipewire: native playback and capture passed",
+      "sound": "-audiodev none,id=snd0 -device virtio-sound-pci,audiodev=snd0",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/virtio-sound.elf @sysroot/drivers/virtio-sound.elf",
+          "file /drivers/ramfs.elf @sysroot/drivers/ramfs.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /lib/libport.so.1 @sysroot/usr/lib/libport.so.1",
+          "file /lib/libm.so.1 @sysroot/usr/lib/libm.so.1",
+          "file /lib/libpipewire-0.3.so.0 @sysroot/usr/lib/libpipewire-0.3.so.0",
+          "tree /usr/share/pipewire @sysroot/usr/share/pipewire",
+          "file /bin/pipewire @sysroot/usr/bin/pipewire",
+          "file /tests/pipewire.elf @build/tests/pipewire.elf"
+        ],
+        "boot": "pipewire"
+      }
+    },
     "sound": {
       "mode": "smoke",
       "expect": "sound: PCM protocol playback transfers passed",
@@ -981,6 +1084,75 @@
       "console": true,
       "expect": "native-9-passed",
       "timeout": "18"
+    },
+    "xwayland": {
+      "mode": "smoke",
+      "expect": "weston: captured rootless X11 window",
+      "verify": "tests/run.py verify xwayland",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_xwayland_screendump)",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@wayland",
+          "@xwayland",
+          "file /tests/xwayland.elf @build/tests/xwayland.elf",
+          "file /tests/weston-capture.elf @build/tests/weston-capture.elf"
+        ],
+        "boot": "xwayland"
+      }
+    },
+    "vulkan": {
+      "mode": "smoke",
+      "expect": "vulkan: compute, host visibility and fence reuse passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@wayland",
+          "@vulkan",
+          "file /lib/libxcb.so.1 @sysroot/usr/lib/libxcb.so.1",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /drivers/ramfs.elf @sysroot/drivers/ramfs.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/vulkan.elf @build/tests/vulkan.elf"
+        ],
+        "boot": "vulkan"
+      }
+    },
+    "mesa-wayland": {
+      "mode": "smoke",
+      "gl": "1",
+      "expect": "mesa: ordered EGL Wayland buffers passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@wayland",
+          "@mesa",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /lib/libEGL.so.1 @sysroot/usr/lib/libEGL.so.1",
+          "file /lib/libwayland-egl.so.1 @sysroot/usr/lib/libwayland-egl.so.1",
+          "file /lib/libz.so.1 @sysroot/usr/lib/libz.so.1",
+          "file /lib/libX11-xcb.so.1 @sysroot/usr/lib/libX11-xcb.so.1",
+          "file /lib/libxcb.so.1 @sysroot/usr/lib/libxcb.so.1",
+          "file /tests/mesa-wayland.elf @build/tests/mesa-wayland.elf"
+        ],
+        "boot": "mesa-wayland"
+      }
+    },
+    "mesa-glx": {
+      "mode": "smoke",
+      "gl": "1",
+      "expect": "mesa: GLX resize and interleaved X11 pixels passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "@wayland",
+          "@xwayland",
+          "file /tests/mesa-glx.elf @build/tests/mesa-glx.elf"
+        ],
+        "boot": "mesa-glx"
+      }
     }
   },
   "native": {
@@ -1079,6 +1251,41 @@
   },
   "profiles": {
     "files": {
+      "weston": [
+        "@vulkan",
+        "file /drivers/display.elf @sysroot/drivers/display.elf",
+        "file /drivers/ps2.elf @sysroot/drivers/ps2.elf",
+        "file /drivers/ramfs.elf @sysroot/drivers/ramfs.elf",
+        "file /lib/libpixman-1.so.0 @sysroot/usr/lib/libpixman-1.so.0",
+        "file /lib/libxkbcommon.so.0 @sysroot/usr/lib/libxkbcommon.so.0",
+        "file /lib/liblua.so.5.5 @sysroot/usr/lib/liblua.so.5.5",
+        "file /lib/libweston-16.so.0 @sysroot/usr/lib/libweston-16.so.0",
+        "tree /usr/share/xkeyboard-config-2 @sysroot/usr/share/xkeyboard-config-2",
+        "file /usr/libexec/weston-desktop-shell @sysroot/usr/bin/weston-desktop-shell",
+        "file /bin/weston @sysroot/usr/bin/weston",
+        "file /bin/weston-simple-shm @sysroot/usr/bin/weston-simple-shm",
+        "file /bin/weston-terminal @sysroot/usr/bin/weston-terminal",
+        "file /etc/aether/boot.conf @generated/boot.conf",
+        "file /lib/libz.so.1 @sysroot/usr/lib/libz.so.1 0755",
+        "file /lib/libpng16.so.16 @sysroot/usr/lib/libpng16.so.16 0755",
+        "file /lib/libfreetype.so.6 @sysroot/usr/lib/libfreetype.so.6 0755",
+        "file /lib/libexpat.so.1 @sysroot/usr/lib/libexpat.so.1 0755",
+        "file /lib/libfontconfig.so.1 @sysroot/usr/lib/libfontconfig.so.1 0755",
+        "file /lib/libxcb.so.1 @sysroot/usr/lib/libxcb.so.1 0755",
+        "file /lib/libcairo.so.2 @sysroot/usr/lib/libcairo.so.2 0755",
+        "file /etc/fonts/fonts.conf @sysroot/etc/fonts/fonts.conf 0644",
+        "tree /usr/share/icons @sysroot/usr/share/icons 0644",
+        "tree /usr/share/X11/locale @sysroot/usr/share/X11/locale 0644",
+        "tree /usr/share/fonts @sysroot/usr/share/fonts 0644",
+        "tree /usr/share/weston @sysroot/usr/share/weston 0644",
+        "file /lib/libwayland-cursor.so.0 @sysroot/usr/lib/libwayland-cursor.so.0"
+      ],
+      "wayland": [
+        "file /lib/libport.so.1 @sysroot/usr/lib/libport.so.1",
+        "file /lib/libm.so.1 @sysroot/usr/lib/libm.so.1",
+        "file /lib/libwayland-client.so.0 @sysroot/usr/lib/libwayland-client.so.0",
+        "file /lib/libwayland-server.so.0 @sysroot/usr/lib/libwayland-server.so.0"
+      ],
       "native": [
         "file /sbin/init.elf @sysroot/sbin/init.elf",
         "file /sbin/ambus.elf @sysroot/sbin/ambus.elf",
@@ -1086,9 +1293,37 @@
       ],
       "console": [
         "file /drivers/console.elf @sysroot/drivers/console.elf"
+      ],
+      "vulkan": [
+        "config MESA||VULKAN file /lib/libX11-xcb.so.1 @sysroot/usr/lib/libX11-xcb.so.1",
+        "config VULKAN file /lib/libvulkan.so.1 @sysroot/usr/lib/libvulkan.so.1 0755",
+        "config VULKAN file /lib/libvulkan_virtio.so @sysroot/usr/lib/libvulkan_virtio.so 0755",
+        "config VULKAN file /lib/libvulkan_swiftshader.so @sysroot/usr/lib/libvulkan_swiftshader.so 0755",
+        "config VULKAN tree /usr/share/vulkan @sysroot/usr/share/vulkan 0644"
+      ],
+      "mesa": [
+        "config MESA file /lib/libX11.so.6 @sysroot/usr/lib/libX11.so.6",
+        "config MESA file /lib/libXext.so.6 @sysroot/usr/lib/libXext.so.6",
+        "config MESA file /lib/libXxf86vm.so.1 @sysroot/usr/lib/libXxf86vm.so.1",
+        "config MESA file /lib/libGL.so.1 @sysroot/usr/lib/libGL.so.1",
+        "config MESA file /lib/libgallium_dri.so @sysroot/usr/lib/libgallium_dri.so"
+      ],
+      "xwayland": [
+        "@weston",
+        "@mesa",
+        "file /bin/Xwayland @sysroot/usr/bin/Xwayland",
+        "file /usr/share/X11/default.xkm @sysroot/usr/share/X11/default.xkm"
       ]
     },
     "boot": {
+      "weston-platform": [
+        "@native",
+        "bind fs/root match=virtual archive auto /drivers/ramfs.elf",
+        "bind input/0 match=platform:ps2 auto /drivers/ps2.elf",
+        "bind display/0 match=virtio:16 auto /drivers/display.elf",
+        "await fs/root",
+        "await display/0"
+      ],
       "native": [
         "bus /sbin/ambus.elf",
         "bind platform/dtb match=dtb auto /drivers/dtb.elf"
@@ -1146,6 +1381,43 @@
       "@native",
       "bind block/* match=virtio:2 on=usb/device/* /drivers/blockserver.elf",
       "bind display/0 match=virtio:16 auto /drivers/display.elf"
+    ],
+    "wayland": [
+      "@native",
+      "program /tests/wayland-server.elf",
+      "await session/wayland/wayland-0",
+      "program /tests/wayland-client.elf"
+    ],
+    "weston": [
+      "@weston-platform",
+      "program /bin/weston",
+      "await session/wayland/wayland-0",
+      "program /bin/weston-simple-shm -F XRGB8888"
+    ],
+    "weston-desktop": [
+      "@weston-platform",
+      "program /bin/weston --shell=desktop-shell.so",
+      "await session/wayland/wayland-0",
+      "program /bin/weston-simple-shm -F XRGB8888"
+    ],
+    "weston-ivi": [
+      "@weston-platform",
+      "program /bin/weston --shell=ivi-shell.so",
+      "await session/wayland/wayland-0",
+      "program /bin/weston-simple-shm -F XRGB8888"
+    ],
+    "weston-lua": [
+      "@weston-platform",
+      "program /bin/weston --shell=lua-shell.so",
+      "await session/wayland/wayland-0",
+      "program /bin/weston-simple-shm -F XRGB8888"
+    ],
+    "weston-virgl": [
+      "@weston-platform",
+      "program /bin/weston --debug --renderer=virgl",
+      "await session/wayland/wayland-0",
+      "program /bin/weston-simple-shm -F XRGB8888",
+      "program /tests/weston-capture.elf"
     ],
     "drm": [
       "@native",
@@ -1220,6 +1492,16 @@
       "await net/0",
       "bind test/usb per=usb/device/* filter=usb:v0627p0001* admin archive auto /tests/lcompat-usb-driver.elf"
     ],
+    "pipewire": [
+      "@native",
+      "bind fs/root match=virtual archive auto /drivers/ramfs.elf",
+      "bind sound/0 match=virtio:25 auto /drivers/virtio-sound.elf",
+      "await fs/root",
+      "await sound/0",
+      "program /bin/pipewire",
+      "await session/pipewire/pipewire-0",
+      "program /tests/pipewire.elf"
+    ],
     "sound": [
       "@native",
       "bind sound/0 match=virtio:25 /drivers/virtio-sound.elf",
@@ -1265,6 +1547,34 @@
     "snapshot": [
       "bus /sbin/ambus.elf",
       "program /tests/snapshot.elf"
+    ],
+    "xwayland": [
+      "@weston-platform",
+      "program /bin/weston --xwayland --shell=desktop-shell.so --debug",
+      "await session/x11/0",
+      "program /tests/xwayland.elf",
+      "await session/tests/xcb-drawn",
+      "program /tests/weston-capture.elf --x11"
+    ],
+    "vulkan": [
+      "@native",
+      "bind fs/root match=virtual archive auto /drivers/ramfs.elf",
+      "bind display/0 match=virtio:16 auto /drivers/display.elf",
+      "await fs/root",
+      "await display/0",
+      "program /tests/vulkan.elf"
+    ],
+    "mesa-wayland": [
+      "@native",
+      "bind display/0 match=virtio:16 auto /drivers/display.elf",
+      "await display/0",
+      "program /tests/mesa-wayland.elf"
+    ],
+    "mesa-glx": [
+      "@weston-platform",
+      "program /bin/weston --xwayland --shell=desktop-shell.so --debug",
+      "await session/x11/0",
+      "program /tests/mesa-glx.elf"
     ]
   },
   "source_groups": {
@@ -1333,12 +1643,80 @@
         "sys"
       ]
     },
+    "weston-capture": {
+      "profile": "port",
+      "generate": [
+        {
+          "tool": "{sysroot}/usr/libexec/wayland-scanner",
+          "args": [
+            "client-header",
+            "{sysroot}/usr/share/weston/weston-output-capture.xml",
+            "{output}/weston-capture.h"
+          ]
+        },
+        {
+          "tool": "{sysroot}/usr/libexec/wayland-scanner",
+          "args": [
+            "private-code",
+            "{sysroot}/usr/share/weston/weston-output-capture.xml",
+            "{output}/weston-capture.c"
+          ]
+        }
+      ],
+      "sources": [
+        "tests/user/weston-capture.c",
+        "{output}/weston-capture.c"
+      ],
+      "cflags": [
+        "-I{output}"
+      ],
+      "shared": [
+        "libwayland-client.so.0"
+      ],
+      "libraries": [
+        "port",
+        "native",
+        "sys"
+      ]
+    },
+    "wayland-server": {
+      "profile": "port",
+      "sources": [
+        "tests/user/wayland.c"
+      ],
+      "cflags": [
+        "-DSERVER"
+      ],
+      "shared": [
+        "libwayland-server.so.0"
+      ],
+      "libraries": [
+        "port",
+        "native",
+        "sys"
+      ]
+    },
+    "wayland-client": {
+      "profile": "port",
+      "sources": [
+        "tests/user/wayland.c"
+      ],
+      "shared": [
+        "libwayland-client.so.0"
+      ],
+      "libraries": [
+        "port",
+        "native",
+        "sys"
+      ]
+    },
     "drm": {
       "profile": "native",
       "sources": [
         "tests/user/drm.c"
       ],
       "libraries": [
+        "virtio-gpu",
         "drmdrv",
         "native",
         "driver",
@@ -1351,6 +1729,7 @@
         "tests/user/virgl.c"
       ],
       "libraries": [
+        "virtio-gpu",
         "drmdrv",
         "native",
         "driver",
@@ -1524,6 +1903,30 @@
         "sys"
       ]
     },
+    "pipewire": {
+      "profile": "port",
+      "sources": [
+        "tests/user/pipewire.c"
+      ],
+      "objects": [
+        "{sysroot}/usr/lib/libsnd.a"
+      ],
+      "cflags": [
+        "-std=gnu11",
+        "-D_GNU_SOURCE",
+        "-D_POSIX_C_SOURCE=200809L",
+        "-D__LOCALE_C_ONLY"
+      ],
+      "shared": [
+        "libpipewire-0.3.so.0"
+      ],
+      "libraries": [
+        "port",
+        "driver",
+        "native",
+        "sys"
+      ]
+    },
     "sound": {
       "profile": "native",
       "sources": [
@@ -1578,6 +1981,90 @@
         "tests/user/snapshot.c"
       ],
       "libraries": [
+        "native",
+        "sys"
+      ]
+    },
+    "xwayland": {
+      "profile": "port",
+      "sources": [
+        "tests/user/xwayland.c"
+      ],
+      "shared": [
+        "libxcb.so.1"
+      ],
+      "libraries": [
+        "port",
+        "native",
+        "sys"
+      ]
+    },
+    "vulkan": {
+      "profile": "port",
+      "config": "VULKAN",
+      "generate": [
+        {
+          "tool": "{sysroot}/usr/libexec/glslang",
+          "args": [
+            "tests/user/vulkan.comp",
+            "--quiet",
+            "-V",
+            "--variable-name",
+            "program",
+            "-x",
+            "-o",
+            "{output}/vulkan-shader.h"
+          ]
+        }
+      ],
+      "sources": [
+        "tests/user/vulkan.c"
+      ],
+      "cflags": [
+        "-I{output}"
+      ],
+      "shared": [
+        "libvulkan.so.1"
+      ],
+      "libraries": [
+        "port",
+        "native",
+        "sys"
+      ]
+    },
+    "mesa-wayland": {
+      "profile": "port",
+      "config": "MESA",
+      "sources": [
+        "tests/user/mesa-wayland.c"
+      ],
+      "shared": [
+        "libGL.so.1",
+        "libEGL.so.1",
+        "libwayland-client.so.0",
+        "libwayland-server.so.0",
+        "libwayland-egl.so.1"
+      ],
+      "libraries": [
+        "port",
+        "native",
+        "sys"
+      ]
+    },
+    "mesa-glx": {
+      "profile": "port",
+      "config": "MESA",
+      "sources": [
+        "tests/user/mesa-glx.c"
+      ],
+      "shared": [
+        "libGL.so.1",
+        "libX11.so.6",
+        "libX11-xcb.so.1",
+        "libxcb.so.1"
+      ],
+      "libraries": [
+        "port",
         "native",
         "sys"
       ]

@@ -120,31 +120,42 @@ static int serve(struct volume *v, aether_handle_t bus) {
         .features = (features & BLOCK_COMMIT) ? AETHER_FS_MUTATE : 0,
         .attach = attach,
         .control = command};
-    char name[AMBUS_NAME_SIZE], alias[AMBUS_NAME_SIZE];
+    char name[AMBUS_NAME_SIZE], aliases[2][AMBUS_NAME_SIZE];
     aether_block_name(name, "fs", v->disk.identifier,
                       (features & BLOCK_STABLE_ID) != 0);
-    usnprintf(alias, sizeof(alias), "fs/%u", v->disk.index);
+    usnprintf(aliases[0], sizeof(aliases[0]), "fs/%u", v->disk.index);
+    /* The filesystem UUID belongs to the volume, independently of how
+     * its disk is enumerated or which partition it occupies. */
+    const uint8_t *uuid = v->fs.superblock + 104;
+    size_t alias_count = 1;
+    if (memcmp(uuid, (const uint8_t[16]){0}, 16))
+        aether_block_name(aliases[alias_count++], "volume", uuid, true);
     struct device_server server;
     int status = device_server_open(&server, bus, name, &ops);
     if (status)
         return status;
     server.context = v;
-    bool advertised = false;
+    size_t advertised = 0;
     while (!status && !aether_channel_status(v->disk.device.channel)) {
         status = device_server_poll(&server);
-        if (!status && server.registered && !advertised) {
-            status = ambus_register(bus, server.port.channel, alias, 2);
-            advertised = !status;
-            if (status == AETHER_BUSY)
+        while (!status && server.registered && advertised < alias_count) {
+            status = ambus_register(bus, server.port.channel,
+                                    aliases[advertised], 2 + advertised);
+            if (status == AETHER_BUSY) {
                 status = AETHER_OK;
+                break;
+            }
+            if (!status)
+                ++advertised;
         }
         if (!status)
             status = device_server_wait(
                 &server, (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
                              UINT64_C(250000000));
     }
-    if (advertised)
-        (void)ambus_unregister(bus, server.port.channel, alias, 0);
+    while (advertised)
+        (void)ambus_unregister(bus, server.port.channel, aliases[--advertised],
+                               0);
     (void)ambus_unregister(bus, server.port.channel, name, 0);
     device_server_close(&server);
     return status;

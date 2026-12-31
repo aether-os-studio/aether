@@ -11,6 +11,11 @@ static size_t bytes;
 static unsigned mappings, wakeups;
 void *umalloc(size_t size) { return malloc(size); }
 void ufree(void *pointer) { free(pointer); }
+int64_t aether_memory_create_shared(size_t size, uint32_t protections) {
+    assert(size == bytes);
+    assert(protections == (AETHER_PROT_READ | AETHER_PROT_WRITE));
+    return 1;
+}
 int64_t aether_map(const struct aether_map_options *options) {
     assert(options->flags == AETHER_MAP_SHARED && options->memory == 1);
     assert(options->length == bytes);
@@ -89,8 +94,14 @@ static void fifo(void) {
     assert(backing);
     memset(backing, 0, bytes);
     struct device_lane *tx = NULL, *rx = NULL;
-    assert(!device_lane_map(&tx, 8, DEVICE_TO_DRIVER, true, capacity, 1));
-    assert(!device_lane_map(&rx, 8, DEVICE_TO_DRIVER, false, capacity, 1));
+    struct device_cap cap;
+    assert(!device_lane_create(&rx, 8, DEVICE_TO_DRIVER, AETHER_PAGE_SIZE + 1,
+                               &cap));
+    assert(cap.length == bytes && cap.handle == 1);
+    assert(cap.rights ==
+           (AETHER_RIGHT_READ | AETHER_RIGHT_WRITE | AETHER_RIGHT_MAP));
+    assert(
+        !device_lane_map(&tx, 8, DEVICE_TO_DRIVER, true, capacity, cap.handle));
     assert(!device_window(rx, 0, 1));
     struct shared *area = backing;
     uint32_t start = UINT32_MAX - 15;
@@ -99,6 +110,8 @@ static void fifo(void) {
     void *data;
     size_t length;
     struct aether_futex_wait word[DEVICE_WAIT_WORDS];
+    assert(!device_available(tx, &length) && length == capacity);
+    assert(!device_available(rx, &length) && length == 0);
     assert(device_span(rx, &data, &length) == AETHER_BUSY);
     assert(device_wait(rx, 42) == AETHER_TIMED_OUT);
     assert(!area->produced.waiting);

@@ -167,7 +167,7 @@ libdrmdrv)
 	mkdir -p "$DESTDIR/usr/lib" "$DESTDIR/usr/include"
 	# shellcheck disable=SC2086
 	"$AETHER_AR" rcs "$DESTDIR/usr/lib/libdrmdrv.a" $objects
-	cp "$root/drivers/gpu/libdrmdrv/include/drmdrv.h" "$DESTDIR/usr/include/"
+	cp "$root/drivers/gpu/libdrmdrv/include/"*.h "$DESTDIR/usr/include/"
 	;;
 libsnd)
 	CPPFLAGS="-I$root/drivers/sound/libsnd/include $CPPFLAGS"

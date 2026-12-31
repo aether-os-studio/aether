@@ -86,6 +86,19 @@ int device_attach(struct device_session *session, uint32_t key,
 int device_detach(struct device_session *session, uint32_t key);
 struct device_lane *device_lane_find(struct device_lane *lanes, uint32_t key);
 
+/* A native channel may exchange a lane directly, without a session.
+ * The creator owns the returned capability. The importer borrows it. */
+int device_lane_create(struct device_lane **lanes, uint32_t key,
+                       enum device_direction direction, size_t minimum,
+                       struct device_cap *result);
+int device_lane_map(struct device_lane **lanes, uint32_t key,
+                    enum device_direction direction, bool client,
+                    size_t capacity, aether_handle_t handle);
+void device_lanes_close(struct device_lane **lanes);
+
+/* Available data or free space including both sides of the wrap. */
+int device_available(struct device_lane *lane, size_t *length);
+
 /* Borrow contiguous bytes directly in the mapping. Advance publishes a filled
  * span (producer) or releases a consumed span (consumer). A wrap can require
  * two spans. Empty/full returns AETHER_BUSY. */

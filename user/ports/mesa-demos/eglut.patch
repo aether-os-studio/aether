@@ -1,0 +1,135 @@
+--- a/eglut.c
++++ b/eglut.c
+@@ -27,7 +27,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <stdarg.h>
+-#include <sys/time.h>
++#include <time.h>
+ 
+ #include "EGL/egl.h"
+ #include "EGL/eglext.h"
+@@ -60,24 +60,18 @@
+ }
+ 
+ /* return current time (in milliseconds) */
+-int
++int64_t
+ _eglutNow(void)
+ {
+-   struct timeval tv;
+-#ifdef __VMS
+-   (void) gettimeofday(&tv, NULL );
+-#else
+-   struct timezone tz;
+-   (void) gettimeofday(&tv, &tz);
+-#endif
+-   return tv.tv_sec * 1000 + tv.tv_usec / 1000;
++   struct timespec now;
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   return now.tv_sec * 1000 + now.tv_nsec / 1000000;
+ }
+ 
+ static void
+ _eglutDestroyWindow(struct eglut_window *win)
+ {
+-   if (_eglut->surface_type != EGL_PBUFFER_BIT)
+-      eglDestroySurface(_eglut->dpy, win->surface);
++   eglDestroySurface(_eglut->dpy, win->surface);
+ 
+    _eglutNativeFiniWindow(win);
+ 
+@@ -198,9 +192,17 @@
+ {
+    int i;
+ 
++   const char *vblank = getenv("vblank_mode");
++   _eglut->unthrottled = vblank && !strcmp(vblank, "0");
+    for (i = 1; i < argc; i++) {
+-      if (strcmp(argv[i], "-display") == 0)
++      if (strcmp(argv[i], "-display") == 0 && i + 1 < argc)
+          _eglut->display_name = argv[++i];
++      else if (!strcmp(argv[i], "-swap-interval") && i + 1 < argc) {
++         const char *interval = argv[++i];
++         if (strcmp(interval, "0") && strcmp(interval, "1"))
++            _eglutFatal("-swap-interval requires 0 or 1");
++         _eglut->unthrottled = !strcmp(interval, "0");
++      }
+       else if (strcmp(argv[i], "-info") == 0) {
+          _eglut->verbose = 1;
+       }
+@@ -253,6 +255,8 @@
+    _eglut->redisplay = 1;
+ }
+ 
++static void _eglutFini(void);
++
+ void
+ eglutMainLoop(void)
+ {
+@@ -264,7 +268,19 @@
+    if (win->reshape_cb)
+       win->reshape_cb(win->native.width, win->native.height);
+ 
++   if (_eglut->verbose) {
++      typedef const unsigned char *(*get_string_fn)(unsigned);
++      get_string_fn get_string = (get_string_fn)eglGetProcAddress("glGetString");
++      if (get_string) {
++         printf("GL_RENDERER = %s\n", get_string(0x1f01));
++         printf("GL_VERSION = %s\n", get_string(0x1f02));
++      }
++      fflush(stdout);
++   }
+    _eglutNativeEventLoop();
++   if (_eglut->current)
++      eglutDestroyWindow(_eglut->current->index);
++   _eglutFini();
+ }
+ 
+ static void
+@@ -279,12 +295,14 @@
+ {
+    struct eglut_window *window = _eglut->current;
+ 
+-   if (window->index != win)
++   if (!window || window->index != win)
+       return;
+ 
+    eglMakeCurrent(_eglut->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+ 
+-   _eglutDestroyWindow(_eglut->current);
++   _eglutDestroyWindow(window);
++   _eglut->current = NULL;
++   free(window);
+ }
+ 
+ static void
+--- a/eglutint.h
++++ b/eglutint.h
+@@ -30,6 +30,7 @@
+ #include "eglut.h"
+ 
+ struct eglut_window {
++   void *platform;
+    EGLConfig config;
+    EGLContext context;
+ 
+@@ -58,7 +59,8 @@
+    int window_width, window_height;
+    const char *display_name;
+    int verbose;
+-   int init_time;
++   int unthrottled;
++   int64_t init_time;
+ 
+    EGLUTidleCB idle_cb;
+ 
+@@ -81,7 +83,7 @@
+ void
+ _eglutFatal(char *format, ...);
+ 
+-int
++int64_t
+ _eglutNow(void);
+ 
+ void

@@ -23,6 +23,7 @@
 #define PCI_CAP_VIRTIO_NOTIFY 2U
 #define PCI_CAP_VIRTIO_ISR 3U
 #define PCI_CAP_VIRTIO_DEVICE 4U
+#define PCI_CAP_VIRTIO_SHARED 8U
 
 #define COMMON_DEVICE_FEATURE_SELECT 0x00
 #define COMMON_DEVICE_FEATURE 0x04
@@ -46,8 +47,8 @@
 
 struct pci_region {
     uint8_t bar;
-    uint32_t offset;
-    uint32_t length;
+    uint64_t offset;
+    uint64_t length;
     uint32_t multiplier;
     bool found;
 };
@@ -240,7 +241,7 @@ static const struct virtio_transport_ops pci_ops = {
 };
 
 static bool find_region(const uint8_t *config, uint8_t wanted,
-                        struct pci_region *out) {
+                        uint8_t region_id, struct pci_region *out) {
     if ((read16(config, PCI_STATUS) & PCI_STATUS_CAPABILITIES) == 0)
         return false;
     uint8_t offset = (uint8_t)(read8(config, PCI_CAPABILITIES) & 0xfcU);
@@ -249,7 +250,9 @@ static bool find_region(const uint8_t *config, uint8_t wanted,
         visited[offset / sizeof(uint32_t)] = true;
         uint8_t id = read8(config, offset);
         uint8_t next = (uint8_t)(read8(config, offset + 1) & 0xfcU);
-        if (id == PCI_CAP_VENDOR && read8(config, offset + 3) == wanted) {
+        if (id == PCI_CAP_VENDOR && read8(config, offset + 3) == wanted &&
+            (wanted != PCI_CAP_VIRTIO_SHARED ||
+             read8(config, offset + 5) == region_id)) {
             uint8_t length = read8(config, offset + 2);
             if (length < (wanted == PCI_CAP_VIRTIO_NOTIFY ? 20 : 16) ||
                 (size_t)offset + length > PCI_HEADER_SIZE)
@@ -260,12 +263,45 @@ static bool find_region(const uint8_t *config, uint8_t wanted,
             out->multiplier = wanted == PCI_CAP_VIRTIO_NOTIFY
                                   ? read32(config, offset + 16)
                                   : 0;
+            if (wanted == PCI_CAP_VIRTIO_SHARED) {
+                if (length < 24)
+                    return false;
+                out->offset |= (uint64_t)read32(config, offset + 16) << 32;
+                out->length |= (uint64_t)read32(config, offset + 20) << 32;
+            }
             out->found = true;
             return true;
         }
         offset = next;
     }
     return false;
+}
+
+int virtio_pci_shared_region(aether_handle_t authority,
+                             const struct aether_device_info *function,
+                             uint8_t id, struct virtio_shared_region *out) {
+    if (!function || function->kind != AETHER_DEVICE_PCI_BAR || !out)
+        return AETHER_INVALID;
+    uint8_t config[PCI_HEADER_SIZE];
+    int status = snapshot(authority, function->index, config);
+    if (status)
+        return status;
+    struct pci_region r;
+    if (!find_region(config, PCI_CAP_VIRTIO_SHARED, id, &r))
+        return AETHER_NOT_FOUND;
+    struct aether_device_info bar;
+    status = ddi_find_bar(function, r.bar, &bar);
+    if (status)
+        return status;
+    if (!r.length || r.offset > bar.size || r.length > bar.size - r.offset ||
+        ((r.offset | r.length | bar.address) & (AETHER_PAGE_SIZE - 1)))
+        return AETHER_INVALID;
+    int64_t handle = ddi_open(authority, bar.index);
+    if (handle < 0)
+        return (int)handle;
+    *out = (struct virtio_shared_region){(aether_handle_t)handle, r.offset,
+                                         r.length};
+    return AETHER_OK;
 }
 
 int virtio_pci_open(struct virtio_transport *transport,
@@ -283,10 +319,10 @@ int virtio_pci_open(struct virtio_transport *transport,
     struct pci_region notify = {0};
     struct pci_region isr = {0};
     struct pci_region device = {0};
-    (void)find_region(config, PCI_CAP_VIRTIO_COMMON, &common);
-    (void)find_region(config, PCI_CAP_VIRTIO_NOTIFY, &notify);
-    (void)find_region(config, PCI_CAP_VIRTIO_ISR, &isr);
-    (void)find_region(config, PCI_CAP_VIRTIO_DEVICE, &device);
+    (void)find_region(config, PCI_CAP_VIRTIO_COMMON, 0, &common);
+    (void)find_region(config, PCI_CAP_VIRTIO_NOTIFY, 0, &notify);
+    (void)find_region(config, PCI_CAP_VIRTIO_ISR, 0, &isr);
+    (void)find_region(config, PCI_CAP_VIRTIO_DEVICE, 0, &device);
     if (!common.found || !notify.found) {
         result = AETHER_NOT_SUPPORTED;
         goto release;
@@ -355,8 +391,8 @@ int virtio_pci_open(struct virtio_transport *transport,
         *registers[i] = (volatile uint8_t *)(window->registers + r->offset);
     }
     transport->device = transport->windows[slot[0]].device;
-    transport->notify_size = notify.length;
-    transport->config_size = device.length;
+    transport->notify_size = (uint32_t)notify.length;
+    transport->config_size = (uint32_t)device.length;
     transport->notify_off_multiplier = notify.multiplier;
     transport->ops = &pci_ops;
     transport->device_id = type;

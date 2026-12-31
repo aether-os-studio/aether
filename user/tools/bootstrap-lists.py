@@ -14,6 +14,7 @@ indented below it. This parser refuses unknown entry shapes instead of
 returning a quietly incomplete package graph.
 
 usage: bootstrap-lists.py (native-packages | port-packages | port-sources)
+       bootstrap-lists.py source-path NAME
        bootstrap-lists.py invalidate BUILD_ROOT ARCH
 """
 
@@ -135,6 +136,8 @@ def entries():
             key, _, value = stripped.strip().partition(": ")
             if key in ("from_source", "subdir"):
                 current[key] = value
+            elif key == "labels":
+                current[key] = set(re.findall(r"[\w-]+", value))
             elif key in ("git", "url"):
                 # A source that has to be fetched rather than one that is a
                 # directory of this repository; see 10-sources.yml.
@@ -188,8 +191,12 @@ def input_paths(package, arch):
     elif script == "build-libport.sh":
         paths.extend((ROOT / "tools/toolchain.sh", REPO_ROOT / "sys/libport",
                       REPO_ROOT / "sys/libsys/arch" / arch / "start.S"))
-    elif script == "build-port.sh":
+    elif script in ("build-port.sh", "build-media.sh"):
         paths.extend((ROOT / "tools/toolchain.sh", ROOT / "ports" / args[1]))
+        if args[1] in ("mesa", "mesa-venus", "mesa-demos"):
+            paths.append(ROOT / "tools/meson-media.sh")
+        if args[1] == "mesa-venus":
+            paths.append(ROOT / "ports/mesa/native.patch")
     elif script == "build-lcompat-runtime.sh":
         port = REPO_ROOT / "drivers" / args[1]
         paths.extend((REPO_ROOT / "drivers/lcompat/lkl", REPO_ROOT / "drivers/libcdev/include", port / "configure.sh",
@@ -312,6 +319,17 @@ def read_state(build_root):
 def drop_package(build_root, name):
     if "/" in name or name in (".", ".."):
         raise ShapeError(f"invalid package name: {name!r}")
+    # xbstrap overlays a new package on the old sysroot. Retired SDK
+    # headers must not shadow the headers supplied by a different package.
+    includes = Path("usr/include")
+    package = build_root / "packages" / name
+    for source in (package / includes).rglob("*"):
+        if not source.is_file():
+            continue
+        installed = build_root / "sysroot" / source.relative_to(package)
+        if installed.is_file() and (installed.samefile(source) or
+                                    installed.read_bytes() == source.read_bytes()):
+            installed.unlink()
     for path in (build_root / "packages" / name,
                  build_root / "pkg-builds" / name,
                  build_root / "sysroot/etc/xbstrap" / f"{name}.installed"):
@@ -377,6 +395,16 @@ def affected_packages(packages, changed, private=frozenset()):
 
 def invalidate(build_root, arch):
     packages, sources, signatures, source_patches = package_state(arch)
+    # Mutually exclusive variants can install the same soname. Reinstall a
+    # cached variant after a configuration switch, even if it didn't change.
+    site = build_root / "bootstrap-site.yml"
+    if site.is_file():
+        ban = re.search(r"^  ban: \[([^\]]*)\]", site.read_text(), re.MULTILINE)
+        banned = set(re.findall(r"[\w-]+", ban[1])) if ban else set()
+        for package in packages:
+            if package.get("labels", set()) & banned:
+                marker = build_root / "sysroot/etc/xbstrap" / (package["name"] + ".installed")
+                marker.unlink(missing_ok=True)
     previous = read_state(build_root)
     old_signatures = previous.get("packages", {})
     changed = ({name for name, signature in signatures.items()
@@ -417,6 +445,12 @@ def main(argv):
     if len(argv) == 4 and argv[1] == "invalidate":
         invalidate(Path(argv[2]).resolve(), argv[3])
         return 0
+    if len(argv) == 3 and argv[1] == "source-path":
+        for source in entries():
+            if source["section"] == "sources" and source["name"] == argv[2]:
+                print(source_path(source))
+                return 0
+        raise ShapeError(f"unknown source {argv[2]}")
     if len(argv) != 2:
         sys.stderr.write(__doc__)
         return 2

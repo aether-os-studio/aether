@@ -3,6 +3,7 @@
 #include <stdint.h>
 typedef intptr_t ssize_t;
 typedef int pid_t;
+typedef struct port_thread *pthread_t;
 typedef unsigned int uid_t, gid_t, mode_t, nlink_t;
 typedef int64_t time_t, off_t, blkcnt_t;
 typedef int64_t clock_t;

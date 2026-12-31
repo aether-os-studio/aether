@@ -209,8 +209,10 @@ static int64_t prepare_image(const struct aether_image_source *source,
         result = handles;
         goto release;
     }
+    uintptr_t modules = 0;
     if (image.dynamic_size)
-        result = image_link((uint64_t)space, &image, image_limit, source);
+        result =
+            image_link((uint64_t)space, &image, image_limit, source, &modules);
     else
         result = install_image((uint64_t)space, &image, page, source);
     if (result != AETHER_OK)
@@ -282,7 +284,7 @@ static int64_t prepare_image(const struct aether_image_source *source,
     if (result == AETHER_OK) {
         result = aether_initial_stack((void *)(uintptr_t)window, initial_size,
                                       stack_top, path, &stack_options, argument,
-                                      &layout);
+                                      modules, &layout);
         int unmapped = aether_unmap(0, (uint64_t)window, initial_size);
         if (result == AETHER_OK)
             result = unmapped;

@@ -81,9 +81,18 @@ static unsigned long number(const char *s, unsigned long limit, bool suffix) {
     unsigned factor = 1;
     if (suffix && *end && !end[1]) {
         switch (*end) {
-        case 'b': factor = 512; ++end; break;
-        case 'k': factor = 1024; ++end; break;
-        case 'm': factor = 1024 * 1024; ++end; break;
+        case 'b':
+            factor = 512;
+            ++end;
+            break;
+        case 'k':
+            factor = 1024;
+            ++end;
+            break;
+        case 'm':
+            factor = 1024 * 1024;
+            ++end;
+            break;
         }
     }
     if (errno || !isdigit(*s) || *end || n > limit / factor)
@@ -116,9 +125,7 @@ FILE *fopen_or_warn_stdin(const char *path) {
     return file;
 }
 
-int fclose_if_not_stdin(FILE *file) {
-    return file == stdin ? 0 : fclose(file);
-}
+int fclose_if_not_stdin(FILE *file) { return file == stdin ? 0 : fclose(file); }
 
 ssize_t safe_read(int fd, void *buffer, size_t size) {
     ssize_t n;

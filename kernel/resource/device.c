@@ -365,6 +365,9 @@ struct memory *device_open(struct memory *authority, uint32_t index,
             memory->pages[page] = phys_to_virt(start + page * PAGE_SIZE);
         memory->physical = start;
         memory->kind = MEMORY_DEVICE;
+        memory->cache_mode = (descriptor->flags & DEVICE_WRITE_COMBINE)
+                                 ? AETHER_SLICE_WRITE_COMBINE
+                                 : AETHER_SLICE_UNCACHED;
     } else {
         memory->size = (size_t)descriptor->info.size;
         memory->physical = descriptor->info.address;
@@ -621,15 +624,6 @@ int device_dma_sync(struct memory *memory, size_t offset, size_t length,
     return AETHER_OK;
 }
 
-bool device_write_combine(const struct memory *memory) {
-    if (memory->slice_source != NULL &&
-        memory->slice_cache != AETHER_SLICE_DEFAULT)
-        return memory->slice_cache == AETHER_SLICE_WRITE_COMBINE;
-    if (memory->kind != MEMORY_DEVICE || memory->device == NULL)
-        return false;
-    return (memory->device->descriptor.flags & DEVICE_WRITE_COMBINE) != 0;
-}
-
 int device_config_access(struct memory *memory, uint32_t offset, uint32_t width,
                          uint32_t *value, bool write) {
     if (memory == NULL || memory->kind != MEMORY_DEVICE ||
@@ -699,7 +693,7 @@ struct memory *device_gather(struct memory *source,
     if (source->kind != MEMORY_DEVICE && source->kind != MEMORY_DMA)
         return NULL;
     *error = AETHER_INVALID;
-    if (!count || cache > AETHER_SLICE_WRITE_COMBINE ||
+    if (!count || cache > AETHER_SLICE_CACHED ||
         (protections & ~source->protections) != 0 ||
         (protections & AETHER_PROT_EXECUTE) != 0)
         return NULL;
@@ -737,7 +731,8 @@ struct memory *device_gather(struct memory *source,
     memory->device = source->kind == MEMORY_DEVICE ? source->device : NULL;
     memory->physical = virt_to_phys(memory->pages[0]);
     memory->protections = protections;
-    memory->slice_cache = cache;
+    memory->cache_mode =
+        cache == AETHER_SLICE_DEFAULT ? source->cache_mode : cache;
     if (!resource_get(&source->resource)) {
         (void)heap_free(memory->pages);
         (void)heap_free(memory);

@@ -3,6 +3,7 @@
 
 #include <aether/types.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stddef.h>
 
 #define AETHER_IPC_CONTROL_SIZE 64
@@ -96,20 +97,22 @@ struct aether_queue_control {
 
 static inline const struct aether_queue_consumer *
 aether_queue_consumer_view(const struct aether_queue_header *mapping) {
-    return (const void *)((const uint8_t *)mapping + mapping->consumer_offset);
+    return (const struct aether_queue_consumer *)((const uint8_t *)mapping +
+                                                  mapping->consumer_offset);
 }
 
 static inline const struct aether_queue_control *
 aether_queue_control_view(const struct aether_queue_header *mapping) {
-    return mapping->control_offset != 0
-               ? (const void *)((const uint8_t *)mapping +
-                                mapping->control_offset)
-               : NULL;
+    if (!mapping->control_offset)
+        return NULL;
+    return (const struct aether_queue_control *)((const uint8_t *)mapping +
+                                                 mapping->control_offset);
 }
 
 static inline struct aether_queue_control *
 aether_queue_control_mutable(const struct aether_queue_header *mapping) {
-    return (void *)((uint8_t *)mapping + mapping->control_offset);
+    return (struct aether_queue_control *)((uint8_t *)mapping +
+                                           mapping->control_offset);
 }
 
 static inline uint64_t
@@ -121,7 +124,7 @@ aether_queue_sequence(const struct aether_queue_header *mapping) {
                                 memory_order_acquire);
 }
 
-static inline _Bool
+static inline bool
 aether_queue_pending(const struct aether_queue_header *mapping) {
     const struct aether_queue_consumer *consumer =
         aether_queue_consumer_view(mapping);
@@ -135,11 +138,15 @@ aether_queue_pending(const struct aether_queue_header *mapping) {
                atomic_load_explicit(&control->fast_tail, memory_order_acquire);
 }
 
-static inline _Bool
+static inline bool
 aether_queue_fast_closed(const struct aether_queue_header *mapping) {
     return atomic_load_explicit(&mapping->fast_closed, memory_order_acquire) !=
            0;
 }
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /* Limits apply per target and weakly connected graph (AETHER_LIMIT).
  * Tags update in place; readiness coalesces; relays visit each node once. */
@@ -171,6 +178,18 @@ int aether_queue_receive(aether_handle_t queue,
                          const struct aether_queue_header *mapping,
                          struct aether_completion *completion,
                          aether_handle_t *memory);
+/* For a single receiver on an ordered point-to-point channel. Select
+ * between the plain and capability rings by the sender's sequence cookie. */
+int aether_queue_receive_ordered(aether_handle_t queue,
+                                 const struct aether_queue_header *mapping,
+                                 uint64_t cookie, uint64_t mask,
+                                 struct aether_completion *completion,
+                                 aether_handle_t *memory);
+struct aether_futex_wait;
+/* Atomically arm queue sequence and shared-memory progress observations. */
+int aether_wait_sources(const struct aether_queue_wait *queues, size_t count,
+                        const struct aether_futex_wait *words, size_t n_words,
+                        uint64_t deadline);
 int aether_wait_queues(const struct aether_queue_wait *queues, size_t count,
                        uint64_t deadline);
 int aether_queue_wait(aether_handle_t queue,
@@ -180,5 +199,9 @@ int aether_queue_wait(aether_handle_t queue,
 void aether_channel_fork_child(void);
 /* Drop a cached producer view when its channel handle is destroyed. */
 void aether_channel_handle_destroyed(aether_handle_t channel);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

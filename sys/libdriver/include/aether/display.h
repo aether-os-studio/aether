@@ -19,6 +19,14 @@
 /* What a connection is for. */
 #define AETHER_DISPLAY_CONSOLE 0U
 #define AETHER_DISPLAY_MASTER 1U
+#define AETHER_DISPLAY_RENDER 2U
+
+/* INFO and CONNECT return the output capabilities in argument 5. For
+ * staged scanout the device reads a 2D backing buffer only on request, so
+ * PRESENT may update the front buffer after its last transfer completed. */
+#define AETHER_DISPLAY_STAGED_SCANOUT (1U << 0)
+/* Temporary firmware scanout that yields to a native modesetting device. */
+#define AETHER_DISPLAY_BOOT_FRAMEBUFFER (1U << 1)
 
 enum aether_display_operation {
     AETHER_DISPLAY_CONNECT = 1,
@@ -28,6 +36,7 @@ enum aether_display_operation {
     /* Resource ID followed by visible width and height. Zero dimensions
      * select the full resource, and zero ID turns the scanout off. */
     AETHER_DISPLAY_SCANOUT,
+    /* Resource ID and a rectangle in backing buffer pixels (x, y, w, h). */
     AETHER_DISPLAY_PRESENT,
     AETHER_DISPLAY_CLOSE,
     AETHER_DISPLAY_CAPSET,
@@ -41,11 +50,16 @@ enum aether_display_operation {
      * uses IMPORT's slots; DESTROY releases the connection's reference. */
     AETHER_DISPLAY_HOLD,
     AETHER_DISPLAY_RETIRE,
-    AETHER_DISPLAY_BOOT_ACCESS
+    AETHER_DISPLAY_BOOT_ACCESS,
+    AETHER_DISPLAY_SELECT_RENDERER,
+    AETHER_DISPLAY_ALLOCATE,
+    /* A private one-way command queue. Its cookies number submissions
+     * starting at one. The control session provides the ordered barriers. */
+    AETHER_DISPLAY_STREAM
 };
 
 /* The highest operation a request may name. */
-#define AETHER_DISPLAY_OPERATION_MAX AETHER_DISPLAY_BOOT_ACCESS
+#define AETHER_DISPLAY_OPERATION_MAX AETHER_DISPLAY_STREAM
 
 /* What the device is, as the driver driving it describes it. */
 #define AETHER_DISPLAY_NAME_MAX 32U
@@ -129,16 +143,35 @@ _Static_assert(sizeof(struct aether_display_transfer) <=
 
 /* A stream of rendering commands handed to the renderer, in the buffer it was
  * built in. */
+#define AETHER_DISPLAY_SUBMIT_FENCE 1U
+/* APPEND promises consecutive ranges can be executed as one stream. Success
+ * acknowledges queueing. Keep the bytes intact until the returned sequence
+ * completes. DRAIN waits for earlier ranges without inserting a GPU fence. */
+#define AETHER_DISPLAY_SUBMIT_APPEND 2U
+#define AETHER_DISPLAY_SUBMIT_DRAIN 4U
 struct aether_display_submit {
     uint32_t buffer;
     uint32_t offset;
     uint32_t length;
-    uint32_t reserved;
+    uint32_t flags;
+    uint32_t timeline;
+    /* A read of this exported image must wait for this stream. */
+    uint32_t output;
 };
 
 _Static_assert(sizeof(struct aether_display_submit) <=
                    AETHER_DISPLAY_SLOTS * sizeof(uint64_t),
                "a submit request has to fit the slots it travels in");
+
+/* Allocate memory belonging to the current renderer context. The token
+ * identifies an allocation on the device. Zero requests new shared memory. */
+#define AETHER_DISPLAY_MAPPABLE 1U
+#define AETHER_DISPLAY_SHAREABLE 2U
+struct aether_display_allocation {
+    uint64_t token;
+    uint64_t size;
+    uint32_t flags;
+};
 
 /* The questions a program asks a machine about itself, numbered as the DRM uapi
  * numbers them, because these are that uapi's questions and a second set of
@@ -174,7 +207,7 @@ struct aether_display_control {
 };
 
 /* Opens a connection: `reply` is the channel the answer is sent to, and `role`
- * is AETHER_DISPLAY_CONSOLE or AETHER_DISPLAY_MASTER. */
+ * selects a console, a display master or a render-only session. */
 int aether_display_connect_for(aether_handle_t endpoint, aether_handle_t reply,
                                uint32_t role, uint64_t cookie,
                                uint64_t identity);

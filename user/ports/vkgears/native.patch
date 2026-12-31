@@ -1,0 +1,1094 @@
+--- a/wsi/wsi.h
++++ b/wsi/wsi.h
+@@ -50,6 +50,8 @@
+    WSI_KEY_OTHER,
+ };
+ 
++enum wsi_key wsi_key_from_sym(uint32_t sym);
++
+ struct wsi_callbacks {
+    void (*resize)(int new_width, int new_height);
+    void (*key_press)(bool down, enum wsi_key key);
+@@ -68,7 +70,7 @@
+ 
+    void (*set_wsi_callbacks)(struct wsi_callbacks);
+ 
+-   bool (*create_surface)(VkPhysicalDevice physical_device, VkInstance instance,
++   bool (*create_surface)(VkInstance instance,
+                VkSurfaceKHR *surface);
+ };
+ 
+--- a/wsi/wsi.c
++++ b/wsi/wsi.c
+@@ -23,13 +23,30 @@
+ #include "wsi.h"
+ 
+ #include <stdlib.h>
++#include <xkbcommon/xkbcommon-keysyms.h>
++
++enum wsi_key
++wsi_key_from_sym(uint32_t sym)
++{
++   switch (sym) {
++   case XKB_KEY_Escape: return WSI_KEY_ESC;
++   case XKB_KEY_Up: return WSI_KEY_UP;
++   case XKB_KEY_Down: return WSI_KEY_DOWN;
++   case XKB_KEY_Left: return WSI_KEY_LEFT;
++   case XKB_KEY_Right: return WSI_KEY_RIGHT;
++   case XKB_KEY_A:
++   case XKB_KEY_a: return WSI_KEY_A;
++   default: return WSI_KEY_OTHER;
++   }
++}
+ 
+ struct wsi_interface
+ get_wsi_interface(void)
+ {
+ #if defined(WAYLAND_SUPPORT) && defined(XCB_SUPPORT)
+-   return getenv("WAYLAND_DISPLAY") ? wayland_wsi_interface() :
+-                                      xcb_wsi_interface();
++   const char *display = getenv("WAYLAND_DISPLAY");
++   return (display && *display) || !getenv("DISPLAY") ?
++      wayland_wsi_interface() : xcb_wsi_interface();
+ #elif defined(WAYLAND_SUPPORT)
+    return wayland_wsi_interface();
+ #elif defined(XCB_SUPPORT)
+--- a/wsi/xcb.c
++++ b/wsi/xcb.c
+@@ -73,6 +73,10 @@
+ init_display()
+ {
+    connection = xcb_connect(NULL, NULL);
++   if (!connection || xcb_connection_has_error(connection)) {
++      fprintf(stderr, "Cannot connect to the X display\n");
++      exit(EXIT_FAILURE);
++   }
+    screen_iterator = xcb_setup_roots_iterator(xcb_get_setup(connection));
+ 
+    wm_protocols_atom = get_atom(connection, "WM_PROTOCOLS");
+@@ -87,13 +91,17 @@
+    keyboard_data.xkb_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    int32_t keyboard_dev_id = xkb_x11_get_core_keyboard_device_id(connection);
+    keyboard_data.xkb_keymap = xkb_x11_keymap_new_from_device(keyboard_data.xkb_context, connection, keyboard_dev_id, XKB_KEYMAP_COMPILE_NO_FLAGS);
+-   keyboard_data.xkb_state = xkb_x11_state_new_from_device(keyboard_data.xkb_keymap, connection, keyboard_dev_id);
++   if (keyboard_data.xkb_keymap)
++      keyboard_data.xkb_state = xkb_x11_state_new_from_device(keyboard_data.xkb_keymap, connection, keyboard_dev_id);
+ }
+ 
+ static void
+ fini_display()
+ {
+-
++   xkb_state_unref(keyboard_data.xkb_state);
++   xkb_keymap_unref(keyboard_data.xkb_keymap);
++   xkb_context_unref(keyboard_data.xkb_context);
++   xcb_disconnect(connection);
+ }
+ 
+ static void
+@@ -112,7 +120,7 @@
+                      (uint32_t[]){
+                          XCB_EVENT_MASK_EXPOSURE |
+                          XCB_EVENT_MASK_STRUCTURE_NOTIFY |
+-                         XCB_EVENT_MASK_KEY_PRESS
++                         XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE
+                      });
+ 
+    xcb_change_property(connection,
+@@ -156,7 +164,7 @@
+       xcb_key_press_event_t *key_press;
+    } event;
+ 
+-   event.generic = xcb_wait_for_event(connection);
++   event.generic = xcb_poll_for_event(connection);
+    while(event.generic) {
+       switch (event.generic->response_type & 0x7f) {
+       case XCB_CONFIGURE_NOTIFY:
+@@ -171,30 +179,11 @@
+          break;
+       case XCB_KEY_PRESS:
+       case XCB_KEY_RELEASE: {
+-         xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard_data.xkb_state, event.key_press->detail);
+-         enum wsi_key wsi_key = WSI_KEY_OTHER;
+-         switch (sym) {
+-         case XKB_KEY_Escape:
+-            wsi_key = WSI_KEY_ESC;
+-            break;
+-         case XKB_KEY_Up:
+-            wsi_key = WSI_KEY_UP;
+-            break;
+-         case XKB_KEY_Down:
+-            wsi_key = WSI_KEY_DOWN;
+-            break;
+-         case XKB_KEY_Left:
+-            wsi_key = WSI_KEY_LEFT;
+-            break;
+-         case XKB_KEY_Right:
+-            wsi_key = WSI_KEY_RIGHT;
+-            break;
+-         case XKB_KEY_A:
+-         case XKB_KEY_a:
+-            wsi_key = WSI_KEY_A;
+-            break;
++         if (keyboard_data.xkb_state) {
++            xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard_data.xkb_state, event.key_press->detail);
++            wsi_callbacks.key_press((event.generic->response_type & 0x7f) == XCB_KEY_PRESS,
++                                    wsi_key_from_sym(sym));
+          }
+-         wsi_callbacks.key_press(event.generic->response_type == XCB_KEY_PRESS, wsi_key);
+          break;
+       }
+       break;
+@@ -203,29 +192,14 @@
+       free(event.generic);
+       event.generic = xcb_poll_for_event(connection);
+    }
+-   if(event.generic) {
+-      free(event.generic);
+-   }
+-
+-   xcb_client_message_event_t client_message;
+-
+-   client_message.response_type = XCB_CLIENT_MESSAGE;
+-   client_message.format = 32;
+-   client_message.window = window;
+-   client_message.type = XCB_ATOM_NOTICE;
+-
+-   xcb_send_event(connection, 0, window,
+-                  0, (char *) &client_message);
+-
++   return xcb_connection_has_error(connection) != 0;
++}
++
++static void
++fini_window()
++{
++   xcb_destroy_window(connection, window);
+    xcb_flush(connection);
+-
+-   return false;
+-}
+-
+-static void
+-fini_window()
+-{
+-
+ }
+ 
+ static void
+@@ -238,37 +212,18 @@
+    PFN_ ## name name = (PFN_ ## name)vkGetInstanceProcAddr(instance, #name);
+ 
+ static bool
+-create_surface(VkPhysicalDevice physical_device, VkInstance instance,
+-               VkSurfaceKHR *surface)
+-{
+-
+-   GET_INSTANCE_PROC(vkGetPhysicalDeviceXcbPresentationSupportKHR)
++create_surface(VkInstance instance, VkSurfaceKHR *surface)
++{
+    GET_INSTANCE_PROC(vkCreateXcbSurfaceKHR)
+-
+-   if (!vkGetPhysicalDeviceXcbPresentationSupportKHR ||
+-       !vkCreateXcbSurfaceKHR) {
+-      fprintf(stderr, "Failed to load extension functions\n");
+-      return VK_NULL_HANDLE;
+-   }
+-
+-   if (!vkGetPhysicalDeviceXcbPresentationSupportKHR(physical_device,
+-                                                     0,
+-                                                     connection,
+-                                                     screen_iterator.data->root_visual)) {
+-      fprintf(stderr, "Vulkan not supported on given XCB surface\n");
+-      return false;
+-   }
+-
+-   vkCreateXcbSurfaceKHR(instance,
++   return vkCreateXcbSurfaceKHR &&
++          vkCreateXcbSurfaceKHR(instance,
+                          &(VkXcbSurfaceCreateInfoKHR){
+                             .sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR,
+                             .connection = connection,
+                             .window = window,
+                          },
+                          NULL,
+-                         surface);
+-
+-   return true;
++                         surface) == VK_SUCCESS;
+ }
+ 
+ struct wsi_interface
+--- a/vkgears.c
++++ b/vkgears.c
+@@ -66,15 +66,20 @@
+ static VkImage color_msaa, depth_image;
+ static VkImageView color_msaa_view, depth_view;
+ static VkDeviceMemory color_msaa_memory, depth_memory;
+-static VkSemaphore back_buffer_semaphore, present_semaphore;
+-
+-struct {
++static uint32_t queue_family, frame_index;
++static VkDescriptorSetLayout set_layout;
++static VkDescriptorPool desc_pool;
++static bool running = true;
++static VkColorSpaceKHR color_space;
++
++static struct swap_image {
+    VkImage image;
+    VkImageView view;
+    VkFramebuffer framebuffer;
+    VkFence fence;
+    VkCommandBuffer cmd_buffer;
+-} swap_chain_data[5];
++   VkSemaphore available, rendered;
++} *swap_chain_data;
+ 
+ #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
+ 
+@@ -113,6 +118,24 @@
+    va_end(args);
+ }
+ 
++static void
++check_vk(VkResult result, const char *name)
++{
++   if (result != VK_SUCCESS)
++      error("%s failed (%d)", name, result);
++}
++
++#define VK_CHECK(call) check_vk((call), #call)
++
++static void *
++allocate(size_t count, size_t size)
++{
++   void *data = calloc(count, size);
++   if (!data)
++      error("Out of memory");
++   return data;
++}
++
+ static double
+ current_time(void)
+ {
+@@ -149,26 +172,65 @@
+    if (res != VK_SUCCESS || count == 0)
+       error("No Vulkan devices found.\n");
+ 
+-   VkPhysicalDevice pd[count];
+-   res = vkEnumeratePhysicalDevices(instance, &count, pd);
+-   assert(res == VK_SUCCESS);
+-   physical_device = pd[0];
+-
++   if (!wsi.create_surface(instance, &surface))
++      error("Failed to create surface");
++
++   VkPhysicalDevice *devices = allocate(count, sizeof(*devices));
++   VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, devices));
++   for (uint32_t i = 0; i < count; i++) {
++      VkPhysicalDeviceProperties properties;
++      vkGetPhysicalDeviceProperties(devices[i], &properties);
++      if (physical_device && properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
++         continue;
++      uint32_t n;
++      vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &n, NULL);
++      VkQueueFamilyProperties *families = allocate(n, sizeof(*families));
++      vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &n, families);
++      for (uint32_t j = 0; j < n; j++) {
++         VkBool32 supported = VK_FALSE;
++         if ((families[j].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
++             vkGetPhysicalDeviceSurfaceSupportKHR(devices[i], j, surface,
++                                                   &supported) == VK_SUCCESS && supported) {
++            physical_device = devices[i];
++            queue_family = j;
++            break;
++         }
++      }
++      free(families);
++      if (physical_device == devices[i] &&
++          properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU)
++         break;
++   }
++   free(devices);
++   if (!physical_device)
++      error("No graphics queue supports presentation to this surface");
+    vkGetPhysicalDeviceMemoryProperties(physical_device, &mem_props);
+ 
+-   vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &count, NULL);
+-   assert(count > 0);
+-   VkQueueFamilyProperties props[count];
+-   vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &count, props);
+-   assert(props[0].queueFlags & VK_QUEUE_GRAPHICS_BIT);
+-
+-   vkCreateDevice(physical_device,
++   VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface, &count, NULL));
++   if (!count)
++      error("No surface formats");
++   VkSurfaceFormatKHR *formats = allocate(count, sizeof(*formats));
++   VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface, &count, formats));
++   VkSurfaceFormatKHR selected = formats[0];
++   for (uint32_t i = 0; i < count; i++) {
++      if (formats[i].format == VK_FORMAT_B8G8R8A8_SRGB ||
++          formats[i].format == VK_FORMAT_R8G8B8A8_SRGB) {
++         selected = formats[i];
++         break;
++      }
++   }
++   free(formats);
++   image_format = selected.format == VK_FORMAT_UNDEFINED ?
++      VK_FORMAT_B8G8R8A8_SRGB : selected.format;
++   color_space = selected.colorSpace;
++
++   VK_CHECK(vkCreateDevice(physical_device,
+       &(VkDeviceCreateInfo) {
+          .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+          .queueCreateInfoCount = 1,
+          .pQueueCreateInfos = &(VkDeviceQueueCreateInfo) {
+             .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+-            .queueFamilyIndex = 0,
++            .queueFamilyIndex = queue_family,
+             .queueCount = 1,
+             .flags = 0,
+             .pQueuePriorities = (float []) { 1.0f },
+@@ -179,47 +241,34 @@
+          },
+       },
+       NULL,
+-      &device);
++      &device));
+ 
+    vkGetDeviceQueue2(device,
+       &(VkDeviceQueueInfo2) {
+          .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2,
+          .flags = 0,
+-         .queueFamilyIndex = 0,
++         .queueFamilyIndex = queue_family,
+          .queueIndex = 0,
+       },
+       &queue);
+ 
+-   vkCreateCommandPool(device,
++   VK_CHECK(vkCreateCommandPool(device,
+       &(const VkCommandPoolCreateInfo) {
+          .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+-         .queueFamilyIndex = 0,
++         .queueFamilyIndex = queue_family,
+          .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+       },
+       NULL,
+-      &cmd_pool);
+-
+-   vkCreateSemaphore(device,
+-      &(VkSemaphoreCreateInfo) {
+-         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+-      },
+-      NULL,
+-      &back_buffer_semaphore);
+-
+-   vkCreateSemaphore(device,
+-      &(VkSemaphoreCreateInfo) {
+-         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+-      },
+-      NULL,
+-      &present_semaphore);
++      &cmd_pool));
++
++
+ }
+ 
+ static int
+ find_memory_type(const VkMemoryRequirements *reqs,
+                  VkMemoryPropertyFlags flags)
+ {
+-    for (unsigned i = 0; (1u << i) <= reqs->memoryTypeBits &&
+-                         i <= mem_props.memoryTypeCount; ++i) {
++    for (unsigned i = 0; i < mem_props.memoryTypeCount; ++i) {
+         if ((reqs->memoryTypeBits & (1u << i)) &&
+             (mem_props.memoryTypes[i].propertyFlags & flags) == flags)
+             return i;
+@@ -330,7 +379,7 @@
+       color_attachment_index = 0;
+    }
+ 
+-   vkCreateRenderPass(device,
++   VK_CHECK(vkCreateRenderPass(device,
+       &(VkRenderPassCreateInfo) {
+          .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+          .attachmentCount = attachment_count,
+@@ -385,32 +434,54 @@
+                .pPreserveAttachments = NULL,
+             }
+          },
+-         .dependencyCount = 0
++         /* Depth and optional resolve attachments are shared across images. */
++         .dependencyCount = 1,
++         .pDependencies = &(VkSubpassDependency) {
++            .srcSubpass = VK_SUBPASS_EXTERNAL,
++            .dstSubpass = 0,
++            .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
++                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
++                            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
++            .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
++                            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
++                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
++            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
++                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
++            .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
++                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
++         }
+       },
+       NULL,
+-      &render_pass);
++      &render_pass));
+ }
+ 
+ static void
+ create_swapchain()
+ {
+    VkSurfaceCapabilitiesKHR surface_caps;
+-   vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface,
+-                                             &surface_caps);
+-   assert(surface_caps.supportedCompositeAlpha &
+-          VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
+-
+-   VkBool32 supported;
+-   vkGetPhysicalDeviceSurfaceSupportKHR(physical_device, 0, surface,
+-                                        &supported);
+-   assert(supported);
++   VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface,
++                                             &surface_caps));
++   VkCompositeAlphaFlagsKHR alpha = surface_caps.supportedCompositeAlpha;
++   if (!alpha)
++      error("No alpha mode supported by this surface");
++   if (surface_caps.currentExtent.width != UINT32_MAX) {
++      width = surface_caps.currentExtent.width;
++      height = surface_caps.currentExtent.height;
++   } else {
++      if (width < surface_caps.minImageExtent.width) width = surface_caps.minImageExtent.width;
++      if (height < surface_caps.minImageExtent.height) height = surface_caps.minImageExtent.height;
++      if (width > surface_caps.maxImageExtent.width) width = surface_caps.maxImageExtent.width;
++      if (height > surface_caps.maxImageExtent.height) height = surface_caps.maxImageExtent.height;
++   }
++   new_width = width;
++   new_height = height;
+ 
+    uint32_t count;
+-   vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface,
+-                                             &count, NULL);
+-   VkPresentModeKHR present_modes[count];
+-   vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface,
+-                                             &count, present_modes);
++   VK_CHECK(vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface,
++                                             &count, NULL));
++   VkPresentModeKHR *present_modes = allocate(count, sizeof(*present_modes));
++   VK_CHECK(vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface,
++                                             &count, present_modes));
+    int i;
+    VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    for (i = 0; i < count; i++) {
+@@ -420,44 +491,41 @@
+       }
+    }
+ 
+-   uint32_t minImageCount = 2;
+-   if (minImageCount < surface_caps.minImageCount) {
+-      if (surface_caps.minImageCount > ARRAY_SIZE(swap_chain_data))
+-          error("surface_caps.minImageCount is too large (is: %d, max: %d)",
+-                surface_caps.minImageCount, ARRAY_SIZE(swap_chain_data));
+-      minImageCount = surface_caps.minImageCount;
+-   }
+-
++   free(present_modes);
++   uint32_t minImageCount = surface_caps.minImageCount;
++   if (minImageCount < 2)
++      minImageCount = 2;
+    if (surface_caps.maxImageCount > 0 &&
+        minImageCount > surface_caps.maxImageCount) {
+       minImageCount = surface_caps.maxImageCount;
+    }
+ 
+-   vkCreateSwapchainKHR(device,
++   VK_CHECK(vkCreateSwapchainKHR(device,
+       &(VkSwapchainCreateInfoKHR) {
+          .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+          .flags = 0,
+          .surface = surface,
+          .minImageCount = minImageCount,
+          .imageFormat = image_format,
+-         .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
++         .imageColorSpace = color_space,
+          .imageExtent = { width, height },
+          .imageArrayLayers = 1,
+          .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+          .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+-         .queueFamilyIndexCount = 1,
+-         .pQueueFamilyIndices = (uint32_t[]) { 0 },
+-         .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+-         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
++         .preTransform = surface_caps.currentTransform,
++         .compositeAlpha = alpha & -alpha,
+          .presentMode = present_mode,
+-      }, NULL, &swap_chain);
+-
+-   vkGetSwapchainImagesKHR(device, swap_chain,
+-                           &image_count, NULL);
+-   assert(image_count > 0);
+-   VkImage swap_chain_images[image_count];
+-   vkGetSwapchainImagesKHR(device, swap_chain,
+-                           &image_count, swap_chain_images);
++      }, NULL, &swap_chain));
++
++   VK_CHECK(vkGetSwapchainImagesKHR(device, swap_chain,
++                           &image_count, NULL));
++   if (!image_count)
++      error("No swapchain images");
++   swap_chain_data = allocate(image_count, sizeof(*swap_chain_data));
++   frame_index = 0;
++   VkImage *swap_chain_images = allocate(image_count, sizeof(*swap_chain_images));
++   VK_CHECK(vkGetSwapchainImagesKHR(device, swap_chain,
++                           &image_count, swap_chain_images));
+ 
+ 
+    int res;
+@@ -529,8 +597,13 @@
+    int attachment_count = sample_count != VK_SAMPLE_COUNT_1_BIT ? 3 : 2;
+ 
+    for (uint32_t i = 0; i < image_count; i++) {
++      const VkSemaphoreCreateInfo semaphore = {
++         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
++      };
++      VK_CHECK(vkCreateSemaphore(device, &semaphore, NULL, &swap_chain_data[i].available));
++      VK_CHECK(vkCreateSemaphore(device, &semaphore, NULL, &swap_chain_data[i].rendered));
+       swap_chain_data[i].image = swap_chain_images[i];
+-      vkCreateImageView(device,
++      VK_CHECK(vkCreateImageView(device,
+          &(VkImageViewCreateInfo) {
+             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+             .image = swap_chain_images[i],
+@@ -551,9 +624,9 @@
+             },
+          },
+          NULL,
+-         &swap_chain_data[i].view);
+-
+-      vkCreateFramebuffer(device,
++         &swap_chain_data[i].view));
++
++      VK_CHECK(vkCreateFramebuffer(device,
+          &(VkFramebufferCreateInfo) {
+             .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+             .renderPass = render_pass,
+@@ -568,25 +641,26 @@
+             .layers = 1
+          },
+          NULL,
+-         &swap_chain_data[i].framebuffer);
+-
+-      vkCreateFence(device,
++         &swap_chain_data[i].framebuffer));
++
++      VK_CHECK(vkCreateFence(device,
+          &(VkFenceCreateInfo) {
+             .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+             .flags = VK_FENCE_CREATE_SIGNALED_BIT
+          },
+          NULL,
+-         &swap_chain_data[i].fence);
+-
+-      vkAllocateCommandBuffers(device,
++         &swap_chain_data[i].fence));
++
++      VK_CHECK(vkAllocateCommandBuffers(device,
+          &(VkCommandBufferAllocateInfo) {
+             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+             .commandPool = cmd_pool,
+             .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+             .commandBufferCount = 1,
+          },
+-         &swap_chain_data[i].cmd_buffer);
+-   }
++         &swap_chain_data[i].cmd_buffer));
++   }
++   free(swap_chain_images);
+ }
+ 
+ static void
+@@ -595,9 +669,14 @@
+    for (uint32_t i = 0; i < image_count; i++) {
+       vkFreeCommandBuffers(device, cmd_pool, 1, &swap_chain_data[i].cmd_buffer);
+       vkDestroyFence(device, swap_chain_data[i].fence, NULL);
++      vkDestroySemaphore(device, swap_chain_data[i].available, NULL);
++      vkDestroySemaphore(device, swap_chain_data[i].rendered, NULL);
+       vkDestroyFramebuffer(device, swap_chain_data[i].framebuffer, NULL);
+       vkDestroyImageView(device, swap_chain_data[i].view, NULL);
+    }
++
++   free(swap_chain_data);
++   swap_chain_data = NULL;
+ 
+    vkDestroyImageView(device, depth_view, NULL);
+    vkDestroyImage(device, depth_image, NULL);
+@@ -610,13 +689,17 @@
+    }
+ }
+ 
++static void update_projection(void);
++
+ static void
+ recreate_swapchain()
+ {
++   VK_CHECK(vkDeviceWaitIdle(device));
+    free_swapchain_data();
+    vkDestroySwapchainKHR(device, swap_chain, NULL);
+    width = new_width, height = new_height;
+    create_swapchain();
++   update_projection();
+ }
+ 
+ static VkBuffer
+@@ -642,7 +725,7 @@
+ }
+ 
+ static VkDeviceMemory
+-allocate_buffer_mem(VkBuffer buffer, VkDeviceSize mem_size)
++allocate_buffer_mem(VkBuffer buffer)
+ {
+    VkMemoryRequirements reqs;
+    vkGetBufferMemoryRequirements(device, buffer, &reqs);
+@@ -654,14 +737,14 @@
+       error("failed to find coherent memory type");
+ 
+    VkDeviceMemory mem;
+-   vkAllocateMemory(device,
++   VK_CHECK(vkAllocateMemory(device,
+       &(VkMemoryAllocateInfo) {
+          .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+-         .allocationSize = mem_size,
++         .allocationSize = reqs.size,
+          .memoryTypeIndex = memory_type,
+       },
+       NULL,
+-      &mem);
++      &mem));
+    return mem;
+ }
+ 
+@@ -705,11 +788,13 @@
+    unsigned num_verts = 0;
+ 
+ #define EMIT_VERTEX(x, y, z) do { \
++      if (verts) { \
+       verts[num_verts * GEAR_VERTEX_STRIDE + 0] = x; \
+       verts[num_verts * GEAR_VERTEX_STRIDE + 1] = y; \
+       verts[num_verts * GEAR_VERTEX_STRIDE + 2] = z; \
+       memcpy(verts + num_verts * GEAR_VERTEX_STRIDE + 3, \
+              current_normal, sizeof(current_normal)); \
++      } \
+       num_verts++; \
+    } while (0)
+ 
+@@ -722,7 +807,7 @@
+ } while(0);
+ 
+ #define END_STRIP() do { \
+-   if (cur_strip_start) { \
++   if (verts && cur_strip_start) { \
+       memcpy(verts + cur_strip_start * GEAR_VERTEX_STRIDE, \
+              verts + (cur_strip_start - 1) * GEAR_VERTEX_STRIDE, \
+              sizeof(float) * GEAR_VERTEX_STRIDE); \
+@@ -867,12 +952,22 @@
+ 
+ 
+ static void
++update_projection(void)
++{
++   struct ubo *ubo;
++   VK_CHECK(vkMapMemory(device, ubo_mem, 0, sizeof(*ubo), 0, (void **)&ubo));
++   float h = (float)height / width;
++   mat4_identity(ubo->projection);
++   mat4_frustum_vk(ubo->projection, -1.0, 1.0, -h, +h, 5.0f, 60.0f);
++   vkUnmapMemory(device, ubo_mem);
++}
++
++static void
+ init_gears()
+ {
+    VkResult r;
+ 
+-   VkDescriptorSetLayout set_layout;
+-   vkCreateDescriptorSetLayout(device,
++   VK_CHECK(vkCreateDescriptorSetLayout(device,
+       &(VkDescriptorSetLayoutCreateInfo) {
+          .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+          .bindingCount = 1,
+@@ -886,9 +981,9 @@
+          }
+       },
+       NULL,
+-      &set_layout);
+-
+-   vkCreatePipelineLayout(device,
++      &set_layout));
++
++   VK_CHECK(vkCreatePipelineLayout(device,
+       &(VkPipelineLayoutCreateInfo) {
+          .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+          .setLayoutCount = 1,
+@@ -903,29 +998,29 @@
+          .pushConstantRangeCount = 1,
+       },
+       NULL,
+-      &pipeline_layout);
++      &pipeline_layout));
+ 
+    VkShaderModule vs_module;
+-   vkCreateShaderModule(device,
++   VK_CHECK(vkCreateShaderModule(device,
+       &(VkShaderModuleCreateInfo) {
+          .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+          .codeSize = sizeof(vs_spirv_source),
+          .pCode = vs_spirv_source,
+       },
+       NULL,
+-      &vs_module);
++      &vs_module));
+ 
+    VkShaderModule fs_module;
+-   vkCreateShaderModule(device,
++   VK_CHECK(vkCreateShaderModule(device,
+       &(VkShaderModuleCreateInfo) {
+          .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+          .codeSize = sizeof(fs_spirv_source),
+          .pCode = fs_spirv_source,
+       },
+       NULL,
+-      &fs_module);
+-
+-   vkCreateGraphicsPipelines(device,
++      &fs_module));
++
++   VK_CHECK(vkCreateGraphicsPipelines(device,
+       (VkPipelineCache) { VK_NULL_HANDLE },
+       1,
+       &(VkGraphicsPipelineCreateInfo) {
+@@ -1036,43 +1131,49 @@
+          .basePipelineIndex = 0
+       },
+       NULL,
+-      &pipeline);
+-
+-#define MAX_VERTS 10000
+-   float verts[MAX_VERTS * GEAR_VERTEX_STRIDE];
+-
+-   gears[0].first_vertex = 0;
+-   gears[0].vertex_count = create_gear(verts + gears[0].first_vertex * GEAR_VERTEX_STRIDE,
+-                                       1.0, 4.0, 1.0, 20, 0.7);
+-   gears[1].first_vertex = gears[0].first_vertex + gears[0].vertex_count;
+-   gears[1].vertex_count = create_gear(verts + gears[1].first_vertex * GEAR_VERTEX_STRIDE,
+-                                       0.5, 2.0, 2.0, 10, 0.7);
+-   gears[2].first_vertex = gears[1].first_vertex + gears[1].vertex_count;
+-   gears[2].vertex_count = create_gear(verts + gears[2].first_vertex * GEAR_VERTEX_STRIDE,
+-                                       1.3, 2.0, 0.5, 10, 0.7);
+-
+-   unsigned num_verts = gears[2].first_vertex + gears[2].vertex_count;
++      &pipeline));
++
++   vkDestroyShaderModule(device, vs_module, NULL);
++   vkDestroyShaderModule(device, fs_module, NULL);
++
++   const struct {
++      float inner, outer, width;
++      int teeth;
++      float depth;
++   } geometry[] = {
++      {1.0, 4.0, 1.0, 20, 0.7},
++      {0.5, 2.0, 2.0, 10, 0.7},
++      {1.3, 2.0, 0.5, 10, 0.7},
++   };
++   unsigned num_verts = 0;
++   for (unsigned i = 0; i < ARRAY_SIZE(geometry); ++i) {
++      gears[i].first_vertex = num_verts;
++      gears[i].vertex_count = create_gear(NULL, geometry[i].inner, geometry[i].outer,
++                                          geometry[i].width, geometry[i].teeth,
++                                          geometry[i].depth);
++      num_verts += gears[i].vertex_count;
++   }
+    unsigned mem_size = sizeof(float) * GEAR_VERTEX_STRIDE * num_verts;
+    vertex_offset = 0;
+    normals_offset = sizeof(float) * 3;
+-   ubo_buffer = create_buffer(sizeof(struct ubo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+-                                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT);
++   ubo_buffer = create_buffer(sizeof(struct ubo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+    vertex_buffer = create_buffer(mem_size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+-
+-   ubo_mem = allocate_buffer_mem(ubo_buffer, sizeof(struct ubo));
+-   vertex_mem = allocate_buffer_mem(vertex_buffer, mem_size);
++   ubo_mem = allocate_buffer_mem(ubo_buffer);
++   vertex_mem = allocate_buffer_mem(vertex_buffer);
++   VK_CHECK(vkBindBufferMemory(device, ubo_buffer, ubo_mem, 0));
++   VK_CHECK(vkBindBufferMemory(device, vertex_buffer, vertex_mem, 0));
++   update_projection();
+ 
+    void *map;
+    r = vkMapMemory(device, vertex_mem, 0, mem_size, 0, &map);
+    if (r != VK_SUCCESS)
+       error("vkMapMemory failed");
+-   memcpy(map, verts, mem_size);
++   for (unsigned i = 0; i < ARRAY_SIZE(geometry); ++i)
++      create_gear((float *)map + gears[i].first_vertex * GEAR_VERTEX_STRIDE,
++                  geometry[i].inner, geometry[i].outer, geometry[i].width,
++                  geometry[i].teeth, geometry[i].depth);
+    vkUnmapMemory(device, vertex_mem);
+ 
+-   vkBindBufferMemory(device, ubo_buffer, ubo_mem, 0);
+-   vkBindBufferMemory(device, vertex_buffer, vertex_mem, 0);
+-
+-   VkDescriptorPool desc_pool;
+    const VkDescriptorPoolCreateInfo create_info = {
+       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+       .pNext = NULL,
+@@ -1087,15 +1188,15 @@
+       }
+    };
+ 
+-   vkCreateDescriptorPool(device, &create_info, NULL, &desc_pool);
+-
+-   vkAllocateDescriptorSets(device,
++   VK_CHECK(vkCreateDescriptorPool(device, &create_info, NULL, &desc_pool));
++
++   VK_CHECK(vkAllocateDescriptorSets(device,
+       &(VkDescriptorSetAllocateInfo) {
+          .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+          .descriptorPool = desc_pool,
+          .descriptorSetCount = 1,
+          .pSetLayouts = &set_layout,
+-      }, &descriptor_set);
++      }, &descriptor_set));
+ 
+    vkUpdateDescriptorSets(device, 1,
+       (VkWriteDescriptorSet []) {
+@@ -1129,11 +1230,6 @@
+    mat4_translate(modelview, position[0], position[1], 0);
+    mat4_rotate(modelview, 2 * M_PI * angle / 360.0, 0, 0, 1);
+ 
+-   float h = (float)height / width;
+-   float projection[16];
+-   mat4_identity(projection);
+-   mat4_frustum_vk(projection, -1.0, 1.0, -h, +h, 5.0f, 60.0f);
+-
+    struct push_constants push_constants;
+    mat4_identity(push_constants.modelview);
+    mat4_multiply(push_constants.modelview, modelview);
+@@ -1268,6 +1364,7 @@
+       printf("deviceExtensions:\n");
+       for (int i = 0; i < num_extensions; ++i)
+          printf("\t%s\n", extensions[i].extensionName);
++      free(extensions);
+    }
+ }
+ 
+@@ -1318,6 +1415,8 @@
+ static void
+ wsi_resize(int p_new_width, int p_new_height)
+ {
++   if (p_new_width <= 0 || p_new_height <= 0)
++      return;
+    new_width = p_new_width;
+    new_height = p_new_height;
+ }
+@@ -1328,7 +1427,8 @@
+       return;
+    switch (key) {
+       case WSI_KEY_ESC:
+-         exit(0);
++         running = false;
++         break;
+       case WSI_KEY_UP:
+          view_rot[0] += 5.0;
+          break;
+@@ -1352,7 +1452,7 @@
+ static void
+ wsi_exit()
+ {
+-   exit(0);
++   running = false;
+ }
+ 
+ static struct wsi_callbacks wsi_callbacks = {
+@@ -1402,6 +1502,8 @@
+       }
+    }
+ 
++   if (width <= 0 || height <= 0)
++      error("Invalid window size");
+    new_width = width, new_height = height;
+ 
+    wsi = get_wsi_interface();
+@@ -1415,21 +1517,19 @@
+    if (!check_sample_count_support(sample_count))
+       error("Sample count not supported");
+ 
+-   image_format = VK_FORMAT_B8G8R8A8_SRGB;
++   width = new_width;
++   height = new_height;
+ 
+    if (printInfo)
+       print_info();
+ 
+    depth_format = find_depth_format();
+-
+-   if (!wsi.create_surface(physical_device, instance, &surface))
+-      error("Failed to create surface!");
+ 
+    create_render_pass();
+    create_swapchain();
+    init_gears();
+ 
+-   while (1) {
++   while (running) {
+       static int frames = 0;
+       static double tRot0 = -1.0, tRate0 = -1.0;
+       double dt, t = current_time();
+@@ -1451,37 +1551,32 @@
+          break;
+       }
+ 
++      if (!running)
++         break;
++      if (width != new_width || height != new_height)
++         recreate_swapchain();
++
++      /* Acquisition semaphores belong to submissions, presentation
++       * semaphores to images. Neither may be reused while pending. */
++      struct swap_image *frame = &swap_chain_data[frame_index];
++      VK_CHECK(vkWaitForFences(device, 1, &frame->fence, VK_TRUE, UINT64_MAX));
+       uint32_t index;
+-      VkResult result =
+-         vkAcquireNextImageKHR(device, swap_chain, UINT64_MAX,
+-                               back_buffer_semaphore, VK_NULL_HANDLE,
+-                               &index);
+-      if (result == VK_SUBOPTIMAL_KHR ||
+-          width != new_width || height != new_height) {
+-         for (uint32_t i = 0; i < image_count; i++)
+-            vkWaitForFences(device, 1, &swap_chain_data[i].fence, VK_TRUE, UINT64_MAX);
++      VkResult result = vkAcquireNextImageKHR(device, swap_chain, UINT64_MAX,
++                                               frame->available, VK_NULL_HANDLE,
++                                               &index);
++      if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+          recreate_swapchain();
+          continue;
+       }
+-      assert(result == VK_SUCCESS);
+-
+-      assert(index < ARRAY_SIZE(swap_chain_data));
+-
+-      vkWaitForFences(device, 1, &swap_chain_data[index].fence, VK_TRUE, UINT64_MAX);
+-      vkResetFences(device, 1, &swap_chain_data[index].fence);
+-
+-      vkBeginCommandBuffer(swap_chain_data[index].cmd_buffer,
++      bool suboptimal = result == VK_SUBOPTIMAL_KHR;
++      if (!suboptimal)
++         check_vk(result, "vkAcquireNextImageKHR");
++      VK_CHECK(vkResetFences(device, 1, &frame->fence));
++      VK_CHECK(vkBeginCommandBuffer(frame->cmd_buffer,
+          &(VkCommandBufferBeginInfo) {
+             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+             .flags = 0
+-         });
+-
+-      /* projection matrix */
+-      float h = (float)height / width;
+-      struct ubo ubo;
+-      mat4_identity(ubo.projection);
+-      mat4_frustum_vk(ubo.projection, -1.0, 1.0, -h, +h, 5.0f, 60.0f);
+-      vkCmdUpdateBuffer(swap_chain_data[index].cmd_buffer, ubo_buffer, 0, sizeof(ubo), &ubo);
++         }));
+ 
+       /* Translate and rotate the view */
+       float view[16];
+@@ -1491,7 +1586,7 @@
+       mat4_rotate(view, 2 * M_PI * view_rot[1] / 360.0, 0, 1, 0);
+       mat4_rotate(view, 2 * M_PI * view_rot[2] / 360.0, 0, 0, 1);
+ 
+-      vkCmdBeginRenderPass(swap_chain_data[index].cmd_buffer,
++      vkCmdBeginRenderPass(frame->cmd_buffer,
+          &(VkRenderPassBeginInfo) {
+             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+             .renderPass = render_pass,
+@@ -1506,35 +1601,39 @@
+          },
+          VK_SUBPASS_CONTENTS_INLINE);
+ 
+-      draw_gears(swap_chain_data[index].cmd_buffer, view);
+-
+-      vkCmdEndRenderPass(swap_chain_data[index].cmd_buffer);
+-      vkEndCommandBuffer(swap_chain_data[index].cmd_buffer);
+-
+-      vkQueueSubmit(queue, 1,
++      draw_gears(frame->cmd_buffer, view);
++
++      vkCmdEndRenderPass(frame->cmd_buffer);
++      VK_CHECK(vkEndCommandBuffer(frame->cmd_buffer));
++
++      VK_CHECK(vkQueueSubmit(queue, 1,
+          &(VkSubmitInfo) {
+             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+             .waitSemaphoreCount = 1,
+-            .pWaitSemaphores = &back_buffer_semaphore,
++            .pWaitSemaphores = &frame->available,
+             .signalSemaphoreCount = 1,
+-            .pSignalSemaphores = &present_semaphore,
++            .pSignalSemaphores = &swap_chain_data[index].rendered,
+             .pWaitDstStageMask = (VkPipelineStageFlags []) {
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+             },
+             .commandBufferCount = 1,
+-            .pCommandBuffers = &swap_chain_data[index].cmd_buffer,
+-         }, swap_chain_data[index].fence);
+-
+-      vkQueuePresentKHR(queue,
++            .pCommandBuffers = &frame->cmd_buffer,
++         }, frame->fence));
++
++      result = vkQueuePresentKHR(queue,
+          &(VkPresentInfoKHR) {
+             .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+-            .pWaitSemaphores = &present_semaphore,
++            .pWaitSemaphores = &swap_chain_data[index].rendered,
+             .waitSemaphoreCount = 1,
+             .swapchainCount = 1,
+             .pSwapchains = (VkSwapchainKHR[]) { swap_chain, },
+             .pImageIndices = (uint32_t[]) { index, },
+-            .pResults = &result,
+          });
++      frame_index = (frame_index + 1) % image_count;
++      if (result != VK_ERROR_OUT_OF_DATE_KHR && result != VK_SUBOPTIMAL_KHR)
++         check_vk(result, "vkQueuePresentKHR");
++      if (suboptimal || result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR)
++         recreate_swapchain();
+ 
+       frames++;
+ 
+@@ -1551,6 +1650,22 @@
+       }
+    }
+ 
++   VK_CHECK(vkDeviceWaitIdle(device));
++   free_swapchain_data();
++   vkDestroySwapchainKHR(device, swap_chain, NULL);
++   vkDestroyDescriptorPool(device, desc_pool, NULL);
++   vkDestroyPipeline(device, pipeline, NULL);
++   vkDestroyPipelineLayout(device, pipeline_layout, NULL);
++   vkDestroyDescriptorSetLayout(device, set_layout, NULL);
++   vkDestroyBuffer(device, ubo_buffer, NULL);
++   vkDestroyBuffer(device, vertex_buffer, NULL);
++   vkFreeMemory(device, ubo_mem, NULL);
++   vkFreeMemory(device, vertex_mem, NULL);
++   vkDestroyRenderPass(device, render_pass, NULL);
++   vkDestroyCommandPool(device, cmd_pool, NULL);
++   vkDestroyDevice(device, NULL);
++   vkDestroySurfaceKHR(instance, surface, NULL);
++   vkDestroyInstance(instance, NULL);
+    wsi.fini_window();
+    wsi.fini_display();
+    return 0;

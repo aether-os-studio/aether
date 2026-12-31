@@ -6,7 +6,7 @@
 int tree_connect(struct device_session *tree, aether_handle_t bus,
                  const char *name, uint64_t required) {
     return device_connect(tree, bus, name, TREE_PROTOCOL, required,
-                          TREE_MUTATE);
+                          TREE_MUTATE | TREE_WRITEBACK);
 }
 
 static int ensure(struct device_session *s, uint32_t key, size_t length,
@@ -172,4 +172,13 @@ int tree_child(struct device_session *tree, uint64_t parent, uint64_t *cursor,
     *cursor = rpc.arg[5];
     decode(&rpc, info);
     return AETHER_OK;
+}
+
+int tree_commit(struct device_session *tree, uint64_t id, uint64_t offset,
+                size_t length) {
+    if (!(tree->features & TREE_WRITEBACK) || !length)
+        return AETHER_OK;
+    struct device_rpc rpc = {.method = TREE_COMMIT,
+                             .arg = {id, offset, length}};
+    return device_control(tree, &rpc);
 }

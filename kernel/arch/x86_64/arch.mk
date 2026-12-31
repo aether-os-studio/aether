@@ -49,9 +49,36 @@ QEMU_GPU_DEFAULT_LARGE = -vga none \
 	-device virtio-gpu-pci,xres=2560,yres=1440
 QEMU_GPU_GL_LARGE = -vga none \
 	-device virtio-gpu-gl-pci,xres=2560,yres=1440 -display egl-headless
-# The same device with a window instead of `egl-headless`, for `make run-gpu`:
-# both give the guest a host GL context, and the difference is whether there is
-QEMU_GPU_GL_WINDOW = -vga none -device virtio-gpu-gl-pci -display sdl,gl=on
+# WSLg's SDL motion state can clear a held button. GTK sends button
+# transitions independently of motion, for relative and absolute pointers.
+QEMU_WSL := $(and $(wildcard /dev/dxg),$(wildcard /usr/lib/wsl/lib/libdxcore.so))
+QEMU_DISPLAY ?= $(if $(QEMU_WSL),gtk,sdl)
+QEMU_GPU_HOSTMEM ?= 512M
+QEMU_VENUS ?= auto
+QEMU_HAS_VENUS = $(shell $(QEMU) -device virtio-gpu-gl-pci,help 2>/dev/null | grep -w venus)
+QEMU_USE_VENUS = $(if $(filter auto,$(QEMU_VENUS)),\
+    $(and $(filter 1,$(WITH_USER)),$(filter no-config-VULKAN,$(USER_CONFIG_LABELS)),$(QEMU_HAS_VENUS)),\
+    $(filter 1 on,$(QEMU_VENUS)))
+QEMU_GPU_RENDER = virtio-gpu-gl-pci$(if $(strip $(QEMU_USE_VENUS)),$(comma)venus=on$(comma)blob=on$(comma)hostmem=$(QEMU_GPU_HOSTMEM))
+QEMU_WINDOW_FLAGS = -display $(QEMU_DISPLAY),gl=on$(if $(filter gtk,$(QEMU_DISPLAY)),$(comma)show-menubar=off$(comma)zoom-to-fit=off)
+QEMU_GPU_GL_WINDOW = -vga none -device $(QEMU_GPU_RENDER) $(QEMU_WINDOW_FLAGS)
+
+ifneq ($(QEMU_WSL),)
+ifeq ($(QEMU_DISPLAY),gtk)
+QEMU_WINDOW_ENV = env GDK_GL=gles GDK_BACKEND=$(if $(DISPLAY),x11,wayland)
+# The modular GTK backend can retain its EGL surface on the vCPU at reset.
+# Limit the callback fix to the emulator, excluding its render server.
+QEMU_GTK_FIX := build/host/qemu-gtk-scanout.so
+QEMU_WINDOW_COMMAND = ld.so --preload $(abspath $(QEMU_GTK_FIX)) $(shell command -v $(QEMU))
+run run-gpu: $(QEMU_GTK_FIX)
+$(QEMU_GTK_FIX): user/ports/qemu-venus/gtk-scanout.c
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -O2 -Wall -Wextra -fPIC -shared -Wl,-z,defs $< -o $@ -ldl -l:libEGL.so.1
+endif
+ifeq ($(strip $(VK_DRIVER_FILES)$(VK_ICD_FILENAMES)),)
+QEMU_VULKAN_ENV = $(if $(strip $(QEMU_USE_VENUS)),sh user/ports/qemu-venus/build.sh "$(abspath $(USER_SYSROOT))")
+endif
+endif
 QEMU_BOOT_COMMAND :=
 QEMU_BOOT_COMMAND_INITRD :=
 # The words the kernel is given. GRUB is the bootloader here and the image rule

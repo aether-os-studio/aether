@@ -1,0 +1,26 @@
+--- a/lib/readline/rldefs.h
++++ b/lib/readline/rldefs.h
+@@ -35,5 +35,5 @@
+ #endif
+ 
+-#if defined (_POSIX_VERSION) && !defined (TERMIOS_MISSING)
++#if defined (HAVE_TERMIOS_H) && !defined (TERMIOS_MISSING)
+ #  define TERMIOS_TTY_DRIVER
+ #else
+--- a/lib/readline/rlprivate.h
++++ b/lib/readline/rlprivate.h
+@@ -304,5 +304,5 @@
+ extern int _rl_timeout_init (void);
+ extern int _rl_timeout_handle_sigalrm (void);
+-#if defined (_POSIXSELECT_H_)
++#if defined (_POSIXSELECT_H_) && (defined (HAVE_SELECT) || defined (HAVE_PSELECT))
+ /* use as a sentinel for fd_set, struct timeval,  and sigset_t definitions */
+ extern int _rl_timeout_select (int, fd_set *, fd_set *, fd_set *, const struct timeval *, const sigset_t *);
+--- a/nojobs.c
++++ b/nojobs.c
+@@ -851,4 +851,4 @@
+   CHECK_WAIT_INTR;
+-  while ((got_pid = WAITPID (-1, &status, 0)) != pid) /* XXX was pid now -1 */
++  while ((got_pid = WAITPID (pid, &status, 0)) != pid)
+     {
+       waiting_for_child = 0;

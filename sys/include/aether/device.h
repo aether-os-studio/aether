@@ -108,6 +108,8 @@ int aether_dma_physical_run(aether_handle_t memory, uint32_t index,
 #define AETHER_SLICE_DEFAULT 0U
 #define AETHER_SLICE_UNCACHED 1U
 #define AETHER_SLICE_WRITE_COMBINE 2U
+/* Only for a device window explicitly backed by coherent RAM. */
+#define AETHER_SLICE_CACHED 3U
 
 /* A page-aligned window of device or DMA memory that can be handed to
  * another program without the rest of the object. */

@@ -26,4 +26,6 @@ size_t strcspn(const char *, const char *);
 void *memchr(const void *, int, size_t);
 void *mempcpy(void *, const void *, size_t);
 char *strerror(int);
+int strerror_r(int, char *, size_t);
 char *strsignal(int);
+static inline int ffs(int value) { return __builtin_ffs(value); }

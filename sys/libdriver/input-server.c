@@ -48,6 +48,16 @@ struct listener {
 void input_emit(int index, uint16_t type, uint16_t code, int32_t value) {
     if (index < 0 || (size_t)index >= count || !devices[index])
         return;
+    struct aether_input_device *device = devices[index];
+    if (type == AETHER_INPUT_EV_KEY && code < AETHER_INPUT_KEY_BITS) {
+        uint32_t mask = UINT32_C(1) << (code % 32);
+        if (value)
+            device->pressed[code / 32] |= mask;
+        else
+            device->pressed[code / 32] &= ~mask;
+    } else if (type == AETHER_INPUT_EV_ABS && code < AETHER_INPUT_ABS_BITS) {
+        device->abs[code].value = value;
+    }
     int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
     for (struct device_peer *p = input_server.peers; p; p = p->next) {
         struct listener *state = p->context;

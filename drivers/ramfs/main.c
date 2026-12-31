@@ -71,6 +71,7 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
         break;
     case TREE_SNAPSHOT:
     case TREE_MAP:
+    case TREE_COMMIT:
     case TREE_RESIZE:
     case TREE_SET_MODE:
     case TREE_DESCRIBE:
@@ -78,6 +79,12 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
         node = by_id(rpc->arg[0]);
         if (!node)
             return AETHER_NOT_FOUND;
+        if (rpc->method == TREE_COMMIT) {
+            if (!(peer->features & TREE_WRITEBACK) ||
+                !(peer->features & TREE_MUTATE))
+                return AETHER_DENIED;
+            return volume_commit(node, rpc->arg[1], rpc->arg[2]);
+        }
         if (rpc->method == TREE_SNAPSHOT) {
             status = snapshot_node(node, result);
             break;
@@ -92,6 +99,8 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
                 return AETHER_DENIED;
             if (rpc->arg[1] > 07777U)
                 return AETHER_INVALID;
+            if (node->inode && (status = volume_chmod(node, rpc->arg[1])))
+                return status;
             node->info.mode =
                 (node->info.mode & TREE_KIND) | (uint32_t)rpc->arg[1];
             return AETHER_OK;
@@ -106,6 +115,9 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
                 device_lane_find(peer->lanes, TREE_ENTRIES);
             if (!lane)
                 return AETHER_INVALID;
+            status = volume_scan(node);
+            if (status)
+                return status;
             /* A removed or renamed entry cannot invalidate a scan. Links
              * are inserted in descending cookie order. */
             node = node->children;
@@ -134,11 +146,13 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
 }
 
 int aether_main(const struct aether_bootstrap *boot) {
-    static const struct device_ops ops = {.protocol = TREE_PROTOCOL,
-                                          .features = TREE_MUTATE,
-                                          .attach = attach,
-                                          .control = command};
-    int status = mount_archive(boot);
+    struct device_ops ops = {.protocol = TREE_PROTOCOL,
+                             .features = TREE_MUTATE,
+                             .attach = attach,
+                             .control = command};
+    int status = mount_root(boot);
+    if (boot->argument_count == 2)
+        ops.features = volume_writable() ? TREE_MUTATE | TREE_WRITEBACK : 0;
     if (status)
         return status;
     struct device_server server;

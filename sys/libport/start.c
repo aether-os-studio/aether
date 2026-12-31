@@ -1,12 +1,15 @@
 #include "port.h"
+#include <limits.h>
+#include <aether/lock.h>
+#include <aether/exec.h>
 #include <aether/format.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <sys/resource.h>
 #include <sys/times.h>
 
-int errno;
 char **environ;
+char *program_invocation_short_name;
 pid_t port_parent, port_pid, port_group;
 
 int port_error(int error) {
@@ -27,6 +30,12 @@ int port_status(int status) {
         return port_error(EEXIST);
     case AETHER_INVALID:
         return port_error(EINVAL);
+    case AETHER_BAD_HANDLE:
+        return port_error(EBADF);
+    case AETHER_CLOSED:
+        return port_error(EPIPE);
+    case AETHER_TIMED_OUT:
+        return port_error(ETIMEDOUT);
     case AETHER_BUSY:
         return port_error(EAGAIN);
     case AETHER_CYCLE:
@@ -119,6 +128,33 @@ struct passwd *getpwuid(uid_t id) {
                                  .pw_gecos = ""};
     return id == 0 ? &root : NULL;
 }
+static int copy_passwd(const struct passwd *source, struct passwd *result,
+                       char *buffer, size_t size, struct passwd **out) {
+    *out = NULL;
+    if (!source)
+        return 0;
+    *result = *source;
+    char **fields[] = {&result->pw_name, &result->pw_passwd, &result->pw_gecos,
+                       &result->pw_dir, &result->pw_shell};
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        size_t length = strlen(*fields[i]) + 1;
+        if (length > size)
+            return ERANGE;
+        *fields[i] = memcpy(buffer, *fields[i], length);
+        buffer += length;
+        size -= length;
+    }
+    *out = result;
+    return 0;
+}
+int getpwuid_r(uid_t id, struct passwd *result, char *buffer, size_t size,
+               struct passwd **out) {
+    return copy_passwd(getpwuid(id), result, buffer, size, out);
+}
+int getpwnam_r(const char *name, struct passwd *result, char *buffer,
+               size_t size, struct passwd **out) {
+    return copy_passwd(getpwnam(name), result, buffer, size, out);
+}
 struct passwd *getpwnam(const char *name) {
     return !strcmp(name, "root") ? getpwuid(0) : NULL;
 }
@@ -129,6 +165,22 @@ long sysconf(int key) {
         return CLOCKS_PER_SEC;
     case _SC_PAGESIZE:
         return AETHER_PAGE_SIZE;
+    case _SC_NPROCESSORS_ONLN:
+    case _SC_PHYS_PAGES:
+    case _SC_AVPHYS_PAGES:
+    case _SC_NPROCESSORS_CONF: {
+        struct aether_kernel_info info;
+        if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &info, sizeof(info)) !=
+            sizeof(info))
+            return port_error(EIO);
+        if (key == _SC_PHYS_PAGES || key == _SC_AVPHYS_PAGES) {
+            uint64_t pages =
+                key == _SC_PHYS_PAGES ? info.total_pages : info.available_pages;
+            return pages > LONG_MAX ? port_error(EOVERFLOW) : (long)pages;
+        }
+        return key == _SC_NPROCESSORS_ONLN ? info.online_cpu_count
+                                           : info.cpu_count;
+    }
     case _SC_OPEN_MAX:
         /* No fixed process descriptor limit. Leave errno untouched. */
         return -1;
@@ -186,7 +238,8 @@ int clock_gettime(int clock, struct timespec *ts) {
                                 (long)(ns % 1000000000)};
         return 0;
     }
-    if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC)
+    if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC &&
+        clock != CLOCK_MONOTONIC_RAW && clock != CLOCK_MONOTONIC_COARSE)
         return port_error(EINVAL);
     int64_t ns = aether_clock(clock == CLOCK_REALTIME ? AETHER_CLOCK_REALTIME
                                                       : AETHER_CLOCK_MONOTONIC);
@@ -271,8 +324,110 @@ _Noreturn void _exit(int code) {
 }
 _Noreturn void abort(void) { _exit(134); }
 
+_Noreturn void port_assert_fail(const char *file, int line,
+                                const char *expression) {
+    char message[AETHER_LOG_LIMIT];
+    int n = usnprintf(message, sizeof(message), "%s:%d: assertion failed: %s",
+                      file, line, expression);
+    if (n > 0)
+        (void)aether_log_print(
+            AETHER_LOG_ERROR, message,
+            (size_t)n < sizeof(message) ? (size_t)n : sizeof(message) - 1);
+    abort();
+}
+
+struct exit_hook {
+    void (*plain)(void);
+    void (*destroy)(void *);
+    void *argument, *module;
+    struct exit_hook *next;
+};
+static struct ulock hook_lock = ULOCK_INITIALIZER;
+static struct exit_hook *hooks;
+
+static int add_hook(struct exit_hook value) {
+    struct exit_hook *hook = malloc(sizeof(*hook));
+    if (!hook)
+        return port_error(ENOMEM);
+    ulock_lock(&hook_lock);
+    value.next = hooks;
+    *hook = value;
+    hooks = hook;
+    ulock_unlock(&hook_lock);
+    return 0;
+}
+
+int atexit(void (*callback)(void)) {
+    return add_hook((struct exit_hook){.plain = callback});
+}
+
+int __cxa_atexit(void (*destroy)(void *), void *arg, void *module) {
+    return add_hook((struct exit_hook){
+        .destroy = destroy, .argument = arg, .module = module});
+}
+
+void __cxa_finalize(void *module) {
+    for (;;) {
+        ulock_lock(&hook_lock);
+        struct exit_hook **link = &hooks;
+        while (*link && module && (*link)->module != module)
+            link = &(*link)->next;
+        struct exit_hook *item = *link;
+        if (item)
+            *link = item->next;
+        ulock_unlock(&hook_lock);
+        if (!item)
+            break;
+        if (item->plain)
+            item->plain();
+        else
+            item->destroy(item->argument);
+        free(item);
+    }
+}
+
+typedef void (*initializer)(void);
+
+static void finish_module(void *arg) {
+    const struct aether_module *m = arg;
+    const initializer *callbacks = (void *)m->fini_array;
+    for (size_t i = m->fini_count; i; --i)
+        callbacks[i - 1]();
+    if (m->fini)
+        ((initializer)m->fini)();
+}
+
+static void start_modules(const struct aether_bootstrap *boot) {
+    const uintptr_t *aux = (const void *)(uintptr_t)boot->auxv;
+    for (; aux && *aux; aux += 2) {
+        if (*aux != AETHER_AT_MODULES || !aux[1])
+            continue;
+        const struct aether_modules *modules = (void *)aux[1];
+        for (size_t i = 0; i < modules->count; ++i) {
+            const struct aether_module *m = &modules->entries[i];
+            if ((m->fini || m->fini_count) &&
+                __cxa_atexit(finish_module, (void *)m, NULL))
+                abort();
+            if (m->init)
+                ((initializer)m->init)();
+            const initializer *callbacks = (void *)m->init_array;
+            for (size_t j = 0; j < m->init_count; ++j)
+                callbacks[j]();
+        }
+    }
+}
+
+_Noreturn void exit(int status) {
+    port_thread_cleanup();
+    __cxa_finalize(NULL);
+    (void)fflush(NULL);
+    _exit(status);
+}
+
 int port_start(const struct aether_bootstrap *boot,
                int (*entry)(int, char **, char **)) {
+    if (port_thread_init(boot))
+        return AETHER_FAULT;
     if (boot->version != AETHER_BOOT_VERSION || boot->devices || boot->ddi ||
         !boot->endpoint || !boot->argument_count)
         return AETHER_INVALID;
@@ -281,36 +436,24 @@ int port_start(const struct aether_bootstrap *boot,
         return AETHER_FAULT;
     port_pid = port_group = (pid_t)info.identifier;
     port_parent = 1;
+    char *name = (*(char **)(uintptr_t)boot->argv);
+    char *last = strrchr(name, '/');
+    program_invocation_short_name = last ? last + 1 : name;
     environ = (void *)(uintptr_t)boot->envp;
     if (port_io_init(boot))
         return AETHER_INVALID;
+    start_modules(boot);
     exit(entry((int)boot->argument_count, (char **)(uintptr_t)boot->argv,
                environ));
 }
 
-struct exit_hook {
-    void (*callback)(void);
-    struct exit_hook *next;
-};
-static struct exit_hook *hooks;
-
-int atexit(void (*callback)(void)) {
-    struct exit_hook *hook = malloc(sizeof(*hook));
-    if (!hook)
-        return port_error(ENOMEM);
-    *hook = (struct exit_hook){callback, hooks};
-    hooks = hook;
+int clock_getres(clockid_t clock, struct timespec *res) {
+    struct timespec now;
+    if (clock_gettime(clock, &now))
+        return -1;
+    if (res)
+        *res = (struct timespec){.tv_nsec = 1};
     return 0;
 }
 
-_Noreturn void exit(int status) {
-    while (hooks) {
-        struct exit_hook *hook = hooks;
-        hooks = hook->next;
-        void (*callback)(void) = hook->callback;
-        free(hook);
-        callback();
-    }
-    (void)fflush(NULL);
-    _exit(status);
-}
+int getpagesize(void) { return AETHER_PAGE_SIZE; }

@@ -1,0 +1,45 @@
+--- a/src/Reactor/ExecutableMemory.cpp
++++ b/src/Reactor/ExecutableMemory.cpp
+@@ -372,6 +372,11 @@
+ 	ASSERT(roundUp(reservation, pageSize) == reservation);
+ 
+ 	mapping = reinterpret_cast<void *>(reservation);
++#elif defined(__aether__)
++    mapping = mmap(nullptr, length, permissionsToMmapProt(permissions),
++                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if(mapping == MAP_FAILED)
++        return nullptr;
+ #elif defined(__APPLE__)
+ 	int prot = permissionsToMmapProt(permissions);
+ 	int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+@@ -435,7 +440,7 @@
+ 	ASSERT(result);
+ 	result = VirtualFree(memory, 0, MEM_RELEASE);
+ 	ASSERT(result);
+-#elif defined(__APPLE__) || (defined(__linux__) && defined(REACTOR_ANONYMOUS_MMAP_NAME))
++#elif defined(__aether__) || defined(__APPLE__) || (defined(__linux__) && defined(REACTOR_ANONYMOUS_MMAP_NAME))
+ 	size_t pageSize = memoryPageSize();
+ 	size_t length = (bytes + pageSize - 1) & ~(pageSize - 1);
+ 	int result = munmap(memory, length);
+--- a/third_party/marl/src/thread.cpp
++++ b/third_party/marl/src/thread.cpp
+@@ -444,7 +444,7 @@
+   pthread_setname_np(name);
+ #elif defined(__FreeBSD__)
+   pthread_set_name_np(pthread_self(), name);
+-#elif !defined(__Fuchsia__) && !defined(__EMSCRIPTEN__)
++#elif !defined(__Fuchsia__) && !defined(__EMSCRIPTEN__) && !defined(__aether__)
+   pthread_setname_np(pthread_self(), name);
+ #endif
+ 
+--- a/third_party/marl/src/memory.cpp
++++ b/third_party/marl/src/memory.cpp
+@@ -19,7 +19,7 @@
+ 
+ #include <cstring>
+ 
+-#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__) || defined(__EMSCRIPTEN__)
++#if defined(__aether__) || defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__) || defined(__EMSCRIPTEN__)
+ #include <sys/mman.h>
+ #include <unistd.h>
+ namespace {

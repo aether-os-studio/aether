@@ -3,7 +3,7 @@
 
 #include <aether/libdevice.h>
 
-#define AETHER_INPUT_VERSION 0x494e0004U
+#define AETHER_INPUT_VERSION 0x494e0005U
 
 /* The names a device answers to. */
 #define AETHER_INPUT_NAME_MAX 80U
@@ -68,6 +68,7 @@ struct aether_input_device {
     /* INPUT_PROP_* bits, and the range of every axis absbits names. */
     uint32_t propbits[AETHER_INPUT_WORDS(AETHER_INPUT_PROP_BITS)];
     struct aether_input_absinfo abs[AETHER_INPUT_ABS_BITS];
+    uint32_t pressed[AETHER_INPUT_WORDS(AETHER_INPUT_KEY_BITS)];
 };
 
 /* One thing that happened, in evdev's own struct: a timestamp and a

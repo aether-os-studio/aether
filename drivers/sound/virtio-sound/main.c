@@ -80,26 +80,6 @@ struct sound {
     bool running;
 };
 
-struct playback {
-    struct stream *stream;
-    size_t bytes;
-};
-
-static void playback_completed(void *opaque, int result, const void *bytes,
-                               uint32_t length) {
-    struct playback *pending = opaque;
-    struct stream *stream = pending->stream;
-    struct snd_pcm_status status = {0};
-    if (result == AETHER_OK && bytes != NULL && length == sizeof(status))
-        memcpy(&status, bytes, sizeof(status));
-    stream->queued -= pending->bytes;
-    if (result == AETHER_OK && status.status == VIRTIO_SND_STATUS_OK)
-        stream->completed += pending->bytes;
-    else
-        stream->state = SND_XRUN;
-    ufree(pending);
-}
-
 static uint64_t deadline_after(uint64_t interval) {
     int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
     return now < 0 || (uint64_t)now > UINT64_MAX - interval
@@ -288,6 +268,61 @@ static int reply(struct client *client, uint64_t cookie,
     return aether_channel_send(client->reply_channel, &message);
 }
 
+/* Both directions use the same lifetime. The device owns its DMA block
+ * until completion. For capture the destination mapping must also survive
+ * until the used ring is consumed, even after the sender drops its handle. */
+struct transfer {
+    struct stream *stream;
+    uint64_t tag, cookie;
+    size_t bytes;
+    uintptr_t address;
+    size_t mapping_size, offset;
+    bool enqueue;
+};
+
+static void transfer_completed(void *opaque, int result, const void *data,
+                               uint32_t length) {
+    struct transfer *pending = opaque;
+    struct stream *stream = pending->stream;
+    struct snd_pcm_status status;
+    size_t count = pending->bytes;
+    if (result == AETHER_OK) {
+        if (!data || length < sizeof(status)) {
+            result = AETHER_FAULT;
+        } else {
+            size_t payload = length - sizeof(status);
+            memcpy(&status, (const uint8_t *)data + payload, sizeof(status));
+            if (status.status != VIRTIO_SND_STATUS_OK ||
+                payload > pending->bytes || (!pending->address && payload))
+                result = AETHER_FAULT;
+            else if (pending->address) {
+                count = payload;
+                memcpy((void *)(pending->address + pending->offset), data,
+                       count);
+            }
+        }
+    }
+    if (pending->address)
+        (void)aether_unmap(0, pending->address, pending->mapping_size);
+    stream->queued -= pending->bytes;
+    if (result == AETHER_OK)
+        stream->completed += count;
+    else
+        stream->state = SND_XRUN;
+    if (!pending->enqueue && stream->owner &&
+        stream->owner->tag == pending->tag) {
+        struct snd_control response = {.version = SND_VERSION,
+                                       .operation = SND_TRANSFER,
+                                       .status = result};
+        if (result == AETHER_OK) {
+            response.arguments[0] = count;
+            response.arguments[1] = status.latency;
+        }
+        (void)reply(stream->owner, pending->cookie, &response, 0, 0, 0);
+    }
+    ufree(pending);
+}
+
 static int transfer(struct sound *sound, struct client *client,
                     const struct aether_completion *completion,
                     aether_handle_t memory, const struct snd_control *control) {
@@ -309,12 +344,13 @@ static int transfer(struct sound *sound, struct client *client,
                                stream->configuration.channels / 8U;
     if (frame_bytes == 0 || bytes % frame_bytes != 0)
         return AETHER_INVALID;
-    if (enqueue) {
-        if (stream->queued >= stream->configuration.buffer_bytes)
+    if (stream->queued >= stream->configuration.buffer_bytes)
+        return AETHER_BUSY;
+    size_t available = stream->configuration.buffer_bytes - stream->queued;
+    if (bytes > available) {
+        if (!enqueue)
             return AETHER_BUSY;
-        size_t available = stream->configuration.buffer_bytes - stream->queued;
-        if (bytes > available)
-            bytes = available;
+        bytes = available;
     }
     if (bytes > SIZE_MAX - sizeof(struct snd_pcm_xfer))
         return AETHER_LIMIT;
@@ -326,7 +362,7 @@ static int transfer(struct sound *sound, struct client *client,
                           ~((size_t)AETHER_PAGE_SIZE - 1);
     int64_t address =
         aether_map_any(0, memory, (size_t)page_offset, mapping_size,
-                       capture ? AETHER_PROT_WRITE : AETHER_PROT_READ);
+                       AETHER_PROT_READ | (capture ? AETHER_PROT_WRITE : 0));
     if (address < 0)
         return (int)address;
     struct snd_pcm_xfer header = {index};
@@ -341,88 +377,41 @@ static int transfer(struct sound *sound, struct client *client,
         memcpy(request + sizeof(header),
                (const void *)(uintptr_t)((uintptr_t)address + prefix), bytes);
     }
-    uint8_t *pcm = (uint8_t *)(uintptr_t)((uintptr_t)address + prefix);
-    struct snd_pcm_status status = {0};
-    uint8_t *capture_reply =
-        capture ? ucalloc(1, bytes + sizeof(status)) : NULL;
-    if (capture && capture_reply == NULL) {
-        (void)aether_unmap(0, (uint64_t)address, mapping_size);
-        return AETHER_NO_MEMORY;
+    struct transfer *pending = umalloc(sizeof(*pending));
+    int result = AETHER_NO_MEMORY;
+    if (pending) {
+        *pending =
+            (struct transfer){.stream = stream,
+                              .tag = client->tag,
+                              .cookie = completion->cookie,
+                              .bytes = bytes,
+                              .address = capture ? (uintptr_t)address : 0,
+                              .mapping_size = mapping_size,
+                              .offset = prefix,
+                              .enqueue = enqueue};
+        struct vsnd_queue *queue = capture ? &sound->receive : &sound->transmit;
+        uint32_t status_size = sizeof(struct snd_pcm_status);
+        result = vsnd_queue_submit(
+            queue, capture ? (const void *)&header : (const void *)request,
+            capture ? sizeof(header) : (uint32_t)(sizeof(header) + bytes),
+            status_size + (capture ? (uint32_t)bytes : 0),
+            capture ? 0 : status_size,
+            enqueue ? AETHER_WAIT_FOREVER
+                    : deadline_after(UINT64_C(5000000000)),
+            transfer_completed, pending);
+        if (result == AETHER_OK)
+            stream->queued += bytes;
+        else
+            ufree(pending);
     }
-    if (enqueue) {
-        struct playback *pending = ucalloc(1, sizeof(*pending));
-        int result = AETHER_NO_MEMORY;
-        if (pending != NULL) {
-            pending->stream = stream;
-            pending->bytes = bytes;
-            result = vsnd_queue_submit(
-                &sound->transmit, request, (uint32_t)(sizeof(header) + bytes),
-                sizeof(status), sizeof(status), AETHER_WAIT_FOREVER,
-                playback_completed, pending);
-            if (result == AETHER_OK)
-                stream->queued += bytes;
-            else
-                ufree(pending);
-        }
-        ufree(request);
-        (void)aether_unmap(0, (uint64_t)address, mapping_size);
-        struct snd_control response = {
-            .version = SND_VERSION, .operation = SND_ENQUEUE, .status = result};
-        response.arguments[0] = result == AETHER_OK ? bytes : 0;
-        return reply(client, completion->cookie, &response, 0, 0, 0);
-    }
-    struct completion done = {
-        .result = AETHER_OK,
-        .reply = capture ? (void *)capture_reply : (void *)&status,
-        .length =
-            capture ? (uint32_t)(bytes + sizeof(status)) : sizeof(status)};
-    struct vsnd_queue *queue = capture ? &sound->receive : &sound->transmit;
-    int result = vsnd_queue_submit(
-        queue, capture ? (const void *)&header : (const void *)request,
-        capture ? sizeof(header) : (uint32_t)(sizeof(header) + bytes),
-        capture ? (uint32_t)(bytes + sizeof(status)) : sizeof(status),
-        capture ? 0 : sizeof(status), deadline_after(UINT64_C(5000000000)),
-        completed, &done);
-    if (request)
-        ufree(request);
+    ufree(request);
     if (!capture || result != AETHER_OK)
         (void)aether_unmap(0, (uint64_t)address, mapping_size);
-    while (result == AETHER_OK && !done.done) {
-        result = vsnd_queue_poll(queue);
-        if (result == AETHER_OK)
-            (void)aether_yield();
-    }
-    if (result != AETHER_OK) {
-        (void)virtio_reset(&sound->transport);
-        vsnd_queue_cancel(queue, result);
-    }
-    if (capture && done.done) {
-        if (result == AETHER_OK && done.result == AETHER_OK &&
-            done.length >= sizeof(status)) {
-            size_t received_pcm = done.length - sizeof(status);
-            if (received_pcm > bytes)
-                received_pcm = bytes;
-            memcpy(pcm, capture_reply, received_pcm);
-            memcpy(&status, capture_reply + received_pcm, sizeof(status));
-        }
-        (void)aether_unmap(0, (uint64_t)address, mapping_size);
-    }
+    if (result || !enqueue)
+        return result;
     struct snd_control response = {.version = SND_VERSION,
-                                   .operation = SND_TRANSFER,
-                                   .status = result == AETHER_OK ? done.result
-                                                                 : result};
-    if (result == AETHER_OK && done.result == AETHER_OK) {
-        if (status.status != VIRTIO_SND_STATUS_OK)
-            response.status = AETHER_FAULT;
-        response.arguments[0] = capture ? done.length - sizeof(status) : bytes;
-        response.arguments[1] = capture ? 0 : status.latency;
-        if (response.status == AETHER_OK)
-            stream->completed += response.arguments[0];
-    } else {
-        stream->state = SND_XRUN;
-    }
-    if (capture_reply)
-        ufree(capture_reply);
+                                   .operation = SND_ENQUEUE};
+    response.arguments[0] = bytes;
     return reply(client, completion->cookie, &response, 0, 0, 0);
 }
 
@@ -472,7 +461,9 @@ static int pcm_release(struct sound *sound, uint32_t index) {
         result = pcm_control(sound, VIRTIO_SND_PCM_RELEASE, index, NULL);
     uint64_t deadline = deadline_after(UINT64_C(5000000000));
     while (result == AETHER_OK && stream->queued != 0) {
-        result = vsnd_queue_poll(&sound->transmit);
+        result = vsnd_queue_poll(stream->info.direction == SND_CAPTURE
+                                     ? &sound->receive
+                                     : &sound->transmit);
         if (result == AETHER_OK && stream->queued != 0) {
             if ((uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) >= deadline)
                 result = AETHER_TIMED_OUT;
@@ -789,11 +780,10 @@ int aether_main(const struct aether_bootstrap *boot) {
     sound->running = true;
     while (sound->running) {
         result = vsnd_queue_poll(&sound->transmit);
-        if (result != AETHER_OK) {
-            (void)virtio_reset(&sound->transport);
-            vsnd_queue_cancel(&sound->transmit, result);
+        if (result == AETHER_OK)
+            result = vsnd_queue_poll(&sound->receive);
+        if (result != AETHER_OK)
             break;
-        }
         struct aether_completion completion;
         aether_handle_t capability = 0;
         result = aether_queue_receive(sound->endpoint_queue, sound->mapping,
@@ -821,14 +811,16 @@ int aether_main(const struct aether_bootstrap *boot) {
             (void)aether_destroy_handle(capability);
         }
         if (result == AETHER_BUSY)
-            (void)aether_queue_wait(sound->endpoint_queue, sound->mapping,
-                                    deadline_after(sound->transmit.pending
-                                                       ? UINT64_C(1000000)
-                                                       : UINT64_C(10000000)));
+            (void)aether_queue_wait(
+                sound->endpoint_queue, sound->mapping,
+                deadline_after(sound->transmit.pending || sound->receive.pending
+                                   ? UINT64_C(1000000)
+                                   : UINT64_C(10000000)));
     }
 done:
     (void)virtio_reset(&sound->transport);
     vsnd_queue_cancel(&sound->transmit, AETHER_CLOSED);
+    vsnd_queue_cancel(&sound->receive, AETHER_CLOSED);
     while (sound->clients) {
         struct client *client = sound->clients;
         sound->clients = client->next;

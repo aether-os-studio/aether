@@ -1,5 +1,6 @@
 #pragma once
-extern int errno;
+int *__errno_location(void);
+#define errno (*__errno_location())
 #define EPERM 1
 #define ENOENT 2
 #define ESRCH 3
@@ -38,5 +39,25 @@ extern int errno;
 #define ENOTEMPTY 39
 #define ELOOP 40
 #define EOVERFLOW 75
+#define EILSEQ 84
 #define ENOTSUP 95
 #define EWOULDBLOCK EAGAIN
+#define EPROTO 71
+#define EBADMSG 74
+#define EMSGSIZE 90
+#define EOPNOTSUPP ENOTSUP
+#define EADDRINUSE 98
+#define ECONNRESET 104
+#define ENOBUFS 105
+#define ENOTCONN 107
+#define ETIMEDOUT 110
+#define ECONNREFUSED 111
+#define ECANCELED 125
+extern char *program_invocation_short_name;
+#define ETIME 62
+#define EDEADLK 35
+#define EINPROGRESS 115
+
+#define ECHRNG 44
+#define ESTALE 116
+#define EBADFD 77

@@ -88,7 +88,11 @@ def make_config():
     lines += [
         "HOST_NATIVE_CASES := " + " ".join(hosts),
         "TSAN_CASES := " + " ".join(data["tsan"]),
-        "TEST_PROGRAMS := " + " ".join(data["programs"]),
+        "TEST_PROGRAMS := " + " ".join(
+            f"$(if $(filter config-{recipe['config']},$(USER_CONFIG_LABELS)),,{name})"
+            if recipe.get("config") else name
+            for name, recipe in data["programs"].items()
+        ),
     ]
     for variable, predicate in (
         ("CHECKS", lambda c: True),
@@ -245,6 +249,7 @@ def build_programs(args):
         "sys/libdevice/include",
         "drivers/block/libblockfs/include",
         "drivers/gpu/libdrmdrv/include",
+        "drivers",
         "tests/include",
         "sys/libnative/include",
     ]
@@ -295,6 +300,7 @@ def build_programs(args):
             extra = [flag.format(**context) for flag in recipe.get("cflags", [])]
             if profile == "port":
                 extra += ["-fPIC", "-nostdinc", "-I" + str(sysroot / "usr/include/aether/port"),
+                          "-isystem", str(sysroot / "usr/include"),
                           "-isystem", builtin_include, "-D__aether__=1"]
             step([*cc, *native, *extra, "-MMD", "-MP", "-c", source, "-o", obj])
             objects.append(obj)
@@ -310,7 +316,8 @@ def build_programs(args):
             lib = sysroot / "usr/lib"
             step([*ld, *shlex.split(tc["AETHER_PIE_FLAGS"]), "-o", elf,
                   lib / "port-start.o", lib / "port-entry.o", *objects, "-L", lib,
-                  "--as-needed", *("-l:lib" + name + ".so.1" for name in libraries)])
+                  "--as-needed", *("-l:" + soname for soname in recipe.get("shared", [])),
+                  *("-l:lib" + name + ".so.1" for name in libraries)])
         elif profile in ("native", "main"):
             linker = ROOT / (
                 f"tests/arch/{args.arch}/user.ld"

@@ -1,0 +1,77 @@
+# Freestanding commands.
+config PORTS file /lib/libport.so.1 @sysroot/usr/lib/libport.so.1 0755
+config DASH file /bin/dash @sysroot/bin/dash
+config DASH link /bin/sh dash
+config BUSYBOX file /bin/busybox @sysroot/bin/busybox
+config BUSYBOX tree /bin @sysroot/usr/share/busybox/bin
+config BASH file /bin/bash @sysroot/bin/bash
+config BASH file /etc/termcap @sysroot/etc/termcap 0644
+config BASH&&!DASH link /bin/sh bash
+
+config PORTS file /lib/libm.so.1 @sysroot/usr/lib/libm.so.1 0755
+config WAYLAND file /lib/libwayland-server.so.0 @sysroot/usr/lib/libwayland-server.so.0 0755
+config WAYLAND file /lib/libwayland-client.so.0 @sysroot/usr/lib/libwayland-client.so.0 0755
+config WAYLAND file /lib/libwayland-cursor.so.0 @sysroot/usr/lib/libwayland-cursor.so.0 0755
+config WAYLAND file /lib/libwayland-egl.so.1 @sysroot/usr/lib/libwayland-egl.so.1 0755
+config WESTON file /lib/libpixman-1.so.0 @sysroot/usr/lib/libpixman-1.so.0 0755
+config WESTON file /lib/libxkbcommon.so.0 @sysroot/usr/lib/libxkbcommon.so.0 0755
+config WESTON tree /usr/share/xkeyboard-config-2 @sysroot/usr/share/xkeyboard-config-2
+config VULKAN file /lib/libvulkan.so.1 @sysroot/usr/lib/libvulkan.so.1 0755
+config VULKAN file /lib/libvulkan_virtio.so @sysroot/usr/lib/libvulkan_virtio.so 0755
+config VULKAN file /lib/libvulkan_swiftshader.so @sysroot/usr/lib/libvulkan_swiftshader.so 0755
+config VULKAN tree /usr/share/vulkan @sysroot/usr/share/vulkan 0644
+config WESTON file /lib/libweston-16.so.0 @sysroot/usr/lib/libweston-16.so.0 0755
+config WESTON file /lib/liblua.so.5.5 @sysroot/usr/lib/liblua.so.5.5
+config WESTON file /lib/libz.so.1 @sysroot/usr/lib/libz.so.1 0755
+config WESTON file /lib/libpng16.so.16 @sysroot/usr/lib/libpng16.so.16 0755
+config WESTON file /lib/libfreetype.so.6 @sysroot/usr/lib/libfreetype.so.6 0755
+config WESTON file /lib/libexpat.so.1 @sysroot/usr/lib/libexpat.so.1 0755
+config WESTON file /lib/libfontconfig.so.1 @sysroot/usr/lib/libfontconfig.so.1 0755
+config WESTON file /lib/libxcb.so.1 @sysroot/usr/lib/libxcb.so.1 0755
+config WESTON file /lib/libcairo.so.2 @sysroot/usr/lib/libcairo.so.2 0755
+config WESTON file /etc/fonts/fonts.conf @sysroot/etc/fonts/fonts.conf 0644
+config WESTON tree /usr/share/icons @sysroot/usr/share/icons 0644
+config WESTON tree /usr/share/X11/locale @sysroot/usr/share/X11/locale 0644
+config WESTON tree /usr/share/fonts @sysroot/usr/share/fonts 0644
+config WESTON tree /usr/share/weston @sysroot/usr/share/weston 0644
+config WESTON file /bin/weston @sysroot/usr/bin/weston
+config WESTON file /usr/libexec/weston-desktop-shell @sysroot/usr/bin/weston-desktop-shell
+config WESTON file /bin/weston-simple-shm @sysroot/usr/bin/weston-simple-shm
+config WESTON file /bin/weston-terminal @sysroot/usr/bin/weston-terminal
+config XWAYLAND file /bin/Xwayland @sysroot/usr/bin/Xwayland
+config XWAYLAND file /usr/share/X11/default.xkm @sysroot/usr/share/X11/default.xkm 0644
+config PIPEWIRE file /lib/libpipewire-0.3.so.0 @sysroot/usr/lib/libpipewire-0.3.so.0 0755
+config PIPEWIRE tree /usr/share/pipewire @sysroot/usr/share/pipewire
+config PIPEWIRE file /bin/pipewire @sysroot/usr/bin/pipewire
+config PIPEWIRE file /bin/pw-dump @sysroot/usr/bin/pw-dump
+config PIPEWIRE file /bin/pw-link @sysroot/usr/bin/pw-link
+config PIPEWIRE file /bin/pw-mon @sysroot/usr/bin/pw-mon
+config PIPEWIRE file /bin/pw-metadata @sysroot/usr/bin/pw-metadata
+config PIPEWIRE file /bin/pw-cli @sysroot/usr/bin/pw-cli
+config PIPEWIRE file /bin/pw-config @sysroot/usr/bin/pw-config
+config PIPEWIRE file /bin/pw-dot @sysroot/usr/bin/pw-dot
+config PIPEWIRE file /bin/pw-profiler @sysroot/usr/bin/pw-profiler
+config PIPEWIRE file /bin/pw-loopback @sysroot/usr/bin/pw-loopback
+config PIPEWIRE file /bin/pw-mididump @sysroot/usr/bin/pw-mididump
+
+config MESA file /lib/libgallium_dri.so @sysroot/usr/lib/libgallium_dri.so 0755
+config MESA file /lib/libEGL.so.1 @sysroot/usr/lib/libEGL.so.1 0755
+config MESA file /lib/libGLESv1_CM.so.1 @sysroot/usr/lib/libGLESv1_CM.so.1 0755
+config MESA file /lib/libGLESv2.so.2 @sysroot/usr/lib/libGLESv2.so.2 0755
+config MESA file /lib/libX11.so.6 @sysroot/usr/lib/libX11.so.6 0755
+config MESA||VULKAN file /lib/libX11-xcb.so.1 @sysroot/usr/lib/libX11-xcb.so.1 0755
+config MESA file /lib/libXext.so.6 @sysroot/usr/lib/libXext.so.6 0755
+config MESA file /lib/libXxf86vm.so.1 @sysroot/usr/lib/libXxf86vm.so.1 0755
+config MESA file /lib/libGL.so.1 @sysroot/usr/lib/libGL.so.1 0755
+config MESA file /usr/share/X11/Xcms.txt @sysroot/usr/share/X11/Xcms.txt 0644
+config MESA_DEMOS file /lib/libGLU.so.1 @sysroot/usr/lib/libGLU.so.1 0755
+config MESA_DEMOS&&XWAYLAND file /lib/libXfixes.so.3 @sysroot/usr/lib/libXfixes.so.3 0755
+config MESA_DEMOS&&XWAYLAND file /lib/libXi.so.6 @sysroot/usr/lib/libXi.so.6 0755
+config MESA_DEMOS&&XWAYLAND file /lib/libXrender.so.1 @sysroot/usr/lib/libXrender.so.1 0755
+config MESA_DEMOS&&XWAYLAND file /lib/libXrandr.so.2 @sysroot/usr/lib/libXrandr.so.2 0755
+config MESA_DEMOS&&XWAYLAND file /lib/libglut.so.3 @sysroot/usr/lib/libglut.so.3 0755
+config MESA_DEMOS tree /bin @sysroot/usr/libexec/mesa-demos/native
+config MESA_DEMOS&&VULKAN file /bin/vkgears @sysroot/usr/bin/vkgears
+config MESA_DEMOS tree /usr/share/mesa-demos @sysroot/usr/share/mesa-demos
+config MESA_DEMOS&&XWAYLAND tree /bin @sysroot/usr/libexec/mesa-demos/x11
+config MESA_DEMOS&&XWAYLAND tree /usr/libexec/mesa-demos @sysroot/usr/libexec/mesa-demos/tests

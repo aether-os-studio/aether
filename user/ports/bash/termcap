@@ -1,0 +1,9 @@
+dumb|plain terminal:am:co#80:cr=^M:do=^J:sf=^J:
+vt100|ansi|xterm|xterm-256color|ANSI terminal:\
+	:am:bs:km:mi:ms:xn:co#80:li#24:\
+	:bl=^G:cr=^M:do=^J:le=^H:nd=\E[C:up=\E[A:sf=^J:\
+	:ce=\E[K:cd=\E[J:cl=\E[H\E[2J:cm=\E[%i%d;%dH:\
+	:dc=\E[P:ic=\E[@:DC=\E[%dP:IC=\E[%d@:\
+	:kb=\177:ku=\E[A:kd=\E[B:kr=\E[C:kl=\E[D:\
+	:kh=\E[H:@7=\E[F:kD=\E[3~:kI=\E[2~:\
+	:so=\E[7m:se=\E[27m:us=\E[4m:ue=\E[24m:me=\E[0m:

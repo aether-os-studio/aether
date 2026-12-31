@@ -136,12 +136,12 @@ int display_device_flush(struct display_device *device, uint32_t resource,
 }
 
 int display_device_context_create(struct display_device *device,
-                                  uint32_t context) {
+                                  uint32_t context, uint32_t renderer) {
     if (device == NULL || device->ops == NULL)
         return AETHER_CLOSED;
     if (device->ops->context_create == NULL)
         return AETHER_NOT_SUPPORTED;
-    return device->ops->context_create(device->state, context);
+    return device->ops->context_create(device->state, context, renderer);
 }
 
 int display_device_context_destroy(struct display_device *device,
@@ -191,21 +191,24 @@ int display_device_transfer(struct display_device *device, uint32_t resource,
 
 int display_device_submit(struct display_device *device,
                           uint32_t renderer_context, aether_handle_t memory,
-                          uint64_t offset, uint32_t length,
+                          const struct aether_display_submit *settings,
                           display_complete complete, void *context) {
     if (device == NULL || device->ops == NULL)
         return AETHER_CLOSED;
     if (device->ops->submit == NULL)
         return AETHER_NOT_SUPPORTED;
-    return device->ops->submit(device->state, renderer_context, memory, offset,
-                               length, complete, context);
+    return device->ops->submit(device->state, renderer_context, memory,
+                               settings, complete, context);
 }
 
-int display_device_capset(struct display_device *device, void *bytes,
-                          size_t capacity, size_t *written) {
-    if (device == NULL || device->ops == NULL)
+int display_device_allocate(struct display_device *device, uint32_t context,
+                            uint32_t resource,
+                            const struct aether_display_allocation *settings,
+                            aether_handle_t *memory) {
+    if (!device || !device->ops)
         return AETHER_CLOSED;
-    if (device->ops->capset == NULL)
+    if (!device->ops->allocate)
         return AETHER_NOT_SUPPORTED;
-    return device->ops->capset(device->state, bytes, capacity, written);
+    return device->ops->allocate(device->state, context, resource, settings,
+                                 memory);
 }

@@ -31,6 +31,16 @@
 /* What a rendering client asks the device before it can say anything else. */
 #define VIRTIO_GPU_CMD_GET_CAPSET_INFO 0x0108U
 #define VIRTIO_GPU_CMD_GET_CAPSET 0x0109U
+#define VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB 0x010cU
+#define VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB 0x0208U
+#define VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB 0x0209U
+#define VIRTIO_GPU_RESP_OK_MAP_INFO 0x1106U
+#define VIRTIO_GPU_SHM_ID_HOST_VISIBLE 1U
+#define VIRTIO_GPU_BLOB_MEM_HOST3D 2U
+#define VIRTIO_GPU_MAP_CACHE_MASK 0x0fU
+#define VIRTIO_GPU_MAP_CACHE_CACHED 1U
+#define VIRTIO_GPU_MAP_CACHE_UNCACHED 2U
+#define VIRTIO_GPU_MAP_CACHE_WC 3U
 
 #define VIRTIO_GPU_CMD_CTX_CREATE 0x0200U
 #define VIRTIO_GPU_CMD_CTX_DESTROY 0x0201U
@@ -72,13 +82,30 @@
 
 /* Which renderer a capset describes. */
 #define VIRTIO_GPU_CAPSET_VIRGL 1U
+#define VIRTIO_GPU_CAPSET_VIRGL2 2U
+#define VIRTIO_GPU_CAPSET_VENUS 4U
+#define VIRTIO_GPU_FLAG_INFO_RING_IDX 2U
+
+#define VIRTIO_GPU_FLAG_FENCE 1U
 
 struct virtio_gpu_ctrl_hdr {
     uint32_t type;
     uint32_t flags;
     uint64_t fence_id;
     uint32_t context;
-    uint32_t padding;
+    uint8_t ring_idx;
+    uint8_t padding[3];
+};
+
+struct virtio_gpu_create_blob {
+    struct virtio_gpu_ctrl_hdr header;
+    uint32_t resource, memory, flags, entries;
+    uint64_t token, size;
+};
+struct virtio_gpu_map_blob {
+    struct virtio_gpu_ctrl_hdr header;
+    uint32_t resource, padding;
+    uint64_t offset;
 };
 
 struct virtio_gpu_rect {
@@ -274,9 +301,10 @@ struct virtio_gpu {
     uint32_t scanouts;
     uint32_t capsets;
     uint32_t command_capacity;
+    int64_t next_config_check;
     uint16_t available;
     uint16_t used;
-    bool virgl;
+    bool virgl, blobs, context_init;
     bool indirect;
     bool failed;
     struct virtio_gpu_request requests[VIRTIO_GPU_SLOTS];

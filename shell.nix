@@ -36,9 +36,13 @@ pkgs.mkShell {
     pkgs.pkgsCross.aarch64-multiplatform.stdenv.cc
     pkgs.mtools
     pkgs.dosfstools
+    pkgs.gperf
+    pkgs.gptfdisk
+    pkgs.xkbcomp
     pkgs.expat
     pkgs.flex
     pkgs.bison
+    pkgs.glslang
     pkgs.bc
     pkgs.pkg-config
     pkgs.openssl.dev

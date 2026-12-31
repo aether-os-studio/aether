@@ -31,40 +31,9 @@ int aether_main(const struct aether_bootstrap *boot) {
     struct aether_snd_pcm_info info = {0};
     uint32_t stream = stream_count;
     for (uint32_t index = 0; index < stream_count; ++index) {
-        uint64_t arguments[SND_SLOTS] = {index};
-        uint64_t cookie, length;
-        result = snd_client_send(&client, SND_PCM_INFO, arguments, 0, 0, 0, 0,
-                                 &cookie);
+        result = snd_client_pcm_info(&client, index, &info);
         if (result != AETHER_OK)
             break;
-        aether_handle_t memory = 0;
-        uint64_t deadline = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
-                            UINT64_C(5000000000);
-        result = snd_client_receive_object(&client, &response, &cookie, &memory,
-                                           &length, deadline);
-        if (result != AETHER_OK)
-            break;
-        if (memory == 0 || length < sizeof(info)) {
-            if (memory)
-                (void)aether_destroy_handle(memory);
-            result = AETHER_FAULT;
-            break;
-        }
-        int64_t mapped =
-            aether_map_any(0, memory, 0, AETHER_PAGE_SIZE, AETHER_PROT_READ);
-        if (mapped < 0) {
-            (void)aether_destroy_handle(memory);
-            result = (int)mapped;
-            break;
-        }
-        memcpy(&info, (const void *)(uintptr_t)mapped, sizeof(info));
-        (void)aether_unmap(0, (uint64_t)mapped, AETHER_PAGE_SIZE);
-        (void)aether_destroy_handle(memory);
-        if (response.status != AETHER_OK ||
-            response.operation != SND_PCM_INFO) {
-            result = AETHER_FAULT;
-            break;
-        }
         if (info.direction == SND_PLAYBACK && info.channels_max >= 2 &&
             (info.formats & (UINT64_C(1) << SND_S16)) &&
             (info.rates & (UINT64_C(1) << 7))) {

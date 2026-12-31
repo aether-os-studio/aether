@@ -375,10 +375,11 @@ static void futex_vectors(void) {
     struct thread thread = {.identifier = 17};
     wait_thread = &thread;
     wake_count = 0;
-    assert(futex_wait_many(words, 0, UINT64_MAX) == AETHER_INVALID);
-    assert(futex_wait_many(words, SIZE_MAX, UINT64_MAX) == AETHER_INVALID);
+    assert(wait_sources(NULL, 0, words, 0, UINT64_MAX) == AETHER_INVALID);
+    assert(wait_sources(NULL, 0, words, SIZE_MAX, UINT64_MAX) ==
+           AETHER_INVALID);
     for (size_t i = 0; i < ARRAY_SIZE(words); ++i) {
-        assert(futex_wait_many(words, ARRAY_SIZE(words), UINT64_MAX) ==
+        assert(wait_sources(NULL, 0, words, ARRAY_SIZE(words), UINT64_MAX) ==
                AETHER_OK);
         assert(futex_wake(words[i].address, 1) == 1);
         assert(thread.wait == NULL && thread.wait_result == AETHER_OK);
@@ -387,27 +388,27 @@ static void futex_vectors(void) {
     }
     words[1].address = TEST_VA + 8 * PAGE_SIZE;
     words[2].address = TEST_VA;
-    assert(futex_wait_many(words, 3, UINT64_MAX) == AETHER_OK);
+    assert(wait_sources(NULL, 0, words, 3, UINT64_MAX) == AETHER_OK);
     assert(futex_wake(TEST_VA, UINT32_MAX) == 1);
     assert(futex_wake(TEST_VA, UINT32_MAX) == 0);
     words[2].expected = 1;
-    assert(futex_wait_many(words, 3, UINT64_MAX) == AETHER_BUSY);
+    assert(wait_sources(NULL, 0, words, 3, UINT64_MAX) == AETHER_BUSY);
     assert(thread.wait == NULL && futex_wake(TEST_VA, UINT32_MAX) == 0);
     words[2].expected = 0;
     words[2].reserved = 1;
-    assert(futex_wait_many(words, 3, UINT64_MAX) == AETHER_INVALID);
+    assert(wait_sources(NULL, 0, words, 3, UINT64_MAX) == AETHER_INVALID);
     words[2].reserved = 0;
     words[2].address = TEST_VA + 1;
-    assert(futex_wait_many(words, 3, UINT64_MAX) == AETHER_INVALID);
+    assert(wait_sources(NULL, 0, words, 3, UINT64_MAX) == AETHER_INVALID);
     words[2].address = TEST_VA;
-    assert(futex_wait_many(words, 3, 100) == AETHER_OK);
+    assert(wait_sources(NULL, 0, words, 3, 100) == AETHER_OK);
     wait_expire(100);
     assert(thread.wait == NULL && thread.wait_result == AETHER_TIMED_OUT);
-    assert(futex_wait_many(words, 3, UINT64_MAX) == AETHER_OK);
+    assert(wait_sources(NULL, 0, words, 3, UINT64_MAX) == AETHER_OK);
     cancel_wait(&thread);
     assert(thread.wait_result == AETHER_INTERRUPTED);
     assert(futex_wake(TEST_VA, UINT32_MAX) == 0);
-    assert(futex_wait_many(words, 3, UINT64_MAX) == AETHER_OK);
+    assert(wait_sources(NULL, 0, words, 3, UINT64_MAX) == AETHER_OK);
     uint64_t flags = wait_lock();
     wait_interrupt_locked(&thread);
     wait_unlock(flags);
@@ -658,8 +659,9 @@ static void device_domains(const struct boot_info *boot) {
     struct address_space *dma_space = address_space_create();
     assert(dma_space != NULL);
     const uint32_t dma_caches[] = {AETHER_SLICE_DEFAULT, AETHER_SLICE_UNCACHED,
-                                   AETHER_SLICE_WRITE_COMBINE};
-    for (size_t index = 0; index < 3; ++index) {
+                                   AETHER_SLICE_WRITE_COMBINE,
+                                   AETHER_SLICE_CACHED};
+    for (size_t index = 0; index < ARRAY_SIZE(dma_caches); ++index) {
         struct memory *slice = device_slice(dma, 0, PAGE_SIZE, READ_WRITE,
                                             dma_caches[index], &error);
         assert(slice != NULL && error == AETHER_OK);
@@ -672,11 +674,10 @@ static void device_domains(const struct boot_info *boot) {
         const uint64_t uncached = UINT64_C(1) << 3 | UINT64_C(1) << 4;
         const uint64_t combined = UINT64_C(1) << 3;
         assert((leaf_entry(dma_space, address) & uncached) ==
-               (dma_caches[index] == AETHER_SLICE_DEFAULT         ? 0
+               (dma_caches[index] == AETHER_SLICE_UNCACHED        ? uncached
                 : dma_caches[index] == AETHER_SLICE_WRITE_COMBINE ? combined
-                                                                  : uncached));
-        assert(device_write_combine(slice) ==
-               (dma_caches[index] == AETHER_SLICE_WRITE_COMBINE));
+                                                                  : 0));
+        assert(slice->cache_mode == dma_caches[index]);
         resource_put(&slice->resource);
     }
     resource_put(address_space_resource(dma_space));

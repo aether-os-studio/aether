@@ -50,6 +50,30 @@ static struct cursor *cursor(struct device_lane *lane, bool local) {
     return local == lane->producer ? &area->produced : &area->consumed;
 }
 
+int device_lane_create(struct device_lane **lanes, uint32_t key,
+                       enum device_direction direction, size_t minimum,
+                       struct device_cap *result) {
+    size_t capacity, mapped;
+    int status = device_lane_size(direction, minimum, &capacity, &mapped);
+    if (status)
+        return status;
+    int64_t memory = aether_memory_create_shared(mapped, AETHER_PROT_READ |
+                                                             AETHER_PROT_WRITE);
+    if (memory < 0)
+        return (int)memory;
+    *result = (struct device_cap){
+        .handle = (aether_handle_t)memory,
+        .length = mapped,
+        .rights = AETHER_RIGHT_READ | AETHER_RIGHT_WRITE | AETHER_RIGHT_MAP};
+    status =
+        device_lane_map(lanes, key, direction, false, capacity, result->handle);
+    if (status) {
+        device_drop(result->handle);
+        *result = (struct device_cap){0};
+    }
+    return status;
+}
+
 int device_lane_map(struct device_lane **lanes, uint32_t key,
                     enum device_direction direction, bool client,
                     size_t capacity, aether_handle_t handle) {
@@ -115,8 +139,8 @@ void *device_window(struct device_lane *lane, size_t offset, size_t length) {
     return (uint8_t *)lane->mapping + offset;
 }
 
-int device_span(struct device_lane *lane, void **data, size_t *length) {
-    if (!lane || lane->window || !data || !length)
+int device_available(struct device_lane *lane, size_t *length) {
+    if (!lane || lane->window || !length)
         return AETHER_INVALID;
     bool closed = atomic_load_explicit(&cursor(lane, false)->closed,
                                        memory_order_acquire);
@@ -125,13 +149,26 @@ int device_span(struct device_lane *lane, void **data, size_t *length) {
     uint32_t capacity = (uint32_t)lane->capacity;
     uint32_t count = lane->producer ? capacity - (lane->position - other)
                                     : other - lane->position;
-    lane->offered = 0;
     if (count > capacity)
         return AETHER_INVALID;
     if (closed && (lane->producer || !count))
         return AETHER_CLOSED;
-    if (!count)
+    *length = count;
+    return AETHER_OK;
+}
+
+int device_span(struct device_lane *lane, void **data, size_t *length) {
+    size_t available;
+    if (!lane || !data || !length)
+        return AETHER_INVALID;
+    lane->offered = 0;
+    int status = device_available(lane, &available);
+    if (status)
+        return status;
+    if (!available)
         return AETHER_BUSY;
+    uint32_t count = (uint32_t)available;
+    uint32_t capacity = (uint32_t)lane->capacity;
     uint32_t at = lane->position & (capacity - 1);
     uint32_t tail = capacity - at;
     lane->offered = count < tail ? count : tail;

@@ -1,5 +1,6 @@
 #include "tty.h"
 #include <aether/string.h>
+#include <aether/syscall.h>
 #include <aether/umalloc.h>
 
 struct terminal tty = {.mode = TTY_DEFAULT, .columns = 80, .rows = 24};
@@ -93,8 +94,23 @@ int tty_byte(uint8_t byte) {
             return AETHER_OK;
         }
     }
-    if (interrupt)
+    if (interrupt) {
         edit->end = 0;
+        buffer_consume(in, in->end - in->begin);
+        if (tty.watcher) {
+            struct device_lane *lane =
+                device_lane_find(tty.watcher->lanes, TTY_EVENTS);
+            if (lane) {
+                struct tty_events *events = lane->mapping;
+                atomic_store(&events->interrupt, 1);
+                aether_futex_wake((const uint32_t *)&events->interrupt,
+                                  UINT32_MAX);
+                return tty.mode & TTY_ECHO
+                           ? tty_emit((const uint8_t *)"^C\n", 3)
+                           : AETHER_OK;
+            }
+        }
+    }
     int status = room(edit, 1);
     if (status)
         return status;

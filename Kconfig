@@ -41,6 +41,11 @@ config EXT2
 	help
 	  Probe block endpoints when a filesystem is requested.
 
+config DISK_ROOT
+	bool "Boot the second-stage init from an ext2 volume"
+	depends on EXT2
+	default n
+
 config NETSERVER
 	bool "Network server (virtio-net, USB RNDIS, lwIP)"
 	default y
@@ -152,4 +157,52 @@ config DASH
 	bool "dash interactive shell"
 	depends on PORTS
 	default y
+endmenu
+
+menu "Multimedia"
+config PIPEWIRE
+	bool "PipeWire and Aether audio backend"
+	depends on PORTS && SOUND
+	default y
+
+config PIPEWIRE_AUTOSTART
+	bool "Start PipeWire on boot"
+	depends on PIPEWIRE
+	default y
+
+config WAYLAND
+	bool "Wayland libraries and protocol SDK"
+	depends on PORTS
+	default y
+
+config WESTON
+	bool "Weston compositor and Wayland clients"
+	depends on WAYLAND && (DISPLAY || SIMPLE)
+	default y
+
+config XWAYLAND
+	bool "Xwayland and X11 clients over Aether IPC"
+	depends on WESTON
+	default y
+
+config VULKAN
+	bool "Vulkan (Venus, SwiftShader) and the Weston Vulkan renderer"
+	depends on WESTON && ARCH_X86_64
+	default y
+
+config MESA
+	bool "Mesa OpenGL, OpenGL ES, EGL and GLX"
+	depends on WESTON && ARCH_X86_64
+	default y
+
+config MESA_DEMOS
+	bool "Mesa demos and graphics tests"
+	depends on MESA
+	default y
+
+config WESTON_AUTOSTART
+	bool "Start Weston on boot"
+	depends on WESTON
+	default y if DISK_ROOT
+	default n
 endmenu

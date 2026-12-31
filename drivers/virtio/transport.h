@@ -80,6 +80,16 @@ static inline bool virtio_pci_matches(const struct aether_device_info *info,
            info->pci_subsystem_device == type;
 }
 
+/* Shared memory capabilities can describe BARs much larger than the register
+ * set. Open the backing without mapping the whole aperture into the driver. */
+struct virtio_shared_region {
+    aether_handle_t device;
+    uint64_t offset, size;
+};
+int virtio_pci_shared_region(aether_handle_t authority,
+                             const struct aether_device_info *function,
+                             uint8_t id, struct virtio_shared_region *out);
+
 /* Maps one BAR of a PCI function. */
 int virtio_pci_open(struct virtio_transport *transport,
                     aether_handle_t authority,

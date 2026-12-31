@@ -38,8 +38,47 @@ user-packages: $(USER_SITE)
 
 $(USER_INITRAMFS): user-packages
 	$(PYTHON) user/tools/mkimage.py initramfs --arch $(ARCH) \
-		--output $@ --manifest user/images/initramfs.list \
+		--output $@ --manifest user/images/$(if $(DISK_ROOT),early,initramfs).list \
 		--sysroot $(USER_SYSROOT) --config $(USER_CONFIG) \
-		--state $(USER_BUILD)/initramfs.state
+		$(ROOT_VOLUME_FLAGS) --state $(USER_BUILD)/initramfs.state
 
 images: $(USER_INITRAMFS)
+
+USER_ROOTFS ?= $(USER_BUILD)/rootfs.ext2
+DISK_ROOT := $(filter CONFIG_DISK_ROOT=y,$(shell $(KCONFIG) show))
+ifneq ($(DISK_ROOT),)
+ifneq ($(strip $(ROOT_SERVICE)),)
+ROOT_VOLUME_FLAGS = --root-service "$(ROOT_SERVICE)"
+else ifneq ($(strip $(DISK)),)
+ROOT_VOLUME_FLAGS = --root-volume "$(DISK)"
+else
+DISK := $(USER_ROOTFS)
+ROOT_VOLUME_FLAGS = --root-volume "$(USER_ROOTFS)"
+$(USER_INITRAMFS): $(USER_ROOTFS)
+endif
+endif
+
+.PHONY: rootfs
+rootfs: $(USER_ROOTFS)
+$(USER_ROOTFS): user-packages
+	$(PYTHON) user/tools/mkimage.py rootfs --arch $(ARCH) \
+		--output $@ --manifest user/images/rootfs.list --block-size 4096 \
+		--sysroot $(USER_SYSROOT) --config $(USER_CONFIG) \
+		--state $(USER_BUILD)/rootfs.state
+
+ifneq ($(filter x86_64 aarch64,$(ARCH)),)
+DISK_IMAGE ?= $(BUILD)/aether-disk.img
+IMAGE_OPTIONS ?=
+.PHONY: disk-image _assemble-disk
+disk-image:
+	@mkdir -p $(BUILD)/disk
+	$(KCONFIG) resolve -o $(BUILD)/disk/config
+	$(PYTHON) tools/kconfig.py --arch $(ARCH) --config $(BUILD)/disk/config set \
+		BLOCKSERVER=y EXT2=y DISK_ROOT=y WESTON_AUTOSTART=y $(IMAGE_OPTIONS)
+	$(MAKE) CONFIG=$(BUILD)/disk/config BUILD=$(BUILD)/disk WITH_USER=1 \
+		DISK= ROOT_SERVICE= DISK_IMAGE=$(abspath $(DISK_IMAGE)) _assemble-disk
+
+_assemble-disk: all
+	$(PYTHON) user/tools/make-disk-image.py --efi $(BUILD)/aether.img \
+		--root $(USER_ROOTFS) --output $(DISK_IMAGE)
+endif

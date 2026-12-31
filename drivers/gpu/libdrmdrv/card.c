@@ -5,6 +5,7 @@
 #include <aether/umalloc.h>
 #include <aether/string.h>
 #include <aether/lock.h>
+#include <aether/format.h>
 #include <drmdrv.h>
 #include <drmioctl.h>
 
@@ -54,20 +55,8 @@ static int connect_card(struct drmdrv_card *card) {
     const struct aether_bootstrap *bootstrap = aether_entry_bootstrap();
     if (bootstrap == NULL || bootstrap->endpoint == 0)
         return AETHER_NOT_SUPPORTED;
-    /* `display/<n>`, written out rather than formatted: there is no `printf` in
-     * the freestanding build of this library, and the name is eight characters
-     * and a digit. */
-    char name[16];
-    name[0] = 'd';
-    name[1] = 'i';
-    name[2] = 's';
-    name[3] = 'p';
-    name[4] = 'l';
-    name[5] = 'a';
-    name[6] = 'y';
-    name[7] = '/';
-    name[8] = (char)('0' + (int)(card->number % 10U));
-    name[9] = 0;
+    char name[AMBUS_NAME_SIZE];
+    usnprintf(name, sizeof(name), "display/%u", card->number);
     int64_t endpoint =
         ambus_resolve(bootstrap->endpoint, name, UINT64_C(5000000000));
     if (endpoint < 0)
@@ -163,15 +152,17 @@ static void connection_put(struct drmdrv_connection *connection) {
 static int card_close(int descriptor);
 
 /* The machine's renderer, asked for through a card node. */
-int drmdrv_card_capset(int descriptor, struct drmdrv_renderer *info, void *blob,
-                       size_t length, size_t *written) {
+int drmdrv_card_capset(int descriptor, uint32_t selector,
+                       struct drmdrv_renderer *info, void *blob, size_t length,
+                       size_t *written) {
     if (descriptor < 0)
         return AETHER_INVALID;
     struct drmdrv_connection *connection;
     int status = connection_get(descriptor, 0, true, &connection);
     if (status != AETHER_OK)
         return status;
-    status = drmdrv_capset(&connection->drm, info, blob, length, written);
+    status =
+        drmdrv_capset(&connection->drm, selector, info, blob, length, written);
     connection_put(connection);
     return status;
 }

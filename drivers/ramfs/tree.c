@@ -33,8 +33,7 @@ static void link_node(struct node *node, struct node *parent) {
     }
 }
 
-static struct node *create(struct node *parent, const char *name,
-                           uint32_t mode) {
+struct node *create_node(struct node *parent, const char *name, uint32_t mode) {
     struct node *node = ucalloc(1, sizeof(*node));
     if (!node)
         return NULL;
@@ -60,7 +59,7 @@ static void unlink_node(struct node *node) {
     node->parent = NULL;
 }
 
-static void orphan(struct node *node) {
+void orphan_node(struct node *node) {
     unlink_node(node);
     node->next = orphans;
     orphans = node;
@@ -78,6 +77,7 @@ void reclaim_nodes(void) {
         (void)uhashmap_remove(&nodes, n->info.id);
         if (n->memory)
             (void)aether_destroy_handle(n->memory);
+        ufree(n->target);
         ufree(n->name);
         ufree(n);
     }
@@ -88,6 +88,14 @@ static struct node *child(struct node *parent, const char *name) {
         if (uequal(n->name, name))
             return n;
     return NULL;
+}
+
+int find_child(struct node *dir, const char *name, struct node **out) {
+    *out = child(dir, name);
+    if (*out)
+        return AETHER_OK;
+    return dir->inode && !dir->scanned ? volume_child(dir, name, out)
+                                       : AETHER_NOT_FOUND;
 }
 
 static int walk(struct node *dir, char *path, bool follow, struct node **out) {
@@ -112,14 +120,16 @@ static int walk(struct node *dir, char *path, bool follow, struct node **out) {
                 dir = dir->parent;
             continue;
         }
-        struct node *next = child(dir, name);
-        if (!next)
-            return AETHER_NOT_FOUND;
+        struct node *next;
+        int lookup = find_child(dir, name, &next);
+        if (lookup)
+            return lookup;
         if ((next->info.mode & TREE_KIND) == TREE_LINK && (*path || follow)) {
             if (next->resolving)
                 return AETHER_CYCLE;
-            char *target =
-                copy_name((const char *)next->source, (size_t)next->info.size);
+            char *target = copy_name(next->target ? next->target
+                                                  : (const char *)next->source,
+                                     (size_t)next->info.size);
             if (!target)
                 return AETHER_NO_MEMORY;
             next->resolving = true;
@@ -169,15 +179,24 @@ int change_path(uint32_t method, char *path, uint64_t arg, struct node **out) {
             return AETHER_EXISTS;
         return status;
     }
-    struct node *existing = child(dir, name);
+    struct node *existing;
+    status = find_child(dir, name, &existing);
+    if (status && status != AETHER_NOT_FOUND)
+        return status;
     if (method == TREE_CREATE) {
         if (existing)
             return AETHER_EXISTS;
         uint32_t kind = (uint32_t)arg & TREE_KIND;
         if (arg > 0177777U || (kind != TREE_REGULAR && kind != TREE_DIRECTORY))
             return AETHER_INVALID;
-        *out = create(dir, name, (uint32_t)arg);
-        return *out ? AETHER_OK : AETHER_NO_MEMORY;
+        *out = create_node(dir, name, (uint32_t)arg);
+        if (!*out)
+            return AETHER_NO_MEMORY;
+        if (dir->inode && (status = volume_create(*out))) {
+            orphan_node(*out);
+            return status;
+        }
+        return AETHER_OK;
     }
     if (method == TREE_REMOVE && !existing)
         return AETHER_NOT_FOUND;
@@ -186,7 +205,9 @@ int change_path(uint32_t method, char *path, uint64_t arg, struct node **out) {
     if (method == TREE_REMOVE) {
         if (((existing->info.mode & TREE_KIND) == TREE_DIRECTORY) != (arg != 0))
             return AETHER_WRONG_TYPE;
-        orphan(existing);
+        if (existing->inode && (status = volume_remove(existing)))
+            return status;
+        orphan_node(existing);
         return AETHER_OK;
     }
     if (method != TREE_MOVE)
@@ -205,8 +226,12 @@ int change_path(uint32_t method, char *path, uint64_t arg, struct node **out) {
     char *new_name = copy_name(name, strlen(name));
     if (!new_name)
         return AETHER_NO_MEMORY;
+    if (node->inode && (status = volume_move(node, dir, new_name))) {
+        ufree(new_name);
+        return status;
+    }
     if (existing)
-        orphan(existing);
+        orphan_node(existing);
     unlink_node(node);
     ufree(node->name);
     node->name = new_name;
@@ -214,14 +239,18 @@ int change_path(uint32_t method, char *path, uint64_t arg, struct node **out) {
     return AETHER_OK;
 }
 
-int mount_archive(const struct aether_bootstrap *boot) {
+int mount_root(const struct aether_bootstrap *boot) {
+    root = create_node(NULL, "", TREE_DIRECTORY | 0755);
+    if (!root)
+        return AETHER_NO_MEMORY;
+    if (boot->argument_count == 2) {
+        const char *const *args = (void *)(uintptr_t)boot->argv;
+        return volume_open(root, boot->endpoint, args[1]);
+    }
     int status = uarchive_map(boot, &archive);
     if (status)
         return status;
     image = boot->initramfs;
-    root = create(NULL, "", TREE_DIRECTORY | 0755);
-    if (!root)
-        return AETHER_NO_MEMORY;
     size_t cursor = 0;
     struct aether_archive_entry entry;
     while (!(status = aether_archive_next(&archive, &cursor, &entry))) {
@@ -235,7 +264,7 @@ int mount_archive(const struct aether_bootstrap *boot) {
         status = parent_of(path, &dir, &name);
         if (status)
             return status;
-        struct node *node = create(dir, name, entry.mode);
+        struct node *node = create_node(dir, name, entry.mode);
         ufree(path);
         if (!node)
             return AETHER_NO_MEMORY;
@@ -245,7 +274,8 @@ int mount_archive(const struct aether_bootstrap *boot) {
     }
     if (status != AETHER_NOT_FOUND)
         return status;
-    if (!child(root, "tmp") && !create(root, "tmp", TREE_DIRECTORY | 01777))
+    if (!child(root, "tmp") &&
+        !create_node(root, "tmp", TREE_DIRECTORY | 01777))
         return AETHER_NO_MEMORY;
     return AETHER_OK;
 }
@@ -264,13 +294,20 @@ int resize_node(struct node *node, uint64_t size) {
     size_t bytes = rounded(size);
     if (!bytes)
         return AETHER_LIMIT;
+    if (node->inode && node->parent) {
+        int status = volume_resize(node, size);
+        if (status)
+            return status;
+    }
     if (node->memory) {
         int status = aether_memory_resize(node->memory, bytes);
         if (status)
             return status;
         static const uint8_t zero[AETHER_PAGE_SIZE];
-        for (uint64_t at = size; at < node->info.size;) {
+        for (uint64_t at = size; at < node->info.size && at < bytes;) {
             uint64_t chunk = node->info.size - at;
+            if (chunk > bytes - at)
+                chunk = bytes - at;
             if (chunk > sizeof(zero))
                 chunk = sizeof(zero);
             status = aether_memory_write(node->memory, at, zero, (size_t)chunk);
@@ -304,6 +341,14 @@ int map_node(struct node *node, bool writable, struct device_cap *result) {
         if (memory < 0)
             return (int)memory;
         node->memory = (aether_handle_t)memory;
+        if (node->inode) {
+            int status = volume_load(node);
+            if (status) {
+                (void)aether_destroy_handle(node->memory);
+                node->memory = 0;
+                return status;
+            }
+        }
     }
     uint32_t rights = AETHER_RIGHT_READ | AETHER_RIGHT_MAP |
                       AETHER_RIGHT_TRANSFER | AETHER_RIGHT_DUPLICATE |
@@ -333,7 +378,13 @@ int snapshot_node(struct node *node, struct device_cap *result) {
         .length = bytes,
         .rights = AETHER_RIGHT_READ | AETHER_RIGHT_MAP | AETHER_RIGHT_TRANSFER |
                   AETHER_RIGHT_DUPLICATE};
-    if (node->memory && node->info.size) {
+    if (node->inode && !node->memory && node->info.size) {
+        struct node snapshot = *node;
+        snapshot.memory = result->handle;
+        int status = volume_load(&snapshot);
+        if (status)
+            return status;
+    } else if (node->memory && node->info.size) {
         int status = aether_memory_copy(node->memory, 0, result->handle, 0,
                                         (size_t)node->info.size);
         if (status)

@@ -470,7 +470,8 @@ def main():
             write_if_changed(options.output, format_config(symbols, values, title))
         elif command == "labels":
             values = resolve(symbols, options.arch, chosen)
-            print(" ".join(s.label() for s in symbols if not values[s.name]))
+            print(" ".join(("no-" if values[s.name] else "") + s.label()
+                           for s in symbols))
         elif command == "show":
             values = resolve(symbols, options.arch, chosen)
             for symbol in symbols:

@@ -2,6 +2,7 @@
  * The same source supplies executables and dependencies, whether an archive
  * or a filesystem driver. No code from an image runs in the caller. */
 #include "link.h"
+#include <aether/exec.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
 #include <stdbool.h>
@@ -48,6 +49,8 @@ enum {
     DT_JMPREL = 23,
     DT_INIT_ARRAY = 25,
     DT_FINI_ARRAY = 26,
+    DT_INIT_ARRAYSZ = 27,
+    DT_FINI_ARRAYSZ = 28,
     DT_RELR = 36,
     DT_VERSYM = 0x6ffffff0
 };
@@ -63,6 +66,10 @@ struct module {
     struct aether_image image;
     const char *name;
     word base;
+    struct aether_module hooks;
+    struct module *parent;
+    size_t visit;
+    bool seen;
     struct writable *writable;
     const uint8_t *strings, *symbols, *buckets, *chains;
     word string_size;
@@ -167,12 +174,29 @@ static int parse(struct module *m) {
             if (d.value != sizeof(struct symbol))
                 return AETHER_INVALID;
             break;
+        case DT_INIT:
+            m->hooks.init = d.value;
+            break;
+        case DT_FINI:
+            m->hooks.fini = d.value;
+            break;
+        case DT_INIT_ARRAY:
+            m->hooks.init_array = d.value;
+            break;
+        case DT_FINI_ARRAY:
+            m->hooks.fini_array = d.value;
+            break;
+        case DT_INIT_ARRAYSZ:
+        case DT_FINI_ARRAYSZ:
+            if (d.value % sizeof(word))
+                return AETHER_INVALID;
+            if (d.tag == DT_INIT_ARRAYSZ)
+                m->hooks.init_count = d.value / sizeof(word);
+            else
+                m->hooks.fini_count = d.value / sizeof(word);
+            break;
         case DT_REL:
         case DT_RELR:
-        case DT_INIT:
-        case DT_FINI:
-        case DT_INIT_ARRAY:
-        case DT_FINI_ARRAY:
         case DT_TEXTREL:
         case DT_VERSYM:
             return AETHER_NOT_SUPPORTED;
@@ -472,8 +496,96 @@ static int fixup(struct module *root, struct module *m, aether_handle_t space) {
     return AETHER_OK;
 }
 
+static bool module_address(struct module *m, word *address, size_t count) {
+    if (!count) {
+        *address = 0;
+        return true;
+    }
+    if (!*address || *address % sizeof(word) ||
+        !file_range(m, *address, count * sizeof(word)))
+        return false;
+    *address += m->base;
+    return true;
+}
+
+static bool module_entry(struct module *m, word *address) {
+    if (!*address)
+        return true;
+    for (size_t i = 0; i < m->image.header_count; ++i) {
+        struct aether_image_segment seg;
+        if (!aether_image_segment(&m->image, i, &seg) &&
+            (seg.protections & AETHER_PROT_EXECUTE) &&
+            *address >= seg.address && *address - seg.address < seg.file_size) {
+            *address += m->base;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The child calls its own initializers after TLS and descriptors are ready.
+ * Keep lookup order independent from dependency-first initialization order. */
+static int install_hooks(struct module *root, aether_handle_t space,
+                         uint64_t limit, uintptr_t *address) {
+    size_t count = 0;
+    uint64_t end = 0;
+    *address = 0;
+    for (struct module *m = root; m; m = m->next) {
+        struct aether_module *h = &m->hooks;
+        end = m->base + m->image.end;
+        if (!module_address(m, &h->init_array, h->init_count) ||
+            !module_address(m, &h->fini_array, h->fini_count) ||
+            !module_entry(m, &h->init) || !module_entry(m, &h->fini))
+            return AETHER_INVALID;
+        if (h->init || h->init_array || h->fini || h->fini_array)
+            ++count;
+    }
+    if (!count)
+        return AETHER_OK;
+    if (count > (SIZE_MAX - AETHER_PAGE_SIZE - sizeof(struct aether_modules)) /
+                    sizeof(struct aether_module))
+        return AETHER_LIMIT;
+    size_t bytes =
+        sizeof(struct aether_modules) + count * sizeof(struct aether_module);
+    size_t length =
+        (bytes + AETHER_PAGE_SIZE - 1) & ~(size_t)(AETHER_PAGE_SIZE - 1);
+    if (end > limit || length > limit - end)
+        return AETHER_LIMIT;
+    struct aether_modules *list = scratch(length);
+    if (!list)
+        return AETHER_NO_MEMORY;
+    struct module *m = root;
+    root->seen = true;
+    while (m) {
+        struct dynamic d = tag_at(m, m->visit++);
+        if (d.tag == DT_END) {
+            struct aether_module h = m->hooks;
+            if (h.init || h.init_array || h.fini || h.fini_array)
+                list->entries[list->count++] = h;
+            m = m->parent;
+        } else if (d.tag == DT_NEEDED) {
+            const char *name = (const char *)m->strings + d.value;
+            struct module *dep = root->next;
+            while (dep && !same(name, dep->name))
+                dep = dep->next;
+            if (dep && !dep->seen) {
+                dep->parent = m;
+                dep->seen = true;
+                m = dep;
+            }
+        }
+    }
+    int result = image_install_memory(space, end, length, AETHER_PROT_READ,
+                                      list, bytes, 0, NULL);
+    discard(list, length);
+    if (!result)
+        *address = (uintptr_t)end;
+    return result;
+}
+
 int image_link(aether_handle_t space, struct aether_image *image,
-               uint64_t limit, const struct aether_image_source *source) {
+               uint64_t limit, const struct aether_image_source *source,
+               uintptr_t *modules) {
     struct module executable = {.image = *image};
     int status = collect(&executable, source, limit);
     for (struct module *m = &executable; !status && m; m = m->next) {
@@ -481,6 +593,8 @@ int image_link(aether_handle_t space, struct aether_image *image,
         if (!status)
             status = fixup(&executable, m, space);
     }
+    if (!status)
+        status = install_hooks(&executable, space, limit, modules);
     if (!status)
         image->entry += executable.base;
     for (struct module *m = &executable, *next; m; m = next) {

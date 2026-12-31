@@ -8,9 +8,10 @@
 #define AMBUS_ACTIVATOR "bus/activate"
 #define AMBUS_PUBLIC_TAG UINT64_C(0)
 #define AMBUS_MANAGEMENT_TAG UINT64_C(1)
-/* Applications receive a lookup and subscription channel into the public
- * registry. Only services receive a channel that can publish names. */
+/* Applications can discover public services and publish session endpoints.
+ * Device and platform registrations require the service channel. */
 #define AMBUS_CLIENT_TAG UINT64_C(2)
+#define AMBUS_SESSION_PREFIX "session/"
 #define AMBUS_CHANNEL_RIGHTS                                                   \
     (AETHER_RIGHT_WRITE | AETHER_RIGHT_DUPLICATE | AETHER_RIGHT_TRANSFER)
 

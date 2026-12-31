@@ -58,6 +58,21 @@ struct tm *gmtime(const time_t *t) {
 }
 struct tm *localtime(const time_t *t) { return gmtime(t); }
 
+double difftime(time_t end, time_t start) {
+    if (end < start)
+        return -(double)((uint64_t)start - (uint64_t)end);
+    return (double)((uint64_t)end - (uint64_t)start);
+}
+
+char *ctime_r(const time_t *t, char *text) {
+    struct tm tm;
+    if (!localtime_r(t, &tm) || !strftime(text, 26, "%a %b %e %T %Y\n", &tm)) {
+        errno = EOVERFLOW;
+        return NULL;
+    }
+    return text;
+}
+
 time_t timegm(struct tm *tm) {
     int64_t carry = floor_div(tm->tm_mon, 12);
     int64_t y = (int64_t)tm->tm_year + 1900 + carry;

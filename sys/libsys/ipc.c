@@ -217,11 +217,17 @@ static int fast_publish(struct fast_view *view,
 
 int aether_wait_queues(const struct aether_queue_wait *queues, size_t count,
                        uint64_t deadline) {
-    if (count == 1 && queues != NULL)
+    return aether_wait_sources(queues, count, NULL, 0, deadline);
+}
+
+int aether_wait_sources(const struct aether_queue_wait *queues, size_t count,
+                        const struct aether_futex_wait *words, size_t n_words,
+                        uint64_t deadline) {
+    if (!n_words && count == 1 && queues != NULL)
         return (int)aether_call6(AETHER_SYS_WAIT_QUEUE, queues[0].queue,
                                  queues[0].sequence, deadline, 0, 0, 0);
-    return (int)aether_call6(AETHER_SYS_WAIT_QUEUES, (uintptr_t)queues, count,
-                             deadline, 0, 0, 0);
+    return (int)aether_call6(AETHER_SYS_WAIT_SOURCES, (uintptr_t)queues, count,
+                             deadline, (uintptr_t)words, n_words, 0);
 }
 
 int aether_queue_wait(aether_handle_t queue,
@@ -454,6 +460,51 @@ static int receive_fast(const struct aether_queue_header *mapping,
             return AETHER_OK;
         }
     }
+}
+
+int aether_queue_receive_ordered(aether_handle_t queue,
+                                 const struct aether_queue_header *mapping,
+                                 uint64_t cookie, uint64_t mask,
+                                 struct aether_completion *completion,
+                                 aether_handle_t *memory) {
+    const unsigned char *base = (const void *)mapping;
+    struct aether_queue_consumer *consumer =
+        (void *)(base + mapping->consumer_offset);
+    struct aether_queue_control *control =
+        aether_queue_control_mutable(mapping);
+    uint64_t fast =
+        atomic_load_explicit(&consumer->fast_head, memory_order_relaxed);
+    if (mapping->fast_capacity &&
+        fast !=
+            atomic_load_explicit(&control->fast_tail, memory_order_acquire)) {
+        const struct aether_completion *entries =
+            (const void *)(base + mapping->fast_offset);
+        if (!((entries[fast & (mapping->fast_capacity - 1)].cookie ^ cookie) &
+              mask)) {
+            *memory = 0;
+            return receive_fast(mapping, control, consumer, completion);
+        }
+    }
+    /* A publisher commits the matching capability before any later plain
+     * packet. If a plain packet arrived after the first sample, retry it. */
+    uint64_t head = atomic_load_explicit(&consumer->head, memory_order_relaxed);
+    if (head != atomic_load_explicit(&mapping->tail, memory_order_acquire)) {
+        const struct aether_completion *entries =
+            (const void *)(base + mapping->entries_offset);
+        if (!((entries[head & (mapping->capacity - 1)].cookie ^ cookie) & mask))
+            return receive_legacy(queue, mapping, completion, memory);
+    }
+    if (mapping->fast_capacity &&
+        fast !=
+            atomic_load_explicit(&control->fast_tail, memory_order_acquire)) {
+        *memory = 0;
+        return receive_fast(mapping, control, consumer, completion);
+    }
+    if (head != atomic_load_explicit(&mapping->tail, memory_order_acquire))
+        return receive_legacy(queue, mapping, completion, memory);
+    return atomic_load_explicit(&mapping->closed, memory_order_acquire)
+               ? AETHER_CLOSED
+               : AETHER_BUSY;
 }
 
 int aether_queue_receive(aether_handle_t queue,

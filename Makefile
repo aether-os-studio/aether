@@ -80,9 +80,9 @@ endif
 run: QEMU_GPU = $(QEMU_GPU_GL_WINDOW)
 run-gpu: QEMU_GPU = $(QEMU_GPU_GL_WINDOW)
 run run-gpu: all $(ARCH_BOOT_DEPS)
-	$(PYTHON) tools/qemu.py --interactive --log $(BUILD)/boot.log \
+	$(QEMU_WINDOW_ENV) $(QEMU_VULKAN_ENV) $(PYTHON) tools/qemu.py --interactive --log $(BUILD)/boot.log \
 		--net-backend $(QEMU_NETWORK) --cpus $(SMP) \
-		--boot-command '$(QEMU_BOOT_COMMAND)' -- $(QEMU) $(QEMU_FLAGS)
+		--boot-command '$(QEMU_BOOT_COMMAND)' -- $(or $(QEMU_WINDOW_COMMAND),$(QEMU)) $(QEMU_FLAGS)
 
 run-interactive: all $(ARCH_BOOT_DEPS)
 	$(PYTHON) tools/qemu.py --direct --log $(BUILD)/boot.log \

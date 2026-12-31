@@ -55,19 +55,30 @@ static int boot_access(void *state, bool enable) {
     return AETHER_OK;
 }
 static unsigned int contexts;
-static int context_create(void *state, uint32_t context) {
+static struct aether_display_submit submitted;
+static int submit(void *state, uint32_t context, aether_handle_t memory,
+                  const struct aether_display_submit *request,
+                  display_complete complete, void *argument) {
+    submitted = *request;
+    return create(state, context, 0, NULL, memory, request->length, complete,
+                  argument);
+}
+static struct display_renderer renderers[] = {{.id = 1}, {.id = 4}};
+static int context_create(void *state, uint32_t context, uint32_t id) {
+    assert(renderer(id) && renderer(id)->id == id);
     (void)state;
-    assert(context > CONTEXT_FIRST);
+    assert(context != 0);
     ++contexts;
     return AETHER_OK;
 }
 static int context_destroy(void *state, uint32_t context) {
     (void)state;
-    assert(context > CONTEXT_FIRST && contexts != 0);
+    assert(context != 0 && contexts != 0);
     --contexts;
     return AETHER_OK;
 }
 static const struct display_device_ops ops = {.create_3d = create,
+                                              .submit = submit,
                                               .destroy = destroy,
                                               .boot_access = boot_access,
                                               .context_create = context_create,
@@ -88,6 +99,8 @@ int virtio_gpu_cdev_start(aether_handle_t bus, aether_handle_t endpoint,
     (void)number;
     abort();
 }
+static aether_handle_t mapped;
+int aether_memory_busy(aether_handle_t memory) { return memory == mapped; }
 int aether_memory_same(aether_handle_t first, aether_handle_t second) {
     return first == second;
 }
@@ -184,6 +197,43 @@ int aether_queue_receive(aether_handle_t queue,
     (void)memory;
     abort();
 }
+static struct {
+    struct aether_queue_header header;
+    struct aether_queue_consumer consumer;
+    struct aether_queue_control control;
+    struct aether_display_submit request;
+} ring;
+
+int device_port_open(struct device_port *port) {
+    memset(&ring, 0, sizeof(ring));
+    ring.header.consumer_offset =
+        (uintptr_t)&ring.consumer - (uintptr_t)&ring.header;
+    ring.header.control_offset =
+        (uintptr_t)&ring.control - (uintptr_t)&ring.header;
+    ring.header.fast_capacity = AETHER_QUEUE_FAST_CAPACITY;
+    *port =
+        (struct device_port){.queue = 1, .channel = 2, .mapping = &ring.header};
+    return AETHER_OK;
+}
+void device_port_close(struct device_port *port) {
+    *port = (struct device_port){0};
+}
+int aether_queue_receive_ordered(aether_handle_t queue,
+                                 const struct aether_queue_header *mapping,
+                                 uint64_t cookie, uint64_t mask,
+                                 struct aether_completion *item,
+                                 aether_handle_t *memory) {
+    assert(queue == 1 && mapping == &ring.header && mask == UINT64_MAX);
+    assert(cookie == ring.consumer.fast_head + 1 &&
+           cookie <= ring.control.fast_tail);
+    *memory = 0;
+    *item = (struct aether_completion){.cookie = cookie,
+                                       .control_length = sizeof(ring.request)};
+    memcpy(item->control, &ring.request, sizeof(ring.request));
+    ring.consumer.fast_head++;
+    ring.request.offset += ring.request.length;
+    return AETHER_OK;
+}
 int aether_wait_queues(const struct aether_queue_wait *queues, size_t count,
                        uint64_t deadline) {
     (void)queues;
@@ -247,7 +297,11 @@ static void reset(void) {
     uhashmap_destroy(&display.identifiers);
     uhashmap_destroy(&display.addresses);
     assert(display.buffers == NULL && allocated == 0);
-    display = (struct display){.device = {.ops = &ops}};
+    display = (struct display){
+        .device = {.ops = &ops,
+                   .info = {.renderers = renderers,
+                            .renderer_count =
+                                sizeof(renderers) / sizeof(renderers[0])}}};
 }
 static const struct aether_display_resource settings = {.width = 16,
                                                         .height = 16};
@@ -304,7 +358,6 @@ static void test_resource_owner(void) {
     struct connection *owner = new_connection();
     struct connection *other = new_connection();
     struct buffer *buffer = new_buffer(owner);
-    display.renderer.present = true;
     struct aether_display_resource request = settings;
     request.buffer = buffer->resource;
     struct aether_display_control control = {.version = AETHER_DISPLAY_VERSION,
@@ -325,6 +378,101 @@ static void test_resource_owner(void) {
     finish(AETHER_OK);
     owner->program = NULL;
     release_buffer(owner, owner->references);
+    reset();
+}
+
+static void test_retired_mapping(void) {
+    struct connection *owner = new_connection();
+    struct buffer *buffer = new_buffer(owner);
+    buffer->host = true;
+    mapped = buffer->memory;
+    release_buffer(owner, owner->references);
+    collect_buffers();
+    assert(retired_buffers == buffer && !find_buffer(buffer->resource));
+    mapped = 0;
+    collect_buffers();
+    assert(!retired_buffers && !display.buffers);
+    reset();
+}
+
+static void test_image_in_transit(void) {
+    struct connection *owner = new_connection();
+    struct connection *consumer = new_connection();
+    struct buffer *buffer = new_buffer(owner);
+    buffer->resource3d = next_resource++;
+    mapped = buffer->memory;
+    release_buffer(owner, owner->references);
+    collect_buffers();
+    assert(!find_buffer(buffer->resource) && find_buffer_at(4096) == buffer);
+    assert(retain_buffer(consumer, buffer) == AETHER_OK);
+    mapped = 0;
+    collect_buffers();
+    assert(find_buffer(buffer->resource) && !retired_buffers);
+    release_buffer(consumer, consumer->references);
+    reset();
+}
+
+static void test_submission_queue(void) {
+    struct connection *owner = new_connection();
+    struct connection *consumer = new_connection();
+    struct program_context program = {.context = 1};
+    owner->program = &program;
+    struct buffer *image = new_buffer(owner);
+    image->producer = owner;
+    image->resource3d = next_resource++;
+    assert(retain_buffer(consumer, image) == AETHER_OK);
+    struct buffer *cmd = allocate_buffer();
+    assert(cmd);
+    cmd->resource = next_resource++;
+    cmd->memory = 43;
+    cmd->size = 4096;
+    publish_buffer(cmd);
+    assert(retain_buffer(owner, cmd) == AETHER_OK);
+    display.device.info.max_stream_bytes = 4096;
+    struct aether_display_submit request = {.buffer = cmd->resource,
+                                            .flags =
+                                                AETHER_DISPLAY_SUBMIT_APPEND,
+                                            .length = 128,
+                                            .output = image->resource};
+    struct aether_display_control read = {.operation = AETHER_DISPLAY_TRANSFER};
+    struct aether_display_transfer box = {.buffer = image->resource};
+    memcpy(read.arguments, &box, sizeof(box));
+    memcpy(consumer->request.control, &read, sizeof(read));
+    assert(!request_blocked(consumer));
+
+    assert(device_port_open(&owner->stream.port) == AETHER_OK);
+    ring.request = request;
+    ring.control.fast_tail = 1;
+    /* The consumer can arrive before the service has consumed any commands. */
+    assert(request_blocked(consumer) && consumer->read_barrier == 1);
+    collect_stream(owner);
+    assert(request_blocked(consumer) && request_blocked(owner));
+    submit_result = AETHER_BUSY;
+    dispatch_stream(owner);
+    assert(!completion && owner->stream.submitted == 0);
+    submit_result = AETHER_OK;
+    dispatch_stream(owner);
+    assert(submitted.length == 128 && completion);
+    ring.control.fast_tail = 4;
+    collect_stream(owner);
+    dispatch_stream(owner);
+    assert(submitted.length == 128);
+    assert(!contiguous(&owner->stream, &request));
+    assert(owner->stream.queued == 4 && image->last_write == 4);
+    finish(AETHER_OK);
+    assert(request_blocked(consumer));
+    dispatch_stream(owner);
+    assert(submitted.offset == 128 && submitted.length == 384);
+    owner->closing = true;
+    assert(poll_connection(owner));
+    finish(AETHER_OK);
+    assert(!stream_busy(&owner->stream) && !request_blocked(consumer));
+    assert(!poll_connection(owner));
+    owner->program = NULL;
+    release_buffer(owner, owner->references);
+    release_buffer(owner, owner->references);
+    assert(!image->producer);
+    release_buffer(consumer, consumer->references);
     reset();
 }
 
@@ -366,10 +514,10 @@ static void test_boot_access(void) {
     serve(first, &message);
     assert(first->last_status == AETHER_NOT_SUPPORTED && boot_changes == 0);
     display.device.info.boot_framebuffer = true;
-    first->master = true;
+    first->role = AETHER_DISPLAY_MASTER;
     serve(first, &message);
     assert(first->last_status == AETHER_NOT_SUPPORTED && boot_changes == 0);
-    first->master = false;
+    first->role = AETHER_DISPLAY_CONSOLE;
     serve(first, &message);
     assert(first->last_status == AETHER_OK && !boot_enabled &&
            boot_changes == 1);
@@ -400,13 +548,24 @@ static void test_context_lifetime(void) {
     for (unsigned int identity = 1; identity <= 32; ++identity) {
         struct connection *owner = new_connection();
         owner->identity = identity;
-        assert(ensure_context(owner) == CONTEXT_FIRST + identity);
+        assert(ensure_context(owner) == identity);
     }
     struct connection *owner = display.connections->next;
     struct connection *alias = new_connection();
     alias->identity = owner->identity;
     uint32_t shared = ensure_context(owner);
     assert(ensure_context(alias) == shared && contexts == 32);
+    struct connection *different = new_connection();
+    different->identity = owner->identity;
+    different->renderer = renderers[1].id;
+    assert(ensure_context(different) != shared && contexts == 33);
+    remove_connection(&display.connections);
+    struct connection *independent = new_connection();
+    independent->identity = owner->identity;
+    independent->role = AETHER_DISPLAY_RENDER;
+    assert(ensure_context(independent) != shared && contexts == 33);
+    assert(!may_take_screen(independent) && !may_present(independent));
+    remove_connection(&display.connections);
     remove_connection(&display.connections->next->next);
     assert(ensure_context(alias) == shared && contexts == 32);
     remove_connection(&display.connections);
@@ -417,7 +576,7 @@ static void test_context_lifetime(void) {
 }
 
 int main(void) {
-    display.device.ops = &ops;
+    reset();
     test_context_lifetime();
     test_creation(AETHER_OK);
     test_creation(AETHER_FAULT);
@@ -433,6 +592,9 @@ int main(void) {
     release_buffer(owner, owner->references);
     reset();
     assert(handles == 6);
+    test_retired_mapping();
+    test_image_in_transit();
+    test_submission_queue();
     test_cpu_buffers();
     test_boot_access();
     puts("Display asynchronous lifetime PASS");

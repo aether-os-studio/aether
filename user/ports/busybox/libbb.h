@@ -69,28 +69,28 @@
 #define FILEUTILS_INTERACTIVE 4
 #define FILEUTILS_VERBOSE 8
 #define FILEUTILS_IGNORE_CHMOD_ERR 16
-#define DOT_OR_DOTDOT(s) (!strcmp(s,".") || !strcmp(s,".."))
-#define NOT_LONE_CHAR(s,c) ((s)[0] != (c) || (s)[1])
+#define DOT_OR_DOTDOT(s) (!strcmp(s, ".") || !strcmp(s, ".."))
+#define NOT_LONE_CHAR(s, c) ((s)[0] != (c) || (s)[1])
 #define HUMAN_READABLE_MAX_WIDTH_STR "7"
 #define ENABLE_LOCALE_SUPPORT 0
 #define ENABLE_FTPD 0
 typedef uint64_t uoff_t;
 DIR *warn_opendir(const char *);
 char *make_human_readable_str(off_t, unsigned long, unsigned long);
-#define overlapping_strcpy(d,s) memmove(d, s, strlen(s) + 1)
-#define LONE_CHAR(s,c) (!NOT_LONE_CHAR(s,c))
+#define overlapping_strcpy(d, s) memmove(d, s, strlen(s) + 1)
+#define LONE_CHAR(s, c) (!NOT_LONE_CHAR(s, c))
 #if __SIZEOF_LONG__ == 8
 #define OFF_FMT "l"
 #else
 #define OFF_FMT "ll"
 #endif
 #define GETOPT_RESET() (optind = 0)
-#define getopt32long(argv, opts, longs, ...) getopt32(argv,opts,##__VA_ARGS__)
+#define getopt32long(argv, opts, longs, ...) getopt32(argv, opts, ##__VA_ARGS__)
 #define CONFIG_FEATURE_COPYBUF_KB 4
 #define ENABLE_FEATURE_USE_SENDFILE 0
 #define bb_msg_standard_input "-"
 #define bb_msg_read_error "read"
-#define bb_simple_error_msg_and_die(s) bb_error_msg_and_die("%s",s)
+#define bb_simple_error_msg_and_die(s) bb_error_msg_and_die("%s", s)
 #define xfunc_die() exit(xfunc_error_retval)
 ssize_t safe_read(int, void *, size_t);
 #define bb_msg_write_error "write"
@@ -100,17 +100,20 @@ ssize_t safe_read(int, void *, size_t);
 #define fflush_stdout_and_exit(code) exit((code) || ferror(stdout))
 #define fflush_stdout_and_exit_SUCCESS() fflush_stdout_and_exit(EXIT_SUCCESS)
 #define bb_simple_perror_msg perror
-#define bb_simple_error_msg(s) bb_error_msg("%s",s)
+#define bb_simple_error_msg(s) bb_error_msg("%s", s)
 #define xuid2uname(id) (getpwuid(id)->pw_name)
 #define xmalloc_ttyname(fd) ttyname(fd)
 #define xrealloc_getcwd_or_warn(p) getcwd(p, 0)
 #define bkm_suffixes NULL
-#define major(d) ((unsigned)((d)>>8))
-#define minor(d) ((unsigned)((d)&255))
+#define major(d) ((unsigned)((d) >> 8))
+#define minor(d) ((unsigned)((d) & 255))
 
 typedef unsigned char smallint;
 typedef unsigned duration_t;
-typedef struct llist { struct llist *link; char *data; } llist_t;
+typedef struct llist {
+    struct llist *link;
+    char *data;
+} llist_t;
 extern const char *applet_name;
 extern const char *const bb_argv_dash[];
 extern uint32_t option_mask32;
@@ -153,3 +156,6 @@ char **skip_dash_dash(char **);
 char bb_process_escape_sequence(const char **);
 ssize_t safe_write(int, const void *, size_t);
 ssize_t full_write(int, const void *, size_t);
+static inline ssize_t full_write1_str(const char *text) {
+    return full_write(STDOUT_FILENO, text, strlen(text));
+}

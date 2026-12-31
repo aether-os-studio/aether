@@ -16,13 +16,17 @@ struct display_mode {
 };
 
 struct display_renderer {
-    bool present;
     uint32_t id, version, bytes;
+    aether_handle_t description;
+    size_t mapped;
 };
 
 struct display_device_info {
     struct aether_display_identity identity;
-    struct display_renderer renderer;
+    struct display_renderer *renderers;
+    size_t renderer_count;
+    bool context_init;
+    uint64_t host_visible;
     uint32_t outputs;
     uint32_t max_buffer_width, max_buffer_height;
     uint32_t max_stream_bytes;
@@ -55,7 +59,7 @@ struct display_device_ops {
     int (*flush)(void *state, uint32_t resource,
                  const struct display_rect *rect, display_complete complete,
                  void *context);
-    int (*context_create)(void *state, uint32_t context);
+    int (*context_create)(void *state, uint32_t context, uint32_t renderer);
     int (*context_destroy)(void *state, uint32_t context);
     int (*context_attach)(void *state, uint32_t context, uint32_t resource,
                           display_complete complete, void *argument);
@@ -68,9 +72,12 @@ struct display_device_ops {
                     uint32_t stride, uint32_t layer_stride,
                     display_complete complete, void *context);
     int (*submit)(void *state, uint32_t renderer_context,
-                  aether_handle_t memory, uint64_t offset, uint32_t length,
+                  aether_handle_t memory,
+                  const struct aether_display_submit *settings,
                   display_complete complete, void *context);
-    int (*capset)(void *state, void *bytes, size_t capacity, size_t *written);
+    int (*allocate)(void *state, uint32_t context, uint32_t resource,
+                    const struct aether_display_allocation *settings,
+                    aether_handle_t *memory);
 };
 
 /* Backend state has its own allocation and lifetime. Adding a backend does
@@ -108,7 +115,7 @@ int display_device_flush(struct display_device *device, uint32_t resource,
                          const struct display_rect *rect,
                          display_complete complete, void *context);
 int display_device_context_create(struct display_device *device,
-                                  uint32_t context);
+                                  uint32_t context, uint32_t renderer);
 int display_device_context_destroy(struct display_device *device,
                                    uint32_t context);
 int display_device_context_attach(struct display_device *device,
@@ -125,9 +132,11 @@ int display_device_transfer(struct display_device *device, uint32_t resource,
                             display_complete complete, void *context);
 int display_device_submit(struct display_device *device,
                           uint32_t renderer_context, aether_handle_t memory,
-                          uint64_t offset, uint32_t length,
+                          const struct aether_display_submit *settings,
                           display_complete complete, void *context);
-int display_device_capset(struct display_device *device, void *bytes,
-                          size_t capacity, size_t *written);
+int display_device_allocate(struct display_device *device, uint32_t context,
+                            uint32_t resource,
+                            const struct aether_display_allocation *settings,
+                            aether_handle_t *memory);
 
 #endif

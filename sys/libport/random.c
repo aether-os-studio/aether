@@ -35,13 +35,14 @@ int rand(void) {
     return (int)((sequence >> 1) & RAND_MAX);
 }
 
-static int temporary(char *pattern, bool directory) {
+static int temporary(char *pattern, bool directory, int tail, int flags) {
     static const char alphabet[] =
         "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     size_t length = strlen(pattern);
-    if (length < 6 || strcmp(pattern + length - 6, "XXXXXX"))
+    if (tail < 0 || (size_t)tail > length || length - tail < 6 ||
+        memcmp(pattern + length - tail - 6, "XXXXXX", 6))
         return port_error(EINVAL);
-    char *suffix = pattern + length - 6;
+    char *suffix = pattern + length - tail - 6;
     for (;;) {
         uint64_t value;
         ssize_t n = getrandom(&value, sizeof(value), 0);
@@ -53,14 +54,21 @@ static int temporary(char *pattern, bool directory) {
             suffix[i] = alphabet[value % (sizeof(alphabet) - 1)];
             value /= sizeof(alphabet) - 1;
         }
-        int result = directory ? mkdir(pattern, 0700)
-                               : open(pattern, O_RDWR | O_CREAT | O_EXCL, 0600);
+        int result =
+            directory ? mkdir(pattern, 0700)
+                      : open(pattern, O_RDWR | O_CREAT | O_EXCL | flags, 0600);
         if (result >= 0 || errno != EEXIST)
             return result;
     }
 }
 
-int mkstemp(char *pattern) { return temporary(pattern, false); }
+int mkstemp(char *pattern) { return temporary(pattern, false, 0, 0); }
+int mkstemps(char *pattern, int tail) {
+    return temporary(pattern, false, tail, 0);
+}
+int mkostemp(char *pattern, int flags) {
+    return temporary(pattern, false, 0, flags & ~O_ACCMODE);
+}
 char *mkdtemp(char *pattern) {
-    return temporary(pattern, true) ? NULL : pattern;
+    return temporary(pattern, true, 0, 0) ? NULL : pattern;
 }

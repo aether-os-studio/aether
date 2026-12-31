@@ -28,8 +28,7 @@ QEMU_RNG ?= -object rng-random,id=aether-rng,filename=/dev/urandom \
 	-device virtio-rng-pci,rng=aether-rng
 # GICv2 is what the Pi 400's GIC-400 is; USB input goes through xHCI.
 QEMU_MACHINE_FLAGS = -machine virt,gic-version=2 -cpu $(QEMU_CPU) \
-	-bios $(QEMU_FIRMWARE) -device qemu-xhci,id=xhci \
-	-device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0
+	-bios $(QEMU_FIRMWARE) -device qemu-xhci,id=xhci
 # There is no SCSI driver: the boot disk is only for the firmware and GRUB.
 QEMU_BOOT_FLAGS = -device virtio-scsi-pci,id=aether-scsi \
 	-drive if=none,id=aether-boot,file=$(BUILD)/aether.img,format=raw,snapshot=on \

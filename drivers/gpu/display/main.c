@@ -11,6 +11,7 @@
 #include <aether/boot.h>
 #include <aether/cpu.h>
 #include <aether/display.h>
+#include <aether/libdevice.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
 #include <aether/wait-set.h>
@@ -43,12 +44,14 @@ struct buffer {
     struct buffer *next;
     struct buffer *previous;
     struct buffer *retired_next;
-    bool creating;
+    bool creating, host, retired;
     bool used;
     uint32_t resource;
     /* The 3D resource made over this buffer's memory, and the extent it was
      * made with -- what a transfer may name. */
     uint32_t resource3d;
+    struct connection *producer;
+    uint64_t last_write;
     uint32_t width3d;
     uint32_t height3d;
     uint32_t depth3d;
@@ -69,11 +72,25 @@ struct buffer_reference {
     struct buffer *buffer;
 };
 
+/* Consecutive, compatible ranges accumulate while the device owns the
+ * previous range. No command parsing or copying is needed. */
+struct command_stream {
+    struct device_port port;
+    struct aether_display_submit pending, next;
+    aether_handle_t memory;
+    uint64_t queued, submitted, completed;
+    int error;
+};
+
 struct connection {
     struct connection *next;
+    struct command_stream stream;
+    struct aether_message request;
+    uint64_t read_barrier;
+    bool waiting;
     struct uhashmap buffers;
     struct buffer_reference *references;
-    bool master;
+    uint32_t role, renderer;
     bool closing;
     bool boot_suspended;
     /* The device context this connection's renderer objects live in, or zero
@@ -82,10 +99,8 @@ struct connection {
     /* Which program this connection belongs to, in the caller's own words --
      * the identifier the kernel gives a program, sent with the connection. */
     uint64_t identity;
-    aether_handle_t queue;
-    aether_handle_t channel;
+    struct device_port requests;
     aether_handle_t reply;
-    uintptr_t mapping;
     /* The request being served, its answer, and how far a parked one has got.
      */
     enum stage stage;
@@ -114,7 +129,7 @@ struct connection {
 struct program_context {
     struct program_context *next;
     uint64_t identity;
-    uint32_t context;
+    uint32_t context, renderer;
     size_t connections;
 };
 
@@ -134,8 +149,6 @@ struct display {
     /* The resource the device is scanning out, so that giving a buffer back can
      * take the screen off it first. */
     uint32_t scanout;
-    /* What the device says its renderer is, once it has been asked. */
-    struct display_renderer renderer;
     struct buffer *buffers;
     struct uhashmap identifiers;
     struct uhashmap addresses;
@@ -200,24 +213,26 @@ static void log_failure(const char *step, int result) {
 /* Gives a buffer row back, pixels and all. */
 static void destroy_buffer(struct buffer *buffer);
 
-#define CONTEXT_FIRST 1U
-
-/* Ask the device for a context with a number, and answer with that number or
- * with zero. */
-static uint32_t make_context(uint32_t number) {
-    return display_device_context_create(&display.device, number) == AETHER_OK
-               ? number
-               : 0;
+static const struct display_renderer *renderer(uint32_t id) {
+    const struct display_device_info *info = &display.device.info;
+    for (size_t i = 0; i < info->renderer_count; ++i)
+        if (!id || id == info->renderers[i].id)
+            return &info->renderers[i];
+    return NULL;
 }
 
 static uint32_t ensure_context(struct connection *connection) {
     if (connection->program != NULL)
         return connection->program->context;
     struct program_context **slot = &display.programs;
-    uint32_t number = CONTEXT_FIRST + 1U;
+    const struct display_renderer *selected = renderer(connection->renderer);
+    if (!selected)
+        return 0;
+    uint32_t number = 1;
     for (struct program_context *program = display.programs; program != NULL;
          program = program->next) {
-        if (connection->identity != 0 &&
+        if (connection->role != AETHER_DISPLAY_RENDER &&
+            program->renderer == selected->id && connection->identity != 0 &&
             program->identity == connection->identity) {
             ++program->connections;
             connection->program = program;
@@ -231,14 +246,19 @@ static uint32_t ensure_context(struct connection *connection) {
     if (number == 0)
         return 0;
     struct program_context *program = umalloc(sizeof(*program));
-    if (program == NULL || make_context(number) == 0) {
+    if (program == NULL ||
+        display_device_context_create(&display.device, number, selected->id)) {
         ufree(program);
         return 0;
     }
-    *program = (struct program_context){.next = *slot,
-                                        .identity = connection->identity,
-                                        .context = number,
-                                        .connections = 1};
+    *program = (struct program_context){
+        .next = *slot,
+        .identity = connection->role == AETHER_DISPLAY_RENDER
+                        ? 0
+                        : connection->identity,
+        .renderer = selected->id,
+        .context = number,
+        .connections = 1};
     *slot = connection->program = program;
     return number;
 }
@@ -283,11 +303,11 @@ static int retain_buffer(struct connection *connection, struct buffer *buffer) {
 
 /* Completion callbacks only retire buffers; the service loop destroys them. */
 static void put_buffer(struct buffer *buffer) {
-    if (--buffer->references != 0)
+    if (--buffer->references != 0 || buffer->retired)
         return;
-    (void)uhashmap_remove(&display.identifiers, buffer->resource);
-    if (buffer->address != 0)
-        (void)uhashmap_remove(&display.addresses, buffer->address);
+    /* A capability can still be in transit to an importer when the
+     * producing context releases its last reference. */
+    buffer->retired = true;
     buffer->retired_next = retired_buffers;
     retired_buffers = buffer;
 }
@@ -295,6 +315,8 @@ static void put_buffer(struct buffer *buffer) {
 static void release_buffer(struct connection *connection,
                            struct buffer_reference *reference) {
     struct buffer *buffer = reference->buffer;
+    if (buffer->producer == connection)
+        buffer->producer = NULL;
     (void)uhashmap_remove(&connection->buffers, buffer->resource);
     if (reference->previous != NULL)
         reference->previous->next = reference->next;
@@ -350,13 +372,21 @@ static int query_display(void) {
 /* The buffer a resource number names, found by looking for the number rather
  * than by working out where it would be. */
 static struct buffer *find_buffer(uint32_t identifier) {
-    return uhashmap_get(&display.identifiers, identifier);
+    struct buffer *buffer = uhashmap_get(&display.identifiers, identifier);
+    return buffer && buffer->references ? buffer : NULL;
+}
+
+static bool buffer_exported(const struct buffer *buffer) {
+    return (buffer->host || buffer->resource3d) && buffer->memory &&
+           aether_memory_busy(buffer->memory) == 1;
 }
 
 /* The buffer a piece of the device's memory is, which is the lookup an import
  * needs and no other operation does. */
 static struct buffer *find_buffer_at(uint64_t address) {
-    return address != 0 ? uhashmap_get(&display.addresses, address) : NULL;
+    struct buffer *buffer = uhashmap_get(&display.addresses, address);
+    return buffer && (buffer->references || buffer_exported(buffer)) ? buffer
+                                                                     : NULL;
 }
 
 /* The bytes a buffer takes, rounded up to whole pages. */
@@ -468,9 +498,13 @@ static void resource_created(void *opaque, int result) {
     uint64_t out[AETHER_DISPLAY_SLOTS] = {connection->pending_resource};
     if (result == AETHER_OK) {
         buffer->resource3d = connection->pending_resource;
+        if (uhashmap_get(&connection->buffers, buffer->resource))
+            buffer->producer = connection;
         buffer->width3d = connection->pending_settings.width;
         buffer->height3d = connection->pending_settings.height;
         buffer->depth3d = connection->pending_settings.depth;
+        if (buffer->depth3d < connection->pending_settings.array_size)
+            buffer->depth3d = connection->pending_settings.array_size;
     }
     buffer->creating = false;
     connection->pending_buffer = NULL;
@@ -483,8 +517,8 @@ static void resource_created(void *opaque, int result) {
 static int create_resource_3d(struct connection *connection,
                               struct buffer *buffer, uint32_t context,
                               const struct aether_display_resource *settings) {
-    if (buffer->memory == 0 || buffer->size == 0 || settings->width == 0 ||
-        settings->height == 0)
+    if (buffer->host || buffer->memory == 0 || buffer->size == 0 ||
+        settings->width == 0 || settings->height == 0)
         return AETHER_INVALID;
     if (context == 0)
         return AETHER_NOT_SUPPORTED;
@@ -547,6 +581,8 @@ static int transfer_box(struct connection *connection,
                         const struct aether_display_transfer *settings) {
     if (buffer->resource3d == 0)
         return AETHER_NOT_FOUND;
+    if (buffer->producer && buffer->producer->stream.error)
+        return buffer->producer->stream.error;
     if (settings->direction != AETHER_DISPLAY_TO_HOST &&
         settings->direction != AETHER_DISPLAY_FROM_HOST)
         return AETHER_INVALID;
@@ -572,33 +608,172 @@ static int transfer_box(struct connection *connection,
     return result;
 }
 
+static bool stream_busy(const struct command_stream *stream) {
+    return stream->completed != stream->submitted ||
+           (!stream->error && (stream->pending.length || stream->next.length ||
+                               (stream->port.mapping &&
+                                aether_queue_pending(stream->port.mapping))));
+}
+
+static void stream_done(void *opaque, int result) {
+    struct command_stream *stream = opaque;
+    stream->completed = stream->submitted;
+    if (result != AETHER_OK) {
+        stream->error = result;
+        stream->submitted = stream->completed = stream->queued;
+        stream->pending.length = 0;
+    }
+}
+
+static void dispatch_stream(struct connection *connection) {
+    struct command_stream *stream = &connection->stream;
+    if (!stream->pending.length || stream->completed != stream->submitted)
+        return;
+    stream->submitted = stream->queued;
+    int result = display_device_submit(
+        &display.device, connection->program->context, stream->memory,
+        &stream->pending, stream_done, stream);
+    if (result == AETHER_BUSY) {
+        stream->submitted = stream->completed;
+        return;
+    }
+    stream->pending.length = 0;
+    if (result != AETHER_OK)
+        stream_done(stream, result);
+}
+
+static bool contiguous(const struct command_stream *stream,
+                       const struct aether_display_submit *next) {
+    const struct aether_display_submit *pending = &stream->pending;
+    return !pending->length ||
+           (pending->buffer == next->buffer &&
+            pending->timeline == next->timeline &&
+            (uint64_t)pending->offset + pending->length == next->offset &&
+            next->length <=
+                display.device.info.max_stream_bytes - pending->length);
+}
+
+static int append_stream(struct connection *connection,
+                         const struct buffer *buffer,
+                         const struct aether_display_submit *settings) {
+    struct command_stream *stream = &connection->stream;
+    if (stream->error)
+        return stream->error;
+    struct buffer_reference *ref =
+        uhashmap_get(&connection->buffers, settings->output);
+    if (!ref || ref->buffer->producer != connection)
+        return AETHER_NOT_FOUND;
+    if (stream->queued == UINT64_MAX)
+        return AETHER_LIMIT;
+    if (stream->pending.length) {
+        stream->pending.length += settings->length;
+    } else {
+        stream->memory = buffer->memory;
+        stream->pending = *settings;
+        stream->pending.flags = 0;
+    }
+    ref->buffer->last_write = ++stream->queued;
+    return AETHER_OK;
+}
+
 /* The device reads the client's stream directly through a descriptor chain. */
 static int submit_stream(struct connection *connection,
                          const struct buffer *buffer, uint32_t context,
                          const struct aether_display_submit *settings) {
-    if (buffer->resource3d == 0)
+    if (buffer->host || !uhashmap_get(&connection->buffers, buffer->resource))
         return AETHER_NOT_FOUND;
-    /* A stream is drawn with the objects of a context, so it is submitted to
-     * one: the resource the client built it for was made in this connection's
-     * context, and a command stream naming another context's resource would be
-     * about handles this context has never seen. */
     if (context == 0)
         return AETHER_NOT_SUPPORTED;
-    if (settings->length == 0 || (settings->length & 3U) != 0 ||
-        (settings->offset & 3U) != 0)
+    if ((settings->flags && settings->flags != AETHER_DISPLAY_SUBMIT_FENCE &&
+         settings->flags != AETHER_DISPLAY_SUBMIT_APPEND) ||
+        (!settings->length &&
+         !(settings->flags & AETHER_DISPLAY_SUBMIT_FENCE)) ||
+        (settings->length & 3U) != 0 || (settings->offset & 3U) != 0)
         return AETHER_INVALID;
     if (settings->offset > buffer->size ||
         settings->length > buffer->size - settings->offset)
         return AETHER_INVALID;
     if (settings->length > display.device.info.max_stream_bytes)
         return AETHER_LIMIT;
+    if (settings->flags == AETHER_DISPLAY_SUBMIT_APPEND)
+        return append_stream(connection, buffer, settings);
+    if (connection->stream.error)
+        return connection->stream.error;
     connection->stage = STAGE_RENDER;
     int result = display_device_submit(&display.device, context, buffer->memory,
-                                       settings->offset, settings->length,
-                                       render_done, connection);
+                                       settings, render_done, connection);
     if (result != AETHER_OK)
         connection->stage = STAGE_IDLE;
     return result;
+}
+
+/* The two rings share a producer and an ordered cookie sequence. Snapshot
+ * the producer position before sampling a different connection's image. */
+static uint64_t published(const struct command_stream *stream) {
+    const struct aether_queue_header *header = stream->port.mapping;
+    if (!header)
+        return stream->queued;
+    uint64_t tail = atomic_load_explicit(&header->tail, memory_order_acquire);
+    const struct aether_queue_control *control =
+        aether_queue_control_view(header);
+    if (control && header->fast_capacity)
+        tail += atomic_load_explicit(&control->fast_tail, memory_order_acquire);
+    return tail;
+}
+
+static int receive_range(struct command_stream *stream) {
+    struct aether_completion entry;
+    aether_handle_t memory = 0;
+    uint64_t sequence = stream->queued + 1;
+    int result =
+        aether_queue_receive_ordered(stream->port.queue, stream->port.mapping,
+                                     sequence, UINT64_MAX, &entry, &memory);
+    if (result)
+        return result;
+    if (memory)
+        (void)aether_destroy_handle(memory);
+    if (entry.cookie != sequence || memory || entry.flags ||
+        entry.control_length != sizeof(stream->next))
+        return AETHER_INVALID;
+    memcpy(&stream->next, entry.control, sizeof(stream->next));
+    if (stream->next.flags != AETHER_DISPLAY_SUBMIT_APPEND ||
+        !stream->next.length)
+        return AETHER_INVALID;
+    return AETHER_OK;
+}
+
+static void collect_stream(struct connection *connection) {
+    struct command_stream *stream = &connection->stream;
+    if (!stream->port.mapping || stream->error)
+        return;
+    /* Service only the snapshot so a busy client cannot monopolize the GPU. */
+    uint64_t end = published(stream);
+    while (stream->queued < end) {
+        if (!stream->next.length) {
+            int result = receive_range(stream);
+            if (result == AETHER_BUSY)
+                return;
+            if (result) {
+                stream->error = result;
+                break;
+            }
+        }
+        if (!contiguous(stream, &stream->next))
+            return;
+        struct buffer_reference *ref =
+            uhashmap_get(&connection->buffers, stream->next.buffer);
+        int result =
+            ref ? submit_stream(connection, ref->buffer,
+                                connection->program->context, &stream->next)
+                : AETHER_NOT_FOUND;
+        if (result) {
+            stream->error = result;
+            break;
+        }
+        stream->next.length = 0;
+    }
+    if (stream->error)
+        stream->pending.length = 0;
 }
 
 static int set_scanout(struct buffer *buffer);
@@ -630,7 +805,8 @@ static void destroy_buffer(struct buffer *buffer) {
     if (buffer->resource3d != 0)
         unref_resource(buffer->resource3d);
     unref_resource(buffer->resource);
-    (void)aether_destroy_handle(buffer->memory);
+    if (buffer->memory)
+        (void)aether_destroy_handle(buffer->memory);
     (void)uhashmap_remove(&display.identifiers, buffer->resource);
     if (buffer->address != 0)
         (void)uhashmap_remove(&display.addresses, buffer->address);
@@ -644,10 +820,17 @@ static void destroy_buffer(struct buffer *buffer) {
 }
 
 static void collect_buffers(void) {
-    while (retired_buffers != NULL) {
-        struct buffer *buffer = retired_buffers;
-        retired_buffers = buffer->retired_next;
-        destroy_buffer(buffer);
+    struct buffer **link = &retired_buffers;
+    while (*link) {
+        struct buffer *buffer = *link;
+        if (!buffer->references && buffer_exported(buffer)) {
+            link = &buffer->retired_next;
+            continue;
+        }
+        *link = buffer->retired_next;
+        buffer->retired = false;
+        if (!buffer->references)
+            destroy_buffer(buffer);
     }
 }
 
@@ -808,9 +991,6 @@ static int scan_bus(const struct aether_bootstrap *bootstrap) {
             continue;
         if (result != AETHER_OK)
             return result;
-        display.renderer = display.device.info.renderer;
-        if (display.renderer.present && make_context(CONTEXT_FIRST) == 0)
-            display.renderer.present = false;
         return AETHER_OK;
     }
 }
@@ -914,7 +1094,8 @@ static void answer(struct connection *connection, int result,
 static int set_boot_access(struct connection *connection, bool enable) {
     if (display.retiring)
         return AETHER_CLOSED;
-    if (!display.device.info.boot_framebuffer || connection->master)
+    if (!display.device.info.boot_framebuffer ||
+        connection->role != AETHER_DISPLAY_CONSOLE)
         return AETHER_NOT_SUPPORTED;
     if (connection->boot_suspended == !enable)
         return AETHER_OK;
@@ -945,17 +1126,27 @@ static void close_connection(struct connection *connection) {
      * with one command to the device rather than an enumeration of a renderer's
      * objects. */
     release_context(connection);
-    if (connection->mapping != 0) {
-        const struct aether_queue_header *header = (void *)connection->mapping;
-        (void)aether_unmap(0, connection->mapping, header->mapping_size);
-    }
-    if (connection->channel != 0)
-        (void)aether_destroy_handle(connection->channel);
-    if (connection->queue != 0)
-        (void)aether_destroy_handle(connection->queue);
+    if (connection->response.capability &&
+        connection->operation == AETHER_DISPLAY_IDENTITY)
+        aether_destroy_handle(connection->response.capability);
+    device_port_close(&connection->stream.port);
+    device_port_close(&connection->requests);
     if (connection->reply != 0)
         (void)aether_destroy_handle(connection->reply);
     ufree(connection);
+}
+
+static void describe_screen(struct connection *connection) {
+    const uint64_t args[AETHER_DISPLAY_SLOTS] = {
+        display.device.info.outputs,
+        display.width,
+        display.height,
+        AETHER_DISPLAY_FORMAT_XRGB8888,
+        display.device.info.max_stream_bytes,
+        AETHER_DISPLAY_STAGED_SCANOUT | (display.device.info.boot_framebuffer
+                                             ? AETHER_DISPLAY_BOOT_FRAMEBUFFER
+                                             : 0U)};
+    answer(connection, AETHER_OK, args);
 }
 
 static void create_connection(aether_handle_t reply, uint32_t role,
@@ -965,30 +1156,16 @@ static void create_connection(aether_handle_t reply, uint32_t role,
     if (connection == NULL) {
         result = AETHER_NO_MEMORY;
     } else {
-        *connection =
-            (struct connection){.next = display.connections,
-                                .reply = reply,
-                                .master = role == AETHER_DISPLAY_MASTER,
-                                .identity = identity,
-                                .operation = AETHER_DISPLAY_CONNECT,
-                                .response = {.cookie = cookie}};
-        int64_t handle = aether_queue_create(16);
-        result = handle < 0 ? (int)handle : AETHER_OK;
+        *connection = (struct connection){.next = display.connections,
+                                          .reply = reply,
+                                          .role = role,
+                                          .identity = identity,
+                                          .operation = AETHER_DISPLAY_CONNECT,
+                                          .response = {.cookie = cookie}};
+        result = device_port_open(&connection->requests);
         if (result == AETHER_OK) {
-            connection->queue = (uint64_t)handle;
-            int64_t address = aether_queue_map(connection->queue, 0, 0);
-            result = address < 0 ? (int)address : AETHER_OK;
-            if (result == AETHER_OK)
-                connection->mapping = (uintptr_t)address;
-        }
-        if (result == AETHER_OK) {
-            handle = aether_channel_create(connection->queue);
-            result = handle < 0 ? (int)handle : AETHER_OK;
-            if (result == AETHER_OK) {
-                connection->channel = (uint64_t)handle;
-                connection->response.capability = (uint64_t)handle;
-                connection->response.rights = AMBUS_CHANNEL_RIGHTS;
-            }
+            connection->response.capability = connection->requests.channel;
+            connection->response.rights = AMBUS_CHANNEL_RIGHTS;
         }
     }
     if (result != AETHER_OK) {
@@ -1009,14 +1186,14 @@ static void create_connection(aether_handle_t reply, uint32_t role,
         return;
     }
     display.connections = connection;
-    answer(connection, AETHER_OK, NULL);
+    describe_screen(connection);
 }
 
-/* Whether this connection may put pixels on the screen. */
 /* Whether this connection may take the screen. */
 static bool may_take_screen(const struct connection *connection) {
-    return display.master == NULL || connection->master ||
-           display.master == connection;
+    return connection->role == AETHER_DISPLAY_MASTER ||
+           (connection->role == AETHER_DISPLAY_CONSOLE &&
+            (!display.master || display.master == connection));
 }
 
 /* Whether this connection's frames are the ones on the screen. */
@@ -1047,11 +1224,7 @@ static void serve(struct connection *connection,
         /* Asked of the device rather than answered from the last answer it
          * gave. */
         (void)query_display();
-        out[0] = display.device.info.outputs;
-        out[1] = display.width;
-        out[2] = display.height;
-        out[3] = AETHER_DISPLAY_FORMAT_XRGB8888;
-        answer(connection, AETHER_OK, out);
+        describe_screen(connection);
         return;
     case AETHER_DISPLAY_CREATE: {
         /* The bring-up frame has no client to release it. Give it back before
@@ -1104,7 +1277,7 @@ static void serve(struct connection *connection,
         /* A machine with no renderer has no resources, and says so in the same
          * words it says it in for the capset: refused, rather than answered
          * with a name that would fail at the first draw. */
-        if (!display.renderer.present) {
+        if (!display.device.info.renderer_count) {
             answer(connection, AETHER_NOT_SUPPORTED, NULL);
             return;
         }
@@ -1130,13 +1303,15 @@ static void serve(struct connection *connection,
     case AETHER_DISPLAY_TRANSFER: {
         /* The renderer half of the same guard the resource needed: there is no
          * resource to move pixels through on a machine that cannot render. */
-        if (!display.renderer.present) {
+        if (!display.device.info.renderer_count) {
             answer(connection, AETHER_NOT_SUPPORTED, NULL);
             return;
         }
         struct aether_display_transfer settings;
         memcpy(&settings, control.arguments, sizeof(settings));
-        struct buffer *buffer = find_buffer(settings.buffer);
+        struct buffer_reference *ref =
+            uhashmap_get(&connection->buffers, settings.buffer);
+        struct buffer *buffer = ref ? ref->buffer : NULL;
         if (buffer == NULL) {
             answer(connection, AETHER_NOT_FOUND, NULL);
             return;
@@ -1146,11 +1321,26 @@ static void serve(struct connection *connection,
             answer(connection, result, NULL);
         return;
     }
+    case AETHER_DISPLAY_STREAM: {
+        if (!display.device.info.renderer_count ||
+            !ensure_context(connection)) {
+            answer(connection, AETHER_NOT_SUPPORTED, NULL);
+            return;
+        }
+        struct device_port *port = &connection->stream.port;
+        int result = port->queue ? AETHER_BUSY : device_port_open(port);
+        if (!result) {
+            connection->response.capability = port->channel;
+            connection->response.rights = AMBUS_CHANNEL_RIGHTS;
+        }
+        answer(connection, result, NULL);
+        return;
+    }
     case AETHER_DISPLAY_SUBMIT: {
         /* The renderer half again: a machine with no renderer has no context to
          * submit into, and a stream is the one request that is meaningless
          * without one. */
-        if (!display.renderer.present) {
+        if (!display.device.info.renderer_count) {
             answer(connection, AETHER_NOT_SUPPORTED, NULL);
             return;
         }
@@ -1160,7 +1350,17 @@ static void serve(struct connection *connection,
          * keeps it from outgrowing the room it travels in. */
         struct aether_display_submit settings;
         memcpy(&settings, control.arguments, sizeof(settings));
-        struct buffer *buffer = find_buffer(settings.buffer);
+        if (settings.flags == AETHER_DISPLAY_SUBMIT_DRAIN && !settings.length) {
+            answer(connection, connection->stream.error, NULL);
+            return;
+        }
+        if (settings.flags == AETHER_DISPLAY_SUBMIT_APPEND) {
+            answer(connection, AETHER_INVALID, NULL);
+            return;
+        }
+        struct buffer_reference *ref =
+            uhashmap_get(&connection->buffers, settings.buffer);
+        struct buffer *buffer = ref ? ref->buffer : NULL;
         if (buffer == NULL) {
             answer(connection, AETHER_NOT_FOUND, NULL);
             return;
@@ -1240,7 +1440,7 @@ static void serve(struct connection *connection,
             return;
         }
         struct buffer *buffer = find_buffer((uint32_t)control.arguments[0]);
-        if (buffer == NULL && control.arguments[0] != 0) {
+        if ((!buffer || buffer->host) && control.arguments[0] != 0) {
             answer(connection, AETHER_NOT_FOUND, NULL);
             return;
         }
@@ -1272,6 +1472,14 @@ static void serve(struct connection *connection,
         return;
     }
     case AETHER_DISPLAY_PRESENT: {
+        if (control.arguments[0] > UINT32_MAX ||
+            control.arguments[1] > UINT32_MAX ||
+            control.arguments[2] > UINT32_MAX ||
+            control.arguments[3] > UINT32_MAX ||
+            control.arguments[4] > UINT32_MAX) {
+            answer(connection, AETHER_INVALID, NULL);
+            return;
+        }
         struct buffer *buffer = find_buffer((uint32_t)control.arguments[0]);
         if (buffer == NULL) {
             answer(connection, AETHER_NOT_FOUND, NULL);
@@ -1299,44 +1507,83 @@ static void serve(struct connection *connection,
          * carries on. */
         return;
     }
+    case AETHER_DISPLAY_SELECT_RENDERER:
     case AETHER_DISPLAY_CAPSET: {
-        /* The machine's renderer, described. */
-        if (!display.renderer.present) {
+        const struct display_renderer *r =
+            renderer((uint32_t)control.arguments[0]);
+        if (!r || control.arguments[0] > UINT32_MAX) {
             answer(connection, AETHER_NOT_SUPPORTED, NULL);
             return;
         }
-        size_t size = round_to_page(display.renderer.bytes);
-        int64_t memory = display_device_memory(&display.device, size, true);
-        if (memory < 0) {
-            answer(connection, (int)memory, NULL);
+        if (control.operation == AETHER_DISPLAY_SELECT_RENDERER) {
+            if (connection->program && connection->program->renderer != r->id) {
+                answer(connection, AETHER_BUSY, NULL);
+                return;
+            }
+            connection->renderer = r->id;
+            answer(connection,
+                   ensure_context(connection) ? AETHER_OK
+                                              : AETHER_NOT_SUPPORTED,
+                   NULL);
             return;
         }
-        aether_handle_t handle = (aether_handle_t)memory;
-        int64_t address = aether_map_any(0, handle, 0, size,
-                                         AETHER_PROT_READ | AETHER_PROT_WRITE);
-        if (address < 0) {
-            (void)aether_destroy_handle(handle);
-            answer(connection, (int)address, NULL);
+        out[0] = r->version;
+        out[1] = r->bytes;
+        out[2] = r->mapped;
+        out[3] = r->id;
+        connection->response.capability = r->description;
+        connection->response.length = r->mapped;
+        connection->response.rights = AETHER_RIGHT_MAP | AETHER_RIGHT_READ;
+        answer(connection, AETHER_OK, out);
+        return;
+    }
+    case AETHER_DISPLAY_ALLOCATE: {
+        struct aether_display_allocation request;
+        memcpy(&request, control.arguments, sizeof(request));
+        if (!request.size || request.size > SIZE_MAX - (AETHER_PAGE_SIZE - 1) ||
+            request.flags &
+                ~(AETHER_DISPLAY_MAPPABLE | AETHER_DISPLAY_SHAREABLE)) {
+            answer(connection, AETHER_INVALID, NULL);
             return;
         }
-        size_t written = 0;
-        int result = display_device_capset(
-            &display.device, (void *)(uintptr_t)address, size, &written);
-        if (result == AETHER_OK && written != display.renderer.bytes)
-            result = AETHER_FAULT;
-        (void)aether_unmap(0, (uint64_t)address, size);
-        if (result != AETHER_OK) {
-            (void)aether_destroy_handle(handle);
+        uint32_t context = ensure_context(connection);
+        if (!context) {
+            answer(connection, AETHER_NOT_SUPPORTED, NULL);
+            return;
+        }
+        struct buffer *buffer = allocate_buffer();
+        if (!buffer) {
+            answer(connection, AETHER_NO_MEMORY, NULL);
+            return;
+        }
+        request.size = round_to_page((size_t)request.size);
+        buffer->resource = next_resource++;
+        buffer->size = (size_t)request.size;
+        buffer->host = true;
+        buffer->used = true;
+        int result =
+            display_device_allocate(&display.device, context, buffer->resource,
+                                    &request, &buffer->memory);
+        if (result) {
+            ufree(buffer);
             answer(connection, result, NULL);
             return;
         }
-        out[0] = display.renderer.version;
-        out[1] = display.renderer.bytes;
-        out[2] = size;
-        connection->response.capability = handle;
-        connection->response.offset = 0;
-        connection->response.length = (uint64_t)size;
-        connection->response.rights = AETHER_RIGHT_MAP | AETHER_RIGHT_READ;
+        publish_buffer(buffer);
+        result = retain_buffer(connection, buffer);
+        if (result) {
+            destroy_buffer(buffer);
+            answer(connection, result, NULL);
+            return;
+        }
+        out[0] = buffer->resource;
+        out[1] = buffer->size;
+        if (buffer->memory) {
+            connection->response.capability = buffer->memory;
+            connection->response.length = buffer->size;
+            connection->response.rights =
+                AETHER_RIGHT_MAP | AETHER_RIGHT_READ | AETHER_RIGHT_WRITE;
+        }
         answer(connection, AETHER_OK, out);
         return;
     }
@@ -1344,7 +1591,7 @@ static void serve(struct connection *connection,
         /* What the machine is, one question at a time. */
         switch (control.arguments[0]) {
         case AETHER_DISPLAY_PARAM_3D_FEATURES:
-            out[0] = display.renderer.present ? 1U : 0U;
+            out[0] = display.device.info.renderer_count != 0;
             break;
         case AETHER_DISPLAY_PARAM_CAPSET_QUERY_FIX:
             /* True of this server by construction rather than by the device's
@@ -1355,24 +1602,20 @@ static void serve(struct connection *connection,
             break;
         case AETHER_DISPLAY_PARAM_RESOURCE_BLOB:
         case AETHER_DISPLAY_PARAM_HOST_VISIBLE:
+            out[0] = display.device.info.host_visible != 0;
+            break;
         case AETHER_DISPLAY_PARAM_CROSS_DEVICE:
-            /* The three that are not implemented, and zero is the whole of what
-             * a client needs: each says how a resource may be made, and the way
-             * it is made here is the one that was always there. */
-            out[0] = 0U;
+            out[0] = 0;
             break;
         case AETHER_DISPLAY_PARAM_CONTEXT_INIT:
-            /* Whether a client may have a context of its own -- and the answer
-             * is the context, made here, on the ask. */
-            out[0] = ensure_context(connection) != 0 ? 1U : 0U;
+            out[0] = display.device.info.context_init;
             break;
         case AETHER_DISPLAY_PARAM_SUPPORTED_CAPSET_IDS:
-            /* A bit per identifier, which is the shape the uapi's own mask
-             * takes: bit `id` is set for each renderer the machine would
-             * accept. */
-            out[0] = display.renderer.present && display.renderer.id < 32U
-                         ? UINT64_C(1) << display.renderer.id
-                         : 0U;
+            for (size_t i = 0; i < display.device.info.renderer_count; ++i) {
+                uint32_t id = display.device.info.renderers[i].id;
+                if (id < sizeof(out[0]) * 8)
+                    out[0] |= UINT64_C(1) << id;
+            }
             break;
         default:
             answer(connection, AETHER_NOT_SUPPORTED, NULL);
@@ -1420,7 +1663,9 @@ static void serve(struct connection *connection,
                set_boot_access(connection, control.arguments[0] != 0), NULL);
         return;
     case AETHER_DISPLAY_RETIRE:
-        if (!display.device.info.boot_framebuffer || connection->master) {
+        if (!display.device.info.boot_framebuffer ||
+            (connection->role != AETHER_DISPLAY_CONSOLE &&
+             connection->role != AETHER_DISPLAY_MASTER)) {
             answer(connection, AETHER_NOT_SUPPORTED, NULL);
             return;
         }
@@ -1487,35 +1732,74 @@ static bool flush_response(struct connection *connection) {
         if (result == AETHER_BUSY &&
             aether_clock(AETHER_CLOCK_MONOTONIC) < connection->deadline)
             return true;
-        if (result != AETHER_OK || connection->closing)
-            return false;
+        if (result != AETHER_OK || connection->closing) {
+            connection->closing = true;
+            connection->responding = false;
+            return stream_busy(&connection->stream);
+        }
+        if (connection->response.capability &&
+            connection->operation == AETHER_DISPLAY_IDENTITY)
+            aether_destroy_handle(connection->response.capability);
         connection->responding = false;
         connection->response = (struct aether_message){0};
     }
     return true;
 }
 
+/* An ordinary request is a barrier on its own stream. Consumers wait only
+ * for the last writer of their image, even if its producer keeps drawing. */
+static bool request_blocked(struct connection *connection) {
+    struct aether_display_control control;
+    memcpy(&control, connection->request.control, sizeof(control));
+    if (stream_busy(&connection->stream))
+        return true;
+    if (control.operation == AETHER_DISPLAY_TRANSFER) {
+        struct aether_display_transfer transfer;
+        memcpy(&transfer, control.arguments, sizeof(transfer));
+        struct buffer_reference *ref =
+            uhashmap_get(&connection->buffers, transfer.buffer);
+        struct buffer *buffer = ref ? ref->buffer : NULL;
+        if (buffer && buffer->producer) {
+            struct command_stream *writer = &buffer->producer->stream;
+            if (!connection->read_barrier)
+                connection->read_barrier = published(writer);
+            return !writer->error &&
+                   (writer->queued < connection->read_barrier ||
+                    buffer->last_write > writer->completed);
+        }
+    }
+    return false;
+}
+
 static bool poll_connection(struct connection *connection) {
+    collect_stream(connection);
+    if (connection->closing && !connection->responding)
+        return stream_busy(&connection->stream);
     if (connection->stage != STAGE_IDLE || connection->responding)
         return true;
-    struct aether_completion completion;
-    aether_handle_t memory;
-    int result = aether_queue_receive(
-        connection->queue, (void *)connection->mapping, &completion, &memory);
-    if (result != AETHER_OK)
-        return result == AETHER_BUSY &&
-               aether_channel_status(connection->reply) == AETHER_OK;
-    /* A request may carry a memory object, and one does: `IMPORT` is the
-     * operation whose subject is a capability rather than a number, because
-     * what a program holding another's buffer has is a handle to the memory and
-     * not a name this service minted. */
-    connection->response.cookie = completion.cookie;
-    struct aether_message message = {
-        .capability = memory, .control_length = completion.control_length};
-    memcpy(message.control, completion.control, sizeof(message.control));
-    serve(connection, &message);
-    if (message.capability != 0)
-        (void)aether_destroy_handle(message.capability);
+    struct aether_message *request = &connection->request;
+    if (!connection->waiting) {
+        struct aether_completion completion;
+        aether_handle_t memory;
+        int result = aether_queue_receive(connection->requests.queue,
+                                          connection->requests.mapping,
+                                          &completion, &memory);
+        if (result != AETHER_OK)
+            return stream_busy(&connection->stream) ||
+                   (result == AETHER_BUSY &&
+                    aether_channel_status(connection->reply) == AETHER_OK);
+        connection->read_barrier = 0;
+        connection->response.cookie = completion.cookie;
+        request->capability = memory;
+        request->control_length = completion.control_length;
+        memcpy(request->control, completion.control, sizeof(request->control));
+    }
+    connection->waiting = request_blocked(connection);
+    if (!connection->waiting) {
+        serve(connection, request);
+        if (request->capability)
+            (void)aether_destroy_handle(request->capability);
+    }
     return true;
 }
 
@@ -1641,16 +1925,24 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
                     continue;
                 }
                 if (!connection->responding)
-                    recent = (void *)connection->mapping;
+                    recent = connection->requests.mapping;
             }
+            dispatch_stream(connection);
             link = &connection->next;
-            if (connection->stage != STAGE_IDLE) {
+            struct command_stream *stream = &connection->stream;
+            if (stream_busy(stream))
+                parked = true;
+            if (stream->port.queue && !stream->next.length && !stream->error &&
+                uwait_add(&waits, stream->port.queue, AETHER_QUEUE_WAIT_NEXT))
+                return AETHER_NO_MEMORY;
+            if (connection->stage != STAGE_IDLE || connection->waiting ||
+                connection->closing) {
                 parked = true;
                 continue;
             }
             if (connection->responding)
                 owed = true;
-            else if (uwait_add(&waits, connection->queue,
+            else if (uwait_add(&waits, connection->requests.queue,
                                AETHER_QUEUE_WAIT_NEXT))
                 return AETHER_NO_MEMORY;
         }

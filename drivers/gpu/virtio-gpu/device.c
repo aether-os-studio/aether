@@ -26,7 +26,15 @@ struct callback {
     display_complete complete;
     void *context;
 };
+struct host_range {
+    struct host_range *next;
+    uint64_t offset, size;
+    uint32_t resource;
+};
+
 struct virtio_display {
+    struct virtio_shared_region aperture;
+    struct host_range *ranges;
     struct virtio_gpu gpu;
     struct exchange exchange;
     struct callback callbacks[VIRTIO_GPU_SLOTS];
@@ -37,6 +45,7 @@ struct virtio_display {
     struct display_device_info info;
     struct display_mode *modes;
     bool modes_valid;
+    uint64_t fence;
 };
 static void log_text(enum aether_log_level level, const char *text,
                      size_t length) {
@@ -246,7 +255,8 @@ static int attach_backing(struct virtio_display *state, uint32_t resource,
                                : result;
 }
 
-static uint32_t make_context(struct virtio_display *state, uint32_t number) {
+static uint32_t make_context(struct virtio_display *state, uint32_t number,
+                             uint32_t renderer) {
     static const char name[] = "aether";
     struct virtio_gpu_context_create create = {
         .header = {.type = VIRTIO_GPU_CMD_CTX_CREATE, .context = number},
@@ -254,7 +264,7 @@ static uint32_t make_context(struct virtio_display *state, uint32_t number) {
            arrangement: `nlen` is the length without the terminator, and a
            context that leaves it zero is unnamed rather than broken. */
         .nlen = sizeof(name) - 1U,
-        .context_init = 0};
+        .context_init = state->gpu.context_init ? renderer : 0};
     for (size_t letter = 0; letter < sizeof(name); ++letter)
         create.name[letter] = name[letter];
     return run_now(state, &create, sizeof(create), VIRTIO_GPU_RESP_OK_NODATA) ==
@@ -363,57 +373,91 @@ cleanup:
     return result;
 }
 
-static void describe_renderer(struct virtio_display *state) {
+static bool probe_virgl(struct virtio_display *state) {
+    if (!make_context(state, VIRGL_CONTEXT_ID, VIRTIO_GPU_CAPSET_VIRGL))
+        return false;
+    bool ok = virgl_probe(state) == AETHER_OK;
+    struct virtio_gpu_context_destroy destroy = {
+        .header = {.type = VIRTIO_GPU_CMD_CTX_DESTROY,
+                   .context = VIRGL_CONTEXT_ID}};
+    return !run_now(state, &destroy, sizeof(destroy),
+                    VIRTIO_GPU_RESP_OK_NODATA) &&
+           ok;
+}
+
+static int describe_renderers(struct virtio_display *state) {
     if (!state->gpu.virgl)
-        return;
+        return AETHER_OK;
+    bool probed = false, usable = false;
     for (uint32_t index = 0; index < state->gpu.capsets; ++index) {
-        struct virtio_gpu_get_capset_info command = {
+        struct virtio_gpu_get_capset_info query = {
             .header = {.type = VIRTIO_GPU_CMD_GET_CAPSET_INFO},
             .capset_index = index};
-        int result = run_now(state, &command, sizeof(command),
-                             VIRTIO_GPU_RESP_OK_CAPSET_INFO);
-        if (result != AETHER_OK ||
-            state->exchange.length < sizeof(struct virtio_gpu_resp_capset_info))
-            continue;
         struct virtio_gpu_resp_capset_info info;
-        memcpy(&info, state->exchange.response, sizeof(info));
-        if (info.capset_id != VIRTIO_GPU_CAPSET_VIRGL)
+        if (run_now(state, &query, sizeof(query),
+                    VIRTIO_GPU_RESP_OK_CAPSET_INFO) ||
+            state->exchange.length < sizeof(info))
             continue;
+        memcpy(&info, state->exchange.response, sizeof(info));
+        uint32_t id = info.capset_id;
+        size_t header = sizeof(struct virtio_gpu_ctrl_hdr);
+        if (!info.capset_max_size ||
+            info.capset_max_size > sizeof(state->exchange.response) - header)
+            continue;
+        if (id == VIRTIO_GPU_CAPSET_VIRGL || id == VIRTIO_GPU_CAPSET_VIRGL2) {
+            if (!probed) {
+                usable = probe_virgl(state);
+                probed = true;
+            }
+            if (!usable)
+                continue;
+        } else if (id != VIRTIO_GPU_CAPSET_VENUS || !state->aperture.device ||
+                   !state->gpu.context_init || !state->gpu.blobs) {
+            continue;
+        }
         struct virtio_gpu_get_capset request = {
             .header = {.type = VIRTIO_GPU_CMD_GET_CAPSET},
-            .capset_id = info.capset_id,
+            .capset_id = id,
             .capset_version = info.capset_max_version};
-        result = run_now(state, &request, sizeof(request),
-                         VIRTIO_GPU_RESP_OK_CAPSET);
-        size_t header = sizeof(struct virtio_gpu_ctrl_hdr);
-        size_t blob = result == AETHER_OK && state->exchange.length > header
-                          ? state->exchange.length - header
-                          : 0;
-        if (blob != 0 && blob == info.capset_max_size &&
-            make_context(state, VIRGL_CONTEXT_ID) != 0) {
-            bool probed = virgl_probe(state) == AETHER_OK;
-            struct virtio_gpu_context_destroy destroy = {
-                .header = {.type = VIRTIO_GPU_CMD_CTX_DESTROY,
-                           .context = VIRGL_CONTEXT_ID}};
-            int dropped = run_now(state, &destroy, sizeof(destroy),
-                                  VIRTIO_GPU_RESP_OK_NODATA);
-            state->info.renderer = (struct display_renderer){
-                .present = probed && dropped == AETHER_OK,
-                .id = info.capset_id,
-                .version = info.capset_max_version,
-                .bytes = info.capset_max_size};
+        if (run_now(state, &request, sizeof(request),
+                    VIRTIO_GPU_RESP_OK_CAPSET) ||
+            state->exchange.length != header + info.capset_max_size)
+            continue;
+        size_t count = state->info.renderer_count;
+        if (count >= SIZE_MAX / sizeof(struct display_renderer))
+            return AETHER_LIMIT;
+        struct display_renderer *list =
+            urealloc(state->info.renderers, (count + 1) * sizeof(*list));
+        if (!list)
+            return AETHER_NO_MEMORY;
+        state->info.renderers = list;
+        size_t length = (info.capset_max_size + AETHER_PAGE_SIZE - 1) &
+                        ~(AETHER_PAGE_SIZE - 1);
+        int64_t handle =
+            aether_memory_create(length, AETHER_PROT_READ | AETHER_PROT_WRITE);
+        if (handle < 0)
+            return (int)handle;
+        int result = aether_memory_write((aether_handle_t)handle, 0,
+                                         state->exchange.response + header,
+                                         info.capset_max_size);
+        if (result) {
+            aether_destroy_handle((aether_handle_t)handle);
+            return result;
         }
-        log_value("virgl capset version ", info.capset_max_version);
-        log_value("virgl capset bytes ", info.capset_max_size);
-        if (state->info.renderer.present) {
-            static const char ready[] = "display: virgl renderer ready\n";
-            log_text(AETHER_LOG_INFO, ready, sizeof(ready) - 1);
-        } else {
-            static const char refused[] = "display: renderer probe failed\n";
-            log_text(AETHER_LOG_INFO, refused, sizeof(refused) - 1);
-        }
-        return;
+        list[count] =
+            (struct display_renderer){.id = id,
+                                      .version = info.capset_max_version,
+                                      .bytes = info.capset_max_size,
+                                      .description = (aether_handle_t)handle,
+                                      .mapped = length};
+        state->info.renderer_count++;
+        log_value("renderer capset ", id);
     }
+    if (usable) {
+        static const char ready[] = "display: virgl renderer ready\n";
+        log_text(AETHER_LOG_INFO, ready, sizeof(ready) - 1);
+    }
+    return AETHER_OK;
 }
 
 static void copy_field(char *out, size_t room, const char *text) {
@@ -513,6 +557,16 @@ static bool device_pending(const void *opaque) {
 static void device_stop(void *opaque) {
     struct virtio_display *state = opaque;
     virtio_gpu_stop(&state->gpu);
+    for (size_t i = 0; i < state->info.renderer_count; ++i)
+        aether_destroy_handle(state->info.renderers[i].description);
+    ufree(state->info.renderers);
+    while (state->ranges) {
+        struct host_range *r = state->ranges;
+        state->ranges = r->next;
+        ufree(r);
+    }
+    if (state->aperture.device)
+        aether_destroy_handle(state->aperture.device);
     ufree(state->modes);
     ufree(state);
 }
@@ -590,11 +644,108 @@ static int device_backing(void *opaque, uint32_t resource, uint32_t context,
 }
 
 static int device_destroy(void *opaque, uint32_t resource) {
-    struct virtio_gpu_resource_unref command = {
-        .header = {.type = VIRTIO_GPU_CMD_RESOURCE_UNREF},
+    struct virtio_display *state = opaque;
+    struct host_range **at = &state->ranges;
+    while (*at && (*at)->resource != resource)
+        at = &(*at)->next;
+    struct virtio_gpu_resource_unref command = {.resource = resource};
+    if (*at) {
+        command.header.type = VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB;
+        int status = run_now(state, &command, sizeof(command),
+                             VIRTIO_GPU_RESP_OK_NODATA);
+        if (status)
+            return status;
+        struct host_range *range = *at;
+        *at = range->next;
+        ufree(range);
+    }
+    command.header.type = VIRTIO_GPU_CMD_RESOURCE_UNREF;
+    return run_now(state, &command, sizeof(command), VIRTIO_GPU_RESP_OK_NODATA);
+}
+
+/* Find a page-aligned hole in the host-visible BAR. The client receives
+ * only the slice occupied by this resource. A failed device unmap retains
+ * the reservation so an offset can never alias a live allocation. */
+static int map_host_resource(struct virtio_display *state, uint32_t resource,
+                             uint64_t size, aether_handle_t *memory) {
+    struct host_range **at = &state->ranges;
+    uint64_t offset = 0;
+    while (*at && (*at)->offset - offset < size) {
+        offset = (*at)->offset + (*at)->size;
+        at = &(*at)->next;
+    }
+    if (size > state->aperture.size - offset)
+        return AETHER_NO_MEMORY;
+    struct host_range *range = umalloc(sizeof(*range));
+    if (!range)
+        return AETHER_NO_MEMORY;
+    struct virtio_gpu_map_blob map = {
+        .header = {.type = VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB},
+        .resource = resource,
+        .offset = offset};
+    int status = run_now(state, &map, sizeof(map), VIRTIO_GPU_RESP_OK_MAP_INFO);
+    if (status) {
+        ufree(range);
+        return status;
+    }
+    *range = (struct host_range){
+        .next = *at, .offset = offset, .size = size, .resource = resource};
+    *at = range;
+    uint32_t cache = 0;
+    size_t header = sizeof(struct virtio_gpu_ctrl_hdr);
+    if (state->exchange.length < header + sizeof(cache))
+        return AETHER_FAULT;
+    memcpy(&cache, state->exchange.response + header, sizeof(cache));
+    uint32_t mode;
+    switch (cache & VIRTIO_GPU_MAP_CACHE_MASK) {
+    case VIRTIO_GPU_MAP_CACHE_CACHED:
+        mode = AETHER_SLICE_CACHED;
+        break;
+    case VIRTIO_GPU_MAP_CACHE_WC:
+        mode = AETHER_SLICE_WRITE_COMBINE;
+        break;
+    case VIRTIO_GPU_MAP_CACHE_UNCACHED:
+    default:
+        mode = AETHER_SLICE_UNCACHED;
+        break;
+    }
+    int64_t handle = aether_device_slice(
+        state->aperture.device, state->aperture.offset + offset, size,
+        AETHER_PROT_READ | AETHER_PROT_WRITE, mode);
+    if (handle < 0)
+        return (int)handle;
+    *memory = (aether_handle_t)handle;
+    return AETHER_OK;
+}
+
+static int device_allocate(void *opaque, uint32_t context, uint32_t resource,
+                           const struct aether_display_allocation *settings,
+                           aether_handle_t *memory) {
+    struct virtio_display *state = opaque;
+    if (!state->gpu.blobs || !state->aperture.device)
+        return AETHER_NOT_SUPPORTED;
+    struct virtio_gpu_create_blob request = {
+        .header = {.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB,
+                   .context = context},
+        .resource = resource,
+        .memory = VIRTIO_GPU_BLOB_MEM_HOST3D,
+        .flags = settings->flags,
+        .token = settings->token,
+        .size = settings->size};
+    int result =
+        run_now(state, &request, sizeof(request), VIRTIO_GPU_RESP_OK_NODATA);
+    if (result)
+        return result;
+    struct virtio_gpu_context_resource attach = {
+        .header = {.type = VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
+                   .context = context},
         .resource = resource};
-    return run_now(opaque, &command, sizeof(command),
-                   VIRTIO_GPU_RESP_OK_NODATA);
+    result = run_now(state, &attach, sizeof(attach), VIRTIO_GPU_RESP_OK_NODATA);
+    if (!result && (settings->flags & AETHER_DISPLAY_MAPPABLE))
+        result = map_host_resource(state, resource, settings->size, memory);
+    if (result)
+        device_destroy(state, resource);
+    return result;
 }
 
 static int device_upload(void *opaque, uint32_t resource,
@@ -641,11 +792,13 @@ static int device_flush(void *opaque, uint32_t resource,
                         context);
 }
 
-static int device_context_create(void *opaque, uint32_t context) {
+static int device_context_create(void *opaque, uint32_t context,
+                                 uint32_t renderer) {
     struct virtio_display *state = opaque;
     if (!state->gpu.virgl)
         return AETHER_NOT_SUPPORTED;
-    return make_context(state, context) != 0 ? AETHER_OK : AETHER_NOT_SUPPORTED;
+    return make_context(state, context, renderer) != 0 ? AETHER_OK
+                                                       : AETHER_NOT_SUPPORTED;
 }
 
 static int device_context_destroy(void *opaque, uint32_t context) {
@@ -801,42 +954,26 @@ static int device_transfer(void *opaque, uint32_t resource,
 }
 
 static int device_submit(void *opaque, uint32_t renderer_context,
-                         aether_handle_t memory, uint64_t offset,
-                         uint32_t length, display_complete complete,
-                         void *context) {
+                         aether_handle_t memory,
+                         const struct aether_display_submit *settings,
+                         display_complete complete, void *context) {
+    struct virtio_display *state = opaque;
+    if (settings->timeline > UINT8_MAX)
+        return AETHER_INVALID;
+    bool fence = (settings->flags & AETHER_DISPLAY_SUBMIT_FENCE) != 0;
+    uint32_t flags = fence ? VIRTIO_GPU_FLAG_FENCE : 0;
+    if (settings->timeline)
+        flags |= VIRTIO_GPU_FLAG_INFO_RING_IDX;
     struct virtio_gpu_cmd_submit command = {
         .header = {.type = VIRTIO_GPU_CMD_SUBMIT_3D,
-                   .context = renderer_context},
-        .size = length};
-    return submit_async(opaque, &command, sizeof(command), memory, offset,
-                        length, complete, context);
-}
-
-static int device_capset(void *opaque, void *bytes, size_t capacity,
-                         size_t *written) {
-    struct virtio_display *state = opaque;
-    if (bytes == NULL || written == NULL)
-        return AETHER_INVALID;
-    *written = 0;
-    if (!state->info.renderer.present)
-        return AETHER_NOT_SUPPORTED;
-    if (capacity < state->info.renderer.bytes)
-        return AETHER_LIMIT;
-    struct virtio_gpu_get_capset command = {
-        .header = {.type = VIRTIO_GPU_CMD_GET_CAPSET},
-        .capset_id = state->info.renderer.id,
-        .capset_version = state->info.renderer.version};
-    int result =
-        run_now(state, &command, sizeof(command), VIRTIO_GPU_RESP_OK_CAPSET);
-    if (result != AETHER_OK)
-        return result;
-    size_t header = sizeof(struct virtio_gpu_ctrl_hdr);
-    if (state->exchange.length < header ||
-        state->exchange.length - header != state->info.renderer.bytes)
-        return AETHER_FAULT;
-    *written = state->exchange.length - header;
-    memcpy(bytes, state->exchange.response + header, *written);
-    return AETHER_OK;
+                   .flags = flags,
+                   .fence_id = fence ? ++state->fence : 0,
+                   .context = renderer_context,
+                   .ring_idx = (uint8_t)settings->timeline},
+        .size = settings->length};
+    return submit_async(opaque, &command, sizeof(command),
+                        settings->length ? memory : 0, settings->offset,
+                        settings->length, complete, context);
 }
 
 static const struct display_device_ops operations = {
@@ -857,7 +994,7 @@ static const struct display_device_ops operations = {
     .create_3d = device_create_3d,
     .transfer = device_transfer,
     .submit = device_submit,
-    .capset = device_capset,
+    .allocate = device_allocate,
 };
 
 int virtio_display_open(struct display_device *device,
@@ -898,7 +1035,21 @@ int virtio_display_open(struct display_device *device,
     build_identity(state, &state->info.identity);
     log_value("scanouts ", state->gpu.scanouts);
     log_value("capset ", state->gpu.capsets);
-    describe_renderer(state);
+    state->info.context_init = state->gpu.context_init;
+    if (state->gpu.blobs && state->gpu.transport.pci) {
+        int status = virtio_pci_shared_region(
+            authority, info, VIRTIO_GPU_SHM_ID_HOST_VISIBLE, &state->aperture);
+        if (!status) {
+            state->info.host_visible = state->aperture.size;
+            log_value("host visible bytes ", state->aperture.size);
+        } else if (status != AETHER_NOT_FOUND)
+            log_failure("opening host visible memory", status);
+    }
+    result = describe_renderers(state);
+    if (result) {
+        device_stop(state);
+        return result;
+    }
     device->ops = &operations;
     device->state = state;
     device->info = state->info;

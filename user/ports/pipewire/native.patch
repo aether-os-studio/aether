@@ -1,0 +1,1333 @@
+--- a/src/pipewire/core.c
++++ b/src/pipewire/core.c
+@@ -4,8 +4,6 @@
+ 
+ #include <stdio.h>
+ #include <unistd.h>
+-#include <sys/socket.h>
+-#include <sys/un.h>
+ #include <errno.h>
+ #include <sys/mman.h>
+ 
+--- a/src/pipewire/private.h
++++ b/src/pipewire/private.h
+@@ -7,7 +7,6 @@
+ 
+ /** \privatesection */
+ 
+-#include <sys/socket.h>
+ #include <sys/types.h> /* for pthread_t */
+ 
+ #include "pipewire/impl.h"
+@@ -27,6 +26,8 @@
+ #if defined(__FreeBSD__) || defined(__MidnightBSD__) || defined(__GNU__)
+ struct ucred {
+ };
++#elif defined(__aether__)
++struct ucred { pid_t pid; uid_t uid; gid_t gid; };
+ #endif
+ 
+ #define MAX_RATES				32u
+--- a/src/pipewire/utils.h
++++ b/src/pipewire/utils.h
+@@ -7,10 +7,6 @@
+ 
+ #include <stdlib.h>
+ #include <string.h>
+-#include <sys/un.h>
+-#ifndef _POSIX_C_SOURCE
+-# include <sys/mount.h>
+-#endif
+ #include <errno.h>
+ #include <sys/types.h>
+ 
+--- a/src/pipewire/data-loop.c
++++ b/src/pipewire/data-loop.c
+@@ -5,7 +5,6 @@
+ #include <pthread.h>
+ #include <errno.h>
+ #include <limits.h>
+-#include <sys/resource.h>
+ 
+ #include "pipewire/log.h"
+ #include "pipewire/data-loop.h"
+@@ -284,10 +283,7 @@
+ 	pw_log_debug("%p stopping", loop);
+ 	if (loop->running) {
+ 		struct spa_thread_utils *utils;
+-		if (loop->cancel) {
+-			pw_log_debug("%p cancel", loop);
+-			pthread_cancel(loop->thread);
+-		} else {
++		{
+ 			pw_log_debug("%p signal", loop);
+ 			/* lock here to ensure we don't race with enter() */
+ 			pw_loop_lock(loop->loop);
+--- a/src/pipewire/context.c
++++ b/src/pipewire/context.c
+@@ -9,7 +9,6 @@
+ #include <regex.h>
+ #include <limits.h>
+ #include <sys/mman.h>
+-#include <sys/resource.h>
+ #include <fnmatch.h>
+ 
+ #include <pipewire/log.h>
+@@ -299,88 +298,6 @@
+ 		return;
+ 	pw_data_loop_stop(loop->impl);
+ 	loop->started = false;
+-}
+-
+-static int adjust_rlimit(int resource, const char *name, int value)
+-{
+-	struct rlimit rlim, highest, fixed;
+-
+-	rlim = (struct rlimit) { .rlim_cur = value, .rlim_max = value, };
+-
+-	if (setrlimit(resource, &rlim) >= 0) {
+-		pw_log_info("set rlimit %s to %d", name, value);
+-		return 0;
+-	}
+-	if (errno != EPERM)
+-		return -errno;
+-
+-	/* So we failed to set the desired setrlimit, then let's try
+-	* to get as close as we can */
+-	if (getrlimit(resource, &highest) < 0)
+-		return -errno;
+-
+-	/* If the hard limit is unbounded anyway, then the EPERM had other reasons,
+-	 * let's propagate the original EPERM then */
+-	if (highest.rlim_max == RLIM_INFINITY)
+-		return -EPERM;
+-
+-        fixed = (struct rlimit) {
+-		.rlim_cur = SPA_MIN(rlim.rlim_cur, highest.rlim_max),
+-		.rlim_max = SPA_MIN(rlim.rlim_max, highest.rlim_max),
+-	};
+-
+-	/* Shortcut things if we wouldn't change anything. */
+-	if (fixed.rlim_cur == highest.rlim_cur &&
+-	    fixed.rlim_max == highest.rlim_max)
+-		return 0;
+-
+-	pw_log_info("set rlimit %s to %d/%d instead of %d", name,
+-			(int)fixed.rlim_cur, (int)fixed.rlim_max, value);
+-	if (setrlimit(resource, &fixed) < 0)
+-		return -errno;
+-
+-	return 0;
+-}
+-
+-static int adjust_rlimits(const struct spa_dict *dict)
+-{
+-	const struct spa_dict_item *it;
+-	static const char* rlimit_table[] = {
+-		[RLIMIT_AS]         = "as",
+-		[RLIMIT_CORE]       = "core",
+-		[RLIMIT_CPU]        = "cpu",
+-		[RLIMIT_DATA]       = "data",
+-		[RLIMIT_FSIZE]      = "fsize",
+-		[RLIMIT_LOCKS]      = "locks",
+-		[RLIMIT_MEMLOCK]    = "memlock",
+-		[RLIMIT_MSGQUEUE]   = "msgqueue",
+-		[RLIMIT_NICE]       = "nice",
+-		[RLIMIT_NOFILE]     = "nofile",
+-		[RLIMIT_NPROC]      = "nproc",
+-		[RLIMIT_RSS]        = "rss",
+-		[RLIMIT_RTPRIO]     = "rtprio",
+-		[RLIMIT_RTTIME]     = "rttime",
+-		[RLIMIT_SIGPENDING] = "sigpending",
+-		[RLIMIT_STACK]      = "stack",
+-	};
+-	int res;
+-	spa_dict_for_each(it, dict) {
+-		if (!spa_strstartswith(it->key, "rlimit."))
+-			continue;
+-		for (size_t i = 0; i < SPA_N_ELEMENTS(rlimit_table); i++) {
+-			const char *name = rlimit_table[i];
+-			int64_t val;
+-			if (!spa_streq(it->key+7, name))
+-				continue;
+-			if (!spa_atoi64(it->value, &val, 0)) {
+-				pw_log_warn("invalid number %s", it->value);
+-			} else if ((res = adjust_rlimit(i, name, val)) < 0)
+-				pw_log_warn("can't set rlimit %s to %s: %s",
+-						name, it->value, spa_strerror(res));
+-			break;
+-		}
+-	}
+-	return 0;
+ }
+ 
+ /** Create a new context object
+@@ -496,14 +413,6 @@
+ 		if (pw_log_set_level_string(str) < 0)
+ 			pw_log_warn("%p: invalid log.level in context properties", this);
+ 	}
+-
+-	if (pw_properties_get_bool(properties, "mem.mlock-all", false)) {
+-		if (mlockall(MCL_CURRENT | MCL_FUTURE) < 0)
+-			pw_log_warn("%p: could not mlockall; %m", impl);
+-		else
+-			pw_log_info("%p: mlockall succeeded", impl);
+-	}
+-	adjust_rlimits(&properties->dict);
+ 
+ 	pw_settings_init(this);
+ 	this->settings = this->defaults;
+--- a/src/pipewire/thread.c
++++ b/src/pipewire/thread.c
+@@ -29,23 +29,6 @@
+ 	}								\
+ } while(false);
+ 
+-static int parse_affinity(const char *affinity, cpu_set_t *set)
+-{
+-	struct spa_json it[1];
+-	int v;
+-
+-	CPU_ZERO(set);
+-	if (spa_json_begin_array_relax(&it[0], affinity, strlen(affinity)) <= 0)
+-		return 0;
+-
+-	while (spa_json_get_int(&it[0], &v) > 0) {
+-		if (v >= 0 && v < CPU_SETSIZE)
+-			CPU_SET(v, set);
+-        }
+-	return 0;
+-}
+-
+-SPA_EXPORT
+ void *pw_thread_fill_attr(const struct spa_dict *props, void *_attr)
+ {
+ 	pthread_attr_t *attr = _attr;
+@@ -64,27 +47,6 @@
+ 	return NULL;
+ }
+ 
+-#if defined(__FreeBSD__) || defined(__MidnightBSD__)
+-#include <sys/param.h>
+-#if __FreeBSD_version < 1202000 || defined(__MidnightBSD__)
+-int pthread_setname_np(pthread_t thread, const char *name)
+-{
+-	pthread_set_name_np(thread, name);
+-	return 0;
+-}
+-#endif
+-#endif
+-#if defined(__GNU__)
+-int pthread_setname_np(pthread_t thread, const char *name) { return 0; }
+-#endif
+-
+-static int thread_setaffinity(pthread_t thread, const char *affinity)
+-{
+-	cpu_set_t set;
+-	parse_affinity(affinity, &set);
+-	return -pthread_setaffinity_np(thread, sizeof(set), &set);
+-}
+-
+ static struct spa_thread *impl_create(void *object,
+ 			const struct spa_dict *props,
+ 			void *(*start)(void*), void *arg)
+@@ -92,11 +54,8 @@
+ 	pthread_t pt;
+ 	pthread_attr_t *attr = NULL, attributes;
+ 	const char *str;
+-	int err, old_policy, new_policy;
++	int err;
+ 	int (*create_func)(pthread_t *, const pthread_attr_t *attr, void *(*start)(void*), void *) = NULL;
+-	struct sched_param sp;
+-	bool reset_on_fork = true;
+-
+ 	attr = pw_thread_fill_attr(props, &attributes);
+ 
+ 	if (props == NULL ||
+@@ -113,23 +72,6 @@
+ 		errno = err;
+ 		return NULL;
+ 	}
+-	if (props) {
+-		if ((str = spa_dict_lookup(props, SPA_KEY_THREAD_NAME)) != NULL &&
+-		    (err = pthread_setname_np(pt, str)) != 0)
+-			pw_log_warn("pthread_setname error: %s", strerror(err));
+-		if ((str = spa_dict_lookup(props, SPA_KEY_THREAD_AFFINITY)) != NULL &&
+-		    (err = thread_setaffinity(pt, str)) != 0)
+-			pw_log_warn("pthread_setaffinity error: %s", strerror(-err));
+-		if ((str = spa_dict_lookup(props, SPA_KEY_THREAD_RESET_ON_FORK)) != NULL)
+-			reset_on_fork = spa_atob(str);
+-	}
+-
+-	pthread_getschedparam(pt, &old_policy, &sp);
+-	new_policy = old_policy;
+-	SPA_FLAG_UPDATE(new_policy, SCHED_RESET_ON_FORK, reset_on_fork);
+-	if (old_policy != new_policy)
+-		pthread_setschedparam(pt, new_policy, &sp);
+-
+ 	return (struct spa_thread*)pt;
+ }
+ 
+@@ -143,13 +85,13 @@
+ 		int *min, int *max)
+ {
+ 	if (min) {
+-		*min = sched_get_priority_min(SCHED_OTHER);
++		*min = sched_get_priority_min(SCHED_FIFO);
+ 		if (*min < 0)
+ 			return -errno;
+ 	}
+ 
+ 	if (max) {
+-		*max = sched_get_priority_max(SCHED_OTHER);
++		*max = sched_get_priority_max(SCHED_FIFO);
+ 		if (*max < 0)
+ 			return -errno;
+ 	}
+@@ -158,14 +100,14 @@
+ }
+ static int impl_acquire_rt(void *object, struct spa_thread *thread, int priority)
+ {
+-	pw_log_info("acquire_rt thread:%p prio:%d not implemented", thread, priority);
+-	return -ENOTSUP;
++	struct sched_param sp = { .sched_priority = priority };
++	return -pthread_setschedparam((pthread_t)thread, SCHED_FIFO, &sp);
+ }
+ 
+ static int impl_drop_rt(void *object, struct spa_thread *thread)
+ {
+-	pw_log_info("drop_rt thread:%p not implemented", thread);
+-	return -ENOTSUP;
++	struct sched_param sp = { 0 };
++	return -pthread_setschedparam((pthread_t)thread, SCHED_OTHER, &sp);
+ }
+ 
+ static struct {
+--- a/src/pipewire/impl-module.c
++++ b/src/pipewire/impl-module.c
+@@ -7,7 +7,6 @@
+ #include "config.h"
+ 
+ #include <stdio.h>
+-#include <dlfcn.h>
+ #include <dirent.h>
+ #include <limits.h>
+ #include <sys/stat.h>
+@@ -26,7 +25,6 @@
+ /** \cond */
+ struct impl {
+ 	struct pw_impl_module this;
+-	void *hnd;
+ 	uint32_t destroy_work_id;
+ };
+ 
+@@ -35,55 +33,7 @@
+ 
+ /** \endcond */
+ 
+-static char *find_module(const char *path, const char *name, int level)
+-{
+-	char *filename;
+-	struct dirent *entry;
+-	struct stat s;
+-	int res;
+-
+-	filename = spa_aprintf("%s/%s.so", path, name);
+-	if (filename == NULL)
+-		return NULL;
+-
+-	if (stat(filename, &s) == 0 && S_ISREG(s.st_mode)) {
+-		/* found a regular file with name */
+-		return filename;
+-	}
+-
+-	free(filename);
+-	filename = NULL;
+-
+-	/* now recurse down in subdirectories and look for it there */
+-	if (level <= 0)
+-		return NULL;
+-
+-	spa_autoptr(DIR) dir = opendir(path);
+-	if (dir == NULL) {
+-		res = -errno;
+-		pw_log_warn("could not open %s: %m", path);
+-		errno = -res;
+-		return NULL;
+-	}
+-
+-	while ((entry = readdir(dir))) {
+-		if (spa_streq(entry->d_name, ".") || spa_streq(entry->d_name, ".."))
+-			continue;
+-
+-		spa_autofree char *newpath = spa_aprintf("%s/%s", path, entry->d_name);
+-		if (newpath == NULL)
+-			break;
+-
+-		if (entry->d_type == DT_DIR ||
+-		    (entry->d_type == DT_UNKNOWN && stat(newpath, &s) == 0 && S_ISDIR(s.st_mode))) {
+-			filename = find_module(newpath, name, level - 1);
+-			if (filename)
+-				return filename;
+-		}
+-	}
+-
+-	return NULL;
+-}
++#include "registry.h"
+ 
+ static int
+ global_bind(void *object, struct pw_impl_client *client, uint32_t permissions,
+@@ -141,14 +91,10 @@
+ {
+ 	struct pw_impl_module *this;
+ 	struct impl *impl;
+-	void *hnd;
+ 	char *filename = NULL;
+-	const char *module_dir;
+ 	int res;
+ 	pw_impl_module_init_func_t init_func;
+-	const char *state = NULL, *p;
+-	size_t len;
+-	char path_part[PATH_MAX];
++	const char *p;
+ 	static const char * const keys[] = {
+ 		PW_KEY_MODULE_NAME,
+ 		NULL
+@@ -159,40 +105,11 @@
+ 
+ 	pw_log_info("%p: name:%s args:%s", context, name, args);
+ 
+-	module_dir = getenv("PIPEWIRE_MODULE_DIR");
+-	if (module_dir == NULL) {
+-		module_dir = MODULEDIR;
+-		pw_log_debug("moduledir set to: %s", module_dir);
+-	}
+-	else {
+-		pw_log_debug("PIPEWIRE_MODULE_DIR set to: %s", module_dir);
+-	}
+-
+-	while ((p = pw_split_walk(module_dir, ":", &len, &state))) {
+-		if ((res = spa_scnprintf(path_part, sizeof(path_part), "%.*s", (int)len, p)) > 0) {
+-			filename = find_module(path_part, name, 8);
+-			if (filename != NULL) {
+-				pw_log_debug("trying to load module: %s (%s) args(%s)", name, filename, args);
+-
+-				hnd = dlopen(filename, RTLD_NOW | RTLD_LOCAL);
+-				if (hnd != NULL)
+-					break;
+-
+-				pw_log_debug("open failed: %s", dlerror());
+-				free(filename);
+-				filename = NULL;
+-			}
+-		}
+-	}
+-
+-	if (filename == NULL)
++	init_func = aether_module_init(name);
++	if (init_func == NULL)
+ 		goto error_not_found;
+-	if (hnd == NULL)
+-		goto error_open_failed;
+-
+-	if ((init_func = dlsym(hnd, PIPEWIRE_SYMBOL_MODULE_INIT)) == NULL)
+-		goto error_no_pw_module;
+-
++	if ((filename = strdup(name)) == NULL)
++		goto error_no_mem;
+ 	if (properties == NULL)
+ 		properties = pw_properties_new(NULL, NULL);
+ 	if (properties == NULL)
+@@ -202,9 +119,7 @@
+ 	if (impl == NULL)
+ 		goto error_no_mem;
+ 
+-	impl->hnd = hnd;
+ 	impl->destroy_work_id = SPA_ID_INVALID;
+-	hnd = NULL;
+ 
+ 	this = &impl->this;
+ 	this->context = context;
+@@ -260,18 +175,10 @@
+ 	res = -ENOENT;
+ 	pw_log_info("No module \"%s\" was found", name);
+ 	goto error_cleanup;
+-error_open_failed:
+-	res = -EIO;
+-	pw_log_error("Failed to open module: \"%s\" %s", filename, dlerror());
+-	goto error_free_filename;
+-error_no_pw_module:
+-	res = -ENOSYS;
+-	pw_log_error("\"%s\": is not a pipewire module", filename);
+-	goto error_close;
+ error_no_mem:
+ 	res = -errno;
+ 	pw_log_error("can't allocate module: %m");
+-	goto error_close;
++	goto error_free_filename;
+ error_no_global:
+ 	res = -errno;
+ 	pw_log_error("\"%s\": failed to create global: %m", this->info.filename);
+@@ -282,9 +189,6 @@
+ 
+ error_free_module:
+ 	pw_impl_module_destroy(this);
+-error_close:
+-	if (hnd)
+-		dlclose(hnd);
+ error_free_filename:
+ 	if (filename)
+ 		free(filename);
+@@ -326,8 +230,7 @@
+ 		pw_work_queue_cancel(pw_context_get_work_queue(module->context),
+ 				     module, SPA_ID_INVALID);
+ 
+-	if (pw_should_dlclose() && dlclose(impl->hnd) != 0)
+-		pw_log_warn("%p: dlclose failed: %s", module, dlerror());
++
+ 	free(impl);
+ }
+ 
+--- a/src/pipewire/pipewire.c
++++ b/src/pipewire/pipewire.c
+@@ -8,15 +8,11 @@
+ #include <limits.h>
+ #include <stdio.h>
+ #if !defined(__FreeBSD__) && !defined(__MidnightBSD__) && !defined(__GNU__)
+-#include <sys/prctl.h>
+ #endif
+-#include <pwd.h>
+ #include <errno.h>
+-#include <dlfcn.h>
+ #include <pthread.h>
+ 
+ #include <locale.h>
+-#include <libintl.h>
+ 
+ #include <valgrind/valgrind.h>
+ 
+@@ -28,6 +24,7 @@
+ #include "pipewire.h"
+ #include "private.h"
+ #include "i18n.h"
++#include "registry.h"
+ 
+ #define MAX_SUPPORT	32
+ 
+@@ -43,7 +40,6 @@
+ struct plugin {
+ 	struct spa_list link;
+ 	char *filename;
+-	void *hnd;
+ 	spa_handle_factory_enum_func_t enum_func;
+ 	int ref;
+ 	const struct spa_log_topic_enum *log_topic_enum;
+@@ -98,7 +94,6 @@
+ {
+ 	struct plugin *plugin;
+ 	char filename[PATH_MAX];
+-	void *hnd;
+ 	spa_handle_factory_enum_func_t enum_func;
+ 	int res;
+ 
+@@ -110,37 +105,26 @@
+ 		return plugin;
+ 	}
+ 
+-        if ((hnd = dlopen(filename, RTLD_NOW)) == NULL) {
++	if ((enum_func = aether_spa_enum(lib)) == NULL) {
+ 		res = -ENOENT;
+-		pw_log_debug("can't load %s: %s", filename, dlerror());
+ 		goto error_out;
+-        }
+-        if ((enum_func = dlsym(hnd, SPA_HANDLE_FACTORY_ENUM_FUNC_NAME)) == NULL) {
+-		res = -ENOSYS;
+-		pw_log_debug("can't find enum function: %s", dlerror());
+-		goto error_dlclose;
+-        }
++	}
+ 
+ 	if ((plugin = calloc(1, sizeof(struct plugin))) == NULL) {
+ 		res = -errno;
+-		goto error_dlclose;
++		goto error_out;
+ 	}
+ 
+ 	pw_log_debug("loaded plugin:'%s'", filename);
+ 	plugin->ref = 1;
+ 	plugin->filename = strdup(filename);
+-	plugin->hnd = hnd;
+ 	plugin->enum_func = enum_func;
+-	plugin->log_topic_enum = dlsym(hnd, SPA_LOG_TOPIC_ENUM_NAME);
+ 
+ 	spa_list_append(&registry->plugins, &plugin->link);
+ 
+-	pw_log_topic_register_enum(plugin->log_topic_enum);
+ 
+ 	return plugin;
+ 
+-error_dlclose:
+-	dlclose(hnd);
+ error_out:
+ 	errno = -res;
+ 	return NULL;
+@@ -151,10 +135,7 @@
+ {
+ 	if (--plugin->ref == 0) {
+ 		spa_list_remove(&plugin->link);
+-		pw_log_topic_unregister_enum(plugin->log_topic_enum);
+ 		pw_log_debug("unloaded plugin:'%s'", plugin->filename);
+-		if (pw_should_dlclose())
+-			dlclose(plugin->hnd);
+ 		free(plugin->filename);
+ 		free(plugin);
+ 	}
+@@ -395,20 +376,18 @@
+ static const char *i18n_text(void *object, const char *msgid)
+ {
+ 	struct support *support = object;
+-	return dgettext(support->i18n_domain, msgid);
++	return msgid;
+ }
+ 
+ static const char *i18n_ntext(void *object, const char *msgid, const char *msgid_plural,
+ 		unsigned long int n)
+ {
+ 	struct support *support = object;
+-	return dngettext(support->i18n_domain, msgid, msgid_plural, n);
++	return n == 1 ? msgid : msgid_plural;
+ }
+ 
+ static void init_i18n(struct support *support)
+ {
+-	bindtextdomain(GETTEXT_PACKAGE, LOCALEDIR);
+-	bind_textdomain_codeset(GETTEXT_PACKAGE, "UTF-8");
+ 	pw_set_domain(GETTEXT_PACKAGE);
+ }
+ 
+@@ -664,33 +643,6 @@
+ {
+ 	static char name[PATH_MAX];
+ 
+-	spa_memzero(name, sizeof(name));
+-#if defined(__linux__) || defined(__FreeBSD_kernel__) || defined(__MidnightBSD_kernel__) || defined(__GNU__)
+-	{
+-		if (readlink("/proc/self/exe", name, sizeof(name)-1) > 0) {
+-			prgname = strrchr(name, '/') + 1;
+-			return;
+-		}
+-	}
+-#endif
+-#if defined __FreeBSD__ || defined(__MidnightBSD__)
+-	{
+-		ssize_t len;
+-
+-		if ((len = readlink("/proc/curproc/file", name, sizeof(name)-1)) > 0) {
+-			prgname = strrchr(name, '/') + 1;
+-			return;
+-		}
+-	}
+-#endif
+-#if !defined(__FreeBSD__) && !defined(__MidnightBSD__) && !defined(__GNU__)
+-	{
+-		if (prctl(PR_GET_NAME, (unsigned long) name, 0, 0, 0) == 0) {
+-			prgname = name;
+-			return;
+-		}
+-	}
+-#endif
+ 	snprintf(name, sizeof(name), "pid-%d", getpid());
+ 	prgname = name;
+ }
+@@ -709,12 +661,7 @@
+ SPA_EXPORT
+ const char *pw_get_user_name(void)
+ {
+-	struct passwd *pw;
+-
+-	if ((pw = getpwuid(getuid())))
+-		return pw->pw_name;
+-
+-	return NULL;
++	return getenv("USER");
+ }
+ 
+ /** Get the host name */
+--- a/src/pipewire/mem.c
++++ b/src/pipewire/mem.c
+@@ -12,7 +12,6 @@
+ #include <fcntl.h>
+ #include <unistd.h>
+ #include <stdlib.h>
+-#include <sys/syscall.h>
+ #include <sys/stat.h>
+ 
+ #include <spa/utils/list.h>
+@@ -26,79 +25,7 @@
+ PW_LOG_TOPIC_EXTERN(log_mem);
+ #define PW_LOG_TOPIC_DEFAULT log_mem
+ 
+-#if !defined(__FreeBSD__) && !defined(__MidnightBSD__) && !defined(__GNU__) \
+-       && !defined(HAVE_MEMFD_CREATE)
+-/*
+- * No glibc wrappers exist for memfd_create(2), so provide our own.
+- *
+- * Also define memfd fcntl sealing macros. While they are already
+- * defined in the kernel header file <linux/fcntl.h>, that file as
+- * a whole conflicts with the original glibc header <fnctl.h>.
+- */
+-
+-static inline int memfd_create(const char *name, unsigned int flags)
+-{
+-	return syscall(SYS_memfd_create, name, flags);
+-}
+-
+-#define HAVE_MEMFD_CREATE 1
+-#endif
+-
+-#if defined(__FreeBSD__) || defined(__MidnightBSD__) || defined(__GNU__)
+-#define MAP_LOCKED 0
+-#endif
+-
+-/* memfd_create(2) flags */
+-
+-#ifndef MFD_CLOEXEC
+-#define MFD_CLOEXEC       0x0001U
+-#endif
+-
+-#ifndef MFD_ALLOW_SEALING
+-#define MFD_ALLOW_SEALING 0x0002U
+-#endif
+-
+-#ifndef MFD_HUGETLB
+-#define MFD_HUGETLB 0x0004U
+-#endif
+-
+-#ifndef MFD_NOEXEC_SEAL
+-#define MFD_NOEXEC_SEAL 0x0008U
+-#endif
+-
+-#ifndef MFD_EXEC
+-#define MFD_EXEC 0x0010U
+-#endif
+-
+-#ifdef HAVE_MEMFD_CREATE
+-static int pw_memfd_create(const char *name, unsigned int flags)
+-{
+-	int res;
+-
+-	res = memfd_create(name, flags);
+-
+-	if (res == -1 && errno == EINVAL && flags & MFD_NOEXEC_SEAL)
+-		res = memfd_create(name, flags & ~MFD_NOEXEC_SEAL);
+-
+-	return res;
+-}
+-#endif
+-
+-/* fcntl() seals-related flags */
+-
+-#ifndef F_LINUX_SPECIFIC_BASE
+-#define F_LINUX_SPECIFIC_BASE 1024
+-#endif
+-
+-#ifndef F_ADD_SEALS
+-#define F_ADD_SEALS (F_LINUX_SPECIFIC_BASE + 9)
+-#define F_GET_SEALS (F_LINUX_SPECIFIC_BASE + 10)
+-
+-#define F_SEAL_SEAL     0x0001	/* prevent further seals from being set */
+-#define F_SEAL_SHRINK   0x0002	/* prevent file from shrinking */
+-#define F_SEAL_GROW     0x0004	/* prevent file from growing */
+-#define F_SEAL_WRITE    0x0008	/* prevent writes */
+-#endif
++#include <port-ipc.h>
+ 
+ #define pw_mempool_emit(p,m,v,...) spa_hook_list_call(&p->listener_list, struct pw_mempool_events, m, v, ##__VA_ARGS__)
+ #define pw_mempool_emit_destroy(p)	pw_mempool_emit(p, destroy, 0)
+@@ -315,9 +242,6 @@
+ 	else
+ 		fl |= MAP_SHARED;
+ 
+-	if (flags & PW_MEMMAP_FLAG_LOCKED)
+-		fl |= MAP_LOCKED;
+-
+ 	if (flags & PW_MEMMAP_FLAG_TWICE) {
+ 		pw_log_error("%p: implement me PW_MEMMAP_FLAG_TWICE", p);
+ 		errno = ENOTSUP;
+@@ -549,54 +473,11 @@
+ 	spa_list_init(&b->memmaps);
+ 	spa_hook_list_init(&b->listener_list);
+ 
+-#ifdef HAVE_MEMFD_CREATE
+-	char name[128];
+-	snprintf(name, sizeof(name),
+-		 "pipewire-memfd:flags=0x%08x,type=%" PRIu32 ",size=%zu",
+-		 (unsigned int) flags, type, size);
+-
+-	b->this.fd = pw_memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL);
++	b->this.fd = port_memory_create(size);
+ 	if (b->this.fd == -1) {
+ 		res = -errno;
+-		pw_log_error("%p: Failed to create memfd: %m", pool);
+ 		goto error_free;
+ 	}
+-#elif defined(__FreeBSD__) || defined(__MidnightBSD__)
+-	b->this.fd = shm_open(SHM_ANON, O_CREAT | O_RDWR | O_CLOEXEC, 0);
+-	if (b->this.fd == -1) {
+-		res = -errno;
+-		pw_log_error("%p: Failed to create SHM_ANON fd: %m", pool);
+-		goto error_free;
+-	}
+-#else
+-	char filename[128];
+-	snprintf(filename, sizeof(filename),
+-		 "/dev/shm/pipewire-tmpfile:flags=0x%08x,type=%" PRIu32 ",size=%zu:XXXXXX",
+-		 (unsigned int) flags, type, size);
+-
+-	b->this.fd = mkostemp(filename, O_CLOEXEC);
+-	if (b->this.fd == -1) {
+-		res = -errno;
+-		pw_log_error("%p: Failed to create temporary file: %m", pool);
+-		goto error_free;
+-	}
+-	unlink(filename);
+-#endif
+-	pw_log_debug("%p: new fd:%d", pool, b->this.fd);
+-
+-	if (ftruncate(b->this.fd, size) < 0) {
+-		res = -errno;
+-		pw_log_warn("%p: Failed to truncate temporary file: %m", pool);
+-		goto error_close;
+-	}
+-#ifdef HAVE_MEMFD_CREATE
+-	if (flags & PW_MEMBLOCK_FLAG_SEAL) {
+-		unsigned int seals = F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+-		if (fcntl(b->this.fd, F_ADD_SEALS, seals) == -1) {
+-			pw_log_warn("%p: Failed to add seals: %m", pool);
+-		}
+-	}
+-#endif
+ 	if (flags & PW_MEMBLOCK_FLAG_MAP && size > 0) {
+ 		b->this.map = pw_memblock_map(&b->this,
+ 				block_flags_to_mem(flags), 0, size, NULL);
+--- a/src/pipewire/impl-node.c
++++ b/src/pipewire/impl-node.c
+@@ -10,7 +10,6 @@
+ #include <unistd.h>
+ #include <errno.h>
+ #include <time.h>
+-#include <malloc.h>
+ #include <limits.h>
+ 
+ #include <spa/support/system.h>
+--- a/src/pipewire/filter.c
++++ b/src/pipewire/filter.c
+@@ -706,17 +706,6 @@
+ 	pw_log_debug("%p: fd %"PRIi64" mapped %d %d %p", impl, data->fd,
+ 			range.offset, range.size, data->data);
+ 
+-	if (impl->allow_mlock && mlock(data->data, data->maxsize) < 0) {
+-		if (errno != ENOMEM || !mlock_warned) {
+-			pw_log(impl->warn_mlock ? SPA_LOG_LEVEL_WARN : SPA_LOG_LEVEL_DEBUG,
+-					"%p: Failed to mlock memory %p %u: %s", impl,
+-					data->data, data->maxsize,
+-					errno == ENOMEM ?
+-					"This is not a problem but for best performance, "
+-					"consider increasing RLIMIT_MEMLOCK" : strerror(errno));
+-			mlock_warned |= errno == ENOMEM;
+-		}
+-	}
+ 	return 0;
+ }
+ 
+--- a/src/pipewire/stream.c
++++ b/src/pipewire/stream.c
+@@ -822,17 +822,6 @@
+ 	pw_log_debug("%p: fd %"PRIi64" mapped %d %d %p", impl, data->fd,
+ 			range.offset, range.size, data->data);
+ 
+-	if (impl->allow_mlock && mlock(data->data, data->maxsize) < 0) {
+-		if (errno != ENOMEM || !mlock_warned) {
+-			pw_log(impl->warn_mlock ? SPA_LOG_LEVEL_WARN : SPA_LOG_LEVEL_DEBUG,
+-					"%p: Failed to mlock memory %p %u: %s", impl,
+-					data->data, data->maxsize,
+-					errno == ENOMEM ?
+-					"This is not a problem but for best performance, "
+-					"consider increasing RLIMIT_MEMLOCK" : strerror(errno));
+-			mlock_warned |= errno == ENOMEM;
+-		}
+-	}
+ 	return 0;
+ }
+ 
+--- a/src/pipewire/conf.c
++++ b/src/pipewire/conf.c
+@@ -339,28 +339,24 @@
+ 	}
+ 	return -ENOENT;
+ found:
+-	if ((res = open(path, O_CLOEXEC | O_DIRECTORY | O_PATH)) < 0) {
+-		pw_log_error("Can't open state directory %s: %m", path);
+-		return -errno;
+-	}
+-        return res;
++	return 0;
+ }
+ 
+ SPA_EXPORT
+ int pw_conf_save_state(const char *prefix, const char *name, const struct pw_properties *conf)
+ {
+ 	char path[PATH_MAX];
+-	char *tmp_name;
+-	spa_autoclose int sfd = -1;
++	spa_autofree char *tmp_name = NULL;
++	spa_autofree char *target = NULL;
+ 	int res, fd, count = 0;
+ 	FILE *f;
+ 
+-	if ((sfd = open_write_dir(path, sizeof(path), prefix)) < 0)
+-		return sfd;
+-
+-	tmp_name = alloca(strlen(name)+5);
+-	sprintf(tmp_name, "%s.tmp", name);
+-	if ((fd = openat(sfd, tmp_name,  O_CLOEXEC | O_CREAT | O_WRONLY | O_TRUNC, 0600)) < 0) {
++	if ((res = open_write_dir(path, sizeof(path), prefix)) < 0)
++		return res;
++	if (asprintf(&target, "%s/%s", path, name) < 0 ||
++	    asprintf(&tmp_name, "%s.tmp", target) < 0)
++		return -ENOMEM;
++	if ((fd = open(tmp_name, O_CLOEXEC | O_CREAT | O_WRONLY | O_TRUNC, 0600)) < 0) {
+ 		res = -errno;
+ 		pw_log_error("can't open file '%s': %m", tmp_name);
+ 		return res;
+@@ -377,7 +373,7 @@
+ 	fprintf(f, "%s}", count == 0 ? " " : "\n");
+ 	fclose(f);
+ 
+-	if (renameat(sfd, tmp_name, sfd, name) < 0) {
++	if (rename(tmp_name, target) < 0) {
+ 		res = -errno;
+ 		pw_log_error("can't rename temp file '%s': %m", tmp_name);
+ 		return res;
+--- a/spa/plugins/support/loop.c
++++ b/spa/plugins/support/loop.c
+@@ -1383,9 +1383,6 @@
+ 
+ 	CHECK(pthread_mutexattr_init(&attr), error_exit);
+ 	CHECK(pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE), error_exit_free_attr);
+-	if (impl->prio_inherit)
+-		CHECK(pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT),
+-					error_exit_free_attr)
+ 	CHECK(pthread_mutex_init(&impl->lock, &attr), error_exit_free_attr);
+ 	pthread_mutexattr_destroy(&attr);
+ 
+--- a/spa/plugins/support/cpu.c
++++ b/spa/plugins/support/cpu.c
+@@ -92,26 +92,11 @@
+ 	return 0;
+ }
+ 
+-#ifndef __FreeBSD__
++#include <aether/cpu.h>
+ static uint32_t get_count(struct impl *this)
+ {
+-	cpu_set_t cpuset;
+-	CPU_ZERO(&cpuset);
+-	if (sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0)
+-		return CPU_COUNT(&cpuset);
+-	return 1;
+-}
+-#else
+-static uint32_t get_count(struct impl *this)
+-{
+-	static const int mib[] = {CTL_HW, HW_NCPU};
+-	int r;
+-	size_t rSize = sizeof(r);
+-	if(-1 == sysctl(mib, 2, &r, &rSize, 0, 0))
+-		return 1;
+-	return r;
+-}
+-#endif
++	return aether_online_cpus();
++}
+ 
+ static uint32_t
+ impl_cpu_get_count(void *object)
+@@ -132,50 +117,6 @@
+ {
+ 	struct impl *impl = object;
+ 
+-	if (impl->vm_type != 0)
+-		return impl->vm_type;
+-
+-#if defined(__i386__) || defined(__x86_64__) || defined(__arm__) || defined(__aarch64__)
+-	static const char *const dmi_vendors[] = {
+-		"/sys/class/dmi/id/product_name", /* Test this before sys_vendor to detect KVM over QEMU */
+-		"/sys/class/dmi/id/sys_vendor",
+-		"/sys/class/dmi/id/board_vendor",
+-		"/sys/class/dmi/id/bios_vendor"
+-	};
+-	static const struct {
+-		const char *vendor;
+-		int id;
+-	} dmi_vendor_table[] = {
+-		{ "KVM",		SPA_CPU_VM_KVM },
+-		{ "QEMU",		SPA_CPU_VM_QEMU },
+-		{ "VMware",		SPA_CPU_VM_VMWARE }, /* https://kb.vmware.com/s/article/1009458 */
+-		{ "VMW",                SPA_CPU_VM_VMWARE },
+-		{ "innotek GmbH",	SPA_CPU_VM_ORACLE },
+-		{ "Oracle Corporation",	SPA_CPU_VM_ORACLE },
+-		{ "Xen",		SPA_CPU_VM_XEN },
+-		{ "Bochs",		SPA_CPU_VM_BOCHS },
+-		{ "Parallels",		SPA_CPU_VM_PARALLELS },
+-		/* https://wiki.freebsd.org/bhyve */
+-		{ "BHYVE",		SPA_CPU_VM_BHYVE },
+-        };
+-
+-	SPA_FOR_EACH_ELEMENT_VAR(dmi_vendors, dv) {
+-		char buffer[256], *s;
+-
+-		if ((s = spa_cpu_read_file(*dv, buffer, sizeof(buffer))) == NULL)
+-			continue;
+-
+-		SPA_FOR_EACH_ELEMENT_VAR(dmi_vendor_table, t) {
+-			if (spa_strstartswith(s, t->vendor)) {
+-				spa_log_debug(impl->log, "Virtualization %s found in DMI (%s)",
+-						s, *dv);
+-				impl->vm_type = t->id;
+-				goto done;
+-                        }
+-		}
+-	}
+-done:
+-#endif
+ 	return impl->vm_type;
+ }
+ 
+--- a/spa/plugins/support/logger.c
++++ b/spa/plugins/support/logger.c
+@@ -380,7 +380,7 @@
+ 		linebuf = true;
+ 	}
+ 	if (linebuf)
+-		setlinebuf(this->file);
++		setvbuf(this->file, NULL, _IOLBF, 0);
+ 
+ 	if (this->colors && !force_colors && !isatty(fileno(this->file)) ) {
+ 		this->colors = false;
+--- a/spa/plugins/support/system.c
++++ b/spa/plugins/support/system.c
+@@ -8,11 +8,9 @@
+ #include <signal.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+-#include <sys/epoll.h>
+ #include <sys/ioctl.h>
+-#include <sys/timerfd.h>
+-#include <sys/eventfd.h>
+-#include <sys/signalfd.h>
++#include <port-ipc.h>
++#include <port-watch.h>
+ 
+ #include <spa/support/log.h>
+ #include <spa/support/system.h>
+@@ -26,10 +24,6 @@
+ #undef SPA_LOG_TOPIC_DEFAULT
+ #define SPA_LOG_TOPIC_DEFAULT &log_topic
+ 
+-#ifndef TFD_TIMER_CANCEL_ON_SET
+-#  define TFD_TIMER_CANCEL_ON_SET (1 << 1)
+-#endif
+-
+ struct impl {
+ 	struct spa_handle handle;
+ 	struct spa_system system;
+@@ -85,101 +79,72 @@
+ 	return r < 0 ? -errno : r;
+ }
+ 
+-/* poll */
++static int result(int status)
++{
++	return status < 0 ? -errno : status;
++}
++
++static short interest(uint32_t events)
++{
++	return (events & SPA_IO_IN ? POLLIN : 0) |
++	       (events & SPA_IO_OUT ? POLLOUT : 0);
++}
++
+ static int impl_pollfd_create(void *object, int flags)
+ {
+-	struct impl *impl = object;
+-	int fl = 0, res;
+-	if (flags & SPA_FD_CLOEXEC)
+-		fl |= EPOLL_CLOEXEC;
+-	res = epoll_create1(fl);
+-	spa_log_debug(impl->log, "%p: new fd:%d", impl, res);
+-	return res < 0 ? -errno : res;
++	return result(port_watch_create());
+ }
+ 
+ static int impl_pollfd_add(void *object, int pfd, int fd, uint32_t events, void *data)
+ {
+-	struct epoll_event ep;
+-	int res;
+-
+-	spa_zero(ep);
+-	ep.events = events;
+-	ep.data.ptr = data;
+-
+-	res = epoll_ctl(pfd, EPOLL_CTL_ADD, fd, &ep);
+-	return res < 0 ? -errno : res;
++	return result(port_watch_add(pfd, fd, interest(events), data));
+ }
+ 
+ static int impl_pollfd_mod(void *object, int pfd, int fd, uint32_t events, void *data)
+ {
+-	struct epoll_event ep;
+-	int res;
+-
+-	spa_zero(ep);
+-	ep.events = events;
+-	ep.data.ptr = data;
+-
+-	res = epoll_ctl(pfd, EPOLL_CTL_MOD, fd, &ep);
+-	return res < 0 ? -errno : res;
++	return result(port_watch_change(pfd, fd, interest(events), data));
+ }
+ 
+ static int impl_pollfd_del(void *object, int pfd, int fd)
+ {
+-	int res = epoll_ctl(pfd, EPOLL_CTL_DEL, fd, NULL);
+-	return res < 0 ? -errno : res;
+-}
+-
+-static int impl_pollfd_wait(void *object, int pfd,
+-		struct spa_poll_event *ev, int n_ev, int timeout)
+-{
+-	struct epoll_event ep[n_ev];
+-	int i, nfds;
+-
+-	if (SPA_UNLIKELY((nfds = epoll_wait(pfd, ep, n_ev, timeout)) < 0))
+-		return -errno;
+-
+-        for (i = 0; i < nfds; i++) {
+-                ev[i].events = ep[i].events;
+-                ev[i].data = ep[i].data.ptr;
+-        }
+-	return nfds;
+-}
+-
+-/* timers */
++	return result(port_watch_remove(pfd, fd));
++}
++
++static void record_event(void *out, size_t index, const struct port_event *event)
++{
++	struct spa_poll_event *ev = out;
++	ev[index].data = event->data;
++	ev[index].events = (event->events & POLLIN ? SPA_IO_IN : 0) |
++		(event->events & POLLOUT ? SPA_IO_OUT : 0) |
++		(event->events & (POLLERR|POLLNVAL) ? SPA_IO_ERR : 0) |
++		(event->events & POLLHUP ? SPA_IO_HUP : 0);
++}
++
++static int impl_pollfd_wait(void *object, int pfd, struct spa_poll_event *ev,
++		int n_ev, int timeout)
++{
++	struct timespec delay = { timeout / 1000, (timeout % 1000) * 1000000L };
++	if (n_ev <= 0)
++		return -EINVAL;
++	return result(port_watch_wait(pfd, record_event, ev, n_ev, timeout < 0 ? NULL : &delay));
++}
++
+ static int impl_timerfd_create(void *object, int clockid, int flags)
+ {
+-	struct impl *impl = object;
+-	int fl = 0, res;
+-	if (flags & SPA_FD_CLOEXEC)
+-		fl |= TFD_CLOEXEC;
+-	if (flags & SPA_FD_NONBLOCK)
+-		fl |= TFD_NONBLOCK;
+-	res = timerfd_create(clockid, fl);
+-	spa_log_debug(impl->log, "%p: new fd:%d", impl, res);
+-	return res < 0 ? -errno : res;
+-}
+-
+-static int impl_timerfd_settime(void *object,
+-			int fd, int flags,
+-			const struct itimerspec *new_value,
+-			struct itimerspec *old_value)
+-{
+-	int fl = 0, res;
+-	if (flags & SPA_FD_TIMER_ABSTIME)
+-		fl |= TFD_TIMER_ABSTIME;
+-	if (flags & SPA_FD_TIMER_CANCEL_ON_SET)
+-		fl |= TFD_TIMER_CANCEL_ON_SET;
+-	res = timerfd_settime(fd, fl, new_value, old_value);
+-	return res < 0 ? -errno : res;
+-}
+-
+-static int impl_timerfd_gettime(void *object,
+-			int fd, struct itimerspec *curr_value)
+-{
+-	int res = timerfd_gettime(fd, curr_value);
+-	return res < 0 ? -errno : res;
+-
+-}
++	return result(port_timer_create(clockid));
++}
++
++static int impl_timerfd_settime(void *object, int fd, int flags,
++		const struct itimerspec *new_value, struct itimerspec *old_value)
++{
++	return result(port_timer_set(fd, flags & SPA_FD_TIMER_ABSTIME, new_value, old_value));
++}
++
++static int impl_timerfd_gettime(void *object, int fd, struct itimerspec *value)
++{
++	return result(port_timer_get(fd, value));
++}
++
+ static int impl_timerfd_read(void *object, int fd, uint64_t *expirations)
+ {
+ 	if (read(fd, expirations, sizeof(uint64_t)) != sizeof(uint64_t))
+@@ -190,18 +155,8 @@
+ /* events */
+ static int impl_eventfd_create(void *object, int flags)
+ {
+-	struct impl *impl = object;
+-	int fl = 0, res, err;
+-	if (flags & SPA_FD_CLOEXEC)
+-		fl |= EFD_CLOEXEC;
+-	if (flags & SPA_FD_NONBLOCK)
+-		fl |= EFD_NONBLOCK;
+-	if (flags & SPA_FD_EVENT_SEMAPHORE)
+-		fl |= EFD_SEMAPHORE;
+-	res = eventfd(0, fl);
+-	err = -errno; /* save errno in case it is overwritten before return */
+-	spa_log_debug(impl->log, "%p: new fd:%d", impl, res);
+-	return res < 0 ? err : res;
++	return result(port_event_create(flags & SPA_FD_EVENT_SEMAPHORE,
++					flags & SPA_FD_NONBLOCK));
+ }
+ 
+ static int impl_eventfd_write(void *object, int fd, uint64_t count)
+@@ -219,38 +174,14 @@
+ }
+ 
+ /* signals */
+-static int impl_signalfd_create(void *object, int signal, int flags)
+-{
+-	struct impl *impl = object;
+-	sigset_t mask;
+-	int res, fl = 0;
+-
+-	if (flags & SPA_FD_CLOEXEC)
+-		fl |= SFD_CLOEXEC;
+-	if (flags & SPA_FD_NONBLOCK)
+-		fl |= SFD_NONBLOCK;
+-
+-	sigemptyset(&mask);
+-	sigaddset(&mask, signal);
+-	res = signalfd(-1, &mask, fl);
+-	sigprocmask(SIG_BLOCK, &mask, NULL);
+-	spa_log_debug(impl->log, "%p: new fd:%d", impl, res);
+-
+-	return res < 0 ? -errno : res;
+-}
+-
+-static int impl_signalfd_read(void *object, int fd, int *signal)
+-{
+-	struct signalfd_siginfo signal_info;
+-	int len;
+-
+-	len = read(fd, &signal_info, sizeof signal_info);
+-	if (!(len == -1 && errno == EAGAIN) && len != sizeof signal_info)
+-		return -errno;
+-
+-	*signal = signal_info.ssi_signo;
+-
+-	return 0;
++static int impl_signalfd_create(void *object, int number, int flags)
++{
++	return result(port_signal_open(number));
++}
++
++static int impl_signalfd_read(void *object, int fd, int *number)
++{
++	return result(port_signal_read(fd, number));
+ }
+ 
+ static const struct spa_system_methods impl_system = {
+--- a/spa/plugins/support/node-driver.c
++++ b/spa/plugins/support/node-driver.c
+@@ -12,7 +12,6 @@
+ #include <linux/ethtool.h>
+ #include <linux/sockios.h>
+ #endif
+-#include <net/if.h>
+ 
+ #include <spa/support/plugin.h>
+ #include <spa/support/log.h>
+--- a/spa/plugins/support/logger.c
++++ b/spa/plugins/support/logger.c
+@@ -5,6 +5,7 @@
+ #include <stddef.h>
+ #include <unistd.h>
+ #include <string.h>
++#include <aether/syscall.h>
+ #include <errno.h>
+ #include <stdio.h>
+ #include <time.h>
+@@ -161,6 +162,10 @@
+ 
+ 		if (spa_system_eventfd_write(impl->system, impl->source.fd, 1) < 0)
+ 			fprintf(impl->file, "error signaling eventfd: %s\n", strerror(errno));
++	} else if (impl->file == stderr) {
++		aether_log_print(level == SPA_LOG_LEVEL_ERROR ? AETHER_LOG_ERROR :
++				 level == SPA_LOG_LEVEL_WARN ? AETHER_LOG_WARN : AETHER_LOG_INFO,
++				 location, size > 0 ? size - 1 : 0);
+ 	} else
+ 		fputs(location, impl->file);
+ 
+--- a/src/pipewire/log.c
++++ b/src/pipewire/log.c
+@@ -482,9 +482,12 @@
+ 	}
+ }
+ 
++SPA_LOG_TOPIC_ENUM_DEFINE_REGISTERED;
++
+ void
+ pw_log_init(void)
+ {
++	pw_log_topic_register_enum(&spa_log_topic_enum);
+ }
+ 
+ void
+@@ -492,6 +495,7 @@
+ {
+ 	struct pattern *pattern;
+ 
++	pw_log_topic_unregister_enum(&spa_log_topic_enum);
+ 	pthread_mutex_lock(&topics_lock);
+ 
+ 	spa_list_consume(pattern, &patterns, link) {
+--- a/src/pipewire/log.h
++++ b/src/pipewire/log.h
+@@ -86,10 +86,7 @@
+  *
+  * \since 1.1.0
+  */
+-#define PW_LOG_TOPIC_DEFINE_STATIC(var, topic) \
+-  static struct spa_log_topic var = SPA_LOG_TOPIC(SPA_VERSION_LOG_TOPIC, topic); \
+-  static void __attribute__((constructor)) var ## _register_construct(void) { pw_log_topic_register(&var); } \
+-  static void __attribute__((destructor)) var ## _register_destroy(void) { pw_log_topic_unregister(&var); }
++#define PW_LOG_TOPIC_DEFINE_STATIC(var, topic) SPA_LOG_TOPIC_DEFINE_STATIC(var, topic);
+ 
+ /**
+  * Declare a static log topic named \a var. The usual usage is:

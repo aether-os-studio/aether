@@ -50,6 +50,7 @@ struct wait_group {
     uint64_t deadline;
     size_t count;
     size_t capacity;
+    /* Source links precede the futex links in the same allocation. */
     size_t futex_count;
     struct wait_group *cached_next;
     struct wait_link links[];
@@ -318,7 +319,7 @@ static void unlink_sources(struct wait_group *group) {
 
 static void release_group(struct wait_group *group) {
     for (size_t index = 0; index < group->futex_count; ++index)
-        resource_put(&group->links[index].key.memory->resource);
+        resource_put(&group->links[group->count + index].key.memory->resource);
     for (size_t index = 0; index < group->count; ++index)
         resource_put(group->links[index].target.resource);
     group_free(group);
@@ -330,7 +331,7 @@ static struct wait_group *remove_group(struct thread *thread) {
         return NULL;
     thread->wait = NULL;
     for (size_t index = 0; index < group->futex_count; ++index) {
-        struct wait_link *link = &group->links[index];
+        struct wait_link *link = &group->links[group->count + index];
         tree_remove(futex_bucket(&link->key), &link->futex_node);
     }
     unlink_sources(group);
@@ -426,100 +427,6 @@ static bool target_ready(const struct wait_target *target) {
                0;
 }
 
-static int wait_current_enter(const struct wait_target *targets, size_t count,
-                              uint64_t deadline, bool keeps_registers) {
-    if (UNLIKELY((count && !targets) || (!count && deadline == UINT64_MAX)))
-        return AETHER_INVALID;
-    if (deadline != UINT64_MAX && deadline <= arch_time_ns())
-        return AETHER_OK;
-    /* Callers hold the sources alive; register and recheck if still idle. */
-    for (size_t index = 0; index < count; ++index) {
-        const struct wait_target *target = &targets[index];
-        if (target_ready(target))
-            return AETHER_OK;
-    }
-    /* Poll briefly; registration rechecks readiness after linking. */
-    if (count == 1) {
-        uint64_t until = arch_time_ns() + WAIT_POLL_NS;
-        if (deadline < until)
-            until = deadline;
-        for (unsigned int attempt = 0;; ++attempt) {
-            if (!scheduler_can_poll(targets->source))
-                break;
-            if (target_ready(targets))
-                return AETHER_OK;
-            if ((attempt & 15U) == 0 && arch_time_ns() >= until)
-                break;
-            arch_relax();
-        }
-    }
-    struct thread *thread = thread_current();
-    struct wait_group *group = group_alloc(count);
-    if (UNLIKELY(group == NULL))
-        return AETHER_NO_MEMORY;
-    group->thread = thread;
-    group->deadline = deadline;
-    for (size_t index = 0; index < count; ++index) {
-        if (UNLIKELY(!resource_get(targets[index].resource))) {
-            release_group(group);
-            return AETHER_LIMIT;
-        }
-        group->links[index].group = group;
-        group->links[index].target = targets[index];
-        ++group->count;
-    }
-    uint64_t flags = wait_lock();
-    if (UNLIKELY(thread->wait != NULL)) {
-        wait_unlock(flags);
-        release_group(group);
-        return AETHER_BUSY;
-    }
-    for (size_t index = 0; index < count; ++index) {
-        struct wait_link *link = &group->links[index];
-        struct wait_source *source = link->target.source;
-        link->previous = NULL;
-        link->next = source->first;
-        if (source->first != NULL)
-            source->first->previous = link;
-        source->first = link;
-        atomic_fetch_add_explicit(&source->listeners, 1, memory_order_seq_cst);
-        if (source->registered != NULL)
-            atomic_fetch_add_explicit(source->registered, 1,
-                                      memory_order_seq_cst);
-    }
-    bool ready = deadline != UINT64_MAX && deadline <= arch_time_ns();
-    for (size_t index = 0; index < count; ++index) {
-        const struct wait_target *target = &targets[index];
-        if (atomic_load_explicit(target->source->sequence,
-                                 memory_order_seq_cst) != target->sequence ||
-            atomic_load_explicit(target->source->closed,
-                                 memory_order_seq_cst) != 0)
-            ready = true;
-    }
-    int result = ready ? AETHER_OK : scheduler_wait_begin(thread, count != 0);
-    if (ready || result != AETHER_OK) {
-        unlink_sources(group);
-        wait_unlock(flags);
-        release_group(group);
-        return result;
-    }
-    insert_deadline(group, keeps_registers);
-    wait_unlock(flags);
-    return AETHER_OK;
-}
-
-int wait_current(const struct wait_target *targets, size_t count,
-                 uint64_t deadline) {
-    return wait_current_enter(targets, count, deadline, false);
-}
-
-bool wait_current_installed(void) { return thread_current()->wait != NULL; }
-
-int wait_current_preserving(const struct wait_target *targets, size_t count,
-                            uint64_t deadline) {
-    return wait_current_enter(targets, count, deadline, true);
-}
-
 /* Resolve the futex word and retain its memory object. */
 static int futex_mapping(uint64_t address, struct futex_key *key) {
     if ((address & (sizeof(uint32_t) - 1)) != 0)
@@ -560,87 +467,178 @@ static bool futex_value(const struct futex_key *mapping, uint32_t *value) {
     return false;
 }
 
-int futex_wait_many(const struct aether_futex_wait *words, size_t count,
-                    uint64_t deadline) {
-    if (count == 0 || count > (SIZE_MAX - sizeof(struct wait_group)) /
-                                  sizeof(struct wait_link))
+static int prepare_futex(const struct aether_futex_wait *word,
+                         struct futex_key *key) {
+    if (word->reserved)
         return AETHER_INVALID;
-    struct wait_group *group = NULL;
-    int result = AETHER_OK;
+    int result = futex_mapping(word->address, key);
+    if (result)
+        return result;
+    uint32_t value;
+    if (!memory_page_read(key->memory, key->offset / PAGE_SIZE))
+        result = AETHER_NO_MEMORY;
+    else if (!futex_value(key, &value) || value != word->expected)
+        result = AETHER_BUSY;
+    if (result)
+        resource_put(&key->memory->resource);
+    return result;
+}
+
+static int wait_current_enter(const struct wait_target *targets, size_t count,
+                              const struct aether_futex_wait *words,
+                              size_t n_words, uint64_t deadline,
+                              bool keeps_registers) {
+    if (UNLIKELY((count && !targets) || (n_words && !words) ||
+                 count > SIZE_MAX / sizeof(*targets) ||
+                 n_words > SIZE_MAX / sizeof(*words) ||
+                 count > SIZE_MAX - n_words ||
+                 (!count && !n_words && deadline == UINT64_MAX)))
+        return AETHER_INVALID;
+    if (!n_words && deadline != UINT64_MAX && deadline <= arch_time_ns())
+        return AETHER_OK;
+    /* Callers hold the sources alive; register and recheck if still idle. */
     for (size_t index = 0; index < count; ++index) {
-        if (words[index].reserved != 0) {
-            result = AETHER_INVALID;
-            break;
+        const struct wait_target *target = &targets[index];
+        if (target_ready(target))
+            return AETHER_OK;
+    }
+    /* Poll briefly; registration rechecks readiness after linking. */
+    if (count == 1 && !n_words) {
+        uint64_t until = arch_time_ns() + WAIT_POLL_NS;
+        if (deadline < until)
+            until = deadline;
+        for (unsigned int attempt = 0;; ++attempt) {
+            if (!scheduler_can_poll(targets->source))
+                break;
+            if (target_ready(targets))
+                return AETHER_OK;
+            if ((attempt & 15U) == 0 && arch_time_ns() >= until)
+                break;
+            arch_relax();
         }
-        struct futex_key key;
-        result = futex_mapping(words[index].address, &key);
-        if (result != AETHER_OK)
-            break;
-        uint32_t value;
-        if (memory_page_read(key.memory, key.offset / PAGE_SIZE) == NULL)
-            result = AETHER_NO_MEMORY;
-        else if (!futex_value(&key, &value) || value != words[index].expected)
-            result = AETHER_BUSY;
-        else if (group == NULL && (group = group_alloc(count)) == NULL)
-            result = AETHER_NO_MEMORY;
-        if (result != AETHER_OK) {
+    }
+    /* A contended word often changes before the trap. Check it before
+     * allocating any wait links and recheck under the lock below. */
+    struct futex_key key;
+    int result = n_words ? prepare_futex(words, &key) : AETHER_OK;
+    if (result)
+        return result;
+    struct thread *thread = thread_current();
+    struct wait_group *group = group_alloc(count + n_words);
+    if (UNLIKELY(group == NULL)) {
+        if (n_words)
             resource_put(&key.memory->resource);
-            break;
+        return AETHER_NO_MEMORY;
+    }
+    group->thread = thread;
+    group->deadline = deadline;
+    for (size_t index = 0; index < count; ++index) {
+        if (UNLIKELY(!resource_get(targets[index].resource))) {
+            if (n_words)
+                resource_put(&key.memory->resource);
+            release_group(group);
+            return AETHER_LIMIT;
         }
-        struct wait_link *link = &group->links[group->futex_count++];
+        group->links[index].group = group;
+        group->links[index].target = targets[index];
+        ++group->count;
+    }
+    for (size_t index = 0; index < n_words; ++index) {
+        if (index && (result = prepare_futex(&words[index], &key))) {
+            release_group(group);
+            return result;
+        }
+        struct wait_link *link = &group->links[count + group->futex_count++];
         link->group = group;
         link->key = key;
     }
-    if (result != AETHER_OK) {
-        if (group != NULL)
-            release_group(group);
-        return result;
-    }
-    group->thread = thread_current();
-    group->deadline = deadline;
     uint64_t flags = wait_lock();
+    if (UNLIKELY(thread->wait != NULL)) {
+        wait_unlock(flags);
+        release_group(group);
+        return AETHER_BUSY;
+    }
     for (size_t index = 0; index < count; ++index) {
+        struct wait_link *link = &group->links[index];
+        struct wait_source *source = link->target.source;
+        link->previous = NULL;
+        link->next = source->first;
+        if (source->first != NULL)
+            source->first->previous = link;
+        source->first = link;
+        atomic_fetch_add_explicit(&source->listeners, 1, memory_order_seq_cst);
+        if (source->registered != NULL)
+            atomic_fetch_add_explicit(source->registered, 1,
+                                      memory_order_seq_cst);
+    }
+    bool ready = false;
+    for (size_t index = 0; index < count; ++index) {
+        const struct wait_target *target = &targets[index];
+        if (atomic_load_explicit(target->source->sequence,
+                                 memory_order_seq_cst) != target->sequence ||
+            atomic_load_explicit(target->source->closed,
+                                 memory_order_seq_cst) != 0)
+            ready = true;
+    }
+    for (size_t index = 0; index < n_words; ++index) {
         uint32_t value;
-        if (!futex_value(&group->links[index].key, &value) ||
+        if (!futex_value(&group->links[count + index].key, &value) ||
             value != words[index].expected) {
             result = AETHER_BUSY;
             break;
         }
     }
-    if (result == AETHER_OK) {
-        if (deadline <= arch_time_ns())
-            result = AETHER_TIMED_OUT;
-        else if (group->thread->wait != NULL)
-            result = AETHER_BUSY;
-        else
-            result = scheduler_wait_begin(group->thread, false);
-    }
-    if (result == AETHER_OK) {
-        for (size_t index = 0; index < count; ++index) {
-            struct wait_link *link = &group->links[index];
-            struct wait_node **root = futex_bucket(&link->key);
-            struct wait_node **slot = root;
-            struct wait_node *parent = NULL;
-            while (*slot != NULL) {
-                parent = *slot;
-                slot = futex_compare(&link->key, futex_link(parent)) < 0
-                           ? &parent->left
-                           : &parent->right;
-            }
-            tree_insert(root, slot, parent, &link->futex_node);
-        }
-        insert_deadline(group, false);
-    }
-    wait_unlock(flags);
-    if (result != AETHER_OK)
+    bool expired = deadline != UINT64_MAX && deadline <= arch_time_ns();
+    if (expired && n_words && !ready && result == AETHER_OK)
+        result = AETHER_TIMED_OUT;
+    if (!ready && !expired && result == AETHER_OK)
+        result = scheduler_wait_begin(thread, count && !n_words);
+    if (ready || expired || result != AETHER_OK) {
+        unlink_sources(group);
+        wait_unlock(flags);
         release_group(group);
-    return result;
+        return result;
+    }
+    for (size_t index = 0; index < n_words; ++index) {
+        struct wait_link *link = &group->links[count + index];
+        struct wait_node **root = futex_bucket(&link->key);
+        struct wait_node **slot = root;
+        struct wait_node *parent = NULL;
+        while (*slot != NULL) {
+            parent = *slot;
+            slot = futex_compare(&link->key, futex_link(parent)) < 0
+                       ? &parent->left
+                       : &parent->right;
+        }
+        tree_insert(root, slot, parent, &link->futex_node);
+    }
+    insert_deadline(group, keeps_registers);
+    wait_unlock(flags);
+    return AETHER_OK;
+}
+
+int wait_current(const struct wait_target *targets, size_t count,
+                 uint64_t deadline) {
+    return wait_current_enter(targets, count, NULL, 0, deadline, false);
+}
+
+bool wait_current_installed(void) { return thread_current()->wait != NULL; }
+
+int wait_current_preserving(const struct wait_target *targets, size_t count,
+                            uint64_t deadline) {
+    return wait_current_enter(targets, count, NULL, 0, deadline, true);
+}
+
+int wait_sources(const struct wait_target *targets, size_t count,
+                 const struct aether_futex_wait *words, size_t n_words,
+                 uint64_t deadline) {
+    return wait_current_enter(targets, count, words, n_words, deadline, false);
 }
 
 int futex_wait(uint64_t address, uint32_t expected, uint64_t deadline) {
     const struct aether_futex_wait word = {.address = address,
                                            .expected = expected};
-    return futex_wait_many(&word, 1, deadline);
+    return wait_sources(NULL, 0, &word, 1, deadline);
 }
 
 static uint32_t wake_key(struct futex_key mapping, uint32_t count) {

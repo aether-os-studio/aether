@@ -1,0 +1,144 @@
+--- a/xcb_conn.c
++++ b/xcb_conn.c
+@@ -50,8 +50,8 @@
+ #include <io.h>
+ #else
+ #include <unistd.h>
+-#include <sys/socket.h>
+-#include <netinet/in.h>
++#include <port-ipc.h>
++#include <endian.h>
+ #endif /* _WIN32 */
+ 
+ /* SHUT_RDWR is fairly recent and is not available on all platforms */
+@@ -136,7 +136,7 @@
+     memset(&out, 0, sizeof(out));
+ 
+     /* B = 0x42 = MSB first, l = 0x6c = LSB first */
+-    if(htonl(endian) == endian)
++    if(htobe32(endian) == endian)
+         out.byte_order = 0x42;
+     else
+         out.byte_order = 0x6c;
+@@ -259,8 +259,6 @@
+ 
+ #else
+     n = *count;
+-    if (n > IOV_MAX)
+-        n = IOV_MAX;
+ 
+ #if HAVE_SENDMSG
+     if (c->out.out_fd.nfd) {
+@@ -293,7 +291,7 @@
+     } else
+ #endif
+     {
+-        n = writev(c->fd, *vector, n);
++        n = port_stream_writev(c->fd, *vector, n);
+         if(n < 0 && errno == EAGAIN)
+             return 1;
+     }
+@@ -403,7 +401,6 @@
+     free(c->setup);
+ 
+     /* disallow further sends and receives */
+-    shutdown(c->fd, SHUT_RDWR);
+ #ifdef _WIN32
+     closesocket(c->fd);
+ #else
+--- a/xcb_in.c
++++ b/xcb_in.c
+@@ -40,8 +40,7 @@
+ #endif
+ #ifndef _WIN32
+ #include <unistd.h>
+-#include <sys/select.h>
+-#include <sys/socket.h>
++#include <port-ipc.h>
+ #endif
+ 
+ #ifdef _WIN32
+@@ -376,7 +375,7 @@
+     int done = 0;
+     while(done < len)
+     {
+-        int ret = recv(fd, ((char *) buf) + done, len - done, 0);
++        int ret = port_stream_read(fd, ((char *) buf) + done, len - done);
+         if(ret > 0)
+             done += ret;
+ #ifndef _WIN32
+@@ -1020,7 +1019,7 @@
+         return 0;
+     }
+ #else
+-    n = recv(c->fd, c->in.queue + c->in.queue_len, sizeof(c->in.queue) - c->in.queue_len, 0);
++    n = port_stream_read(c->fd, c->in.queue + c->in.queue_len, sizeof(c->in.queue) - c->in.queue_len);
+ #endif
+     if(n > 0) {
+ #if HAVE_SENDMSG
+--- a/xcb_out.c
++++ b/xcb_out.c
+@@ -30,6 +30,9 @@
+ #endif
+ 
+ #include <assert.h>
++#include <errno.h>
++#include <poll.h>
++#include <port-ipc.h>
+ #include <stdlib.h>
+ #ifdef _WIN32
+ #include <io.h>
+@@ -189,36 +192,26 @@
+ 
+ static void send_fds(xcb_connection_t *c, int *fds, unsigned int num_fds)
+ {
+-#if HAVE_SENDMSG
+-    /* Calling _xcb_out_flush_to() can drop the iolock and wait on a condition
+-     * variable if another thread is currently writing (c->out.writing > 0).
+-     * This call waits for writers to be done and thus _xcb_out_flush_to() will
+-     * do the work itself (in which case we are a writer and
+-     * prepare_socket_request() will wait for us to be done if another threads
+-     * tries to send fds, too). Thanks to this, we can atomically write out FDs.
+-     */
++    if (!num_fds)
++        return;
++    /* As with SCM_RIGHTS, descriptors have their own FIFO. Hold the XCB
++     * output lock until their request is queued so writers cannot interleave. */
+     prepare_socket_request(c);
+-
+-    while (num_fds > 0) {
+-        while (c->out.out_fd.nfd == XCB_MAX_PASS_FD && !c->has_error) {
+-            /* XXX: if c->out.writing > 0, this releases the iolock and
+-             * potentially allows other threads to interfere with their own fds.
+-             */
+-            _xcb_out_flush_to(c, c->out.request);
+-
+-            if (c->out.out_fd.nfd == XCB_MAX_PASS_FD) {
+-                /* We need some request to send FDs with */
+-                _xcb_out_send_sync(c);
++    for (unsigned int i = 0; i < num_fds && !c->has_error; ++i) {
++        while (port_send(c->fd, NULL, 0, fds[i]) < 0) {
++            if (errno == EINTR)
++                continue;
++            if (errno == EAGAIN) {
++                struct pollfd p = {c->fd, POLLOUT, 0};
++                int ret = poll(&p, 1, -1);
++                if ((ret > 0 && (p.revents & POLLOUT)) ||
++                    (ret < 0 && errno == EINTR))
++                    continue;
+             }
+-        }
+-        if (c->has_error)
++            _xcb_conn_shutdown(c, XCB_CONN_ERROR);
+             break;
+-
+-        c->out.out_fd.fd[c->out.out_fd.nfd++] = fds[0];
+-        fds++;
+-        num_fds--;
+-    }
+-#endif
++        }
++    }
+     close_fds(fds, num_fds);
+ }
+ 

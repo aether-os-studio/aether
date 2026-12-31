@@ -7,7 +7,7 @@ int fs_connect(struct fs_session *session, aether_handle_t bus,
                const char *name, uint64_t required, size_t capacity) {
     *session = (struct fs_session){0};
     int status = device_connect(&session->device, bus, name, AETHER_FS_PROTOCOL,
-                                required, 0);
+                                required, AETHER_FS_MUTATE);
     if (!status) {
         status = device_attach(&session->device, AETHER_FS_DATA, DEVICE_WINDOW,
                                capacity, &session->window);

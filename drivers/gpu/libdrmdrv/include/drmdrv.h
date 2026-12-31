@@ -8,138 +8,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* The renderer's names for the two formats a resource can be made of, which are
- * the device's numbers and not the fourcc the rest of this file uses. */
-#ifndef VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM
-#define VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM 1U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM
-#define VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM 3U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM
-#define VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM 2U
-#endif
-/* Three more of the device's, and they are here for a different reason than the
- * three above: those are formats a screen's buffer is made of and these are
- * formats a renderer's textures are. */
-#ifndef VIRTIO_GPU_FORMAT_R8_UNORM
-#define VIRTIO_GPU_FORMAT_R8_UNORM 64U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_R32G32B32A32_FLOAT
-#define VIRTIO_GPU_FORMAT_R32G32B32A32_FLOAT 31U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_R32G32B32A32_UINT
-#define VIRTIO_GPU_FORMAT_R32G32B32A32_UINT 200U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_A8_UNORM
-#define VIRTIO_GPU_FORMAT_A8_UNORM 10U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_R8_UINT
-#define VIRTIO_GPU_FORMAT_R8_UINT 177U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM
-#define VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM 67U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM
-#define VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM 68U
-#endif
-/* The rest of the four-byte formats, which are here because a client's window
- * is a texture like any other and the format it asks for is the one its
- * *compositor* offered it. */
-#ifndef VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM
-#define VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM 4U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_R10G10B10A2_UNORM
-#define VIRTIO_GPU_FORMAT_R10G10B10A2_UNORM 8U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM
-#define VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM 121U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_B10G10R10A2_UNORM
-#define VIRTIO_GPU_FORMAT_B10G10R10A2_UNORM 131U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM
-#define VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM 134U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_R8G8B8X8_SRGB
-#define VIRTIO_GPU_FORMAT_R8G8B8X8_SRGB 230U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_B10G10R10X2_UNORM
-#define VIRTIO_GPU_FORMAT_B10G10R10X2_UNORM 233U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_R10G10B10X2_UNORM
-#define VIRTIO_GPU_FORMAT_R10G10B10X2_UNORM 308U
-#endif
-/* The formats narrower than a pixel of a screen's buffer, which are the ones a
- * renderer asks for and a screen does not. */
-#ifndef VIRTIO_GPU_FORMAT_B5G6R5_UNORM
-#define VIRTIO_GPU_FORMAT_B5G6R5_UNORM 7U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_B5G5R5A1_UNORM
-#define VIRTIO_GPU_FORMAT_B5G5R5A1_UNORM 5U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_B4G4R4A4_UNORM
-#define VIRTIO_GPU_FORMAT_B4G4R4A4_UNORM 6U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_R16_UNORM
-#define VIRTIO_GPU_FORMAT_R16_UNORM 48U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_B5G5R5X1_UNORM
-#define VIRTIO_GPU_FORMAT_B5G5R5X1_UNORM 122U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_B4G4R4X4_UNORM
-#define VIRTIO_GPU_FORMAT_B4G4R4X4_UNORM 135U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_Z16_UNORM
-#define VIRTIO_GPU_FORMAT_Z16_UNORM 16U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_Z32_FLOAT
-#define VIRTIO_GPU_FORMAT_Z32_FLOAT 18U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_Z24_UNORM_S8_UINT
-#define VIRTIO_GPU_FORMAT_Z24_UNORM_S8_UINT 19U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_S8_UINT_Z24_UNORM
-#define VIRTIO_GPU_FORMAT_S8_UINT_Z24_UNORM 20U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_Z24X8_UNORM
-#define VIRTIO_GPU_FORMAT_Z24X8_UNORM 21U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_S8_UINT
-#define VIRTIO_GPU_FORMAT_S8_UINT 23U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_Z16_UNORM_S8_UINT
-#define VIRTIO_GPU_FORMAT_Z16_UNORM_S8_UINT 328U
-#endif
-#ifndef VIRTIO_GPU_FORMAT_Z24_UNORM_S8_UINT_AS_R8G8B8A8
-#define VIRTIO_GPU_FORMAT_Z24_UNORM_S8_UINT_AS_R8G8B8A8 329U
-#endif
-
-/* What a resource is to be sampled as and which ways it will be used, in the
- * renderer's own numbers. */
-#ifndef VIRGL_TARGET_2D
-#define VIRGL_TARGET_2D 2U
-#endif
-#ifndef VIRGL_BIND_RENDER_TARGET
-#define VIRGL_BIND_RENDER_TARGET (1U << 1)
-#endif
-#ifndef VIRGL_BIND_SAMPLER_VIEW
-#define VIRGL_BIND_SAMPLER_VIEW (1U << 3)
-#endif
-/* The bind a buffer used as data rather than as a picture carries. */
-#ifndef VIRGL_BIND_VERTEX_BUFFER
-#define VIRGL_BIND_VERTEX_BUFFER (1U << 4)
-#endif
-
 /* The Direct Rendering Manager, in the shape the rest of the graphics world
  * asks for it. */
-
-/* How many of each object a device may have. */
-#define DRMDRV_CRTC_LIMIT 4U
-#define DRMDRV_CONNECTOR_LIMIT 4U
-#define DRMDRV_ENCODER_LIMIT 4U
-/* Flips that have happened and not yet been read. */
-#define DRMDRV_EVENT_LIMIT 32U
 
 /* DRM mode object IDs share one namespace. */
 #define DRMDRV_CRTC_ID 1U
@@ -183,6 +53,7 @@ struct drmdrv_buffer {
 /* A flip that has finished, in the shape a reader of the card node expects. */
 struct drmdrv_event {
     uint32_t type;
+    int status;
     uint64_t user_data;
     uint32_t sequence;
     uint32_t crtc;
@@ -197,6 +68,7 @@ struct drmdrv_event {
 /* What the machine's renderer is: the version of its description and how many
  * bytes that description is. */
 struct drmdrv_renderer {
+    uint32_t id;
     uint32_t version;
     uint32_t bytes;
 };
@@ -222,10 +94,14 @@ struct drmdrv_framebuffer {
 };
 
 struct drmdrv {
+    /* The device implements its own driver-private DRM requests. */
+    int (*driver_ioctl)(struct drmdrv *, unsigned long, void *);
     int (*copy_in)(void *destination, uint64_t address, size_t length);
     int (*copy_out)(uint64_t address, const void *source, size_t length);
     /* The display server this device is reached through. */
     aether_handle_t session;
+    aether_handle_t command_channel;
+    uint64_t queued, completed;
     aether_handle_t queue;
     uintptr_t mapping;
     aether_handle_t endpoint;
@@ -234,17 +110,20 @@ struct drmdrv {
      * the one thing about a device that cannot change while it is open. */
     struct aether_display_identity identity;
     bool identified;
+    bool staged_scanout, boot_framebuffer;
     uint32_t width;
     uint32_t height;
     uint32_t format;
     uint32_t scanouts;
+    uint32_t max_stream_bytes;
     uint32_t magic;
     /* What the device was told when it was opened and what it has been asked
      * for since, which is what a client capability query answers with. */
     bool atomic;
     bool universal_planes;
     uint32_t dpms;
-    struct drmdrv_crtc crtcs[DRMDRV_CRTC_LIMIT];
+    struct drmdrv_crtc *crtcs;
+    size_t crtc_count;
     struct drmdrv_buffer *buffers;
     struct uhashmap handles;
     struct uhashmap framebuffers;
@@ -256,9 +135,10 @@ struct drmdrv {
     /* The buffer a command stream is copied into when it did not already live
      * in one of this device's buffers. */
     struct drmdrv_buffer scratch;
-    struct drmdrv_event events[DRMDRV_EVENT_LIMIT];
-    unsigned int event_head;
-    unsigned int event_count;
+    struct drmdrv_event *events;
+    size_t event_capacity;
+    size_t event_head;
+    size_t event_count;
     /* The next identifier of each kind. */
     uint32_t next_handle;
     uint64_t next_mmap_offset;
@@ -283,7 +163,7 @@ int drmdrv_framebuffer_add_view(struct drmdrv *drm, uint32_t handle,
 int drmdrv_framebuffer_remove(struct drmdrv *drm, uint32_t framebuffer);
 
 int drmdrv_open_for(struct drmdrv *drm, aether_handle_t endpoint,
-                    uint64_t cookie, uint64_t program);
+                    uint64_t cookie, uint64_t program, uint32_t role);
 size_t drmdrv_pack_events(struct drmdrv *drm, void *buffer, size_t size);
 int drmdrv_open(struct drmdrv *drm, aether_handle_t endpoint, uint64_t cookie);
 
@@ -291,6 +171,9 @@ int drmdrv_open(struct drmdrv *drm, aether_handle_t endpoint, uint64_t cookie);
 void drmdrv_close(struct drmdrv *drm);
 
 /* Answers a DRM ioctl, which is the whole of what a card node is for. */
+struct drmdrv_buffer *drmdrv_buffer_lookup(struct drmdrv *drm, uint32_t handle);
+int drmdrv_copy_element(struct drmdrv *drm, uint64_t address, size_t index,
+                        const void *value, size_t size);
 int drmdrv_ioctl(struct drmdrv *drm, unsigned long request, void *argument);
 
 /* The card node, reached by the descriptor a program opened it as. */
@@ -304,8 +187,9 @@ int drmdrv_card_dup(int descriptor, int copy);
 
 /* The same question asked of a card node rather than of a connection: see
  * `drmdrv_capset`. */
-int drmdrv_card_capset(int descriptor, struct drmdrv_renderer *info, void *blob,
-                       size_t length, size_t *written);
+int drmdrv_card_capset(int descriptor, uint32_t selector,
+                       struct drmdrv_renderer *info, void *blob, size_t length,
+                       size_t *written);
 
 /* The same question asked of a card node rather than of a connection,
  * for the same reason as the call above. */
@@ -340,10 +224,24 @@ int drmdrv_screen(struct drmdrv *drm, uint32_t *width, uint32_t *height,
 
 /* --- The renderer --------------------------------------------------------- */
 
+int drmdrv_select_renderer(struct drmdrv *drm, uint32_t selector);
+
+struct drmdrv_allocation {
+    uint32_t resource;
+    void *mapping;
+    size_t size;
+};
+int drmdrv_allocate(struct drmdrv *drm,
+                    const struct aether_display_allocation *settings,
+                    struct drmdrv_allocation *out);
+int drmdrv_release(struct drmdrv *drm, struct drmdrv_allocation *allocation);
+
+/* Selector zero asks for the device default. */
 /* Asks for the renderer's description and copies it into `blob`, which is
  * `length` bytes and may be NULL to ask only for the two numbers. */
-int drmdrv_capset(struct drmdrv *drm, struct drmdrv_renderer *info, void *blob,
-                  size_t length, size_t *written);
+int drmdrv_capset(struct drmdrv *drm, uint32_t selector,
+                  struct drmdrv_renderer *info, void *blob, size_t length,
+                  size_t *written);
 
 /* What the machine is, one question at a time: `parameter` is one of the
  * `AETHER_DISPLAY_PARAM_*` numbers and `value` is answered with what the server
@@ -393,6 +291,18 @@ int drmdrv_buffer_create_sized(struct drmdrv *drm, uint32_t width,
                                uint64_t minimum_size, struct drmdrv_buffer *out,
                                void **pixels);
 
+/* Hold the GPU backing of a linear image without creating a second render
+ * context. The producer keeps the image immutable until the consumer releases
+ * it. Acquire makes its pixels visible to an existing CPU mapping. */
+struct drmdrv_image;
+struct drmdrv_image_info {
+    uint32_t width, height, stride;
+};
+struct drmdrv_image *drmdrv_image_open(aether_handle_t memory, size_t length,
+                                       struct drmdrv_image_info *info);
+int drmdrv_image_acquire(struct drmdrv_image *image);
+void drmdrv_image_close(struct drmdrv_image *image);
+
 /* Takes up a buffer another program made, from the memory it is made of. */
 int drmdrv_buffer_import(struct drmdrv *drm, aether_handle_t memory,
                          uint64_t length, struct drmdrv_buffer *out);
@@ -424,20 +334,25 @@ int drmdrv_buffer_destroy(struct drmdrv *drm, uint32_t handle);
  * so what is left to say is which buffer. */
 int drmdrv_set_crtc(struct drmdrv *drm, uint32_t crtc, uint32_t framebuffer);
 int drmdrv_set_dpms(struct drmdrv *drm, uint32_t value);
+/* Release the firmware framebuffer after a native output is enabled. */
+int drmdrv_retire_boot_framebuffer(struct drmdrv *drm);
 
-/* Hands a framebuffer to the device and asks to be told when it is being shown.
- */
+struct drmdrv_rect {
+    uint32_t x, y, width, height;
+};
+
+/* Damage is optional and relative to the currently displayed framebuffer.
+ * A different framebuffer always requires a full scanout. */
 int drmdrv_page_flip(struct drmdrv *drm, uint32_t crtc, uint32_t framebuffer,
-                     uint64_t user_data);
-
+                     const struct drmdrv_rect *damage, uint64_t user_data);
 /* Collects the flips the device has finished. */
-unsigned int drmdrv_poll(struct drmdrv *drm);
+size_t drmdrv_poll(struct drmdrv *drm);
 
 /* Takes one event off the queue. Returns false when there is none. */
 bool drmdrv_event_read(struct drmdrv *drm, struct drmdrv_event *out);
 
 /* How many events are waiting. */
-unsigned int drmdrv_event_count(struct drmdrv *drm);
+size_t drmdrv_event_count(struct drmdrv *drm);
 
 /* Waits for the device to say something, without taking it. */
 int drmdrv_wait(struct drmdrv *drm);

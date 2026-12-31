@@ -16,7 +16,11 @@ void clearerr(FILE *file) { file->eof = file->error = 0; }
 static size_t send_bytes(FILE *file, const uint8_t *data, size_t size) {
     size_t done = 0;
     while (done < size) {
-        ssize_t result = write(file->fd, data + done, size - done);
+        ssize_t result =
+            file->ops.write
+                ? file->ops.write(file->cookie, (const char *)data + done,
+                                  size - done)
+                : write(file->fd, data + done, size - done);
         if (result <= 0) {
             file->error = result < 0 ? errno : EIO;
             break;
@@ -24,6 +28,12 @@ static size_t send_bytes(FILE *file, const uint8_t *data, size_t size) {
         done += (size_t)result;
     }
     return done;
+}
+
+static off_t seek_stream(FILE *file, off_t offset, int whence) {
+    if (file->ops.seek)
+        return file->ops.seek(file->cookie, &offset, whence) ? -1 : offset;
+    return lseek(file->fd, offset, whence);
 }
 
 int fflush(FILE *file) {
@@ -37,6 +47,12 @@ int fflush(FILE *file) {
                 status = EOF;
         return status;
     }
+    if (file->memory) {
+        *file->memory = (char *)file->buffer;
+        *file->size =
+            file->position < file->length ? file->position : file->length;
+        return 0;
+    }
     if (file->writing) {
         size_t sent = send_bytes(file, file->buffer, file->length);
         if (sent < file->length) {
@@ -46,7 +62,7 @@ int fflush(FILE *file) {
         }
     } else {
         size_t unread = file->length - file->position + (file->pushback != EOF);
-        if (unread && lseek(file->fd, -(off_t)unread, SEEK_CUR) < 0)
+        if (unread && seek_stream(file, -(off_t)unread, SEEK_CUR) < 0)
             return EOF;
     }
     file->position = file->length = file->writing = 0;
@@ -61,6 +77,8 @@ int fpurge(FILE *file) {
 }
 
 int setvbuf(FILE *file, char *buffer, int mode, size_t size) {
+    if (file->memory)
+        return port_error(EINVAL);
     if (mode != _IONBF && mode != _IOLBF && mode != _IOFBF)
         return port_error(EINVAL);
     if (fflush(file))
@@ -86,6 +104,43 @@ static int ensure_buffer(FILE *file) {
     return port_error(ENOMEM);
 }
 
+FILE *fopencookie(void *cookie, const char *mode, cookie_io_functions_t ops) {
+    if (!mode || !*mode || (*mode != 'r' && *mode != 'w' && *mode != 'a')) {
+        errno = EINVAL;
+        return NULL;
+    }
+    FILE *f = calloc(1, sizeof(*f));
+    if (!f) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    f->cookie = cookie;
+    f->ops = ops;
+    f->fd = -1;
+    f->pushback = EOF;
+    f->next = streams;
+    streams = f;
+    return f;
+}
+
+FILE *open_memstream(char **memory, size_t *size) {
+    FILE *f = calloc(1, sizeof(*f));
+    if (!f || !(f->buffer = calloc(1, 1))) {
+        free(f);
+        errno = ENOMEM;
+        return NULL;
+    }
+    f->memory = memory;
+    f->size = size;
+    f->capacity = 1;
+    f->borrowed = f->writing = 1;
+    f->fd = -1;
+    f->pushback = EOF;
+    f->next = streams;
+    streams = f;
+    return f;
+}
+
 FILE *fdopen(int fd, const char *mode) {
     if (!*mode || fcntl(fd, F_GETFD) < 0)
         return NULL;
@@ -97,6 +152,17 @@ FILE *fdopen(int fd, const char *mode) {
     *file = (FILE){.fd = fd, .pushback = EOF, .next = streams};
     streams = file;
     return file;
+}
+
+FILE *tmpfile(void) {
+    char path[] = "/tmp/file-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0)
+        return NULL;
+    FILE *stream = !unlink(path) ? fdopen(fd, "w+b") : NULL;
+    if (!stream)
+        close(fd);
+    return stream;
 }
 
 FILE *fopen(const char *path, const char *mode) {
@@ -124,7 +190,9 @@ FILE *fopen(const char *path, const char *mode) {
 
 int fclose(FILE *file) {
     int result = file->writing ? fflush(file) : 0;
-    if (close(file->fd))
+    if (file->ops.close && file->ops.close(file->cookie))
+        result = EOF;
+    if (file->fd >= 0 && close(file->fd))
         result = EOF;
     if (!file->borrowed)
         free(file->buffer);
@@ -152,7 +220,10 @@ int fgetc(FILE *file) {
             return EOF;
         if (ensure_buffer(file))
             return EOF;
-        ssize_t count = read(file->fd, file->buffer, file->capacity);
+        ssize_t count = file->ops.read
+                            ? file->ops.read(file->cookie, (char *)file->buffer,
+                                             file->capacity)
+                            : read(file->fd, file->buffer, file->capacity);
         if (count <= 0) {
             file->error = count < 0 ? errno : 0;
             file->eof = !count;
@@ -228,6 +299,33 @@ size_t fread(void *buffer, size_t size, size_t count, FILE *file) {
 size_t fwrite(const void *data, size_t size, size_t count, FILE *file) {
     if (!size || count > SIZE_MAX / size)
         return 0;
+    if (file->memory) {
+        size_t end;
+        if (__builtin_add_overflow(file->position, count * size, &end) ||
+            end == SIZE_MAX)
+            goto nomem;
+        if (end >= file->capacity) {
+            size_t capacity = end > (SIZE_MAX - 1) / 2 ? end + 1 : end * 2 + 1;
+            uint8_t *next = realloc(file->buffer, capacity);
+            if (!next)
+                goto nomem;
+            file->buffer = next;
+            file->capacity = capacity;
+        }
+        if (file->position > file->length)
+            memset(file->buffer + file->length, 0,
+                   file->position - file->length);
+        memcpy(file->buffer + file->position, data, count * size);
+        file->position = end;
+        if (end >= file->length) {
+            file->length = end;
+            file->buffer[end] = 0;
+        }
+        return count;
+    nomem:
+        file->error = errno = ENOMEM;
+        return 0;
+    }
     if (!file->writing &&
         (file->position < file->length || file->pushback != EOF) &&
         fflush(file))
@@ -311,26 +409,50 @@ void perror(const char *name) {
             strerror(errno));
 }
 int fseek(FILE *file, long offset, int whence) {
+    return fseeko(file, offset, whence);
+}
+
+int fseeko(FILE *file, off_t offset, int whence) {
+    if (file->memory) {
+        if (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END)
+            return port_error(EINVAL);
+        size_t base = whence == SEEK_END   ? file->length
+                      : whence == SEEK_CUR ? file->position
+                                           : 0;
+        size_t position;
+        if (__builtin_add_overflow(base, offset, &position))
+            return port_error(EINVAL);
+        file->position = position;
+        return 0;
+    }
     if (file->writing && fflush(file))
         return -1;
     if (whence == SEEK_CUR)
         offset -=
             (long)(file->length - file->position) + (file->pushback != EOF);
-    if (lseek(file->fd, offset, whence) < 0)
+    if (seek_stream(file, offset, whence) < 0)
         return -1;
     file->length = file->position = 0;
     file->pushback = EOF;
     file->eof = 0;
     return 0;
 }
-long ftell(FILE *file) {
-    off_t pos = lseek(file->fd, 0, SEEK_CUR);
+off_t ftello(FILE *file) {
+    if (file->memory)
+        return file->position > INT64_MAX ? port_error(EOVERFLOW)
+                                          : (off_t)file->position;
+    off_t pos = seek_stream(file, 0, SEEK_CUR);
     if (pos < 0)
         return -1;
     if (file->writing)
         pos += (off_t)file->length;
     else
         pos -= (off_t)(file->length - file->position) + (file->pushback != EOF);
+    return pos;
+}
+
+long ftell(FILE *file) {
+    off_t pos = ftello(file);
     if (pos > LONG_MAX || pos < LONG_MIN)
         return port_error(EOVERFLOW);
     return (long)pos;

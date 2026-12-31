@@ -305,6 +305,11 @@ static void dispatch(struct response *response,
             (void)aether_destroy_handle(received);
         return;
     }
+    /* Routes are scoped before lookup, including watches and enumeration.
+     * Only the public scope participates in device activation. */
+    if (scope == AMBUS_PUBLIC_TAG &&
+        name_begins(control.name, AMBUS_SESSION_PREFIX))
+        scope = AMBUS_CLIENT_TAG;
     response->recipient = received;
     response->deadline = now + RESPONSE_TIMEOUT;
     response->message.cookie = completion->cookie;
@@ -318,8 +323,9 @@ static void dispatch(struct response *response,
         record = NULL;
     }
     control.status = AETHER_OK;
-    if (client && (control.operation == AMBUS_REGISTER ||
-                   control.operation == AMBUS_UNREGISTER)) {
+    if (client && scope != AMBUS_CLIENT_TAG &&
+        (control.operation == AMBUS_REGISTER ||
+         control.operation == AMBUS_UNREGISTER)) {
         control.status = AETHER_DENIED;
     } else if (control.operation == AMBUS_REGISTER) {
         if (record != NULL) {

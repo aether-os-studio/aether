@@ -25,12 +25,52 @@ case "$AETHER_ARCH" in
     riscv*) cpu=riscv ;;
     *) cpu=$AETHER_ARCH ;;
 esac
+mkdir -p scan
+sed -e '/#include <features.h>/c\#undef INFINITY\n#undef NAN' -e '/#define __NEED_/d' \
+    -e 's@#include <bits/alltypes.h>@typedef float float_t; typedef double double_t;@' \
+    "$MUSL/include/math.h" > math.h
+cp math.h "$DESTDIR/usr/include/"
+install -Dm644 "$MUSL/include/sys/sysmacros.h" "$DESTDIR/usr/include/sys/sysmacros.h"
+cp "$MUSL/src/internal/libm.h" "$MUSL/arch/generic/fp_arch.h" scan/
+cp "$src/scan.h" scan/shgetc.h
+for unit in stdio/vfscanf internal/intscan internal/floatscan stdlib/strtol stdlib/strtod; do
+    name=${unit##*/}
+    sed -e '/^#include "stdio_impl.h"/d; /^#include "intscan.h"/d; /^#include "floatscan.h"/d' \
+        -e '/^#include <wctype.h>/d; /^weak_alias(/d' \
+        -e '/FLOCK(f);/d; /FUNLOCK(f);/d; /if (!f->rpos)/d' \
+        -e 's/\<FILE\>/struct port_scan/g; s/^int vfscanf(/int port_scan_input(/' \
+        "$MUSL/src/$unit.c" >"scan/$name.c"
+    pool_add compile -I. -Wno-sign-compare -Wno-empty-body -Wno-parentheses \
+        -c "scan/$name.c" -o "scan/$name.o"
+    objects="$objects scan/$name.o"
+done
+# The scanner must be usable before libm is loaded.
+for name in fabsl scalbn scalbnl fmodl copysignl __fpclassifyl; do
+    pool_add compile -I. -Iscan -Wno-unused-but-set-variable -fvisibility=hidden '-Dhidden=__attribute__((visibility("hidden")))' \
+        -Wno-sign-compare -Wno-parentheses -c "$MUSL/src/math/$name.c" -o "scan/$name.o"
+    objects="$objects scan/$name.o"
+done
+mkdir -p multibyte
+sed '/^#include <features.h>/d; /^#include "locale_impl.h"/d' \
+    "$MUSL/src/multibyte/internal.h" >multibyte/internal.h
+for unit in internal btowc wctob mblen mbrlen mbrtowc mbsinit mbsnrtowcs \
+            mbsrtowcs mbstowcs mbtowc wcrtomb wcsnrtombs wcsrtombs wcstombs wctomb; do
+    sed 's/static unsigned internal/static _Thread_local unsigned internal/' \
+        "$MUSL/src/multibyte/$unit.c" >"multibyte/$unit.c"
+    pool_add compile -femulated-tls -Wno-unused-parameter -Wno-sign-compare \
+        '-Dhidden=__attribute__((visibility("hidden")))' \
+        -c "multibyte/$unit.c" -o "multibyte/$unit.o"
+    objects="$objects multibyte/$unit.o"
+done
+pool_add compile -Wno-sign-compare -Wno-parentheses -c "$MUSL/src/ctype/wcwidth.c" -o wcwidth.o
+objects="$objects wcwidth.o"
+install -Dm644 "$MUSL/COPYRIGHT" "$DESTDIR/usr/share/licenses/aether-libport/COPYRIGHT-musl"
 compile -c "$src/arch/$cpu/jump.S" -o jump.o
 pool_drain
 "$AETHER_LD" -nostdlib -shared -z defs -z now -z relro --hash-style=sysv \
     -z max-page-size=4096 --build-id=none -soname libport.so.1 \
     -o "$DESTDIR/usr/lib/libport.so.1" $objects -L"$AETHER_SYSROOT/usr/lib" \
-    -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1
+    -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1 -lbuiltins
 compile -c "$src/entry.c" -o "$DESTDIR/usr/lib/port-entry.o"
 cp -R "$src/include/." "$DESTDIR/usr/include/aether/port/"
 compile -c "$root/sys/libsys/arch/$AETHER_ARCH/start.S" -o "$DESTDIR/usr/lib/port-start.o"

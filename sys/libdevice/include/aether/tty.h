@@ -2,11 +2,17 @@
 #define AETHER_TTY_H
 
 #include <aether/libdevice.h>
+#include <stdatomic.h>
 
 #define TTY_PROTOCOL UINT32_C(0x54545901)
 #define TTY_INPUT 1U
 #define TTY_OUTPUT 2U
 #define TTY_SETTINGS 4U
+#define TTY_EVENTS 8U
+
+struct tty_events {
+    _Atomic uint32_t interrupt;
+};
 
 #define TTY_CANONICAL 1U
 #define TTY_ECHO 2U
@@ -26,7 +32,10 @@ enum tty_method {
     /* Commit all output published before this call. */
     TTY_FLUSH,
     /* Cancel this session's outstanding input request. */
-    TTY_RELEASE
+    TTY_RELEASE,
+    /* A foreground command may never read stdin. During its lifetime route
+     * interrupts to the waiting session's event window without taking focus. */
+    TTY_WATCH
 };
 
 /* Backends speak the same bulk protocol but do no line editing. */

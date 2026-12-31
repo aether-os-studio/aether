@@ -279,6 +279,37 @@ void *umalloc(size_t size) {
     return block;
 }
 
+void *umemalign(size_t alignment, size_t size) {
+    if (!alignment || (alignment & (alignment - 1)))
+        return NULL;
+    if (alignment <= UMALLOC_ALIGN)
+        return umalloc(size);
+    size_t wanted = wanted_for(size);
+    const size_t prefix = sizeof(struct ublock) + UMALLOC_ALIGN;
+    if (!wanted || wanted > SIZE_MAX - alignment - prefix)
+        return NULL;
+
+    ulock_lock(&heap_lock);
+    void *allocation = take(wanted + alignment + prefix);
+    if (allocation) {
+        struct ublock *block = (struct ublock *)allocation - 1;
+        if ((uintptr_t)allocation & (alignment - 1)) {
+            size_t padding =
+                prefix + (-(uintptr_t)((uint8_t *)allocation + prefix) &
+                          (alignment - 1));
+            split(block, padding - sizeof(*block));
+            struct ublock *aligned = block->next;
+            free_remove(aligned);
+            give(allocation);
+            block = aligned;
+            allocation = aligned + 1;
+        }
+        split(block, wanted);
+    }
+    ulock_unlock(&heap_lock);
+    return allocation;
+}
+
 void *ucalloc(size_t count, size_t size) {
     if (count != 0 && size > (size_t)-1 / count)
         return NULL;

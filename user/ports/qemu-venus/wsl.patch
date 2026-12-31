@@ -1,0 +1,214 @@
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -26,6 +26,7 @@
+ 
+    mtx_t object_mutex;
+    struct list_head objects;
++   struct list_head staged_memory;
+ };
+ VKR_DEFINE_OBJECT_CAST(device, VK_OBJECT_TYPE_DEVICE, VkDevice)
+ 
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -193,6 +193,7 @@
+ 
+    mtx_init(&dev->object_mutex, mtx_plain);
+    list_inithead(&dev->objects);
++   list_inithead(&dev->staged_memory);
+ 
+    list_add(&dev->base.track_head, &physical_dev->devices);
+ 
+@@ -324,8 +325,6 @@
+          vkr_log("vkDeviceWaitIdle(%p) failed(%d)", dev, (int32_t)result);
+    }
+ 
+-   mtx_destroy(&dev->object_mutex);
+-
+    if (!list_is_empty(&dev->objects)) {
+       list_for_each_entry_safe (struct vkr_object, obj, &dev->objects, track_head)
+          vkr_device_object_destroy(ctx, dev, obj);
+@@ -339,6 +338,7 @@
+       free(sync);
+    }
+ 
++   mtx_destroy(&dev->object_mutex);
+    mtx_destroy(&dev->free_sync_mutex);
+ 
+    if (destroy_vk || ctx->on_worker_thread)
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -30,6 +30,10 @@
+    uint32_t memory_type_index;
+ 
+    bool exported;
++   struct list_head staged_link;
++   void *staging;
++   void *mapped;
++   size_t staging_size;
+ };
+ VKR_DEFINE_OBJECT_CAST(device_memory, VK_OBJECT_TYPE_DEVICE_MEMORY, VkDeviceMemory)
+ 
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -4,6 +4,8 @@
+  */
+ 
+ #include "vkr_device_memory.h"
++#include "util/anon_file.h"
++#include <sys/mman.h>
+ 
+ #include "venus-protocol/vn_protocol_renderer_transport.h"
+ 
+@@ -281,7 +283,8 @@
+    int udmabuf_fd = -1;
+    void *gbm_bo = NULL;
+    VkExportMemoryAllocateInfo local_export_info;
+-   if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
++   if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info &&
++       (export_info || physical_dev->is_dma_buf_fd_export_supported)) {
+       /* An implementation can support dma_buf import along with opaque fd export/import.
+        * If the client driver is using external memory and requesting dma_buf, without
+        * dma_buf fd export support, we must use gbm bo import path instead of forcing
+@@ -488,6 +491,12 @@
+ void
+ vkr_device_memory_release(struct vkr_device_memory *mem)
+ {
++   if (mem->staging) {
++      mtx_lock(&mem->device->object_mutex);
++      list_del(&mem->staged_link);
++      mtx_unlock(&mem->device->object_mutex);
++      munmap(mem->staging, mem->staging_size);
++   }
+    if (mem->gbm_bo)
+       vkr_gbm_bo_destroy(mem->gbm_bo);
+    if (mem->udmabuf_fd >= 0)
+@@ -523,6 +532,47 @@
+       /* XXX guessed */
+       map_info = (coherent && cached) ? VIRGL_RENDERER_MAP_CACHE_CACHED
+                                       : VIRGL_RENDERER_MAP_CACHE_WC;
++   }
++
++   /* Dozen can map coherent allocations locally, but cannot share D3D12
++    * heaps by opaque fd on WSL. Only private host mappings may be staged. */
++   if (!mem->valid_fd_types && !mem->might_export &&
++       (mem->property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
++       (blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE) &&
++       !(blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE)) {
++      if (!blob_size || blob_size > SIZE_MAX || blob_size < mem->allocation_size)
++         return false;
++      int fd = os_create_anonymous_file(blob_size, "venus-mapped");
++      if (fd < 0)
++         return false;
++      void *staging = mmap(NULL, blob_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++      if (staging == MAP_FAILED) {
++         close(fd);
++         return false;
++      }
++      struct vkr_device *dev = mem->device;
++      void *mapped = NULL;
++      if (dev->proc_table.MapMemory(dev->base.handle.device,
++                                   mem->base.handle.device_memory, 0, VK_WHOLE_SIZE, 0,
++                                   &mapped) != VK_SUCCESS) {
++         munmap(staging, blob_size);
++         close(fd);
++         return false;
++      }
++      mtx_lock(&dev->object_mutex);
++      mem->staging_size = blob_size;
++      mem->mapped = mapped;
++      mem->staging = staging;
++      mem->exported = true;
++      memcpy(staging, mapped, mem->allocation_size);
++      list_add(&mem->staged_link, &dev->staged_memory);
++      mtx_unlock(&dev->object_mutex);
++      *out_blob = (struct virgl_context_blob){
++         .type = VIRGL_RESOURCE_FD_SHM,
++         .u.fd = fd,
++         .map_info = VIRGL_RENDERER_MAP_CACHE_CACHED,
++      };
++      return true;
+    }
+ 
+    const bool can_export_dma_buf = mem->valid_fd_types & (1 << VIRGL_RESOURCE_FD_DMABUF);
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -323,6 +323,15 @@
+    struct virgl_context_blob blob;
+    if (!vkr_device_memory_export_blob(mem, blob_size, blob_flags, &blob))
+       return false;
++
++   if (blob.type == VIRGL_RESOURCE_FD_SHM) {
++      if (!vkr_context_import_resource_from_shm(ctx, res_id, blob_size, blob.u.fd)) {
++         close(blob.u.fd);
++         return false;
++      }
++      *out_blob = blob;
++      return true;
++   }
+ 
+    /* If memory might get exported, store a dup'ed fd in vkr_resource for:
+     * - vkAllocateMemory for dma_buf import
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "vkr_queue.h"
++#include "vkr_device_memory.h"
+ 
+ #include "venus-protocol/vn_protocol_renderer_queue.h"
+ 
+@@ -365,6 +366,23 @@
+    return;
+ }
+ 
++static bool
++vkr_copy_mappings(struct vkr_device *dev, bool to_gpu)
++{
++   bool staged = false;
++   mtx_lock(&dev->object_mutex);
++   list_for_each_entry (struct vkr_device_memory, mem, &dev->staged_memory, staged_link) {
++      staged = true;
++      size_t size = mem->allocation_size;
++      if (to_gpu)
++         memcpy(mem->mapped, mem->staging, size);
++      else
++         memcpy(mem->staging, mem->mapped, size);
++   }
++   mtx_unlock(&dev->object_mutex);
++   return staged;
++}
++
+ static void
+ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkQueueSubmit *args)
+@@ -376,8 +394,14 @@
+    vn_replace_vkQueueSubmit_args_handle(args);
+ 
+    mtx_lock(&queue->vk_mutex);
++   bool staged = vkr_copy_mappings(queue->device, true);
+    args->ret =
+       vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
++   if (staged && args->ret == VK_SUCCESS) {
++      args->ret = vk->QueueWaitIdle(args->queue);
++      if (args->ret == VK_SUCCESS)
++         vkr_copy_mappings(queue->device, false);
++   }
+    mtx_unlock(&queue->vk_mutex);
+ }
+ 
+@@ -417,8 +441,14 @@
+    vn_replace_vkQueueSubmit2_args_handle(args);
+ 
+    mtx_lock(&queue->vk_mutex);
++   bool staged = vkr_copy_mappings(queue->device, true);
+    args->ret =
+       vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
++   if (staged && args->ret == VK_SUCCESS) {
++      args->ret = vk->QueueWaitIdle(args->queue);
++      if (args->ret == VK_SUCCESS)
++         vkr_copy_mappings(queue->device, false);
++   }
+    mtx_unlock(&queue->vk_mutex);
+ }
+ 

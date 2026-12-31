@@ -82,6 +82,55 @@ static void wait_blocked(aether_handle_t handle) {
     check(0);
 }
 
+struct mixed_wait {
+    struct aether_queue_wait queue;
+    struct aether_futex_wait word;
+};
+
+static void mixed_worker(uint64_t address) {
+    const struct mixed_wait *wait = (const void *)(uintptr_t)address;
+    int result = aether_wait_sources(
+        &wait->queue, 1, &wait->word, 1,
+        (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + UINT64_C(3000000000));
+    aether_thread_exit(result);
+}
+
+static void mixed_tests(uint32_t *word) {
+    int64_t queue = aether_queue_create(4);
+    check(queue > 0);
+    int64_t channel = aether_channel_create((uint64_t)queue);
+    check(channel > 0);
+    struct mixed_wait wait = {
+        .queue = {(uint64_t)queue, AETHER_QUEUE_WAIT_NEXT},
+        .word = {.address = (uintptr_t)word}};
+    check(aether_wait_sources(&wait.queue, 1, &wait.word, 1, 0) ==
+          AETHER_TIMED_OUT);
+    wait.word.expected = 1;
+    check(aether_wait_sources(&wait.queue, 1, &wait.word, 1, UINT64_MAX) ==
+          AETHER_BUSY);
+    wait.word.expected = 0;
+    for (int source = 0; source < 2; ++source) {
+        int64_t handle = create((uintptr_t)mixed_worker, (uintptr_t)&wait,
+                                AETHER_CPU_ANY, 0);
+        check(handle > 0 &&
+              aether_unblock_thread((uint64_t)handle) == AETHER_OK);
+        wait_blocked((uint64_t)handle);
+        if (source)
+            check(aether_channel_send((uint64_t)channel,
+                                      &(struct aether_message){.cookie = 1}) ==
+                  AETHER_OK);
+        else
+            check(aether_futex_wake(word, 1) == 1);
+        check(wait_dead((uint64_t)handle).exit_code == AETHER_OK);
+        check(aether_destroy_handle((uint64_t)handle) == AETHER_OK);
+        check(aether_futex_wake(word, UINT32_MAX) == 0);
+    }
+    check(aether_wait_sources(&wait.queue, 1, &wait.word, 1, UINT64_MAX) ==
+          AETHER_OK);
+    check(aether_destroy_handle((uint64_t)channel) == AETHER_OK);
+    check(aether_destroy_handle((uint64_t)queue) == AETHER_OK);
+}
+
 static void futex_tests(void) {
     uint32_t *word = (void *)0x700000;
     int64_t memory =
@@ -91,6 +140,7 @@ static void futex_tests(void) {
                            AETHER_PROT_READ | AETHER_PROT_WRITE) == AETHER_OK);
     check(aether_map_fixed(0, 0x710000, (uint64_t)memory, 0, 4096,
                            AETHER_PROT_READ | AETHER_PROT_WRITE) == AETHER_OK);
+    mixed_tests(word);
     check(aether_futex_wait(word, 1, UINT64_MAX) == AETHER_BUSY);
     check(aether_futex_wait((void *)0x700001, 0, 0) == AETHER_INVALID);
     check(aether_futex_wait(word, 0, 0) == AETHER_TIMED_OUT);

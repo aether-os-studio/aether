@@ -1,0 +1,16 @@
+#pragma once
+#define XFONT_BUILTINS 1
+#define XFONT_FONTFILE 1
+#define XFONT_BITMAP 1
+#define XFONT_PCFFORMAT 1
+#define XFONT_BDFFORMAT 1
+#define HAVE_STDINT_H 1
+#define HAVE_STRCASECMP 1
+#define HAVE_STRNCASECMP 1
+#define HAVE_STRNDUP 1
+#define HAVE_UNISTD_H 1
+#define HAVE_SYS_TYPES_H 1
+#define HAVE_FCNTL_H 1
+#define HAVE_SYS_STAT_H 1
+#define HAVE_DIRENT_H 1
+#define HAVE_STRINGS_H 1

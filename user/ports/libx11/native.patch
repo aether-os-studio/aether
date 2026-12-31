@@ -1,0 +1,131 @@
+--- a/src/xcb_io.c
++++ b/src/xcb_io.c
+@@ -107,49 +107,43 @@
+  *  _XEatData
+  * _XReadPad
+  */
++#include <poll.h>
++
+ static Bool check_internal_connections(Display *dpy)
+ {
+-	struct _XConnectionInfo *ilist;
+-	fd_set r_mask;
+-	struct timeval tv;
+-	int result;
+-	int highest_fd = -1;
+-
+-	if(dpy->flags & XlibDisplayProcConni || !dpy->im_fd_info)
+-		return True;
+-
+-	FD_ZERO(&r_mask);
+-	for(ilist = dpy->im_fd_info; ilist; ilist = ilist->next)
+-	{
+-		assert(ilist->fd >= 0);
+-		FD_SET(ilist->fd, &r_mask);
+-		if(ilist->fd > highest_fd)
+-			highest_fd = ilist->fd;
+-	}
+-	assert(highest_fd >= 0);
+-
+-	tv.tv_sec = 0;
+-	tv.tv_usec = 0;
+-	result = select(highest_fd + 1, &r_mask, NULL, NULL, &tv);
+-
+-	if(result == -1)
+-	{
+-		if(errno != EINTR) {
+-			_XIOError(dpy);
+-			return False;
+-		}
+-
+-		return True;
+-	}
+-
+-	for(ilist = dpy->im_fd_info; result && ilist; ilist = ilist->next)
+-		if(FD_ISSET(ilist->fd, &r_mask))
+-		{
+-			_XProcessInternalConnection(dpy, ilist);
+-			--result;
+-		}
+-
+-	return True;
++    if (dpy->flags & XlibDisplayProcConni || !dpy->im_fd_info)
++        return True;
++
++    struct pollfd *set = calloc(dpy->im_fd_length, sizeof(*set));
++    if (!set) {
++        _XIOError(dpy);
++        return False;
++    }
++    size_t n = 0;
++    for (struct _XConnectionInfo *item = dpy->im_fd_info; item; item = item->next) {
++        set[n].fd = item->fd;
++        set[n++].events = POLLIN;
++    }
++    int result = poll(set, n, 0);
++    if (result < 0 && errno != EINTR) {
++        free(set);
++        _XIOError(dpy);
++        return False;
++    }
++    /* Processing a connection can remove it, or another one, from the list. */
++    for (size_t i = 0; result > 0 && i < n; ++i) {
++        if (!(set[i].revents & (POLLIN | POLLHUP | POLLERR)))
++            continue;
++        for (struct _XConnectionInfo *item = dpy->im_fd_info; item; item = item->next) {
++            if (item->fd == set[i].fd) {
++                _XProcessInternalConnection(dpy, item);
++                break;
++            }
++        }
++        --result;
++    }
++    free(set);
++    return True;
+ }
+ 
+ static PendingRequest *append_pending_request(Display *dpy, uint64_t sequence)
+--- a/src/XlibInt.c
++++ b/src/XlibInt.c
+@@ -39,6 +39,7 @@
+ #endif
+ #include "Xlibint.h"
+ #include "Xprivate.h"
++#include "Xxcbint.h"
+ #include "reallocarray.h"
+ #include <X11/Xpoll.h>
+ #include <assert.h>
+@@ -1245,24 +1246,6 @@
+ 	return(True);
+ }
+ 
+-static int
+-SocketBytesReadable(Display *dpy)
+-{
+-#ifdef WIN32
+-    u_long bytes = 0;
+-    int last_error = WSAGetLastError();
+-    ioctlsocket(ConnectionNumber(dpy), FIONREAD, &bytes);
+-    WSASetLastError(last_error);
+-    return (int) bytes;
+-#else
+-    int bytes = 0;
+-    int last_error = errno;
+-    ioctl(ConnectionNumber(dpy), FIONREAD, &bytes);
+-    errno = last_error;
+-    return bytes;
+-#endif
+-}
+-
+ _X_NORETURN void _XDefaultIOErrorExit(
+ 	Display *dpy,
+ 	void *user_data)
+@@ -1285,7 +1268,7 @@
+ 	 * xcb will have thrown EAGAIN because we're non-blocking. Detect
+ 	 * this to get the more informative error message.
+ 	 */
+-	if (ECHECK(EAGAIN) && SocketBytesReadable(dpy) <= 0)
++	if (ECHECK(EAGAIN) && xcb_connection_has_error(dpy->xcb->connection))
+ 	    killed = True;
+ 
+ 	if (killed) {

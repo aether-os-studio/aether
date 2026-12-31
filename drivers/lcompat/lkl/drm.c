@@ -912,8 +912,8 @@ int lcompat_drm_serve(aether_handle_t bus, struct lcompat_pci *pci,
     static const struct drm_display_ops display = {.start = start,
                                                    .hold = hold,
                                                    .release = release,
-                                                   .console =
-                                                       lcompat_fbdev_console};
+                                                   .framebuffer =
+                                                       lcompat_fbdev_request};
     struct card card = {
         .pci = pci, .page = page_size, .major = AETHER_MAJOR_DRM};
     const char *stage = "discover Linux DRM nodes";

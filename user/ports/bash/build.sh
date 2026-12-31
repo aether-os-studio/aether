@@ -55,4 +55,15 @@ for unit in glob strmatch smatch xmbsrtowcs gmisc; do
     build_unit "$src/lib/glob/$unit.c" "glob-$unit"
 done
 build_unit "$src/lib/tilde/tilde.c" tilde
+for unit in readline vi_mode funmap keymaps parens search rltty complete bind \
+    isearch display signals util kill undo macro input callback terminal text \
+    nls misc history histexpand histfile histsearch savestring mbutil \
+    colors parse-colors compat; do
+    build_unit "$src/lib/readline/$unit.c" "readline-$unit"
+done
+flags="$flags -include unistd.h"
+for unit in termcap tparam; do
+    build_unit "$src/lib/termcap/$unit.c" "termcap-$unit"
+done
 link
+install -Dm644 "$recipe/termcap" "$DESTDIR/etc/termcap"

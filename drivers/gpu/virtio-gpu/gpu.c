@@ -19,6 +19,7 @@
  * rather than the request: the queue is drained in order, so one lost answer
  * means every answer behind it is lost too. */
 #define COMMAND_TIMEOUT_NS INT64_C(5000000000)
+#define CONFIG_CHECK_NS INT64_C(10000000)
 
 struct descriptor {
     uint64_t address;
@@ -113,6 +114,13 @@ int virtio_gpu_start(struct virtio_gpu *gpu) {
     bool virgl = (features & (UINT64_C(1) << VIRTIO_GPU_F_VIRGL)) != 0;
     if (virgl)
         negotiated |= UINT64_C(1) << VIRTIO_GPU_F_VIRGL;
+    if (virgl) {
+        uint64_t blob = UINT64_C(1) << VIRTIO_GPU_F_RESOURCE_BLOB;
+        uint64_t context = UINT64_C(1) << VIRTIO_GPU_F_CONTEXT_INIT;
+        negotiated |= features & (blob | context);
+        gpu->blobs = (negotiated & blob) != 0;
+        gpu->context_init = (negotiated & context) != 0;
+    }
     transport->ops->set_features(transport, negotiated);
     status |= VIRTIO_STATUS_FEATURES_OK;
     transport->ops->set_status(transport, status);
@@ -276,7 +284,7 @@ static int submit(struct virtio_gpu *gpu,
             length += payload;
             descriptors[head].length = length;
         }
-        int64_t handle = aether_duplicate_handle(memory, 0, AETHER_RIGHT_ALL);
+        int64_t handle = aether_duplicate_handle(memory, 0, AETHER_RIGHT_READ);
         if (handle < 0)
             return (int)handle;
         pinned = (aether_handle_t)handle;
@@ -363,14 +371,18 @@ static int classify(const struct virtio_gpu_ctrl_hdr *header,
 int virtio_gpu_poll(struct virtio_gpu *gpu) {
     if (gpu->failed)
         return fail_requests(gpu), AETHER_FAULT;
-    uint32_t pending = gpu->transport.ops->acknowledge(&gpu->transport);
-    /* VirtIO 1.2 2.1.2 requires a config notification for NEEDS_RESET.
-     * Check even without used-ring progress so failed commands wake promptly.
-     */
-    if ((pending & VIRTIO_INTERRUPT_CONFIG) != 0 &&
-        (gpu->transport.ops->status(&gpu->transport) &
-         (VIRTIO_STATUS_NEEDS_RESET | VIRTIO_STATUS_FAILED)) != 0)
-        return fail_requests(gpu), AETHER_FAULT;
+    /* The device writes completions to the used ring. Reading the interrupt
+     * register for each poll can block behind the rendering we just queued.
+     * Still check for configuration changes even if the ring stops moving. */
+    int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
+    if (gpu->available == gpu->used || now >= gpu->next_config_check) {
+        uint32_t pending = gpu->transport.ops->acknowledge(&gpu->transport);
+        if ((pending & VIRTIO_INTERRUPT_CONFIG) &&
+            (gpu->transport.ops->status(&gpu->transport) &
+             (VIRTIO_STATUS_NEEDS_RESET | VIRTIO_STATUS_FAILED)))
+            return fail_requests(gpu), AETHER_FAULT;
+        gpu->next_config_check = now + CONFIG_CHECK_NS;
+    }
     int result =
         aether_dma_sync(gpu->dma, USED_OFFSET, 4096, AETHER_DMA_FROM_DEVICE);
     if (result != AETHER_OK)
@@ -411,7 +423,6 @@ int virtio_gpu_poll(struct virtio_gpu *gpu) {
         if (request.memory != 0)
             (void)aether_destroy_handle(request.memory);
     }
-    int64_t now = aether_clock(AETHER_CLOCK_MONOTONIC);
     for (unsigned int slot = 0; slot < VIRTIO_GPU_SLOTS; ++slot) {
         if (gpu->requests[slot].active && now >= gpu->requests[slot].deadline)
             return fail_requests(gpu), AETHER_FAULT;

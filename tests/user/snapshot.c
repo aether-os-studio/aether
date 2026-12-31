@@ -92,7 +92,7 @@ int aether_main(const struct aether_bootstrap *boot) {
     private_value = 3;
     if (aether_unblock_thread(clone.thread))
         return AETHER_FAULT;
-    if (aether_wait_programs(&clone.thread, 1, AETHER_WAIT_FOREVER) ||
+    if (aether_wait_programs(&clone.thread, 1, NULL, 0, AETHER_WAIT_FOREVER) ||
         aether_program_info(clone.thread, &child))
         return AETHER_FAULT;
     int status = aether_futex_wait(

@@ -39,8 +39,9 @@ int wait_current_preserving(const struct wait_target *targets, size_t count,
 /* Whether the current thread still has a registered wait. */
 bool wait_current_installed(void);
 int futex_wait(uint64_t address, uint32_t expected, uint64_t deadline);
-int futex_wait_many(const struct aether_futex_wait *words, size_t count,
-                    uint64_t deadline);
+int wait_sources(const struct wait_target *targets, size_t count,
+                 const struct aether_futex_wait *words, size_t n_words,
+                 uint64_t deadline);
 struct resource *futex_guard_create(uint64_t address, int *error);
 int64_t futex_wake(uint64_t address, uint32_t count);
 

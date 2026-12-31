@@ -349,6 +349,23 @@ class FrameworkTests(unittest.TestCase):
 
 
 class PackageImages(unittest.TestCase):
+    def test_keyboard_belongs_to_one_session(self):
+        images = mkimage.REPO_ROOT / "user/images"
+        config = mkimage.kconfig.values_for("x86_64")
+        config.update(TTY=True, BASH=True, DASH=False, CONSOLE=True)
+        for graphical in (False, True):
+            config.update(WESTON_AUTOSTART=graphical)
+            for name in ("boot.conf", "init.conf"):
+                commands = list(mkimage.template_lines(images / name, config, None))
+                self.assertEqual("program /bin/bash --norc -i" in commands,
+                                 not graphical)
+                self.assertEqual(sum(c.startswith("program /bin/weston ")
+                                     for c in commands), int(graphical))
+            drivers = mkimage.template_lines(images / "drivers.conf", config, "block/0")
+            tty, = (line for line in drivers if line.startswith("bind tty/"))
+            self.assertEqual("on=input/" in tty, not graphical)
+            self.assertIn("need=console/serial", tty)
+
     def test_aligned_archive_path_limits(self):
         import stat
         for position in range(0, 4096, 4):

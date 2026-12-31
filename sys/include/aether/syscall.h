@@ -85,14 +85,13 @@
 #define AETHER_SYS_QUEUE_WATCH 0x5a
 #define AETHER_SYS_QUEUE_UNWATCH 0x5b
 #define AETHER_SYS_WAIT_QUEUE 0x5c
-#define AETHER_SYS_WAIT_QUEUES 0x5d
+#define AETHER_SYS_WAIT_SOURCES 0x5d
 #define AETHER_SYS_CHANNEL_MAP 0x5e
 #define AETHER_SYS_CHANNEL_NOTIFY 0x5f
 
 /* Futex synchronization: 0x60-0x6f. */
 #define AETHER_SYS_FUTEX_WAIT 0x60
 #define AETHER_SYS_FUTEX_WAKE 0x61
-#define AETHER_SYS_FUTEX_WAIT_MANY 0x62
 #define AETHER_SYS_FUTEX_GUARD 0x63
 
 /* Devices and DMA: 0x70-0x7f. */
@@ -224,9 +223,10 @@ int aether_pause_program(aether_handle_t anchor);
 int aether_resume_program(aether_handle_t anchor);
 int64_t aether_program_thread(aether_handle_t anchor, uint64_t identifier);
 int64_t aether_program_thread_at(aether_handle_t anchor, uint64_t index);
-/* Wake when any anchored program has no live threads, or at the absolute
- * deadline. Query program_info for the state and exit code after waking. */
+/* Wait for an anchored program to exit or for a futex notification. As for
+ * queue waits, AETHER_BUSY means a word changed before the wait was armed. */
 int aether_wait_programs(const aether_handle_t *anchors, size_t count,
+                         const struct aether_futex_wait *words, size_t n_words,
                          uint64_t deadline);
 int aether_program_info(aether_handle_t anchor,
                         struct aether_program_info *info);

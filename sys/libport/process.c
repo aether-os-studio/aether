@@ -2,10 +2,12 @@
 #include <aether/ambus.h>
 #include <aether/exec.h>
 #include <aether/process.h>
+#include <port-ipc.h>
 #include <signal.h>
 #include <limits.h>
 #include <stdio.h>
 #include <sys/wait.h>
+#include <sched.h>
 
 struct child {
     struct child *next;
@@ -128,8 +130,8 @@ int port_wait_children(pid_t pid) {
     for (struct child *child = children; child; child = child->next)
         if (selected(child, pid))
             anchors[index++] = child->handle;
-    int result = aether_wait_programs(anchors, count,
-                                      port_deadline(AETHER_WAIT_FOREVER));
+    int result =
+        port_terminal_wait(anchors, count, port_deadline(AETHER_WAIT_FOREVER));
     if (anchors != &local)
         free(anchors);
     if (port_timer_check())
@@ -205,83 +207,6 @@ int kill(pid_t pid, int sig) {
     return port_error(ESRCH);
 }
 
-struct executable {
-    struct executable *next;
-    aether_handle_t memory;
-    uint64_t address;
-    size_t length;
-};
-
-static int image_open(void *opaque, const char *path, const void **data,
-                      size_t *size) {
-    struct executable **list = opaque;
-    struct tree_info info;
-    int result = tree_lookup(port_tree(), path, true, &info);
-    if (result)
-        return result;
-    /* Parse and relocate only immutable mappings. A writable file can
-     * otherwise change its ranges or symbol strings after validation. */
-    int64_t handle = tree_snapshot(port_tree(), info.id, &info);
-    if (handle < 0)
-        return (int)handle;
-    if ((info.mode & TREE_KIND) != TREE_REGULAR || !(info.mode & 0111)) {
-        (void)aether_destroy_handle((aether_handle_t)handle);
-        return AETHER_DENIED;
-    }
-    if (!info.size || info.size > SIZE_MAX - AETHER_PAGE_SIZE) {
-        (void)aether_destroy_handle((aether_handle_t)handle);
-        return AETHER_NOT_SUPPORTED;
-    }
-    struct executable *image = malloc(sizeof(*image));
-    if (!image) {
-        (void)aether_destroy_handle((aether_handle_t)handle);
-        return AETHER_NO_MEMORY;
-    }
-    image->memory = (aether_handle_t)handle;
-    image->length = ((size_t)info.size + AETHER_PAGE_SIZE - 1) &
-                    ~(size_t)(AETHER_PAGE_SIZE - 1);
-    int64_t address =
-        aether_map_any(0, image->memory, 0, image->length, AETHER_PROT_READ);
-    if (address < 0) {
-        (void)aether_destroy_handle(image->memory);
-        free(image);
-        return (int)address;
-    }
-    image->next = *list;
-    *list = image;
-    image->address = (uint64_t)address;
-    *data = (void *)(uintptr_t)address;
-    *size = (size_t)info.size;
-    return AETHER_OK;
-}
-
-static void image_close(void *opaque, const void *data) {
-    struct executable **at = opaque;
-    while (*at && (*at)->address != (uintptr_t)data)
-        at = &(*at)->next;
-    struct executable *image = *at;
-    if (!image)
-        return;
-    *at = image->next;
-    (void)aether_unmap(0, (uintptr_t)data, image->length);
-    (void)aether_destroy_handle(image->memory);
-    free(image);
-}
-
-static int64_t image_view(void *opaque, const void *data, size_t bytes,
-                          size_t length, size_t prefix, uint32_t protections) {
-    struct executable *image = *(struct executable **)opaque;
-    while (image && ((uintptr_t)data < image->address ||
-                     (uintptr_t)data - image->address >= image->length))
-        image = image->next;
-    if (!image)
-        return AETHER_INVALID;
-    int64_t result =
-        aether_memory_view(image->memory, (uintptr_t)data - image->address,
-                           bytes, length, prefix, protections);
-    return result == AETHER_INVALID ? AETHER_NOT_SUPPORTED : result;
-}
-
 static size_t vector_count(char *const *v) {
     size_t n = 0;
     if (v)
@@ -290,18 +215,16 @@ static size_t vector_count(char *const *v) {
     return n;
 }
 
-int execve(const char *path, char *const *args, char *const *env) {
+static int launch(const char *path, char *const *args, char *const *env,
+                  aether_handle_t *child) {
     size_t argc = vector_count(args), envc = vector_count(env);
     if (argc > INT32_MAX || envc > UINT32_MAX)
         return port_error(E2BIG);
     char *absolute = port_path(path);
     if (!absolute)
         return -1;
-    struct executable *image = NULL;
-    const struct aether_image_source source = {.context = &image,
-                                               .open = image_open,
-                                               .close = image_close,
-                                               .view = image_view};
+    struct tree_images images;
+    struct aether_image_source source = tree_images_open(&images, port_tree());
     struct aether_spawn_options options = {
         .argv = (const char *const *)args,
         .argument_count = (uint32_t)argc,
@@ -311,11 +234,40 @@ int execve(const char *path, char *const *args, char *const *env) {
         .endpoint_rights = AMBUS_CHANNEL_RIGHTS,
         .stack_size = 2U * 1024 * 1024,
         .inherit = port_inherit};
-    int status = aether_process_replace_source(&source, absolute, &options);
+    int status;
+    if (child) {
+        options.inherit = NULL;
+        int64_t handle =
+            aether_process_prepare_source(&source, absolute, &options);
+        status = handle < 0 ? (int)handle : AETHER_OK;
+        if (!status) {
+            *child = (aether_handle_t)handle;
+            status = aether_unblock_thread(*child);
+            if (status) {
+                (void)aether_stop_thread(*child, status);
+                (void)aether_destroy_handle(*child);
+                *child = 0;
+            }
+        }
+    } else {
+        status = aether_process_replace_source(&source, absolute, &options);
+    }
     free(absolute);
     return status == AETHER_NOT_SUPPORTED || status == AETHER_INVALID
                ? port_error(ENOEXEC)
                : port_status(status);
+}
+
+int port_spawn(const char *path, char *const *args, char *const *env,
+               aether_handle_t *child) {
+    if (!child)
+        return port_error(EINVAL);
+    *child = 0;
+    return launch(path, args, env, child);
+}
+
+int execve(const char *path, char *const *args, char *const *env) {
+    return launch(path, args, env, NULL);
 }
 
 int execv(const char *path, char *const *args) {

@@ -47,7 +47,7 @@ int aether_dma_sync(aether_handle_t memory, size_t offset, size_t length,
 }
 int64_t aether_duplicate_handle(aether_handle_t handle,
                                 aether_handle_t destination, uint32_t rights) {
-    assert(handle == 1 && destination == 0 && rights == AETHER_RIGHT_ALL);
+    assert(handle == 1 && destination == 0 && rights == AETHER_RIGHT_READ);
     ++pins;
     return 2;
 }
@@ -56,9 +56,10 @@ int aether_destroy_handle(aether_handle_t handle) {
     --pins;
     return AETHER_OK;
 }
+static int64_t now = 1;
 int64_t aether_clock(enum aether_clock clock) {
     (void)clock;
-    return 1;
+    return now;
 }
 int64_t aether_map_any(aether_handle_t space, aether_handle_t memory,
                        uint64_t offset, uint64_t size, uint32_t protection) {
@@ -278,6 +279,10 @@ int main(void) {
     interrupt_status = VIRTIO_INTERRUPT_CONFIG;
     expected = AETHER_FAULT;
     before = completed;
+    assert(virtio_gpu_poll(&gpu) == AETHER_OK);
+    assert(acknowledgements == previous_acknowledgements + 1 &&
+           completed == before);
+    now += CONFIG_CHECK_NS;
     assert(virtio_gpu_poll(&gpu) == AETHER_FAULT);
     assert(gpu.failed && completed == before + 1 &&
            status_reads == previous_status + 2 && interrupt_status == 0);

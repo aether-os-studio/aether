@@ -1,0 +1,1730 @@
+--- a/include/EGL/eglplatform.h
++++ b/include/EGL/eglplatform.h
+@@ -119,7 +119,7 @@
+ typedef Pixmap   EGLNativePixmapType;
+ typedef Window   EGLNativeWindowType;
+ 
+-#elif defined(__unix__)
++#elif defined(__unix__) || defined(__aether__)
+ 
+ typedef void             *EGLNativeDisplayType;
+ typedef khronos_uintptr_t EGLNativePixmapType;
+--- a/meson.build
++++ b/meson.build
+@@ -369,7 +369,7 @@
+ endif
+ 
+ with_dri = false
+-if with_gallium and (system_has_kms_drm or (with_gallium_zink and (freedreno_kmds.contains('kgsl') or host_machine.system() == 'darwin')))
++if with_gallium and (host_machine.system() == 'aether' or system_has_kms_drm or (with_gallium_zink and (freedreno_kmds.contains('kgsl') or host_machine.system() == 'darwin')))
+   _glx = get_option('glx')
+   _egl = get_option('egl')
+   if _glx == 'dri' or _egl.enabled() or (_glx == 'disabled' and _egl.allowed())
+@@ -433,6 +433,8 @@
+   pre_args += '-DBUILDING_MESA'
+ elif ['windows', 'cygwin'].contains(host_machine.system())
+   with_dri_platform = 'windows'
++elif host_machine.system() == 'aether'
++  with_dri_platform = 'aether'
+ elif system_has_kms_drm
+   with_dri_platform = 'drm'
+ elif host_machine.system() == 'gnu' or (freedreno_kmds.contains('kgsl') and with_gallium_zink)
+@@ -595,7 +597,9 @@
+ 
+   egl_native_platform = ''
+ 
+-  if _undetectable_platforms_enabled.length() > 0
++  if host_machine.system() == 'aether' and with_platform_wayland
++    egl_native_platform = 'wayland'
++  elif _undetectable_platforms_enabled.length() > 0
+     egl_native_platform = get_option('egl-native-platform')
+ 
+     if egl_native_platform.contains('auto')
+@@ -710,7 +714,7 @@
+   with_vulkan_icd_dir = join_paths(get_option('datadir'), 'vulkan/icd.d')
+ endif
+ 
+-with_dri2 = (with_dri or with_any_vk) and (with_dri_platform == 'drm' or with_dri_platform == 'apple' or  with_dri_platform == 'pseudo-drm')
++with_dri2 = (with_dri or with_any_vk) and with_dri_platform in ['drm', 'apple', 'pseudo-drm', 'aether']
+ 
+ if with_dri
+   if with_glx == 'disabled' and not with_egl and not with_gbm
+@@ -1846,7 +1850,7 @@
+ 
+ # check for dl support
+ dep_dl = null_dep
+-if host_machine.system() != 'windows'
++if host_machine.system() not in ['windows', 'aether']
+   if not cc.has_function('dlopen')
+     dep_dl = cc.find_library('dl', required : true)
+   endif
+@@ -2369,7 +2373,7 @@
+   endif
+   if with_glx == 'dri'
+     dep_glproto = dependency('glproto', version : dep_glproto_version)
+-    if with_dri_platform == 'drm' or with_dri_platform == 'pseudo-drm'
++    if with_dri_platform in ['drm', 'pseudo-drm', 'aether']
+       if with_glx_direct
+         dep_xxf86vm = dependency('xxf86vm')
+       endif
+@@ -2384,7 +2388,9 @@
+     dep_xcb_dri3 = dependency('xcb-dri3', version : dep_xcb_dri3_version)
+     dep_xcb_present = dependency('xcb-present', version : dep_xcb_present_version)
+     dep_xcb_shm = dependency('xcb-shm')
+-    dep_xshmfence = dependency('xshmfence', version : dep_xshmfence_version)
++    if host_machine.system() != 'aether'
++      dep_xshmfence = dependency('xshmfence', version : dep_xshmfence_version)
++    endif
+   endif
+   if with_xlib_lease or with_any_vk
+     dep_xcb_xrandr = dependency('xcb-randr')
+--- a/src/egl/drivers/dri2/egl_dri2.c
++++ b/src/egl/drivers/dri2/egl_dri2.c
+@@ -26,7 +26,9 @@
+  *    Kristian Høgsberg <krh@bitplanet.net>
+  */
+ 
++#if !defined(__aether__)
+ #include <dlfcn.h>
++#endif
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <limits.h>
+--- a/src/egl/drivers/dri2/egl_dri2.h
++++ b/src/egl/drivers/dri2/egl_dri2.h
+@@ -304,6 +304,7 @@
+    struct dri_drawable *dri_drawable;
+ 
+ #ifdef HAVE_X11_PLATFORM
++   struct xcb_presenter *presenter;
+    xcb_drawable_t drawable;
+    xcb_xfixes_region_t region;
+    int depth;
+--- a/src/egl/drivers/dri2/platform_android.c
++++ b/src/egl/drivers/dri2/platform_android.c
+@@ -647,7 +647,7 @@
+                                              __DRI2_NOTHROTTLE_SWAPBUFFER);
+ 
+    if (dri2_dpy->pure_swrast) {
+-      driSwapBuffers(dri2_surf->dri_drawable, n_rects, rects);
++      driSwapBuffers(dri2_surf->dri_drawable, n_rects, rects, NULL);
+       if (dri2_surf->buffer)
+          droid_window_enqueue_buffer(disp, dri2_surf);
+    } else {
+--- a/src/egl/drivers/dri2/platform_device.c
++++ b/src/egl/drivers/dri2/platform_device.c
+@@ -30,7 +30,9 @@
+ #include <xf86drm.h>
+ #endif
+ 
++#if !defined(__aether__)
+ #include <dlfcn.h>
++#endif
+ #include <fcntl.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+--- a/src/egl/drivers/dri2/platform_drm.c
++++ b/src/egl/drivers/dri2/platform_drm.c
+@@ -365,7 +365,7 @@
+    struct dri2_egl_surface *dri2_surf = dri2_egl_surface(draw);
+ 
+    if (dri2_dpy->swrast_not_kms) {
+-      driSwapBuffers(dri2_surf->dri_drawable, n_rects, rects);
++      driSwapBuffers(dri2_surf->dri_drawable, n_rects, rects, NULL);
+       return EGL_TRUE;
+    }
+ 
+--- a/src/egl/drivers/dri2/platform_surfaceless.c
++++ b/src/egl/drivers/dri2/platform_surfaceless.c
+@@ -23,7 +23,9 @@
+  * DEALINGS IN THE SOFTWARE.
+  */
+ 
++#if !defined(__aether__)
+ #include <dlfcn.h>
++#endif
+ #include <fcntl.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -27,7 +27,9 @@
+  *    Benjamin Franzke <benjaminfranzke@googlemail.com>
+  */
+ 
++#if !defined(__aether__)
+ #include <dlfcn.h>
++#endif
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <limits.h>
+@@ -2881,18 +2883,29 @@
+ 
+    assert(!*buffer);
+ 
+-   stride = dri2_wl_swrast_get_stride_for_format(format, w);
++   int visual = dri2_wl_visual_idx_from_shm_format(format);
++   if (visual < 0 || w <= 0 || h <= 0)
++      return EGL_FALSE;
++   enum pipe_format pf = dri2_wl_visuals[visual].pipe_format;
++   unsigned cpp = util_format_get_blocksize(pf);
++   if (w > INT_MAX / cpp || h > INT_MAX / (w * cpp))
++      return EGL_FALSE;
++   stride = w * cpp;
+    size_map = h * stride;
+ 
+-   /* Create a shareable buffer */
+-   fd = os_create_anonymous_file(size_map, NULL);
+-   if (fd < 0)
+-      return EGL_FALSE;
+-
+-   data_map = mmap(NULL, size_map, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+-   if (data_map == MAP_FAILED) {
+-      close(fd);
+-      return EGL_FALSE;
++   data_map = NULL;
++   dri2_surf->back->dri_image = dri_create_present_image(
++      dri2_dpy->dri_screen_render_gpu, w, h, pf, &fd);
++   if (!dri2_surf->back->dri_image) {
++      fd = os_create_anonymous_file(size_map, NULL);
++      if (fd < 0)
++         return EGL_FALSE;
++
++      data_map = mmap(NULL, size_map, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++      if (data_map == MAP_FAILED) {
++         close(fd);
++         return EGL_FALSE;
++      }
+    }
+ 
+    /* Share it in a wl_buffer */
+@@ -2947,6 +2960,7 @@
+                    dri2_surf->base.Height, &dri2_surf->back->data,
+                    &dri2_surf->back->data_size,
+                    &dri2_surf->back->wayland_buffer.buffer)) {
++               dri2_surf->back = NULL;
+                _eglError(EGL_BAD_ALLOC, "failed to allocate color buffer");
+                return -1;
+             }
+@@ -2978,31 +2992,18 @@
+           dri2_surf->color_buffers[i].wayland_buffer.buffer &&
+           dri2_surf->color_buffers[i].age > BUFFER_TRIM_AGE_HYSTERESIS) {
+          loader_wayland_buffer_destroy(&dri2_surf->color_buffers[i].wayland_buffer);
+-         munmap(dri2_surf->color_buffers[i].data,
+-                dri2_surf->color_buffers[i].data_size);
++         if (dri2_surf->color_buffers[i].data)
++            munmap(dri2_surf->color_buffers[i].data,
++                   dri2_surf->color_buffers[i].data_size);
++         if (dri2_surf->color_buffers[i].dri_image)
++            dri2_destroy_image(dri2_surf->color_buffers[i].dri_image);
++         dri2_surf->color_buffers[i].dri_image = NULL;
+          dri2_surf->color_buffers[i].data = NULL;
+          dri2_surf->color_buffers[i].age = 0;
+       }
+    }
+ 
+    return 0;
+-}
+-
+-static void *
+-dri2_wl_swrast_get_frontbuffer_data(struct dri2_egl_surface *dri2_surf)
+-{
+-   /* if there has been a resize: */
+-   if (!dri2_surf->current)
+-      return NULL;
+-
+-   return dri2_surf->current->data;
+-}
+-
+-static void *
+-dri2_wl_swrast_get_backbuffer_data(struct dri2_egl_surface *dri2_surf)
+-{
+-   assert(dri2_surf->back);
+-   return dri2_surf->back->data;
+ }
+ 
+ static void
+@@ -3019,16 +3020,9 @@
+ 
+    wl_surface_commit(dri2_surf->wayland_surface.wrapper);
+ 
+-   /* If we're not waiting for a frame callback then we'll at least throttle
+-    * to a sync callback so that we always give a chance for the compositor to
+-    * handle the commit and send a release event before checking for a free
+-    * buffer */
+-   if (dri2_surf->throttle_callback == NULL) {
+-      dri2_surf->throttle_callback = wl_display_sync(dri2_surf->wl_dpy_wrapper);
+-      wl_callback_add_listener(dri2_surf->throttle_callback, &throttle_listener,
+-                               dri2_surf);
+-   }
+-
++   /* Aether dispatches buffer releases in order with commits. Backpressure
++    * comes from swrast_update_buffers when no reusable buffer is available.
++    * Interval zero does not need a round trip per swap. */
+    wl_display_flush(dri2_dpy->wl_dpy);
+ }
+ 
+@@ -3046,79 +3040,74 @@
+    *h = dri2_surf->base.Height;
+ }
+ 
++/* Front-buffer reads and partial writes still need CPU access. Map only
++ * the requested rectangle when the buffer resides on the GPU. */
++static void
++dri2_wl_swrast_copy(struct dri2_egl_surface *surf, int x, int y, int w, int h,
++                    int stride, char *data, bool write)
++{
++   struct dri2_egl_buffer *buffer = write ? surf->back : surf->current;
++   struct dri_context *ctx = NULL;
++   void *transfer = NULL;
++   char *pixels;
++   int pitch;
++
++   if (!buffer) {
++      if (!write && h > 0 && stride > 0)
++         memset(data, 0, (size_t)stride * h);
++      return;
++   }
++   if (x < 0 || y < 0 || w <= 0 || h <= 0)
++      return;
++   w = MIN2(w, surf->base.Width - x);
++   h = MIN2(h, surf->base.Height - y);
++   if (w <= 0 || h <= 0)
++      return;
++
++   int bytes = dri2_wl_swrast_get_stride_for_format(surf->format, w);
++   assert(bytes <= stride);
++   if (buffer->dri_image) {
++      _EGLContext *current = _eglGetCurrentContext();
++      if (!current)
++         return;
++      ctx = dri2_egl_context(current)->dri_context;
++      pixels = dri2_map_image(ctx, buffer->dri_image, x, y, w, h,
++                              write ? __DRI_IMAGE_TRANSFER_WRITE
++                                    : __DRI_IMAGE_TRANSFER_READ,
++                              &pitch, &transfer);
++      if (!pixels)
++         return;
++   } else {
++      if (buffer->data == data)
++         return;
++      pitch = dri2_wl_swrast_get_stride_for_format(surf->format, surf->base.Width);
++      pixels = (char *)buffer->data + (size_t)y * pitch +
++               dri2_wl_swrast_get_stride_for_format(surf->format, x);
++   }
++
++   for (int row = 0; row < h; row++) {
++      char *p = pixels + (size_t)row * pitch;
++      char *q = data + (size_t)row * stride;
++      memcpy(write ? p : q, write ? q : p, bytes);
++   }
++   if (transfer)
++      dri2_unmap_image(ctx, buffer->dri_image, transfer);
++}
++
+ static void
+ dri2_wl_swrast_get_image(struct dri_drawable *read, int x, int y, int w, int h,
+                          char *data, void *loaderPrivate)
+ {
+-   struct dri2_egl_surface *dri2_surf = loaderPrivate;
+-   int copy_width = dri2_wl_swrast_get_stride_for_format(dri2_surf->format, w);
+-   int x_offset = dri2_wl_swrast_get_stride_for_format(dri2_surf->format, x);
+-   int src_stride = dri2_wl_swrast_get_stride_for_format(dri2_surf->format,
+-                                                         dri2_surf->base.Width);
+-   int dst_stride = copy_width;
+-   char *src, *dst;
+-
+-   src = dri2_wl_swrast_get_frontbuffer_data(dri2_surf);
+-   /* this is already the most up-to-date buffer */
+-   if (src == data)
+-      return;
+-   if (!src) {
+-      memset(data, 0, copy_width * h);
+-      return;
+-   }
+-
+-   assert(copy_width <= src_stride);
+-
+-   src += x_offset;
+-   src += y * src_stride;
+-   dst = data;
+-
+-   if (copy_width > src_stride - x_offset)
+-      copy_width = src_stride - x_offset;
+-   if (h > dri2_surf->base.Height - y)
+-      h = dri2_surf->base.Height - y;
+-
+-   for (; h > 0; h--) {
+-      memcpy(dst, src, copy_width);
+-      src += src_stride;
+-      dst += dst_stride;
+-   }
++   struct dri2_egl_surface *surf = loaderPrivate;
++   int stride = dri2_wl_swrast_get_stride_for_format(surf->format, w);
++   dri2_wl_swrast_copy(surf, x, y, w, h, stride, data, false);
+ }
+ 
+ static void
+ dri2_wl_swrast_put_image2(struct dri_drawable *draw, int op, int x, int y, int w,
+                           int h, int stride, char *data, void *loaderPrivate)
+ {
+-   struct dri2_egl_surface *dri2_surf = loaderPrivate;
+-   /* clamp to surface size */
+-   w = MIN2(w, dri2_surf->base.Width);
+-   h = MIN2(h, dri2_surf->base.Height);
+-   int copy_width = dri2_wl_swrast_get_stride_for_format(dri2_surf->format, w);
+-   int dst_stride = dri2_wl_swrast_get_stride_for_format(dri2_surf->format,
+-                                                         dri2_surf->base.Width);
+-   int x_offset = dri2_wl_swrast_get_stride_for_format(dri2_surf->format, x);
+-   char *src, *dst;
+-
+-   assert(copy_width <= stride);
+-
+-   dst = dri2_wl_swrast_get_backbuffer_data(dri2_surf);
+-
+-   dst += x_offset;
+-   dst += y * dst_stride;
+-
+-   src = data;
+-
+-   /* drivers expect we do these checks (and some rely on it) */
+-   if (copy_width > dst_stride - x_offset)
+-      copy_width = dst_stride - x_offset;
+-   if (h > dri2_surf->base.Height - y)
+-      h = dri2_surf->base.Height - y;
+-
+-   for (; h > 0; h--) {
+-      memcpy(dst, src, copy_width);
+-      src += stride;
+-      dst += dst_stride;
+-   }
++   dri2_wl_swrast_copy(loaderPrivate, x, y, w, h, stride, data, true);
+ }
+ 
+ static void
+@@ -3141,13 +3130,13 @@
+    if (!dri2_surf->wl_win)
+       return _eglError(EGL_BAD_NATIVE_WINDOW, "dri2_swap_buffers");
+ 
+-   (void)swrast_update_buffers(dri2_surf);
+-
+-   if (dri2_wl_surface_throttle(dri2_surf))
+-      wl_surface_attach(dri2_surf->wayland_surface.wrapper,
+-         /* 'back' here will be promoted to 'current' */
+-         dri2_surf->back->wayland_buffer.buffer, dri2_surf->dx,
+-         dri2_surf->dy);
++   if (swrast_update_buffers(dri2_surf) < 0 ||
++       !dri2_wl_surface_throttle(dri2_surf))
++      return EGL_FALSE;
++
++   wl_surface_attach(dri2_surf->wayland_surface.wrapper,
++                     dri2_surf->back->wayland_buffer.buffer,
++                     dri2_surf->dx, dri2_surf->dy);
+ 
+    /* If the compositor doesn't support damage_buffer, we deliberately
+     * ignore the damage region and post maximum damage, due to
+@@ -3156,19 +3145,11 @@
+       wl_surface_damage(dri2_surf->wayland_surface.wrapper, 0, 0, INT32_MAX,
+                         INT32_MAX);
+ 
+-   /* guarantee full copy for partial update */
+-   int w = n_rects == 1 ? (rects[2] - rects[0]) : 0;
+-   int copy_width = dri2_wl_swrast_get_stride_for_format(dri2_surf->format, w);
+-   int dst_stride = dri2_wl_swrast_get_stride_for_format(dri2_surf->format,
+-                                                         dri2_surf->base.Width);
+-   char *dst = dri2_wl_swrast_get_backbuffer_data(dri2_surf);
+-
+-   /* partial copy, copy old content */
+-   if (copy_width < dst_stride)
+-      dri2_wl_swrast_get_image(NULL, 0, 0, dri2_surf->base.Width,
+-                                 dri2_surf->base.Height, dst, dri2_surf);
+-
+-   driSwapBuffers(dri2_surf->dri_drawable, n_rects, rects);
++   /* drisw_swap_buffers presents the entire back buffer even when
++    * damage is supplied. Copying the old front first just overwrites
++    * the same bytes twice. */
++   driSwapBuffers(dri2_surf->dri_drawable, n_rects, rects,
++                  dri2_surf->back->dri_image);
+ 
+    dri2_surf->current = dri2_surf->back;
+    dri2_surf->back = NULL;
+@@ -3342,6 +3323,9 @@
+ EGLBoolean
+ dri2_initialize_wayland(_EGLDisplay *disp)
+ {
++#if defined(__aether__)
++   disp->Options.ForceSoftware = true;
++#endif
+    if (disp->Options.ForceSoftware)
+       return dri2_initialize_wayland_swrast(disp);
+    else
+--- a/src/egl/drivers/dri2/platform_x11.c
++++ b/src/egl/drivers/dri2/platform_x11.c
+@@ -25,7 +25,9 @@
+  *    Kristian Høgsberg <krh@bitplanet.net>
+  */
+ 
++#if !defined(__aether__)
+ #include <dlfcn.h>
++#endif
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <limits.h>
+@@ -51,7 +53,9 @@
+ #include "util/log.h"
+ #include <sys/stat.h>
+ #include <sys/types.h>
++#ifdef HAVE_SYS_SHM_H
+ #include <sys/ipc.h>
++#endif
+ #include "x11_dri3.h"
+ #include "x11_display.h"
+ #include "kopper_interface.h"
+@@ -59,6 +63,7 @@
+ #include "platform_x11.h"
+ #include "drm-uapi/drm_fourcc.h"
+ #include "dri_util.h"
++#include "loader/aether_xcb.h"
+ 
+ static void
+ swrastCreateDrawable(struct dri2_egl_display *dri2_dpy,
+@@ -121,6 +126,8 @@
+    xcb_generic_error_t *error;
+    bool ret;
+ 
++   if (xcb_presenter_geometry(&dri2_surf->presenter, x, y, w, h))
++      return true;
+    cookie = xcb_get_geometry(dri2_dpy->conn, dri2_surf->drawable);
+    reply = xcb_get_geometry_reply(dri2_dpy->conn, cookie, &error);
+    if (reply == NULL)
+@@ -135,6 +142,10 @@
+       *y = reply->y;
+       *w = reply->width;
+       *h = reply->height;
++      if (dri2_surf->presenter) {
++         dri2_surf->presenter->width = *w;
++         dri2_surf->presenter->height = *h;
++      }
+       ret = true;
+    }
+    free(reply);
+@@ -478,6 +489,10 @@
+       dri2_surf->depth = conf->BufferSize;
+    }
+    swrastCreateDrawable(dri2_dpy, dri2_surf);
++   if (type == EGL_WINDOW_BIT && dri2_dpy->swrast_not_kms)
++      dri2_surf->presenter = xcb_presenter_create(
++         dri2_dpy->conn, dri2_surf->drawable, dri2_dpy->dri_screen_render_gpu,
++         dri2_surf->depth, dri2_surf->base.Width, dri2_surf->base.Height);
+ 
+    return &dri2_surf->base;
+ 
+@@ -535,6 +550,7 @@
+    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
+    struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surf);
+ 
++   xcb_presenter_destroy(dri2_surf->presenter);
+    driDestroyDrawable(dri2_surf->dri_drawable);
+ 
+    if (dri2_dpy->swrast)
+@@ -709,7 +725,8 @@
+                       const EGLint *rects, EGLint numRects)
+ {
+    struct dri2_egl_surface *dri2_surf = dri2_egl_surface(draw);
+-   driSwapBuffers(dri2_surf->dri_drawable, numRects, rects);
++   xcb_presenter_swap(&dri2_surf->presenter, dri2_surf->dri_drawable,
++                      numRects, rects);
+    return EGL_TRUE;
+ }
+ 
+@@ -734,7 +751,7 @@
+        * okay-ish on swrast because those aren't invalidating the back buffer on
+        * swap.
+        */
+-      driSwapBuffers(dri2_surf->dri_drawable, 0, NULL);
++      driSwapBuffers(dri2_surf->dri_drawable, 0, NULL, NULL);
+    }
+ 
+    gc = xcb_generate_id(dri2_dpy->conn);
+@@ -1150,11 +1167,11 @@
+ {
+    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
+ 
+-   if (x11_xcb_display_supports_xshm(dri2_dpy->conn, NULL)) {
++   dri2_dpy->loader_funcs = &swrast_loader_funcs;
++#ifdef HAVE_SYS_SHM_H
++   if (x11_xcb_display_supports_xshm(dri2_dpy->conn, NULL))
+       dri2_dpy->loader_funcs = &swrast_loader_shm_funcs;
+-   } else {
+-      dri2_dpy->loader_funcs = &swrast_loader_funcs;
+-   }
++#endif
+ 
+    if (!platform_x11_finalize(disp, false))
+       return EGL_FALSE;
+--- a/src/egl/main/egldisplay.c
++++ b/src/egl/main/egldisplay.c
+@@ -142,6 +142,9 @@
+        * wl_object's first element points to the interfacetype. */
+       if (first_pointer == &wl_display_interface)
+          return _EGL_PLATFORM_WAYLAND;
++#if defined(__aether__) && defined(HAVE_X11_PLATFORM)
++      return _EGL_PLATFORM_X11;
++#endif
+ #endif
+ 
+ #ifdef HAVE_DRM_PLATFORM
+--- a/src/gallium/auxiliary/rtasm/rtasm_execmem.c
++++ b/src/gallium/auxiliary/rtasm/rtasm_execmem.c
+@@ -39,6 +39,10 @@
+ 
+ #include "rtasm_execmem.h"
+ 
++#if DETECT_OS_AETHER
++#include <sys/mman.h>
++#endif
++
+ #ifndef MAP_ANONYMOUS
+ #define MAP_ANONYMOUS MAP_ANON
+ #endif
+@@ -47,7 +51,23 @@
+ #include <windows.h>
+ #endif
+ 
+-#if DETECT_OS_POSIX
++#if DETECT_OS_AETHER
++
++void *
++rtasm_exec_malloc(size_t size)
++{
++   void *mem = mmap(NULL, size, PROT_READ | PROT_WRITE,
++                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++   return mem == MAP_FAILED ? NULL : mem;
++}
++
++void
++rtasm_exec_free(void *addr, size_t size)
++{
++   munmap(addr, size);
++}
++
++#elif DETECT_OS_POSIX
+ 
+ 
+ /*
+@@ -111,7 +131,7 @@
+ 
+ 
+ void
+-rtasm_exec_free(void *addr)
++rtasm_exec_free(void *addr, size_t size)
+ {
+    simple_mtx_lock(&exec_mutex);
+ 
+@@ -141,7 +161,7 @@
+ 
+ 
+ void
+-rtasm_exec_free(void *addr)
++rtasm_exec_free(void *addr, size_t size)
+ {
+    VirtualFree(addr, 0, MEM_RELEASE);
+ }
+@@ -162,7 +182,7 @@
+ 
+ 
+ void
+-rtasm_exec_free(void *addr)
++rtasm_exec_free(void *addr, size_t size)
+ {
+    FREE(addr);
+ }
+--- a/src/gallium/auxiliary/rtasm/rtasm_execmem.h
++++ b/src/gallium/auxiliary/rtasm/rtasm_execmem.h
+@@ -40,7 +40,7 @@
+ 
+ 
+ extern void
+-rtasm_exec_free( void *addr );
++rtasm_exec_free( void *addr, size_t size );
+ 
+ 
+ #endif
+--- a/src/gallium/auxiliary/rtasm/rtasm_x86sse.c
++++ b/src/gallium/auxiliary/rtasm/rtasm_x86sse.c
+@@ -32,6 +32,9 @@
+ #include "util/u_pointer.h"
+ 
+ #include "rtasm_execmem.h"
++#if DETECT_OS_AETHER
++#include <sys/mman.h>
++#endif
+ #include "rtasm_x86sse.h"
+ 
+ #define DISASSEM 0
+@@ -150,6 +153,7 @@
+    else {
+       uintptr_t used = pointer_to_uintptr( p->csr ) - pointer_to_uintptr( p->store );
+       unsigned char *tmp = p->store;
++      unsigned prev_size = p->size;
+       p->size *= 2;
+       p->store = rtasm_exec_malloc(p->size);
+ 
+@@ -161,7 +165,7 @@
+          p->csr = p->store;
+       }
+ 
+-      rtasm_exec_free(tmp);
++      rtasm_exec_free(tmp, prev_size);
+    }
+ 
+    if (p->store == NULL) {
+@@ -2201,7 +2205,7 @@
+ void x86_release_func( struct x86_function *p )
+ {
+    if (p->store && p->store != p->error_overflow)
+-      rtasm_exec_free(p->store);
++      rtasm_exec_free(p->store, p->size);
+ 
+    p->store = NULL;
+    p->csr = NULL;
+@@ -2230,8 +2234,12 @@
+ 
+    if (p->store == p->error_overflow)
+       return voidptr_to_x86_func(NULL);
+-   else
+-      return voidptr_to_x86_func(p->store);
++#if DETECT_OS_AETHER
++   /* Do not publish a callable entry point until the mapping is sealed. */
++   if (mprotect(p->store, p->size, PROT_READ | PROT_EXEC))
++      return voidptr_to_x86_func(NULL);
++#endif
++   return voidptr_to_x86_func(p->store);
+ }
+ 
+ #else
+--- a/src/gallium/auxiliary/target-helpers/drm_helper.h
++++ b/src/gallium/auxiliary/target-helpers/drm_helper.h
+@@ -256,7 +256,7 @@
+ DRM_DRIVER_DESCRIPTOR_STUB(kgsl)
+ #endif
+ 
+-#if defined(GALLIUM_VIRGL)
++#if defined(GALLIUM_VIRGL) && !defined(__aether__)
+ #include "virgl/drm/virgl_drm_public.h"
+ #include "virgl/virgl_public.h"
+ 
+--- a/src/gallium/auxiliary/target-helpers/sw_helper.h
++++ b/src/gallium/auxiliary/target-helpers/sw_helper.h
+@@ -30,7 +30,11 @@
+ 
+ #ifdef GALLIUM_VIRGL
+ #include "virgl/virgl_public.h"
++#ifdef __aether__
++struct pipe_screen *virgl_aether_create(struct sw_winsys *display, const struct pipe_screen_config *config);
++#else
+ #include "virgl/vtest/virgl_vtest_public.h"
++#endif
+ #endif
+ 
+ static inline struct pipe_screen *
+@@ -44,11 +48,16 @@
+ #endif
+ 
+ #if defined(GALLIUM_VIRGL)
++#ifdef __aether__
++   if (!screen && strcmp(driver, "virgl") == 0)
++      screen = virgl_aether_create(winsys, config);
++#else
+    if (screen == NULL && strcmp(driver, "virpipe") == 0) {
+       struct virgl_winsys *vws;
+       vws = virgl_vtest_winsys_wrap(winsys);
+       screen = virgl_create_screen(vws, NULL);
+    }
++#endif
+ #endif
+ 
+ #if defined(GALLIUM_SOFTPIPE)
+@@ -75,6 +84,9 @@
+    UNUSED bool only_sw = debug_get_bool_option("LIBGL_ALWAYS_SOFTWARE", false);
+    const char *drivers[] = {
+       (sw_vk ? "" : debug_get_option("GALLIUM_DRIVER", "")),
++#if defined(GALLIUM_VIRGL) && defined(__aether__)
++      (sw_vk || only_sw) ? "" : "virgl",
++#endif
+ #if defined(GALLIUM_D3D12)
+       (sw_vk || only_sw) ? "" : "d3d12",
+ #endif
+--- a/src/gallium/drivers/virgl/meson.build
++++ b/src/gallium/drivers/virgl/meson.build
+@@ -16,6 +16,10 @@
+   'virgl_video.c',
+ )
+ 
++if host_machine.system() == 'aether'
++  files_libvirgl += files('aether.c')
++endif
++
+ libvirgl = static_library(
+   'virgl',
+   [ files_libvirgl ],
+@@ -25,7 +29,10 @@
+ )
+ 
+ virgl_deps = [libvirgl]
+-if not with_platform_windows
++virgl_args = []
++if host_machine.system() == 'aether'
++  virgl_args += ['-ldrmdrv', '-l:libdriver.so.1', '-l:libdevice.so.1']
++elif not with_platform_windows
+   virgl_deps += libvirgldrm
+   virgl_deps += libvirglvtest
+ endif
+@@ -33,6 +40,7 @@
+ driver_virgl = declare_dependency(
+   compile_args : '-DGALLIUM_VIRGL',
+   link_with : virgl_deps,
++  link_args : virgl_args,
+ )
+ 
+ if with_tests
+--- a/src/gallium/drivers/virgl/virgl_context.c
++++ b/src/gallium/drivers/virgl/virgl_context.c
+@@ -22,7 +22,7 @@
+  */
+ 
+ #include <string.h>
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__aether__)
+ #include <libsync.h>
+ #endif
+ 
+@@ -1123,7 +1123,12 @@
+ {
+    struct virgl_context *vctx = virgl_context(ctx);
+ 
++   /* A deferred frontbuffer flush can append the readback before submit. */
++   if (!fence && (flags & PIPE_FLUSH_DEFERRED))
++      return;
++   vctx->cbuf->end_of_frame = (flags & PIPE_FLUSH_END_OF_FRAME) != 0;
+    virgl_flush_eq(vctx, vctx, fence);
++   vctx->cbuf->end_of_frame = false;
+ }
+ 
+ static struct pipe_sampler_view *virgl_create_sampler_view(struct pipe_context *ctx,
+@@ -1821,8 +1826,7 @@
+ 
+    slab_create_child(&vctx->transfer_pool, &rs->transfer_pool);
+    virgl_transfer_queue_init(&vctx->queue, vctx);
+-   vctx->encoded_transfers = (rs->vws->supports_encoded_transfers &&
+-                       (rs->caps.caps.v2.capability_bits & VIRGL_CAP_TRANSFER));
++   vctx->encoded_transfers = vctx->queue.tbuf != NULL;
+ 
+    /* Reserve some space for transfers. */
+    if (vctx->encoded_transfers)
+--- a/src/gallium/drivers/virgl/virgl_transfer_queue.c
++++ b/src/gallium/drivers/virgl/virgl_transfer_queue.c
+@@ -333,8 +333,12 @@
+       iter.data = cbuf;
+       perform_action(queue, &iter);
+ 
+-      virgl_encode_end_transfers(cbuf);
+-      cbuf->cdw = prior_num_dwords;
++      /* Aether executes adjacent frames as a single stream. Keep the
++       * uploads in front of their draws without sending unused padding. */
++      uint32_t draws = prior_num_dwords - VIRGL_MAX_TBUF_DWORDS;
++      memmove(cbuf->buf + cbuf->cdw, cbuf->buf + VIRGL_MAX_TBUF_DWORDS,
++              draws * sizeof(uint32_t));
++      cbuf->cdw += draws;
+    } else {
+       iter.action = transfer_put;
+       perform_action(queue, &iter);
+--- a/src/gallium/drivers/virgl/virgl_winsys.h
++++ b/src/gallium/drivers/virgl/virgl_winsys.h
+@@ -41,6 +41,7 @@
+ };
+ 
+ struct virgl_cmd_buf {
++   bool end_of_frame;
+    unsigned cdw;
+    uint32_t *buf;
+ };
+--- a/src/gallium/frontends/dri/dri_drawable.h
++++ b/src/gallium/frontends/dri/dri_drawable.h
+@@ -201,7 +201,8 @@
+                         struct dri_context *ctx,
+                         struct pipe_resource *res);
+ void
+-drisw_swap_buffers(struct dri_drawable *drawable, int nrects, const int *rects);
++drisw_swap_buffers(struct dri_drawable *drawable, int nrects, const int *rects,
++                   struct dri_image *present);
+ static inline void
+ drisw_flush_swapbuffers(struct dri_context *ctx,
+                         struct dri_drawable *drawable)
+--- a/src/gallium/frontends/dri/dri_helpers.c
++++ b/src/gallium/frontends/dri/dri_helpers.c
+@@ -20,7 +20,9 @@
+  * OTHER DEALINGS IN THE SOFTWARE.
+  */
+ 
++#if !defined(__aether__)
+ #include <dlfcn.h>
++#endif
+ #include "drm-uapi/drm_fourcc.h"
+ #include "util/u_memory.h"
+ #include "pipe/p_screen.h"
+--- a/src/gallium/frontends/dri/dri_util.c
++++ b/src/gallium/frontends/dri/dri_util.c
+@@ -40,6 +40,8 @@
+ 
+ 
+ #include <stdbool.h>
++#include <unistd.h>
++#include <port-ipc.h>
+ #include "dri_util.h"
+ #include "dri_context.h"
+ #include "dri_screen.h"
+@@ -836,6 +838,31 @@
+     return screen->api_mask;
+ }
+ 
++/* Aether can pass the backing of a linear image as a read-only capability.
++ * The recipient holds its own reference past the lifetime of the drawable. */
++struct dri_image *
++dri_create_present_image(struct dri_screen *screen, int width, int height,
++                         int format, int *fd)
++{
++   if (!screen || !screen->base.screen->caps.accelerated ||
++       !screen->base.screen->resource_get_handle)
++      return NULL;
++
++   struct dri_image *image = dri_create_image(
++      screen, width, height, format, NULL, 0,
++      __DRI_IMAGE_USE_SHARE | __DRI_IMAGE_USE_BACKBUFFER, NULL);
++   if (!image)
++      return NULL;
++
++   if (dri2_query_image(image, __DRI_IMAGE_ATTRIB_FD, fd)) {
++      if (port_image_memory(*fd, NULL))
++         return image;
++      close(*fd);
++   }
++   dri2_destroy_image(image);
++   return NULL;
++}
++
+ /**
+  * swrast swapbuffers entrypoint.
+  *
+@@ -843,7 +870,8 @@
+  * driver.
+  */
+ void
+-driSwapBuffers(struct dri_drawable *drawable, int nrects, const int *rects)
++driSwapBuffers(struct dri_drawable *drawable, int nrects, const int *rects,
++               struct dri_image *present)
+ {
+    assert(drawable->screen->loader.swrast);
+ 
+@@ -853,7 +881,7 @@
+       dri2_swap_buffers(drawable, nrects, rects);
+       break;
+    case DRI_SCREEN_SWRAST:
+-      drisw_swap_buffers(drawable, nrects, rects);
++      drisw_swap_buffers(drawable, nrects, rects, present);
+       break;
+    case DRI_SCREEN_KOPPER:
+       kopper_swap_buffers(drawable, nrects, rects);
+--- a/src/gallium/frontends/dri/dri_util.h
++++ b/src/gallium/frontends/dri/dri_util.h
+@@ -92,8 +92,12 @@
+ driIndexConfigAttrib(const struct dri_config *config, int index, unsigned int *attrib, unsigned int *value);
+ PUBLIC void
+ driDestroyDrawable(struct dri_drawable *drawable);
+-PUBLIC void
+-driSwapBuffers(struct dri_drawable *drawable, int nrects, const int *rects);
++PUBLIC struct dri_image *
++dri_create_present_image(struct dri_screen *screen, int width, int height,
++                         int format, int *fd);
++PUBLIC void
++driSwapBuffers(struct dri_drawable *drawable, int nrects, const int *rects,
++               struct dri_image *present);
+ PUBLIC struct dri_context *
+ driCreateNewContext(struct dri_screen *screen, const struct dri_config *config,
+                     struct dri_context *shared, void *data, bool thread_safe);
+--- a/src/gallium/frontends/dri/drisw.c
++++ b/src/gallium/frontends/dri/drisw.c
+@@ -196,8 +196,22 @@
+  * Backend functions for pipe_frontend_drawable and swap_buffers.
+  */
+ 
++/* Both Aether frontbuffer paths synchronize at presentation. The native
++ * renderer reads back on the same ordered GPU queue and softpipe completes
++ * in the caller. A separate wait between the flush and that readback would
++ * serialize the two operations and, on GLX, fence an empty command buffer. */
++static void
++drisw_flush_present(struct dri_context *ctx, struct dri_drawable *drawable)
++{
++   unsigned flags = ST_FLUSH_FRONT;
++   if (!drawable->screen->swrast_no_present)
++      flags |= ST_FLUSH_DEFERRED;
++   st_context_flush(ctx->st, flags, NULL, NULL, NULL);
++}
++
+ void
+-drisw_swap_buffers(struct dri_drawable *drawable, int nrects, const int *rects)
++drisw_swap_buffers(struct dri_drawable *drawable, int nrects, const int *rects,
++                   struct dri_image *present)
+ {
+    /* Damage regions still require us to update the whole front buffer
+     * in case the compositor doesn't obey them, so we will just ignore
+@@ -207,7 +221,6 @@
+    (void)rects;
+ 
+    struct dri_context *ctx = dri_get_current();
+-   struct dri_screen *screen = drawable->screen;
+    struct pipe_resource *ptex;
+ 
+    if (!ctx)
+@@ -219,14 +232,11 @@
+    _mesa_glthread_finish(ctx->st->ctx);
+ 
+    ptex = drawable->textures[ST_ATTACHMENT_BACK_LEFT];
+-
+    if (ptex) {
+-      struct pipe_fence_handle *fence = NULL;
+-
+       if (ctx->hud)
+          hud_run(ctx->hud, ctx->st->cso_context, ptex);
+ 
+-      st_context_flush(ctx->st, ST_FLUSH_FRONT, &fence, NULL, NULL);
++      drisw_flush_present(ctx, drawable);
+ 
+       if (drawable->stvis.samples > 1) {
+          /* Resolve the back buffer. */
+@@ -235,14 +245,26 @@
+                        drawable->msaa_textures[ST_ATTACHMENT_BACK_LEFT]);
+       }
+ 
+-      screen->base.screen->fence_finish(screen->base.screen, ctx->st->pipe,
+-                                        fence, OS_TIMEOUT_INFINITE);
+-      screen->base.screen->fence_reference(screen->base.screen, &fence, NULL);
+-      drisw_copy_to_front(ctx->st->pipe, drawable, ptex, 0, NULL);
++      if (present) {
++         /* Keep the application back buffer intact. The snapshot is ordered
++          * with the draws, and remains immutable until the server releases it. */
++         struct pipe_context *pipe = ctx->st->pipe;
++         struct pipe_resource *dst = present->texture;
++         struct pipe_box box;
++         u_box_2d(0, 0, MIN2(ptex->width0, dst->width0),
++                  MIN2(ptex->height0, dst->height0), &box);
++         pipe->resource_copy_region(pipe, dst, 0, 0, 0, 0, ptex, 0, &box);
++         pipe->flush(pipe, NULL, PIPE_FLUSH_END_OF_FRAME);
++         drisw_invalidate_drawable(drawable);
++      } else {
++         drisw_copy_to_front(ctx->st->pipe, drawable, ptex, 0, NULL);
++      }
+       drawable->buffer_age = 1;
+ 
+       /* TODO: remove this if the framebuffer state doesn't change. */
+       st_context_invalidate_state(ctx->st, ST_INVALIDATE_FB_STATE);
++   } else {
++      st_context_flush(ctx->st, ST_FLUSH_FRONT, NULL, NULL, NULL);
+    }
+ }
+ 
+@@ -251,7 +273,6 @@
+                       int w, int h)
+ {
+    struct dri_context *ctx = dri_get_current();
+-   struct dri_screen *screen = drawable->screen;
+    struct pipe_resource *ptex;
+    struct pipe_box box;
+    if (!ctx)
+@@ -265,13 +286,7 @@
+        */
+       _mesa_glthread_finish(ctx->st->ctx);
+ 
+-      struct pipe_fence_handle *fence = NULL;
+-
+-      st_context_flush(ctx->st, ST_FLUSH_FRONT, &fence, NULL, NULL);
+-
+-      screen->base.screen->fence_finish(screen->base.screen, ctx->st->pipe,
+-                                        fence, OS_TIMEOUT_INFINITE);
+-      screen->base.screen->fence_reference(screen->base.screen, &fence, NULL);
++      drisw_flush_present(ctx, drawable);
+ 
+       if (drawable->stvis.samples > 1) {
+          /* Resolve the back buffer. */
+--- a/src/gallium/include/frontend/api.h
++++ b/src/gallium/include/frontend/api.h
+@@ -89,6 +89,7 @@
+ #define ST_FLUSH_END_OF_FRAME             (1 << 1)
+ #define ST_FLUSH_WAIT                     (1 << 2)
+ #define ST_FLUSH_FENCE_FD                 (1 << 3)
++#define ST_FLUSH_DEFERRED                 (1 << 4)
+ 
+ /**
+  * State invalidation flags to notify st_context that states have been changed
+--- a/src/gallium/meson.build
++++ b/src/gallium/meson.build
+@@ -170,7 +170,7 @@
+ endif
+ if with_gallium_virgl
+   subdir('winsys/virgl/common')
+-  if not with_platform_windows
++  if host_machine.system() != 'aether' and not with_platform_windows
+     subdir('winsys/virgl/drm')
+     subdir('winsys/virgl/vtest')
+   endif
+--- a/src/gallium/targets/dri/dri.sym.in
++++ b/src/gallium/targets/dri/dri.sym.in
+@@ -6,8 +6,8 @@
+                 _mesa_glapi_get_proc_offset;
+                 _mesa_glapi_set_context;
+                 _mesa_glapi_set_dispatch;
+-                _mesa_glapi_tls_Context;
+-                _mesa_glapi_tls_Dispatch;
++                __emutls_v._mesa_glapi_tls_Context;
++                __emutls_v._mesa_glapi_tls_Dispatch;
+ 
+ 		ddebug_screen_create;
+ 		noop_screen_create;
+@@ -43,6 +43,7 @@
+ 		dri2_destroy_image;
+ 		dri2_create_from_texture;
+ 		dri_create_image;
++		dri_create_present_image;
+ 		dri2_query_image;
+ 		dri2_dup_image;
+ 		dri2_validate_usage;
+--- a/src/gallium/targets/dri/meson.build
++++ b/src/gallium/targets/dri/meson.build
+@@ -39,9 +39,15 @@
+   libgallium_name = 'gallium-@0@'.format(meson.project_version())
+ endif
+ 
++dri_sources = files('dri_target.c')
++if host_machine.system() == 'aether' and with_platform_x11
++  # Xwayland imports the DRI screen ABI from the same DSO as libGL.
++  dri_sources += files('../dril/dril_target.c')
++endif
++
+ libgallium_dri = shared_library(
+   libgallium_name,
+-  files('dri_target.c'),
++  dri_sources,
+   include_directories : [
+     inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_util, inc_gallium_drivers,
+     inc_gallium_winsys, include_directories('../../frontends/dri'),
+--- a/src/gallium/targets/dril/dril_target.c
++++ b/src/gallium/targets/dril/dril_target.c
+@@ -22,7 +22,9 @@
+ #include "main/glconfig.h"
+ #include "main/mtypes.h"
+ #include <GL/internal/dri_interface.h>
++#if !defined(__aether__)
+ #include <dlfcn.h>
++#endif
+ #include <EGL/egl.h>
+ #include <EGL/eglext.h>
+ #if defined(HAVE_LIBGBM)
+@@ -352,6 +354,9 @@
+ static const __DRIconfig **
+ init_dri2_configs(int fd)
+ {
++#if !defined(HAVE_LIBGBM)
++   return NULL;
++#else
+    void *egl = NULL;
+    struct gl_config **configs = NULL;
+    unsigned c = 0;
+@@ -458,6 +463,7 @@
+       return (void*)configs;
+    free(configs);
+    return NULL;
++#endif
+ }
+ 
+ static bool
+@@ -606,8 +612,10 @@
+ 
+ #include "util/detect_os.h"
+ 
++#if !DETECT_OS_AETHER
+ #include "target-helpers/drm_helper.h"
+ #include "target-helpers/sw_helper.h"
++#endif
+ 
+ #define DEFINE_LOADER_DRM_ENTRYPOINT(drivername)                          \
+ const __DRIextension **__driDriverGetExtensions_##drivername(void);       \
+@@ -623,6 +631,7 @@
+    return __driDriverExtensions;
+ }
+ 
++#if !DETECT_OS_AETHER
+ const __DRIextension **__driDriverGetExtensions_kms_swrast(void);
+ 
+ PUBLIC const __DRIextension **__driDriverGetExtensions_kms_swrast(void)
+@@ -687,3 +696,4 @@
+ DEFINE_LOADER_DRM_ENTRYPOINT(lima)
+ DEFINE_LOADER_DRM_ENTRYPOINT(d3d12)
+ DEFINE_LOADER_DRM_ENTRYPOINT(zink)
++#endif
+--- a/src/glx/dri_common.c
++++ b/src/glx/dri_common.c
+@@ -36,7 +36,9 @@
+ #if defined(GLX_DIRECT_RENDERING)
+ 
+ #include <unistd.h>
++#if !defined(__aether__)
+ #include <dlfcn.h>
++#endif
+ #include <stdarg.h>
+ #include "glxclient.h"
+ #include "dri_common.h"
+--- a/src/glx/drisw_glx.c
++++ b/src/glx/drisw_glx.c
+@@ -29,7 +29,9 @@
+ #include <X11/Xlib.h>
+ #include <X11/Xlib-xcb.h>
+ #include "glxclient.h"
++#if !defined(__aether__)
+ #include <dlfcn.h>
++#endif
+ #include "dri_common.h"
+ #include "drisw_priv.h"
+ #ifdef HAVE_LIBDRM
+@@ -44,6 +46,7 @@
+ #include "kopper_interface.h"
+ #include "loader_dri_helper.h"
+ #include "dri_util.h"
++#include "loader/aether_xcb.h"
+ #include "mesa/glapi/glapi/glapi.h"
+ #include "dispatch.h"
+ #include "x11_display.h"
+@@ -160,10 +163,16 @@
+ 
+    drawable = pdraw->xDrawable;
+ 
++   if (xcb_presenter_geometry(&pdp->presenter, x, y, w, h))
++      return;
+    uw = uh = 0;
+    XGetGeometry(dpy, drawable, &root, x, y, &uw, &uh, &bw, &depth);
+    *w = uw;
+    *h = uh;
++   if (pdp->presenter) {
++      pdp->presenter->width = uw;
++      pdp->presenter->height = uh;
++   }
+ }
+ 
+ static void
+@@ -462,6 +471,7 @@
+ {
+    struct drisw_drawable *pdp = (struct drisw_drawable *) pdraw;
+ 
++   xcb_presenter_destroy(pdp->presenter);
+    driDestroyDrawable(pdp->base.dri_drawable);
+ 
+    XDestroyDrawable(pdp, pdraw->psc->dpy, pdraw->drawable);
+@@ -483,11 +493,14 @@
+    xcb_generic_error_t *error;
+    xcb_get_geometry_cookie_t cookie = xcb_get_geometry(conn, xDrawable);
+    xcb_get_geometry_reply_t *reply = xcb_get_geometry_reply(conn, cookie, &error);
+-   if (reply)
+-      depth = reply->depth;
++   if (!reply || error) {
++      free(reply);
++      free(error);
++      return NULL;
++   }
++   depth = reply->depth;
++   unsigned width = reply->width, height = reply->height;
+    free(reply);
+-   if (!reply || error)
+-      return NULL;
+ 
+    pdp = calloc(1, sizeof(*pdp));
+    if (!pdp)
+@@ -533,6 +546,10 @@
+       return NULL;
+    }
+ 
++   if (!psc->kopper && (type & GLX_WINDOW_BIT))
++      pdp->presenter = xcb_presenter_create(conn, xDrawable,
++                                            psc->base.frontend_screen,
++                                            depth, width, height);
+    pdp->base.destroyDrawable = driswDestroyDrawable;
+ 
+    return &pdp->base;
+@@ -552,11 +569,9 @@
+    if (psc->kopper)
+        return kopperSwapBuffers(pdraw->dri_drawable, flush ? __DRI2_FLUSH_CONTEXT : 0, 0, NULL);
+ 
+-   if (flush) {
+-      CALL_Flush(GET_DISPATCH(), ());
+-   }
+-
+-   driSwapBuffers(pdraw->dri_drawable, 0, NULL);
++   /* drisw_swap_buffers already flushes the current state tracker. */
++   struct drisw_drawable *pdp = (struct drisw_drawable *)pdraw;
++   xcb_presenter_swap(&pdp->presenter, pdraw->dri_drawable, 0, NULL);
+ 
+    return 0;
+ }
+@@ -628,14 +643,11 @@
+    psc->kopper = !strcmp(driver, "zink");
+    psc->base.driverName = strdup(driver);
+ 
+-   if (glx_driver)
+-      loader_funcs = &loader_funcs_noshm;
++   loader_funcs = &loader_funcs_noshm;
+ #ifdef HAVE_SYS_SHM_H
+-   else if (!x11_xcb_display_supports_xshm(XGetXCBConnection(priv->dpy), &xshm_opcode))
+-      loader_funcs = &loader_funcs_noshm;
++   if (!glx_driver && x11_xcb_display_supports_xshm(XGetXCBConnection(priv->dpy), &xshm_opcode))
++      loader_funcs = &loader_funcs_shm;
+ #endif
+-   else
+-      loader_funcs = &loader_funcs_shm;
+    priv->driver = glx_driver ? GLX_DRIVER_ZINK_YES : GLX_DRIVER_SW;
+ 
+    if (!dri_screen_init(&psc->base, priv, screen, -1, loader_funcs, driver_name_is_inferred)) {
+--- a/src/glx/drisw_priv.h
++++ b/src/glx/drisw_priv.h
+@@ -48,6 +48,7 @@
+    struct glx_config *config;
+    XImage *ximage;
+    XShmSegmentInfo shminfo;
++   struct xcb_presenter *presenter;
+    int xDepth;
+    int swapInterval;
+ };
+--- a/src/glx/glx_pbuffer.c
++++ b/src/glx/glx_pbuffer.c
+@@ -303,9 +303,12 @@
+ 
+       psc = pdraw->psc;
+ 
++#ifdef GLX_USE_DRM
+       if (psc->display->driver == GLX_DRIVER_DRI3)
+          *value = dri3_get_buffer_age(pdraw);
+-      else if (psc->display->driver == GLX_DRIVER_ZINK_YES)
++      else
++#endif
++      if (psc->display->driver == GLX_DRIVER_ZINK_YES)
+          *value = kopper_get_buffer_age(pdraw);
+ 
+       return 1;
+--- a/src/glx/glxext.c
++++ b/src/glx/glxext.c
+@@ -45,7 +45,9 @@
+ #include "dri_util.h"
+ #include "pipe/p_screen.h"
+ #if defined(GLX_DIRECT_RENDERING)
++#if !defined(__aether__)
+ #include <dlfcn.h>
++#endif
+ #endif
+ 
+ #define __GLX_MIN_CONFIG_PROPS	18
+--- a/src/glx/glxhash.c
++++ b/src/glx/glxhash.c
+@@ -88,21 +88,7 @@
+ 
+ #define HASH_ALLOC malloc
+ #define HASH_FREE  free
+-#ifndef HAVE_RANDOM_R
+-#define HASH_RANDOM_DECL   char *ps, rs[256]
+-#define HASH_RANDOM_INIT(seed)   ps = initstate(seed, rs, sizeof(rs))
+-#define HASH_RANDOM      random()
+-#define HASH_RANDOM_DESTROY   setstate(ps)
+-#else
+-#define HASH_RANDOM_DECL   struct random_data rd; int32_t rv; char rs[256]
+-#define HASH_RANDOM_INIT(seed)               \
+-   do {                        \
+-      (void) memset(&rd, 0, sizeof(rd));         \
+-      (void) initstate_r(seed, rs, sizeof(rs), &rd);      \
+-   } while(0)
+-#define HASH_RANDOM             ((void) random_r(&rd, &rv), rv)
+-#define HASH_RANDOM_DESTROY
+-#endif
++#include "util/hash_table.h"
+ 
+ typedef struct __glxHashBucket
+ {
+@@ -126,27 +112,7 @@
+ static unsigned long
+ HashHash(unsigned long key)
+ {
+-   unsigned long hash = 0;
+-   unsigned long tmp = key;
+-   static int init = 0;
+-   static unsigned long scatter[256];
+-   int i;
+-
+-   if (!init) {
+-      HASH_RANDOM_DECL;
+-      HASH_RANDOM_INIT(37);
+-      for (i = 0; i < 256; i++)
+-         scatter[i] = HASH_RANDOM;
+-      HASH_RANDOM_DESTROY;
+-      ++init;
+-   }
+-
+-   while (tmp) {
+-      hash = (hash << 1) + scatter[tmp & 0xff];
+-      tmp >>= 8;
+-   }
+-
+-   hash %= HASH_SIZE;
++   unsigned long hash = _mesa_hash_data(&key, sizeof(key)) % HASH_SIZE;
+ #if HASH_DEBUG
+    printf("Hash(%d) = %d\n", key, hash);
+ #endif
+--- a/src/loader/loader.c
++++ b/src/loader/loader.c
+@@ -26,7 +26,9 @@
+  *    Rob Clark <robclark@freedesktop.org>
+  */
+ 
++#if !defined(__aether__)
+ #include <dlfcn.h>
++#endif
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <sys/stat.h>
+@@ -878,6 +880,7 @@
+ 
+    return ret;
+ }
++#if !defined(__aether__)
+ /**
+  * Opens a driver or backend using its name, returning the library handle.
+  *
+@@ -946,3 +949,4 @@
+ 
+    return driver;
+ }
++#endif
+--- a/src/mesa/state_tracker/st_manager.c
++++ b/src/mesa/state_tracker/st_manager.c
+@@ -801,6 +801,8 @@
+ 
+    if (flags & ST_FLUSH_END_OF_FRAME)
+       pipe_flags |= PIPE_FLUSH_END_OF_FRAME;
++   if (flags & ST_FLUSH_DEFERRED)
++      pipe_flags |= PIPE_FLUSH_DEFERRED;
+    if (flags & ST_FLUSH_FENCE_FD)
+       pipe_flags |= PIPE_FLUSH_FENCE_FD;
+ 
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -161,7 +161,7 @@
+   subdir('egl')
+ endif
+ if with_gallium
+-  if with_glx == 'dri' or with_platform_x11
++  if host_machine.system() != 'aether' and (with_glx == 'dri' or with_platform_x11)
+     subdir('gallium/targets/dril')
+   endif
+ endif
+--- a/src/util/anon_file.c
++++ b/src/util/anon_file.c
+@@ -31,7 +31,20 @@
+ #include "anon_file.h"
+ #include "detect_os.h"
+ 
+-#ifndef _WIN32
++#if DETECT_OS_AETHER
++#include <errno.h>
++#include <port-ipc.h>
++
++int
++os_create_anonymous_file(int64_t size, const char *debug_name)
++{
++   if (size <= 0 || (uint64_t)size > SIZE_MAX) {
++      errno = EINVAL;
++      return -1;
++   }
++   return port_memory_create((size_t)size);
++}
++#elif !defined(_WIN32)
+ 
+ #include <unistd.h>
+ #include <fcntl.h>
+--- a/src/util/detect_os.h
++++ b/src/util/detect_os.h
+@@ -14,6 +14,12 @@
+ 
+ #ifndef DETECT_OS_H
+ #define DETECT_OS_H
++
++#if defined(__aether__)
++#define DETECT_OS_AETHER 1
++#else
++#define DETECT_OS_AETHER 0
++#endif
+ 
+ #if defined(__linux__)
+ #define DETECT_OS_LINUX 1
+--- a/src/util/futex.c
++++ b/src/util/futex.c
+@@ -26,7 +26,34 @@
+ 
+ #if UTIL_FUTEX_SUPPORTED
+ 
+-#if defined(HAVE_LINUX_FUTEX_H)
++#if defined(__aether__)
++#include <aether/ipc.h>
++#include <aether/syscall.h>
++#include <errno.h>
++
++int futex_wake(uint32_t *addr, int32_t count)
++{
++   return aether_futex_wake(addr, count);
++}
++
++int futex_wait(uint32_t *addr, int32_t value, const struct timespec *timeout)
++{
++   uint64_t until = AETHER_WAIT_FOREVER;
++   if (timeout) {
++      if (timeout->tv_sec < 0)
++         until = 0;
++      else if ((uint64_t)timeout->tv_sec <= (UINT64_MAX - timeout->tv_nsec) / 1000000000)
++         until = (uint64_t)timeout->tv_sec * 1000000000 + timeout->tv_nsec;
++   }
++   int status = aether_futex_wait(addr, value, until);
++   if (status == AETHER_OK)
++      return 0;
++   errno = status == AETHER_TIMED_OUT ? ETIMEDOUT :
++           status == AETHER_BUSY ? EAGAIN : EINTR;
++   return -1;
++}
++
++#elif defined(HAVE_LINUX_FUTEX_H)
+ 
+ #include <limits.h>
+ #include <stdint.h>
+--- a/src/util/futex.h
++++ b/src/util/futex.h
+@@ -29,7 +29,7 @@
+ #else
+ #if defined(HAVE_LINUX_FUTEX_H) && defined(__linux__)
+ #define UTIL_FUTEX_SUPPORTED 1
+-#elif defined(__FreeBSD__)
++#elif defined(__FreeBSD__) || defined(__aether__)
+ #define UTIL_FUTEX_SUPPORTED 1
+ #elif defined(__OpenBSD__)
+ #define UTIL_FUTEX_SUPPORTED 1
+--- a/src/util/log.c
++++ b/src/util/log.c
+@@ -31,9 +31,10 @@
+ #include "util/ralloc.h"
+ #include "util/u_debug.h"
+ 
++#include "util/u_process.h"
++
+ #if DETECT_OS_POSIX
+ #include <syslog.h>
+-#include "util/u_process.h"
+ #endif
+ 
+ #if DETECT_OS_ANDROID
+--- a/src/util/meson.build
++++ b/src/util/meson.build
+@@ -178,11 +178,15 @@
+   'vma.c',
+   'vma.h',
+   'xxhash.h',
+-  'mesa_cache_db.c',
+-  'mesa_cache_db.h',
+-  'mesa_cache_db_multipart.c',
+-  'mesa_cache_db_multipart.h',
+-)
++)
++if with_shader_cache
++  files_mesa_util += files(
++    'mesa_cache_db.c',
++    'mesa_cache_db.h',
++    'mesa_cache_db_multipart.c',
++    'mesa_cache_db_multipart.h',
++  )
++endif
+ 
+ libmesa_util_links = []
+ 
+--- a/src/util/os_misc.c
++++ b/src/util/os_misc.c
+@@ -60,7 +60,7 @@
+ #  include <unistd.h>
+ #  include <android/log.h>
+ #  include <sys/system_properties.h>
+-#elif DETECT_OS_LINUX || DETECT_OS_CYGWIN || DETECT_OS_SOLARIS || DETECT_OS_HURD || DETECT_OS_MANAGARM
++#elif DETECT_OS_LINUX || DETECT_OS_CYGWIN || DETECT_OS_SOLARIS || DETECT_OS_HURD || DETECT_OS_MANAGARM || DETECT_OS_AETHER
+ #  include <unistd.h>
+ #elif DETECT_OS_OPENBSD || DETECT_OS_FREEBSD
+ #  include <sys/resource.h>
+@@ -424,7 +424,14 @@
+ bool
+ os_get_available_system_memory(uint64_t *size)
+ {
+-#if DETECT_OS_LINUX
++#if DETECT_OS_AETHER
++   const long pages = sysconf(_SC_AVPHYS_PAGES);
++   const long page_size = sysconf(_SC_PAGESIZE);
++   if (pages < 0 || page_size <= 0)
++      return false;
++   *size = (uint64_t)pages * page_size;
++   return true;
++#elif DETECT_OS_LINUX
+    char *meminfo = os_read_file("/proc/meminfo", NULL);
+    if (!meminfo)
+       return false;
+--- a/src/util/os_time.c
++++ b/src/util/os_time.c
+@@ -40,7 +40,7 @@
+ #include "util/u_atomic.h"
+ #include "util/u_overflow.h"
+ 
+-#if DETECT_OS_POSIX_LITE
++#if DETECT_OS_POSIX_LITE || DETECT_OS_AETHER
+ #  include <unistd.h> /* usleep */
+ #  include <time.h> /* timeval */
+ #  include <sys/time.h> /* timeval */
+@@ -86,6 +86,9 @@
+    time.tv_nsec = (usecs % 1000000) * 1000;
+    while (clock_nanosleep(CLOCK_MONOTONIC, 0, &time, &time) == EINTR);
+ 
++#elif DETECT_OS_AETHER
++   struct timespec time = {usecs / 1000000, (usecs % 1000000) * 1000};
++   while (nanosleep(&time, &time) < 0 && errno == EINTR);
+ #elif DETECT_OS_POSIX
+    usleep(usecs);
+ 
+--- a/src/util/u_process.c
++++ b/src/util/u_process.c
+@@ -95,7 +95,7 @@
+ 
+    return strdup(program_invocation_name);
+ }
+-#elif defined(HAVE_PROGRAM_INVOCATION_NAME)
++#elif defined(HAVE_PROGRAM_INVOCATION_NAME) || DETECT_OS_AETHER
+ static char *
+ __getProgramName()
+ {
+--- a/src/util/u_thread.c
++++ b/src/util/u_thread.c
+@@ -176,7 +176,9 @@
+ int64_t
+ util_thread_get_time_nano(thrd_t thread)
+ {
+-#if defined(HAVE_PTHREAD) && !defined(__APPLE__) && !defined(__HAIKU__) && !defined(__managarm__)
++#if DETECT_OS_AETHER
++   return port_thread_runtime(thread);
++#elif defined(HAVE_PTHREAD) && !defined(__APPLE__) && !defined(__HAIKU__) && !defined(__managarm__)
+    struct timespec ts;
+    clockid_t cid;
+ 
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -124,7 +124,10 @@
+ 
+ vn_libs = []
+ 
+-if not with_platform_windows
++if host_machine.system() == 'aether'
++  libvn_files += files('vn_renderer_aether.c')
++  vn_link_args += ['-ldrmdrv', '-l:libdriver.so.1', '-l:libdevice.so.1']
++elif not with_platform_windows
+   libvn_files += files('vn_renderer_vtest.c')
+ endif
+ 
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -51,6 +51,17 @@
+ 
+ #if DETECT_OS_WINDOWS
+ #include <processthreadsapi.h>
++#elif defined(__aether__)
++#include "drm-uapi/drm_fourcc.h"
++#include <poll.h>
++#include <fcntl.h>
++#include <unistd.h>
++static inline bool sync_valid_fd(int fd) { return fcntl(fd, F_GETFD) >= 0; }
++static inline int sync_wait(int fd, int timeout)
++{
++   struct pollfd event = { .fd = fd, .events = POLLIN };
++   return poll(&event, 1, timeout) == 1 && (event.revents & POLLIN) ? 0 : -1;
++}
+ #else
+ #include <sys/syscall.h>
+ 
+@@ -642,7 +653,7 @@
+ static inline pid_t
+ vn_gettid(void)
+ {
+-#if DETECT_OS_ANDROID
++#if DETECT_OS_ANDROID || defined(__aether__)
+    return gettid();
+ #elif DETECT_OS_FREEBSD
+    return syscall(SYS_thr_self);
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -225,12 +225,20 @@
+                          const VkAllocationCallbacks *alloc,
+                          struct vn_renderer **renderer);
+ 
++#ifdef __aether__
++VkResult vn_renderer_create_aether(struct vn_instance *,
++                                   const VkAllocationCallbacks *,
++                                   struct vn_renderer **);
++#endif
++
+ static inline VkResult
+ vn_renderer_create(struct vn_instance *instance,
+                    const VkAllocationCallbacks *alloc,
+                    struct vn_renderer **renderer)
+ {
+-#ifdef HAVE_LIBDRM
++#ifdef __aether__
++   return vn_renderer_create_aether(instance, alloc, renderer);
++#elif defined(HAVE_LIBDRM)
+    VkResult result;
+    if (VN_DEBUG(VTEST)) {
+       result = vn_renderer_create_vtest(instance, alloc, renderer);
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -340,7 +340,7 @@
+     * VK_MESA_VENUS_PROTOCOL_SPEC_VERSION >= 2  */
+    int prio = 0;
+    bool ring_priority = false;
+-#if !DETECT_OS_WINDOWS
++#if !DETECT_OS_WINDOWS && !defined(__aether__)
+    if (instance->renderer->info.vk_mesa_venus_protocol_spec_version >= 2) {
+       errno = 0;
+       prio = getpriority(PRIO_PROCESS, 0);
+--- a/src/vulkan/runtime/vk_instance.c
++++ b/src/vulkan/runtime/vk_instance.c
+@@ -38,7 +38,7 @@
+ #include "compiler/glsl_types.h"
+ #endif
+ 
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__aether__)
+ #include "dlfcn.h"
+ #endif
+ 
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -22,7 +22,9 @@
+  */
+ 
+ #include <X11/Xlib-xcb.h>
++#ifdef HAVE_X11_DRM
+ #include <X11/xshmfence.h>
++#endif
+ #define XK_MISCELLANY
+ #define XK_LATIN1
+ #include <X11/keysymdef.h>

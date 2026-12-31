@@ -10,6 +10,11 @@
 #define _SC_CLK_TCK 1
 #define _SC_PAGESIZE 2
 #define _SC_OPEN_MAX 3
+#define _SC_NPROCESSORS_ONLN 4
+#define _SC_NPROCESSORS_CONF 5
+#define _SC_PHYS_PAGES 6
+#define _SC_AVPHYS_PAGES 7
+int getpagesize(void);
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
@@ -31,7 +36,9 @@ int rmdir(const char *);
 ssize_t readlink(const char *, char *, size_t);
 int ftruncate(int, off_t);
 int pipe(int *);
+int pipe2(int *, int);
 pid_t getpid(void);
+pid_t gettid(void);
 pid_t getppid(void);
 pid_t getpgrp(void);
 pid_t fork(void);
@@ -51,3 +58,4 @@ gid_t getegid(void);
 int getgroups(int, gid_t *);
 int setuid(uid_t);
 int setgid(gid_t);
+ssize_t pread(int, void *, size_t, off_t);

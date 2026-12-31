@@ -1,0 +1,136 @@
+--- a/fccache.c
++++ b/fccache.c
+@@ -70,7 +70,7 @@
+                       FcConfig      *config)
+ {
+     FcBool ret = FcTrue;
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__aether__)
+     const FcChar8 *sysroot;
+     FcChar8       *target, *d;
+     struct stat    statb;
+@@ -1976,78 +1976,30 @@
+     return ret;
+ }
+ 
++/* Serialize directory scans with a session lease. The bus retires
++ * it on close, including when a process dies during a cache rebuild. */
++#include <port-ipc.h>
+ int
+-FcDirCacheLock (const FcChar8 *dir,
+-                FcConfig      *config)
+-{
+-    FcChar8       *cache_hashed = NULL;
+-    FcChar8        cache_base[CACHEBASE_LEN];
+-    FcStrList     *list;
+-    FcChar8       *cache_dir;
+-    const FcChar8 *sysroot = FcConfigGetSysRoot (config);
+-    int            fd = -1;
+-
+-    if (!FcDirCacheBasenameMD5 (config, dir, cache_base))
+-	return -1;
+-    list = FcStrListCreate (config->cacheDirs);
+-    if (!list)
+-	return -1;
+-
+-    while ((cache_dir = FcStrListNext (list))) {
+-	if (sysroot)
+-	    cache_hashed = FcStrBuildFilename (sysroot, cache_dir, cache_base, NULL);
+-	else
+-	    cache_hashed = FcStrBuildFilename (cache_dir, cache_base, NULL);
+-	if (!cache_hashed)
+-	    break;
+-	fd = FcOpen ((const char *)cache_hashed, O_RDWR);
+-	FcStrFree (cache_hashed);
+-	/* No caches in that directory. simply retry with another one */
+-	if (fd != -1) {
+-#if defined(_WIN32)
+-	    if (_locking (fd, _LK_LOCK, 1) == -1)
+-		goto bail;
+-#else
+-	    struct flock fl;
+-
+-	    fl.l_type = F_WRLCK;
+-	    fl.l_whence = SEEK_SET;
+-	    fl.l_start = 0;
+-	    fl.l_len = 0;
+-	    fl.l_pid = getpid();
+-	    if (fcntl (fd, F_SETLKW, &fl) == -1)
+-		goto bail;
+-#endif
+-	    break;
+-	}
+-    }
+-    FcStrListDone (list);
++FcDirCacheLock (const FcChar8 *dir, FcConfig *config)
++{
++    FcChar8 basename[CACHEBASE_LEN];
++    if (!FcDirCacheBasenameMD5 (config, dir, basename))
++        return -1;
++    char *name;
++    if (asprintf (&name, "fc/%.32s", basename + 1) < 0)
++        return -1;
++    int fd;
++    while ((fd = port_listen (name)) < 0 && errno == EEXIST)
++        usleep (1000);
++    free (name);
+     return fd;
+-bail:
+-    FcStrListDone (list);
+-    if (fd != -1)
+-	close (fd);
+-    return -1;
+ }
+ 
+ void
+ FcDirCacheUnlock (int fd)
+ {
+-    if (fd != -1) {
+-#if defined(_WIN32)
+-	_locking (fd, _LK_UNLCK, 1);
+-#else
+-	struct flock fl;
+-
+-	fl.l_type = F_UNLCK;
+-	fl.l_whence = SEEK_SET;
+-	fl.l_start = 0;
+-	fl.l_len = 0;
+-	fl.l_pid = getpid();
+-	fcntl (fd, F_SETLK, &fl);
+-#endif
+-	close (fd);
+-    }
++    if (fd >= 0)
++        close (fd);
+ }
+ 
+ /*
+--- a/fcstr.c
++++ b/fcstr.c
+@@ -1192,24 +1192,8 @@
+ FcChar8 *
+ FcStrRealPath (const FcChar8 *path)
+ {
+-    char  resolved_name[FC_PATH_MAX + 1];
+-    char *resolved_ret;
+-
+-    if (!path)
+-	return NULL;
+-
+-#ifndef _WIN32
+-    resolved_ret = realpath ((const char *)path, resolved_name);
+-#else
+-    if (GetFullPathNameA ((LPCSTR)path, FC_PATH_MAX, resolved_name, NULL) == 0) {
+-	fprintf (stderr, "Fontconfig warning: GetFullPathNameA failed.\n");
+-	return NULL;
+-    }
+-    resolved_ret = resolved_name;
+-#endif
+-    if (resolved_ret)
+-	path = (FcChar8 *)resolved_ret;
+-    return FcStrCopyFilename (path);
++    /* The tree service resolves symbolic links at lookup time. */
++    return path ? FcStrCopyFilename (path) : NULL;
+ }
+ 
+ static FcChar8 *

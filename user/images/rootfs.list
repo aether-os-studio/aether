@@ -1,0 +1,5 @@
+include runtime.list
+dir /tmp 1777
+file /sbin/init.elf @sysroot/sbin/init.elf
+template /etc/aether/init.conf @repo/user/images/init.conf 0644
+include applications.list

@@ -1,0 +1,469 @@
+--- a/clients/window.c
++++ b/clients/window.c
+@@ -38,8 +38,8 @@
+ #include <time.h>
+ #include <cairo.h>
+ #include <sys/mman.h>
+-#include <sys/epoll.h>
+-#include <sys/timerfd.h>
++#include <port-ipc.h>
++#include <port-watch.h>
+ #include <stdbool.h>
+ 
+ 
+@@ -105,7 +105,7 @@
+ 	uint32_t display_fd_events;
+ 	struct task display_task;
+ 
+-	int epoll_fd;
++	int watch;
+ 	struct wl_list deferred_list;
+ 
+ 	int running;
+@@ -1312,16 +1312,16 @@
+ };
+ 
+ static const char *move_draggings[] = {
+-	"dnd-move"
++	"dnd-move", "move", "grabbing"
+ };
+ 
+ static const char *copy_draggings[] = {
+-	"dnd-copy"
++	"dnd-copy", "copy"
+ };
+ 
+ static const char *forbidden_draggings[] = {
+ 	"dnd-none",
+-	"dnd-no-drop"
++	"dnd-no-drop", "no-drop", "not-allowed"
+ };
+ 
+ struct cursor_alternatives {
+@@ -4174,7 +4174,7 @@
+ 	offer->user_data = user_data;
+ 
+ 	display_watch_fd(offer->input->display,
+-			 offer->fd, EPOLLIN, &offer->io_task);
++			 offer->fd, POLLIN, &offer->io_task);
+ }
+ 
+ void
+@@ -6912,17 +6912,16 @@
+ {
+ 	struct display *display =
+ 		container_of(task, struct display, display_task);
+-	struct epoll_event ep;
+ 	int ret;
+ 
+ 	display->display_fd_events = events;
+ 
+-	if (events & EPOLLERR || events & EPOLLHUP) {
++	if (events & POLLERR || events & POLLHUP) {
+ 		display_exit(display);
+ 		return;
+ 	}
+ 
+-	if (events & EPOLLIN) {
++	if (events & POLLIN) {
+ 		ret = wl_display_read_events(display->display);
+ 		display->display_fd_was_read = true;
+ 		if (ret == -1) {
+@@ -6931,13 +6930,11 @@
+ 		}
+ 	}
+ 
+-	if (events & EPOLLOUT) {
++	if (events & POLLOUT) {
+ 		ret = wl_display_flush(display->display);
+ 		if (ret == 0) {
+-			ep.events = EPOLLIN | EPOLLERR | EPOLLHUP;
+-			ep.data.ptr = &display->display_task;
+-			epoll_ctl(display->epoll_fd, EPOLL_CTL_MOD,
+-				  display->display_fd, &ep);
++			port_watch_change(display->watch, display->display_fd,
++					  POLLIN, &display->display_task);
+ 		} else if (ret == -1 && errno != EAGAIN) {
+ 			display_exit(display);
+ 			return;
+@@ -6983,10 +6980,16 @@
+ 		return NULL;
+ 	}
+ 
+-	d->epoll_fd = os_epoll_create_cloexec();
++	d->watch = port_watch_create();
++	if (d->watch < 0) {
++		xkb_context_unref(d->xkb_context);
++		wl_display_disconnect(d->display);
++		free(d);
++		return NULL;
++	}
+ 	d->display_fd = wl_display_get_fd(d->display);
+ 	d->display_task.run = handle_display_data;
+-	display_watch_fd(d, d->display_fd, EPOLLIN | EPOLLERR | EPOLLHUP,
++	display_watch_fd(d, d->display_fd, POLLIN | POLLERR | POLLHUP,
+ 			 &d->display_task);
+ 
+ 	d->registry = wl_display_get_registry(d->display);
+@@ -7008,6 +7011,7 @@
+ 
+ 	init_dummy_surface(d);
+ 
++	d->running = 1;
+ 	return d;
+ }
+ 
+@@ -7093,10 +7097,10 @@
+ 		wl_compositor_destroy(display->compositor);
+ 	wl_registry_destroy(display->registry);
+ 
+-	close(display->epoll_fd);
+-
+-	if (!(display->display_fd_events & EPOLLERR) &&
+-	    !(display->display_fd_events & EPOLLHUP))
++	close(display->watch);
++
++	if (!(display->display_fd_events & POLLERR) &&
++	    !(display->display_fd_events & POLLHUP))
+ 		wl_display_flush(display->display);
+ 
+ 	wl_display_disconnect(display->display);
+@@ -7178,17 +7182,13 @@
+ display_watch_fd(struct display *display,
+ 		 int fd, uint32_t events, struct task *task)
+ {
+-	struct epoll_event ep;
+-
+-	ep.events = events;
+-	ep.data.ptr = task;
+-	epoll_ctl(display->epoll_fd, EPOLL_CTL_ADD, fd, &ep);
++	port_watch_add(display->watch, fd, events, task);
+ }
+ 
+ void
+ display_unwatch_fd(struct display *display, int fd)
+ {
+-	epoll_ctl(display->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
++	port_watch_remove(display->watch, fd);
+ }
+ 
+ static void
+@@ -7204,72 +7204,61 @@
+ 	}
+ }
+ 
++static void
++record_event(void *out, size_t index, const struct port_event *ready)
++{
++	((struct port_event *)out)[index] = *ready;
++}
++
++int
++display_dispatch(struct display *display, const struct timespec *timeout)
++{
++	struct port_event event;
++	int count, ret;
++
++	/* Client callbacks may read the same display on a private event queue.
++	 * Run them before preparing a read on the toolkit's default queue. */
++	run_deferred_tasks(display);
++	while (wl_display_prepare_read(display->display) < 0) {
++		if (wl_display_dispatch_pending(display->display) < 0)
++			return -1;
++		run_deferred_tasks(display);
++	}
++	if (!display->running) {
++		wl_display_cancel_read(display->display);
++		return -1;
++	}
++
++	ret = wl_display_flush(display->display);
++	if (ret < 0 && errno == EAGAIN) {
++		port_watch_change(display->watch, display->display_fd,
++				  POLLIN | POLLOUT, &display->display_task);
++	} else if (ret < 0) {
++		wl_display_cancel_read(display->display);
++		return -1;
++	}
++
++	/* A callback can remove another task. Resolve each ready member
++	 * against the live watch after the previous callback has run. */
++	count = port_watch_wait(display->watch, record_event, &event, 1, timeout);
++	display->display_fd_was_read = false;
++	if (count > 0) {
++		struct task *task = event.data;
++		task->run(task, event.events);
++	} else if (count < 0 && errno == EINTR) {
++		count = 0;
++	}
++	if (!display->display_fd_was_read)
++		wl_display_cancel_read(display->display);
++	return display->running ? count : -1;
++}
++
+ void
+ display_run(struct display *display)
+ {
+-	struct task *task;
+-	struct epoll_event ep[16];
+-	int i, count, ret;
+-
+ 	display->running = 1;
+-	while (1) {
+-		/*
+-		 * Run the deferred tasks at least once. The loop below also run
+-		 * deferred tasks, but it will handle the deferred tasks created
+-		 * by the Wayland event handlers. With this call we make sure
+-		 * that deferred tasks will run even if there are no Wayland
+-		 * events to dispatch.
+-		 */
+-		run_deferred_tasks(display);
+-
+-		/*
+-		 * wl_display_prepare_read() fails until the default queue is
+-		 * empty. So we loop dispatching Wayland events and also running
+-		 * the deferred tasks that the Wayland event handlers may
+-		 * create. We do that until wl_display_prepare_read() succeeds.
+-		 * It is important to handle both the Wayland events and the
+-		 * deferred tasks before wl_display_prepare_read() succeeds, as
+-		 * the Wayland event handlers or the deferred tasks may lead to
+-		 * functions that try reading from the display fd (with
+-		 * wl_display_prepare_read() as well). That would cause a
+-		 * deadlock, because we only cancel/read at the end of this main
+-		 * event loop.
+-		 */
+-		while (wl_display_prepare_read(display->display) == -1) {
+-			ret = wl_display_dispatch_pending(display->display);
+-			run_deferred_tasks(display);
+-			if (ret == -1)
+-				break;
+-		}
+-
+-		if (!display->running) {
+-			wl_display_cancel_read(display->display);
+-			break;
+-		}
+-
+-		ret = wl_display_flush(display->display);
+-		if (ret < 0 && errno == EAGAIN) {
+-			ep[0].events =
+-				EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP;
+-			ep[0].data.ptr = &display->display_task;
+-
+-			epoll_ctl(display->epoll_fd, EPOLL_CTL_MOD,
+-				  display->display_fd, &ep[0]);
+-		} else if (ret < 0) {
+-			wl_display_cancel_read(display->display);
+-			break;
+-		}
+-
+-		count = epoll_wait(display->epoll_fd,
+-				   ep, ARRAY_LENGTH(ep), -1);
+-		display->display_fd_was_read = false;
+-		for (i = 0; i < count; i++) {
+-			task = ep[i].data.ptr;
+-			task->run(task, ep[i].events);
+-		}
+-		if (!display->display_fd_was_read)
+-			wl_display_cancel_read(display->display);
+-	}
++	while (display_dispatch(display, NULL) >= 0)
++		;
+ }
+ 
+ void
+@@ -7337,10 +7326,10 @@
+ 
+ 	tt = container_of(tsk, struct toytimer, tsk);
+ 
+-	if (events != EPOLLIN)
++	if (events != POLLIN)
+ 		fprintf(stderr, "unexpected timerfd events %x\n", events);
+ 
+-	if (!(events & EPOLLIN))
++	if (!(events & POLLIN))
+ 		return;
+ 
+ 	if (read(tt->fd, &e, sizeof e) != sizeof e) {
+@@ -7362,7 +7351,7 @@
+ {
+ 	memset(tt, 0, sizeof *tt);
+ 
+-	tt->fd = timerfd_create(clock, TFD_CLOEXEC | TFD_NONBLOCK);
++	tt->fd = port_timer_create(clock);
+ 	if (tt->fd == -1) {
+ 		fprintf(stderr, "creating timer failed: %s\n",
+ 			strerror(errno));
+@@ -7372,7 +7361,7 @@
+ 	tt->display = display;
+ 	tt->callback = callback;
+ 	tt->tsk.run = toytimer_fire;
+-	display_watch_fd(display, tt->fd, EPOLLIN, &tt->tsk);
++	display_watch_fd(display, tt->fd, POLLIN, &tt->tsk);
+ }
+ 
+ void
+@@ -7388,7 +7377,7 @@
+ {
+ 	int ret;
+ 
+-	ret = timerfd_settime(tt->fd, 0, its, NULL);
++	ret = port_timer_set(tt->fd, false, its, NULL);
+ 	if (ret < 0) {
+ 		fprintf(stderr, "timer setup failed: %s\n", strerror(errno));
+ 		abort();
+--- a/clients/window.h
++++ b/clients/window.h
+@@ -143,6 +143,9 @@
+ 
+ void
+ display_unwatch_fd(struct display *display, int fd);
++
++int
++display_dispatch(struct display *display, const struct timespec *timeout);
+ 
+ void
+ display_run(struct display *d);
+--- a/clients/desktop-shell.c
++++ b/clients/desktop-shell.c
+@@ -33,7 +33,8 @@
+ #include <errno.h>
+ #include <math.h>
+ #include <cairo.h>
+-#include <sys/wait.h>
++#include <aether/syscall.h>
++#include <port-ipc.h>
+ #include <linux/input.h>
+ #include <libgen.h>
+ #include <ctype.h>
+@@ -172,16 +173,6 @@
+ static void
+ panel_add_launchers(struct panel *panel, struct desktop *desktop);
+ 
+-static void
+-sigchild_handler(int s)
+-{
+-	int status;
+-	pid_t pid;
+-
+-	while (pid = waitpid(-1, &status, WNOHANG), pid > 0)
+-		fprintf(stderr, "child %d exited\n", pid);
+-}
+-
+ static int
+ is_desktop_painted(struct desktop *desktop)
+ {
+@@ -216,25 +207,11 @@
+ static void
+ panel_launcher_activate(struct panel_launcher *widget)
+ {
+-	pid_t pid;
+-
+-	pid = fork();
+-	if (pid < 0) {
+-		fprintf(stderr, "fork failed: %s\n", strerror(errno));
+-		return;
+-	}
+-
+-	if (pid)
+-		return;
+-
+-	if (setsid() == -1)
+-		exit(EXIT_FAILURE);
+-
+-	if (execve(widget->argp[0], widget->argp, widget->envp) < 0) {
+-		fprintf(stderr, "execl '%s' failed: %s\n", widget->argp[0],
+-			strerror(errno));
+-		exit(1);
+-	}
++	aether_handle_t thread;
++	if (port_spawn(widget->argp[0], widget->argp, widget->envp, &thread) < 0)
++		fprintf(stderr, "Cannot start %s: %s\n", widget->argp[0], strerror(errno));
++	else
++		aether_destroy_handle(thread);
+ }
+ 
+ static void
+@@ -1643,6 +1620,10 @@
+ 		return -1;
+ 	}
+ 
++	/* The helper rendezvous closes immediately after connection. */
++	const char *public_display = getenv("WESTON_DISPLAY");
++	if (public_display)
++		setenv("WAYLAND_DISPLAY", public_display, 1);
+ 	display_set_user_data(desktop.display, &desktop);
+ 	display_set_global_handler(desktop.display, global_handler);
+ 	display_set_global_handler_remove(desktop.display, global_handler_remove);
+@@ -1657,7 +1638,6 @@
+ 
+ 	grab_surface_create(&desktop);
+ 
+-	signal(SIGCHLD, sigchild_handler);
+ 
+ 	display_run(desktop.display);
+ 
+--- a/clients/terminal.c
++++ b/clients/terminal.c
+@@ -36,7 +36,8 @@
+ #include <pty.h>
+ #include <ctype.h>
+ #include <cairo.h>
+-#include <sys/epoll.h>
++#include <poll.h>
++#include <sys/wait.h>
+ #include <wchar.h>
+ #include <locale.h>
+ #include <errno.h>
+@@ -3025,6 +3026,9 @@
+ {
+ 	display_unwatch_fd(terminal->display, terminal->master);
+ 	close(terminal->master);
++	if (terminal->pace_pipe >= 0)
++		close(terminal->pace_pipe);
++	while (waitpid(-1, NULL, WNOHANG) > 0) {}
+ 
+ 	cairo_scaled_font_destroy(terminal->font_bold);
+ 	cairo_scaled_font_destroy(terminal->font_normal);
+@@ -3052,13 +3056,15 @@
+ 	char buffer[256];
+ 	int len;
+ 
+-	if (events & EPOLLHUP) {
++	if ((events & POLLHUP) && !(events & POLLIN)) {
+ 		terminal_destroy(terminal);
+ 		return;
+ 	}
+ 
+ 	len = read(terminal->master, buffer, sizeof buffer);
+-	if (len < 0) {
++	if (len < 0 && (errno == EAGAIN || errno == EINTR))
++		return;
++	if (len <= 0) {
+ 		terminal_destroy(terminal);
+ 		return;
+ 	}
+@@ -3104,11 +3110,13 @@
+ 
+ 		sigaction(SIGPIPE, &oldact, NULL);
+ 
+-		if (execl(path, path, NULL)) {
++		if (execv(path, (char *const[]){ (char *)path, NULL })) {
+ 			printf("exec failed: %s\n", strerror(errno));
+ 			exit(EXIT_FAILURE);
+ 		}
+ 	} else if (pid < 0) {
++		close(pipes[0]);
++		close(pipes[1]);
+ 		fprintf(stderr, "failed to fork and create pty (%s).\n",
+ 			strerror(errno));
+ 		return -1;
+@@ -3120,7 +3128,7 @@
+ 	fcntl(master, F_SETFL, O_NONBLOCK);
+ 	terminal->io_task.run = io_handler;
+ 	display_watch_fd(terminal->display, terminal->master,
+-			 EPOLLIN | EPOLLHUP, &terminal->io_task);
++			 POLLIN | POLLHUP, &terminal->io_task);
+ 
+ 	if (option_fullscreen)
+ 		window_set_fullscreen(terminal->window, 1);

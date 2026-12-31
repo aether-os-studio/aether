@@ -27,7 +27,8 @@ int aether_display_connect(aether_handle_t endpoint, aether_handle_t reply,
 int aether_display_connect_for(aether_handle_t endpoint, aether_handle_t reply,
                                uint32_t role, uint64_t cookie,
                                uint64_t identity) {
-    if (role != AETHER_DISPLAY_CONSOLE && role != AETHER_DISPLAY_MASTER)
+    if (role != AETHER_DISPLAY_CONSOLE && role != AETHER_DISPLAY_MASTER &&
+        role != AETHER_DISPLAY_RENDER)
         return AETHER_INVALID;
     struct aether_display_control control = {.version = AETHER_DISPLAY_VERSION,
                                              .operation =

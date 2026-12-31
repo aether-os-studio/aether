@@ -29,7 +29,7 @@ link() {
     "$AETHER_LD" $AETHER_PIE_FLAGS --as-needed \
         -o "$build/$port" \
         "$lib/port-start.o" "$lib/port-entry.o" $objects -L"$lib" \
-        -l:libport.so.1 -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1
+        -l:libport.so.1 -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1 -lbuiltins
 }
 . "$recipe/build.sh"
 install -Dm755 "$build/$port" "$DESTDIR/bin/$port"

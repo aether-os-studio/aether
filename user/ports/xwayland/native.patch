@@ -1,0 +1,1913 @@
+--- a/os/connection.c
++++ b/os/connection.c
+@@ -69,11 +69,7 @@
+ #endif
+ #include <X11/X.h>
+ #include <X11/Xproto.h>
+-#define XSERV_t
+-#define TRANS_SERVER
+-#define TRANS_REOPEN
+-#include <X11/Xtrans/Xtrans.h>
+-#include <X11/Xtrans/Xtransint.h>
++#include "transport.h"
+ #include <errno.h>
+ #include <signal.h>
+ #include <stdio.h>
+@@ -81,22 +77,6 @@
+ 
+ #include <sys/stat.h>
+ 
+-#ifndef WIN32
+-#include <sys/socket.h>
+-
+-#if defined(TCPCONN)
+-#include <netinet/in.h>
+-#include <arpa/inet.h>
+-#ifdef CSRG_BASED
+-#include <sys/param.h>
+-#endif
+-#include <netinet/tcp.h>
+-#include <arpa/inet.h>
+-#endif
+-
+-#include <sys/uio.h>
+-
+-#endif                          /* WIN32 */
+ #include "misc.h"               /* for typedef of pointer */
+ #include "osdep.h"
+ #include "opaque.h"
+@@ -121,7 +101,6 @@
+ Bool NewOutputPending;          /* not yet attempted to write some new output */
+ Bool NoListenAll;               /* Don't establish any listening sockets */
+ 
+-static char dynamic_display[7]; /* display name */
+ Bool PartialNetwork;            /* continue even if unable to bind all addrs */
+ #if !defined(WIN32)
+ static pid_t ParentProcess;
+@@ -211,271 +190,51 @@
+ #endif
+ }
+ 
+-static Bool
+-TryCreateSocket(int num, int *partial)
+-{
+-    char port[20];
+-
+-    snprintf(port, sizeof(port), "%d", num);
+-
+-    return (_XSERVTransMakeAllCOTSServerListeners(port, partial,
+-                                                  &ListenTransCount,
+-                                                  &ListenTransConns) >= 0);
+-}
+-
+-/*****************
+- * CreateWellKnownSockets
+- *    At initialization, create the sockets to listen on for new clients.
+- *****************/
+-
+ void
+ CreateWellKnownSockets(void)
+ {
+-    int i;
+-    int partial = 0;
+-
+-    /* display is initialized to "0" by main(). It is then set to the display
+-     * number if specified on the command line. */
+-
+-    if (NoListenAll) {
+-        ListenTransCount = 0;
+-    }
+-    else if ((displayfd < 0) || explicit_display) {
+-        if (TryCreateSocket(atoi(display), &partial) &&
+-            ListenTransCount >= 1)
+-            if (!PartialNetwork && partial)
+-                FatalError ("Failed to establish all listening sockets");
+-    }
+-    else { /* -displayfd and no explicit display number */
+-        Bool found = 0;
+-        for (i = 0; i < 65536 - X_TCP_PORT; i++) {
+-            if (TryCreateSocket(i, &partial) && !partial) {
+-                found = 1;
+-                break;
+-            }
+-            else
+-                CloseWellKnownConnections();
+-        }
+-        if (!found)
+-            FatalError("Failed to find a socket to listen on");
+-        snprintf(dynamic_display, sizeof(dynamic_display), "%d", i);
+-        display = dynamic_display;
+-        LogSetDisplay();
+-    }
+-
+-    ListenTransFds = xallocarray(ListenTransCount, sizeof (int));
+-    if (ListenTransFds == NULL)
+-        FatalError ("Failed to create listening socket array");
+-
+-    for (i = 0; i < ListenTransCount; i++) {
+-        int fd = _XSERVTransGetConnectionNumber(ListenTransConns[i]);
+-
+-        ListenTransFds[i] = fd;
+-        _XSERVTransSetOption(ListenTransConns[i], TRANS_CLOSEONEXEC, 0);
+-        SetNotifyFd(fd, EstablishNewConnections, X_NOTIFY_READ, NULL);
+-
+-        if (!_XSERVTransIsLocal(ListenTransConns[i]))
+-            DefineSelf (fd);
+-    }
+-
+-    if (ListenTransCount == 0 && !NoListenAll)
+-        FatalError
+-            ("Cannot establish any listening sockets - Make sure an X server isn't already running");
+-
+-#if !defined(WIN32)
+     OsSignal(SIGPIPE, SIG_IGN);
+     OsSignal(SIGHUP, AutoResetServer);
+-#endif
+     OsSignal(SIGINT, GiveUp);
+     OsSignal(SIGTERM, GiveUp);
+-    ResetHosts(display);
+-
+     InitParentProcess();
+-
+-#ifdef XDMCP
+-    XdmcpInit();
+-#endif
++    if (!NoListenAll)
++        xwl_listen();
++}
++
++void
++xwl_listen(void)
++{
++    char *name;
++    if (asprintf(&name, "x11/%s", display) < 0)
++        FatalError("Cannot allocate X11 service name");
++    int fd = port_listen(name);
++    if (fd < 0)
++        FatalError("Cannot publish %s (%d)", name, errno);
++    free(name);
++    ListenOnOpenFD(fd, FALSE);
+ }
+ 
+ void
+ ResetWellKnownSockets(void)
+ {
+-    int i;
+-
+     ResetOsBuffers();
+-
+-    for (i = 0; i < ListenTransCount; i++) {
+-        int status = _XSERVTransResetListener(ListenTransConns[i]);
+-
+-        if (status != TRANS_RESET_NOOP) {
+-            if (status == TRANS_RESET_FAILURE) {
+-                /*
+-                 * ListenTransConns[i] freed by xtrans.
+-                 * Remove it from out list.
+-                 */
+-
+-                RemoveNotifyFd(ListenTransFds[i]);
+-                ListenTransFds[i] = ListenTransFds[ListenTransCount - 1];
+-                ListenTransConns[i] = ListenTransConns[ListenTransCount - 1];
+-                ListenTransCount -= 1;
+-                i -= 1;
+-            }
+-            else if (status == TRANS_RESET_NEW_FD) {
+-                /*
+-                 * A new file descriptor was allocated (the old one was closed)
+-                 */
+-
+-                int newfd = _XSERVTransGetConnectionNumber(ListenTransConns[i]);
+-
+-                ListenTransFds[i] = newfd;
+-            }
+-        }
+-    }
+-    for (i = 0; i < ListenTransCount; i++)
+-        SetNotifyFd(ListenTransFds[i], EstablishNewConnections, X_NOTIFY_READ,
+-                    NULL);
+-
+-    ResetAuthorization();
+-    ResetHosts(display);
+-    /*
+-     * restart XDMCP
+-     */
+-#ifdef XDMCP
+-    XdmcpReset();
+-#endif
++    for (int i = 0; i < ListenTransCount; ++i)
++        SetNotifyFd(ListenTransFds[i], EstablishNewConnections, X_NOTIFY_READ, NULL);
+ }
+ 
+ void
+ CloseWellKnownConnections(void)
+ {
+-    int i;
+-
+-    for (i = 0; i < ListenTransCount; i++) {
+-        if (ListenTransConns[i] != NULL) {
+-            _XSERVTransClose(ListenTransConns[i]);
+-            ListenTransConns[i] = NULL;
+-            if (ListenTransFds != NULL)
+-                RemoveNotifyFd(ListenTransFds[i]);
+-        }
+-    }
++    for (int i = 0; i < ListenTransCount; ++i) {
++        RemoveNotifyFd(ListenTransFds[i]);
++        xwl_close(ListenTransConns[i]);
++    }
++    free(ListenTransConns);
++    free(ListenTransFds);
++    ListenTransConns = NULL;
++    ListenTransFds = NULL;
+     ListenTransCount = 0;
+-}
+-
+-static void
+-AuthAudit(ClientPtr client, Bool letin,
+-          struct sockaddr *saddr, int len,
+-          unsigned int proto_n, char *auth_proto, int auth_id)
+-{
+-    char addr[128];
+-    char client_uid_string[64];
+-    LocalClientCredRec *lcc;
+-
+-#ifdef XSERVER_DTRACE
+-    pid_t client_pid = -1;
+-    zoneid_t client_zid = -1;
+-#endif
+-
+-    if (!len)
+-        strlcpy(addr, "local host", sizeof(addr));
+-    else
+-        switch (saddr->sa_family) {
+-        case AF_UNSPEC:
+-#if defined(UNIXCONN) || defined(LOCALCONN)
+-        case AF_UNIX:
+-#endif
+-            strlcpy(addr, "local host", sizeof(addr));
+-            break;
+-#if defined(TCPCONN)
+-        case AF_INET:{
+-#if defined(HAVE_INET_NTOP)
+-            char ipaddr[INET_ADDRSTRLEN];
+-
+-            inet_ntop(AF_INET, &((struct sockaddr_in *) saddr)->sin_addr,
+-                      ipaddr, sizeof(ipaddr));
+-#else
+-            const char *ipaddr =
+-                inet_ntoa(((struct sockaddr_in *) saddr)->sin_addr);
+-#endif
+-            snprintf(addr, sizeof(addr), "IP %s", ipaddr);
+-        }
+-            break;
+-#if defined(IPv6)
+-        case AF_INET6:{
+-            char ipaddr[INET6_ADDRSTRLEN];
+-
+-            inet_ntop(AF_INET6, &((struct sockaddr_in6 *) saddr)->sin6_addr,
+-                      ipaddr, sizeof(ipaddr));
+-            snprintf(addr, sizeof(addr), "IP %s", ipaddr);
+-        }
+-            break;
+-#endif
+-#endif
+-        default:
+-            strlcpy(addr, "unknown address", sizeof(addr));
+-        }
+-
+-    if (GetLocalClientCreds(client, &lcc) != -1) {
+-        int slen;               /* length written to client_uid_string */
+-
+-        strcpy(client_uid_string, " ( ");
+-        slen = 3;
+-
+-        if (lcc->fieldsSet & LCC_UID_SET) {
+-            snprintf(client_uid_string + slen,
+-                     sizeof(client_uid_string) - slen,
+-                     "uid=%ld ", (long) lcc->euid);
+-            slen = strlen(client_uid_string);
+-        }
+-
+-        if (lcc->fieldsSet & LCC_GID_SET) {
+-            snprintf(client_uid_string + slen,
+-                     sizeof(client_uid_string) - slen,
+-                     "gid=%ld ", (long) lcc->egid);
+-            slen = strlen(client_uid_string);
+-        }
+-
+-        if (lcc->fieldsSet & LCC_PID_SET) {
+-#ifdef XSERVER_DTRACE
+-            client_pid = lcc->pid;
+-#endif
+-            snprintf(client_uid_string + slen,
+-                     sizeof(client_uid_string) - slen,
+-                     "pid=%ld ", (long) lcc->pid);
+-            slen = strlen(client_uid_string);
+-        }
+-
+-        if (lcc->fieldsSet & LCC_ZID_SET) {
+-#ifdef XSERVER_DTRACE
+-            client_zid = lcc->zoneid;
+-#endif
+-            snprintf(client_uid_string + slen,
+-                     sizeof(client_uid_string) - slen,
+-                     "zoneid=%ld ", (long) lcc->zoneid);
+-            slen = strlen(client_uid_string);
+-        }
+-
+-        snprintf(client_uid_string + slen, sizeof(client_uid_string) - slen,
+-                 ")");
+-        FreeLocalClientCreds(lcc);
+-    }
+-    else {
+-        client_uid_string[0] = '\0';
+-    }
+-
+-#ifdef XSERVER_DTRACE
+-    XSERVER_CLIENT_AUTH(client->index, addr, client_pid, client_zid);
+-#endif
+-    if (auditTrailLevel > 1) {
+-        if (proto_n)
+-            AuditF("client %d %s from %s%s\n  Auth name: %.*s ID: %d\n",
+-                   client->index, letin ? "connected" : "rejected", addr,
+-                   client_uid_string, (int) proto_n, auth_proto, auth_id);
+-        else
+-            AuditF("client %d %s from %s%s\n",
+-                   client->index, letin ? "connected" : "rejected", addr,
+-                   client_uid_string);
+-
+-    }
+ }
+ 
+ XID
+@@ -512,68 +271,11 @@
+                  unsigned int string_n, char *auth_string)
+ {
+     OsCommPtr priv;
+-    Xtransaddr *from = NULL;
+-    int family;
+-    int fromlen;
+-    XID auth_id;
+-    const char *reason = NULL;
+-    XtransConnInfo trans_conn;
+-
+     priv = (OsCommPtr) client->osPrivate;
+-    trans_conn = priv->trans_conn;
+-
+-    /* Allow any client to connect without authorization on a launchd socket,
+-       because it is securely created -- this prevents a race condition on launch */
+-    if (trans_conn->flags & TRANS_NOXAUTH) {
+-        auth_id = (XID) 0L;
+-    }
+-    else {
+-        auth_id =
+-            CheckAuthorization(proto_n, auth_proto, string_n, auth_string,
+-                               client, &reason);
+-    }
+-
+-    if (auth_id == (XID) ~0L) {
+-        if (_XSERVTransGetPeerAddr(trans_conn, &family, &fromlen, &from) != -1) {
+-            if (InvalidHost((struct sockaddr *) from, fromlen, client))
+-                AuthAudit(client, FALSE, (struct sockaddr *) from,
+-                          fromlen, proto_n, auth_proto, auth_id);
+-            else {
+-                auth_id = (XID) 0;
+-#ifdef XSERVER_DTRACE
+-                if ((auditTrailLevel > 1) || XSERVER_CLIENT_AUTH_ENABLED())
+-#else
+-                if (auditTrailLevel > 1)
+-#endif
+-                    AuthAudit(client, TRUE,
+-                              (struct sockaddr *) from, fromlen,
+-                              proto_n, auth_proto, auth_id);
+-            }
+-
+-            free(from);
+-        }
+-
+-        if (auth_id == (XID) ~0L) {
+-            if (reason)
+-                return reason;
+-            else
+-                return "Client is not authorized to connect to Server";
+-        }
+-    }
+-#ifdef XSERVER_DTRACE
+-    else if ((auditTrailLevel > 1) || XSERVER_CLIENT_AUTH_ENABLED())
+-#else
+-    else if (auditTrailLevel > 1)
+-#endif
+-    {
+-        if (_XSERVTransGetPeerAddr(trans_conn, &family, &fromlen, &from) != -1) {
+-            AuthAudit(client, TRUE, (struct sockaddr *) from, fromlen,
+-                      proto_n, auth_proto, auth_id);
+-
+-            free(from);
+-        }
+-    }
+-    priv->auth_id = auth_id;
++    /* Only authenticated local channel peers can reach this transport. */
++    if (!priv || !priv->trans_conn || !port_peer(priv->fd))
++        return "Missing Aether peer";
++    priv->auth_id = None;
+     priv->conn_time = 0;
+ 
+ #ifdef XDMCP
+@@ -581,7 +283,7 @@
+     XdmcpOpenDisplay(priv->fd);
+ #endif                          /* XDMCP */
+ 
+-    XaceHookAuthAvail(client, auth_id);
++    XaceHookAuthAvail(client, priv->auth_id);
+ 
+     /* At this point, if the client is authorized to change the access control
+      * list, we should getpeername() information, and add the client to
+@@ -679,15 +381,13 @@
+     if ((trans_conn = lookup_trans_conn(curconn)) == NULL)
+         return;
+ 
+-    if ((new_trans_conn = _XSERVTransAccept(trans_conn, &status)) == NULL)
++    newconn = port_accept(trans_conn->fd);
++    if (newconn < 0)
+         return;
+-
+-    newconn = _XSERVTransGetConnectionNumber(new_trans_conn);
+-
+-    _XSERVTransSetOption(new_trans_conn, TRANS_NONBLOCKING, 1);
+-
+-    if (trans_conn->flags & TRANS_NOXAUTH)
+-        new_trans_conn->flags = new_trans_conn->flags | TRANS_NOXAUTH;
++    if (!(new_trans_conn = xwl_connection(newconn))) {
++        close(newconn);
++        return;
++    }
+ 
+     if (!AllocNewConnection(new_trans_conn, newconn, connect_time)) {
+         ErrorConnMax(new_trans_conn);
+@@ -709,7 +409,7 @@
+     char order = 0;
+ 
+     /* try to read the byte-order of the connection */
+-    (void) _XSERVTransRead(trans_conn, &order, 1);
++    (void) xwl_read(trans_conn, &order, 1);
+     if (order == 'l' || order == 'B' || order == 'r' || order == 'R') {
+         xConnSetupPrefix csp = { 0 };
+         char pad[3] = { 0, 0, 0 };
+@@ -733,17 +433,17 @@
+         iov[1].iov_base = (void *) NOROOM;
+         iov[2].iov_len = (4 - (csp.lengthReason & 3)) & 3;
+         iov[2].iov_base = pad;
+-        (void) _XSERVTransWritev(trans_conn, iov, 3);
++        (void) xwl_writev(trans_conn, iov, 3);
+     }
+     RemoveNotifyFd(trans_conn->fd);
+-    _XSERVTransClose(trans_conn);
++    xwl_close(trans_conn);
+ }
+ 
+ static void
+ ErrorConnMax(XtransConnInfo trans_conn)
+ {
+     if (!SetNotifyFd(trans_conn->fd, ConnMaxNotify, X_NOTIFY_READ, trans_conn))
+-        _XSERVTransClose(trans_conn);
++        xwl_close(trans_conn);
+ }
+ 
+ /************
+@@ -760,8 +460,7 @@
+         XdmcpCloseDisplay(connection);
+ #endif
+         ospoll_remove(server_poll, connection);
+-        _XSERVTransDisconnect(oc->trans_conn);
+-        _XSERVTransClose(oc->trans_conn);
++        xwl_close(oc->trans_conn);
+         oc->trans_conn = NULL;
+         oc->fd = -1;
+     }
+@@ -991,49 +690,9 @@
+ void
+ ListenOnOpenFD(int fd, int noxauth)
+ {
+-    char port[PATH_MAX];
+-    XtransConnInfo ciptr;
+-    const char *display_env = getenv("DISPLAY");
+-
+-    /* First check if display_env matches a <absolute path to unix socket>[.<screen number>] scheme (eg: launchd) */
+-    if (display_env && display_env[0] == '/') {
+-        struct stat sbuf;
+-
+-        strlcpy(port, display_env, sizeof(port));
+-
+-        /* If the path exists, we don't have do do anything else.
+-         * If it doesn't, we need to check for a .<screen number> to strip off and recheck.
+-         */
+-        if (0 != stat(port, &sbuf)) {
+-            char *dot = strrchr(port, '.');
+-            if (dot) {
+-                *dot = '\0';
+-
+-                if (0 != stat(port, &sbuf)) {
+-                    display_env = NULL;
+-                }
+-            } else {
+-                display_env = NULL;
+-            }
+-        }
+-    }
+-
+-    if (!display_env || display_env[0] != '/') {
+-        /* Just some default so things don't break and die. */
+-        snprintf(port, sizeof(port), ":%d", atoi(display));
+-    }
+-
+-    /* Make our XtransConnInfo
+-     * TRANS_SOCKET_LOCAL_INDEX = 5 from Xtrans.c
+-     */
+-    ciptr = _XSERVTransReopenCOTSServer(5, fd, port);
+-    if (ciptr == NULL) {
+-        ErrorF("Got NULL while trying to Reopen listen port.\n");
+-        return;
+-    }
+-
+-    if (noxauth)
+-        ciptr->flags = ciptr->flags | TRANS_NOXAUTH;
++    XtransConnInfo ciptr = xwl_connection(fd);
++    if (!ciptr)
++        FatalError("Cannot allocate X11 listener");
+ 
+     /* Allocate space to store it */
+     ListenTransFds =
+@@ -1058,16 +717,9 @@
+ {
+     XtransConnInfo ciptr;
+     CARD32 connect_time;
+-    char port[20];
+-
+-    snprintf(port, sizeof(port), ":%d", atoi(display));
+-    ciptr = _XSERVTransReopenCOTSServer(5, fd, port);
+-    if (ciptr == NULL)
++    ciptr = xwl_connection(fd);
++    if (!ciptr)
+         return FALSE;
+-
+-    _XSERVTransSetOption(ciptr, TRANS_NONBLOCKING, 1);
+-    ciptr->flags |= TRANS_NOXAUTH;
+-
+     connect_time = GetTimeInMillis();
+ 
+     if (!AllocNewConnection(ciptr, fd, connect_time)) {
+--- a/os/io.c
++++ b/os/io.c
+@@ -64,11 +64,10 @@
+ #define XSERV_t
+ #define TRANS_SERVER
+ #define TRANS_REOPEN
+-#include <X11/Xtrans/Xtrans.h>
++#include "transport.h"
+ #include <X11/Xmd.h>
+ #include <errno.h>
+ #if !defined(WIN32)
+-#include <sys/uio.h>
+ #endif
+ #include <X11/X.h>
+ #include <X11/Xproto.h>
+@@ -353,7 +352,7 @@
+             YieldControlDeath();
+             return -1;
+         }
+-        result = _XSERVTransRead(oc->trans_conn, oci->buffer + oci->bufcnt,
++        result = xwl_read(oc->trans_conn, oci->buffer + oci->bufcnt,
+                                  oci->size - oci->bufcnt);
+         if (result <= 0) {
+             if ((result < 0) && ETEST(errno)) {
+@@ -412,7 +411,7 @@
+     if (oci->ignoreBytes > 0) {
+         assert(needed == oci->ignoreBytes || needed == oci->size);
+         /*
+-         * The _XSERVTransRead call above may return more or fewer bytes than we
++         * The xwl_read call above may return more or fewer bytes than we
+          * want to ignore.  Ignore the smaller of the two sizes.
+          */
+         if (gotnow < needed) {
+@@ -885,7 +884,7 @@
+             InsertIOV(padBuffer, padsize)
+ 
+             errno = 0;
+-        if (trans_conn && (len = _XSERVTransWritev(trans_conn, iov, i)) >= 0) {
++        if (trans_conn && (len = xwl_writev(trans_conn, iov, i)) >= 0) {
+             written += len;
+             notWritten -= len;
+             todo = notWritten;
+--- a/os/utils.c
++++ b/os/utils.c
+@@ -77,7 +77,6 @@
+ #define XSERV_t
+ #define TRANS_SERVER
+ #define TRANS_REOPEN
+-#include <X11/Xtrans/Xtrans.h>
+ #include "input.h"
+ #include "dixfont.h"
+ #include <X11/fonts/libxfont2.h>
+@@ -177,7 +176,6 @@
+ 
+ Bool noGEExtension = FALSE;
+ 
+-#define X_INCLUDE_NETDB_H
+ #include <X11/Xos_r.h>
+ 
+ #include <errno.h>
+@@ -234,7 +232,6 @@
+ #define LOCK_SUFFIX "-lock"
+ 
+ #if !defined(WIN32) || defined(__CYGWIN__)
+-#define LOCK_SERVER
+ #endif
+ 
+ #ifndef LOCK_SERVER
+@@ -644,19 +641,6 @@
+     return 1;
+ }
+ 
+-static const char *defaultNoListenList[] = {
+-#ifndef LISTEN_TCP
+-    "tcp",
+-#endif
+-#ifndef LISTEN_UNIX
+-    "unix",
+-#endif
+-#ifndef LISTEN_LOCAL
+-    "local",
+-#endif
+-    NULL
+-};
+-
+ /*
+  * This function parses the command line. Handles device-independent fields
+  * and allows ddx to handle additional fields.  It is not allowed to modify
+@@ -676,11 +660,6 @@
+     PartialNetwork = TRUE;
+ #endif
+ 
+-    for (i = 0; defaultNoListenList[i] != NULL; i++) {
+-        if (_XSERVTransNoListen(defaultNoListenList[i]))
+-                    ErrorF("Failed to disable listen for %s transport",
+-                           defaultNoListenList[i]);
+-    }
+     SeatId = getenv("XDG_SEAT");
+ 
+     for (i = 1; i < argc; i++) {
+@@ -705,18 +684,9 @@
+             else
+                 UseMsg();
+         }
+-        else if (strcmp(argv[i], "-ac") == 0) {
+-            defeatAccessControl = TRUE;
+-        }
+         else if (strcmp(argv[i], "-audit") == 0) {
+             if (++i < argc)
+                 auditTrailLevel = atoi(argv[i]);
+-            else
+-                UseMsg();
+-        }
+-        else if (strcmp(argv[i], "-auth") == 0) {
+-            if (++i < argc)
+-                InitAuthorization(argv[i]);
+             else
+                 UseMsg();
+         }
+@@ -747,11 +717,6 @@
+         }
+         else if (strcmp(argv[i], "-core") == 0) {
+ #if !defined(WIN32) || !defined(__MINGW32__)
+-            struct rlimit core_limit;
+-
+-            getrlimit(RLIMIT_CORE, &core_limit);
+-            core_limit.rlim_cur = core_limit.rlim_max;
+-            setrlimit(RLIMIT_CORE, &core_limit);
+ #endif
+             CoreDump = TRUE;
+         }
+@@ -881,22 +846,10 @@
+                 UseMsg();
+         }
+         else if (strcmp(argv[i], "-nolisten") == 0) {
+-            if (++i < argc) {
+-                if (_XSERVTransNoListen(argv[i]))
+-                    ErrorF("Failed to disable listen for %s transport",
+-                           argv[i]);
+-            }
+-            else
+-                UseMsg();
+-        }
+-        else if (strcmp(argv[i], "-listen") == 0) {
+-            if (++i < argc) {
+-                if (_XSERVTransListen(argv[i]))
+-                    ErrorF("Failed to enable listen for %s transport",
+-                           argv[i]);
+-            }
+-            else
+-                UseMsg();
++            if (++i >= argc)
++                UseMsg();
++            else if (!strcmp(argv[i], "local"))
++                NoListenAll = TRUE;
+         }
+         else if (strcmp(argv[i], "-noreset") == 0) {
+             dispatchExceptionAtReset = 0;
+@@ -1382,239 +1335,8 @@
+     abort();
+ }
+ 
+-#if !defined(WIN32)
+-/*
+- * "safer" versions of system(3), popen(3) and pclose(3) which give up
+- * all privs before running a command.
+- *
+- * This is based on the code in FreeBSD 2.2 libc.
+- *
+- * XXX It'd be good to redirect stderr so that it ends up in the log file
+- * as well.  As it is now, xkbcomp messages don't end up in the log file.
+- */
+-
+-int
+-System(const char *command)
+-{
+-    int pid, p;
+-    void (*csig) (int);
+-    int status;
+-
+-    if (!command)
+-        return 1;
+-
+-    csig = OsSignal(SIGCHLD, SIG_DFL);
+-    if (csig == SIG_ERR) {
+-        perror("signal");
+-        return -1;
+-    }
+-    DebugF("System: `%s'\n", command);
+-
+-    switch (pid = fork()) {
+-    case -1:                   /* error */
+-        p = -1;
+-        break;
+-    case 0:                    /* child */
+-        if (setgid(getgid()) == -1)
+-            _exit(127);
+-        if (setuid(getuid()) == -1)
+-            _exit(127);
+-        execl("/bin/sh", "sh", "-c", command, (char *) NULL);
+-        _exit(127);
+-    default:                   /* parent */
+-        do {
+-            p = waitpid(pid, &status, 0);
+-        } while (p == -1 && errno == EINTR);
+-
+-    }
+-
+-    if (OsSignal(SIGCHLD, csig) == SIG_ERR) {
+-        perror("signal");
+-        return -1;
+-    }
+-
+-    return p == -1 ? -1 : status;
+-}
+-
+-static struct pid {
+-    struct pid *next;
+-    FILE *fp;
+-    int pid;
+-} *pidlist;
+-
+-void *
+-Popen(const char *command, const char *type)
+-{
+-    struct pid *cur;
+-    FILE *iop;
+-    int pdes[2], pid;
+-
+-    if (command == NULL || type == NULL)
+-        return NULL;
+-
+-    if ((*type != 'r' && *type != 'w') || type[1])
+-        return NULL;
+-
+-    if ((cur = malloc(sizeof(struct pid))) == NULL)
+-        return NULL;
+-
+-    if (pipe(pdes) < 0) {
+-        free(cur);
+-        return NULL;
+-    }
+-
+-    /* Ignore the smart scheduler while this is going on */
+-#ifdef HAVE_SETITIMER
+-    if (SmartSchedulePause() < 0) {
+-        close(pdes[0]);
+-        close(pdes[1]);
+-        free(cur);
+-        perror("signal");
+-        return NULL;
+-    }
+-#endif
+-
+-    switch (pid = fork()) {
+-    case -1:                   /* error */
+-        close(pdes[0]);
+-        close(pdes[1]);
+-        free(cur);
+-#ifdef HAVE_SETITIMER
+-        if (SmartScheduleEnable() < 0)
+-            perror("signal");
+-#endif
+-        return NULL;
+-    case 0:                    /* child */
+-        if (setgid(getgid()) == -1)
+-            _exit(127);
+-        if (setuid(getuid()) == -1)
+-            _exit(127);
+-        if (*type == 'r') {
+-            if (pdes[1] != 1) {
+-                /* stdout */
+-                dup2(pdes[1], 1);
+-                close(pdes[1]);
+-            }
+-            close(pdes[0]);
+-        }
+-        else {
+-            if (pdes[0] != 0) {
+-                /* stdin */
+-                dup2(pdes[0], 0);
+-                close(pdes[0]);
+-            }
+-            close(pdes[1]);
+-        }
+-        execl("/bin/sh", "sh", "-c", command, (char *) NULL);
+-        _exit(127);
+-    }
+-
+-    /* Avoid EINTR during stdio calls */
+-    OsBlockSignals();
+-
+-    /* parent */
+-    if (*type == 'r') {
+-        iop = fdopen(pdes[0], type);
+-        close(pdes[1]);
+-        if (!iop)
+-            close(pdes[0]);
+-    }
+-    else {
+-        iop = fdopen(pdes[1], type);
+-        close(pdes[0]);
+-        if (!iop)
+-            close(pdes[1]);
+-    }
+-
+-    if (!iop) {
+-        free(cur);
+-#ifdef HAVE_SETITIMER
+-        if (SmartScheduleEnable() < 0)
+-            perror("signal");
+-#endif
+-        return NULL;
+-    }
+-
+-    cur->fp = iop;
+-    cur->pid = pid;
+-    cur->next = pidlist;
+-    pidlist = cur;
+-
+-    DebugF("Popen: `%s', fp = %p\n", command, iop);
+-
+-    return iop;
+-}
+-
+-/* fopen that drops privileges */
+-void *
+-Fopen(const char *file, const char *type)
+-{
+-    FILE *iop;
+-    int ruid, euid;
+-
+-    ruid = getuid();
+-    euid = geteuid();
+-
+-    if (seteuid(ruid) == -1) {
+-        return NULL;
+-    }
+-    iop = fopen(file, type);
+-
+-    if (seteuid(euid) == -1) {
+-        if (iop) {
+-            fclose(iop);
+-        }
+-        return NULL;
+-    }
+-    return iop;
+-}
+-
+-int
+-Pclose(void *iop)
+-{
+-    struct pid *cur, *last;
+-    int pstat;
+-    int pid;
+-
+-    DebugF("Pclose: fp = %p\n", iop);
+-    fclose(iop);
+-
+-    for (last = NULL, cur = pidlist; cur; last = cur, cur = cur->next)
+-        if (cur->fp == iop)
+-            break;
+-    if (cur == NULL)
+-        return -1;
+-
+-    do {
+-        pid = waitpid(cur->pid, &pstat, 0);
+-    } while (pid == -1 && errno == EINTR);
+-
+-    if (last == NULL)
+-        pidlist = cur->next;
+-    else
+-        last->next = cur->next;
+-    free(cur);
+-
+-    /* allow EINTR again */
+-    OsReleaseSignals();
+-
+-#ifdef HAVE_SETITIMER
+-    if (SmartScheduleEnable() < 0) {
+-        perror("signal");
+-        return -1;
+-    }
+-#endif
+-
+-    return pid == -1 ? -1 : pstat;
+-}
+-
+-int
+-Fclose(void *iop)
+-{
+-    return fclose(iop);
+-}
+-
+-#endif                          /* !WIN32 */
++void *Fopen(const char *file, const char *mode) { return fopen(file, mode); }
++int Fclose(void *file) { return fclose(file); }
+ 
+ #ifdef WIN32
+ 
+@@ -1690,64 +1412,7 @@
+ Bool
+ PrivsElevated(void)
+ {
+-    static Bool privsTested = FALSE;
+-    static Bool privsElevated = TRUE;
+-
+-    if (!privsTested) {
+-#if defined(WIN32)
+-        privsElevated = FALSE;
+-#else
+-        if ((getuid() != geteuid()) || (getgid() != getegid())) {
+-            privsElevated = TRUE;
+-        }
+-        else {
+-#if defined(HAVE_ISSETUGID)
+-            privsElevated = issetugid();
+-#elif defined(HAVE_GETRESUID)
+-            uid_t ruid, euid, suid;
+-            gid_t rgid, egid, sgid;
+-
+-            if ((getresuid(&ruid, &euid, &suid) == 0) &&
+-                (getresgid(&rgid, &egid, &sgid) == 0)) {
+-                privsElevated = (euid != suid) || (egid != sgid);
+-            }
+-            else {
+-                printf("Failed getresuid or getresgid");
+-                /* Something went wrong, make defensive assumption */
+-                privsElevated = TRUE;
+-            }
+-#else
+-            if (getuid() == 0) {
+-                /* running as root: uid==euid==0 */
+-                privsElevated = FALSE;
+-            }
+-            else {
+-                /*
+-                 * If there are saved ID's the process might still be privileged
+-                 * even though the above test succeeded. If issetugid() and
+-                 * getresgid() aren't available, test this by trying to set
+-                 * euid to 0.
+-                 */
+-                unsigned int oldeuid;
+-
+-                oldeuid = geteuid();
+-
+-                if (seteuid(0) != 0) {
+-                    privsElevated = FALSE;
+-                }
+-                else {
+-                    if (seteuid(oldeuid) != 0) {
+-                        FatalError("Failed to drop privileges.  Exiting\n");
+-                    }
+-                    privsElevated = TRUE;
+-                }
+-            }
+-#endif
+-        }
+-#endif
+-        privsTested = TRUE;
+-    }
+-    return privsElevated;
++    return getuid() != geteuid() || getgid() != getegid();
+ }
+ 
+ /*
+--- a/os/osinit.c
++++ b/os/osinit.c
+@@ -230,47 +230,6 @@
+         }
+ #endif
+ 
+-#if !defined(XQUARTZ)    /* STDIN is already /dev/null and STDOUT/STDERR is managed by console_redirect.c */
+-        /*
+-         * If a write of zero bytes to stderr returns non-zero, i.e. -1,
+-         * then writing to stderr failed, and we'll write somewhere else
+-         * instead. (Apparently this never happens in the Real World.)
+-         */
+-        if (write(2, fname, 0) == -1) {
+-            FILE *err;
+-
+-            if (strlen(display) + strlen(ADMPATH) + 1 < sizeof fname)
+-                snprintf(fname, sizeof(fname), ADMPATH, display);
+-            else
+-                strcpy(fname, devnull);
+-            /*
+-             * uses stdio to avoid os dependencies here,
+-             * a real os would use
+-             *  open (fname, O_WRONLY|O_APPEND|O_CREAT, 0666)
+-             */
+-            if (!(err = fopen(fname, "a+")))
+-                err = fopen(devnull, "w");
+-            if (err && (fileno(err) != 2)) {
+-                dup2(fileno(err), 2);
+-                fclose(err);
+-            }
+-#if defined(SVR4) || defined(WIN32) || defined(__CYGWIN__)
+-            {
+-                static char buf[BUFSIZ];
+-
+-                setvbuf(stderr, buf, _IOLBF, BUFSIZ);
+-            }
+-#else
+-            setlinebuf(stderr);
+-#endif
+-        }
+-#endif /* !XQUARTZ */
+-
+-#if !defined(WIN32) || defined(__CYGWIN__)
+-        if (getpgrp() == 0)
+-            setpgid(0, 0);
+-#endif
+-
+ #ifdef RLIMIT_DATA
+         if (limitDataSpace >= 0) {
+             struct rlimit rlim;
+--- a/os/log.c
++++ b/os/log.c
+@@ -79,6 +79,7 @@
+ 
+ #ifdef HAVE_DIX_CONFIG_H
+ #include <dix-config.h>
++#include <aether/syscall.h>
+ #endif
+ 
+ #include <errno.h>
+@@ -274,7 +275,7 @@
+             fwrite(saveBuffer, bufferPos, 1, logFile);
+             fflush(logFile);
+ #ifndef WIN32
+-            fsync(fileno(logFile));
++            fflush(logFile);
+ #endif
+         }
+     }
+@@ -602,14 +603,13 @@
+     int ret;
+ 
+     if (verb < 0 || logVerbosity >= verb)
+-        ret = write(2, buf, len);
++        ret = aether_log_print(AETHER_LOG_INFO, buf, len);
+ 
+     if (verb < 0 || logFileVerbosity >= verb) {
+         if (inSignalContext && logFileFd >= 0) {
+             ret = write(logFileFd, buf, len);
+ #ifndef WIN32
+-            if (logFlush && logSync)
+-                fsync(logFileFd);
++
+ #endif
+         }
+         else if (!inSignalContext && logFile) {
+@@ -629,7 +629,7 @@
+                 fflush(logFile);
+ #ifndef WIN32
+                 if (logSync)
+-                    fsync(fileno(logFile));
++                    fflush(logFile);
+ #endif
+             }
+         }
+@@ -918,7 +918,9 @@
+     int len;
+ 
+     time(&tm);
+-    autime = ctime(&tm);
++    char stamp[sizeof("0000-00-00 00:00:00")];
++    strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", localtime(&tm));
++    autime = stamp;
+     if ((s = strchr(autime, '\n')))
+         *s = '\0';
+     len = strlen(AUDIT_PREFIX) + strlen(autime) + 10 + 1;
+--- a/hw/xwayland/xwayland-window.h
++++ b/hw/xwayland/xwayland-window.h
+@@ -38,7 +38,7 @@
+ #include <propertyst.h>
+ #include <validate.h>
+ #include <wayland-util.h>
+-#include <xf86drm.h>
++
+ 
+ #include "xwayland-types.h"
+ #include "xwayland-dmabuf.h"
+--- a/hw/xwayland/xwayland-dmabuf.h
++++ b/hw/xwayland/xwayland-dmabuf.h
+@@ -30,7 +30,7 @@
+ 
+ #include <X11/X.h>
+ #include <dix.h>
+-#include <xf86drm.h>
++typedef struct _drmDevice drmDevice;
+ 
+ #include <stdio.h>
+ #include <unistd.h>
+--- a/hw/xwayland/xwayland-glamor.h
++++ b/hw/xwayland/xwayland-glamor.h
+@@ -31,7 +31,7 @@
+ #include <sys/types.h>
+ 
+ #include <wayland-client.h>
+-#include <xf86drm.h>
++
+ 
+ #include "xwayland-types.h"
+ #include "xwayland-glamor-gbm.h"
+--- a/hw/xwayland/xwayland-glamor-gbm.h
++++ b/hw/xwayland/xwayland-glamor-gbm.h
+@@ -32,7 +32,7 @@
+ 
+ #include <sys/types.h>
+ 
+-#include <xf86drm.h>
++typedef struct _drmDevice drmDevice;
+ 
+ #include "xwayland-types.h"
+ 
+--- a/hw/xwayland/xwayland-shm.c
++++ b/hw/xwayland/xwayland-shm.c
+@@ -51,151 +51,16 @@
+     size_t size;
+ };
+ 
+-#ifndef HAVE_MKOSTEMP
+-static int
+-set_cloexec_or_close(int fd)
+-{
+-    long flags;
+-
+-    if (fd == -1)
+-        return -1;
+-
+-    flags = fcntl(fd, F_GETFD);
+-    if (flags == -1)
+-        goto err;
+-
+-    if (fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == -1)
+-        goto err;
+-
+-    return fd;
+-
+- err:
+-    close(fd);
+-    return -1;
+-}
+-#endif
+-
+-static int
+-create_tmpfile_cloexec(char *tmpname)
+-{
+-    int fd;
+-
+-#ifdef HAVE_MKOSTEMP
+-    fd = mkostemp(tmpname, O_CLOEXEC);
+-    if (fd >= 0)
+-        unlink(tmpname);
+-#else
+-    fd = mkstemp(tmpname);
+-    if (fd >= 0) {
+-        fd = set_cloexec_or_close(fd);
+-        unlink(tmpname);
+-    }
+-#endif
+-
+-    return os_move_fd(fd);
+-}
+-
+-/*
+- * Create a new, unique, anonymous file of the given size, and
+- * return the file descriptor for it. The file descriptor is set
+- * CLOEXEC. The file is immediately suitable for mmap()'ing
+- * the given size at offset zero.
+- *
+- * The file should not have a permanent backing store like a disk,
+- * but may have if XDG_RUNTIME_DIR is not properly implemented in OS.
+- *
+- * The file name is deleted from the file system.
+- *
+- * The file is suitable for buffer sharing between processes by
+- * transmitting the file descriptor over Unix sockets using the
+- * SCM_RIGHTS methods.
+- *
+- * If the C library implements posix_fallocate(), it is used to
+- * guarantee that disk space is available for the file at the
+- * given size. If disk space is insufficient, errno is set to ENOSPC.
+- * If posix_fallocate() is not supported, program may receive
+- * SIGBUS on accessing mmap()'ed file contents instead.
+- *
+- * If the C library implements memfd_create(), it is used to create the
+- * file purely in memory, without any backing file name on the file
+- * system, and then sealing off the possibility of shrinking it.  This
+- * can then be checked before accessing mmap()'ed file contents, to
+- * make sure SIGBUS can't happen.  It also avoids requiring
+- * XDG_RUNTIME_DIR.
+- */
++#include <port-ipc.h>
++
+ static int
+ os_create_anonymous_file(off_t size)
+ {
+-    static const char template[] = "/xwayland-shared-XXXXXX";
+-    const char *path;
+-    char *name;
+-    int fd;
+-    int ret;
+-
+-#ifdef HAVE_MEMFD_CREATE
+-    fd = memfd_create("xwayland-shared", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+-    if (fd >= 0) {
+-        /* We can add this seal before calling posix_fallocate(), as
+-         * the file is currently zero-sized anyway.
+-         *
+-         * There is also no need to check for the return value, we
+-         * couldn't do anything with it anyway.
+-         */
+-        fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK);
+-    } else
+-#endif
+-    {
+-        path = getenv("XDG_RUNTIME_DIR");
+-        if (!path) {
+-            errno = ENOENT;
+-            return -1;
+-        }
+-
+-        name = malloc(strlen(path) + sizeof(template));
+-        if (!name)
+-            return -1;
+-
+-        strcpy(name, path);
+-        strcat(name, template);
+-
+-        fd = create_tmpfile_cloexec(name);
+-
+-        free(name);
+-
+-        if (fd < 0)
+-            return -1;
+-    }
+-
+-#ifdef HAVE_POSIX_FALLOCATE
+-    /*
+-     * posix_fallocate does an explicit rollback if it gets EINTR.
+-     * Temporarily block signals to allow the call to succeed on
+-     * slow systems where the smart scheduler's SIGALRM prevents
+-     * large allocation attempts from ever succeeding.
+-     */
+-    OsBlockSignals();
+-    do {
+-        ret = posix_fallocate(fd, 0, size);
+-    } while (ret == EINTR);
+-    OsReleaseSignals();
+-
+-    if (ret != 0) {
+-        close(fd);
+-        errno = ret;
++    if (size <= 0 || (uint64_t)size > SIZE_MAX) {
++        errno = EINVAL;
+         return -1;
+     }
+-#else
+-    do {
+-        ret = ftruncate(fd, size);
+-    } while (ret == -1 && errno == EINTR);
+-
+-    if (ret < 0) {
+-        close(fd);
+-        return -1;
+-    }
+-#endif
+-
+-    return fd;
++    return port_memory_create(size);
+ }
+ 
+ static uint32_t
+--- a/xkb/ddxLoad.c
++++ b/xkb/ddxLoad.c
+@@ -44,356 +44,28 @@
+ #include <xkbsrv.h>
+ #include <X11/extensions/XI.h>
+ 
+-#define	PRE_ERROR_MSG "\"The XKEYBOARD keymap compiler (xkbcomp) reports:\""
+-#define	ERROR_PREFIX	"\"> \""
+-#define	POST_ERROR_MSG1 "\"Errors from xkbcomp are not fatal to the X server\""
+-#define	POST_ERROR_MSG2 "\"End of messages from xkbcomp\""
+-
+-#if defined(WIN32)
+-#define PATHSEPARATOR "\\"
+-#else
+-#define PATHSEPARATOR "/"
+-#endif
+-
++/* Load the XKM produced alongside the system keymap by the host
++ * compiler. No shell or external compiler is needed in the guest. */
+ static unsigned
+-LoadXKM(unsigned want, unsigned need, const char *keymap, XkbDescPtr *xkbRtrn);
+-
+-static void
+-OutputDirectory(char *outdir, size_t size)
+-{
+-    const char *directory = NULL;
+-    const char *pathsep = "";
+-    int r = -1;
+-
+-#ifndef WIN32
+-    /* Can we write an xkm and then open it too? */
+-    if (access(XKM_OUTPUT_DIR, W_OK | X_OK) == 0) {
+-        directory = XKM_OUTPUT_DIR;
+-    } else {
+-        const char *xdg_runtime_dir = getenv("XDG_RUNTIME_DIR");
+-
+-        if (xdg_runtime_dir && xdg_runtime_dir[0] == '/' &&
+-            access(xdg_runtime_dir, W_OK | X_OK) == 0)
+-            directory = xdg_runtime_dir;
+-    }
+-
+-    if (directory && directory[strlen(directory) - 1] != '/')
+-        pathsep = "/";
+-
+-#else
+-    directory = Win32TempDir();
+-    pathsep = "\\";
+-#endif
+-
+-    if (directory)
+-        r = snprintf(outdir, size, "%s%s", directory, pathsep);
+-    if (r < 0 || r >= size) {
+-        assert(strlen("/tmp/") < size);
+-        strcpy(outdir, "/tmp/");
+-    }
+-}
+-
+-/**
+- * Callback invoked by XkbRunXkbComp. Write to out to talk to xkbcomp.
+- */
+-typedef void (*xkbcomp_buffer_callback)(FILE *out, void *userdata);
+-
+-/**
+- * Start xkbcomp, let the callback write into xkbcomp's stdin. When done,
+- * return a strdup'd copy of the file name we've written to.
+- */
+-static char *
+-RunXkbComp(xkbcomp_buffer_callback callback, void *userdata)
+-{
+-    FILE *out;
+-    char *buf = NULL, keymap[PATH_MAX], xkm_output_dir[PATH_MAX];
+-
+-    const char *emptystring = "";
+-    char *xkbbasedirflag = NULL;
+-    const char *xkbbindir = emptystring;
+-    const char *xkbbindirsep = emptystring;
+-
+-#ifdef WIN32
+-    /* WIN32 has no popen. The input must be stored in a file which is
+-       used as input for xkbcomp. xkbcomp does not read from stdin. */
+-    char tmpname[PATH_MAX];
+-    const char *xkmfile = tmpname;
+-#else
+-    const char *xkmfile = "-";
+-#endif
+-
+-    snprintf(keymap, sizeof(keymap), "server-%s", display);
+-
+-    OutputDirectory(xkm_output_dir, sizeof(xkm_output_dir));
+-
+-#ifdef WIN32
+-    strcpy(tmpname, Win32TempDir());
+-    strcat(tmpname, "\\xkb_XXXXXX");
+-    (void) mktemp(tmpname);
+-#endif
+-
+-    if (XkbBaseDirectory != NULL) {
+-        if (asprintf(&xkbbasedirflag, "\"-R%s\"", XkbBaseDirectory) == -1)
+-            xkbbasedirflag = NULL;
+-    }
+-
+-    if (XkbBinDirectory != NULL) {
+-        int ld = strlen(XkbBinDirectory);
+-        int lps = strlen(PATHSEPARATOR);
+-
+-        xkbbindir = XkbBinDirectory;
+-
+-        if ((ld >= lps) && (strcmp(xkbbindir + ld - lps, PATHSEPARATOR) != 0)) {
+-            xkbbindirsep = PATHSEPARATOR;
+-        }
+-    }
+-
+-    if (asprintf(&buf,
+-                 "\"%s%sxkbcomp\" -w %d %s -xkm \"%s\" "
+-                 "-em1 %s -emp %s -eml %s \"%s%s.xkm\"",
+-                 xkbbindir, xkbbindirsep,
+-                 ((xkbDebugFlags < 2) ? 1 :
+-                  ((xkbDebugFlags > 10) ? 10 : (int) xkbDebugFlags)),
+-                 xkbbasedirflag ? xkbbasedirflag : "", xkmfile,
+-                 PRE_ERROR_MSG, ERROR_PREFIX, POST_ERROR_MSG1,
+-                 xkm_output_dir, keymap) == -1)
+-        buf = NULL;
+-
+-    free(xkbbasedirflag);
+-
+-    if (!buf) {
+-        LogMessage(X_ERROR,
+-                   "XKB: Could not invoke xkbcomp: not enough memory\n");
+-        return NULL;
+-    }
+-
+-#ifndef WIN32
+-    out = Popen(buf, "w");
+-#else
+-    out = fopen(tmpname, "w");
+-#endif
+-
+-    if (out != NULL) {
+-        /* Now write to xkbcomp */
+-        (*callback)(out, userdata);
+-
+-#ifndef WIN32
+-        if (Pclose(out) == 0)
+-#else
+-        if (fclose(out) == 0 && System(buf) >= 0)
+-#endif
+-        {
+-            if (xkbDebugFlags)
+-                DebugF("[xkb] xkb executes: %s\n", buf);
+-            free(buf);
+-#ifdef WIN32
+-            unlink(tmpname);
+-#endif
+-            return XNFstrdup(keymap);
+-        }
+-        else {
+-            LogMessage(X_ERROR, "Error compiling keymap (%s) executing '%s'\n",
+-                       keymap, buf);
+-        }
+-#ifdef WIN32
+-        /* remove the temporary file */
+-        unlink(tmpname);
+-#endif
+-    }
+-    else {
+-#ifndef WIN32
+-        LogMessage(X_ERROR, "XKB: Could not invoke xkbcomp\n");
+-#else
+-        LogMessage(X_ERROR, "Could not open file %s\n", tmpname);
+-#endif
+-    }
+-    free(buf);
+-    return NULL;
+-}
+-
+-typedef struct {
+-    XkbDescPtr xkb;
+-    XkbComponentNamesPtr names;
+-    unsigned int want;
+-    unsigned int need;
+-} XkbKeymapNamesCtx;
+-
+-static void
+-xkb_write_keymap_for_names_cb(FILE *out, void *userdata)
+-{
+-    XkbKeymapNamesCtx *ctx = userdata;
+-#ifdef DEBUG
+-    if (xkbDebugFlags) {
+-        ErrorF("[xkb] XkbDDXCompileKeymapByNames compiling keymap:\n");
+-        XkbWriteXKBKeymapForNames(stderr, ctx->names, ctx->xkb, ctx->want, ctx->need);
+-    }
+-#endif
+-    XkbWriteXKBKeymapForNames(out, ctx->names, ctx->xkb, ctx->want, ctx->need);
+-}
+-
+-static Bool
+-XkbDDXCompileKeymapByNames(XkbDescPtr xkb,
+-                           XkbComponentNamesPtr names,
+-                           unsigned want,
+-                           unsigned need, char *nameRtrn, int nameRtrnLen)
+-{
+-    char *keymap;
+-    Bool rc = FALSE;
+-    XkbKeymapNamesCtx ctx = {
+-        .xkb = xkb,
+-        .names = names,
+-        .want = want,
+-        .need = need
+-    };
+-
+-    keymap = RunXkbComp(xkb_write_keymap_for_names_cb, &ctx);
+-
+-    if (keymap) {
+-        if(nameRtrn)
+-            strlcpy(nameRtrn, keymap, nameRtrnLen);
+-
+-        free(keymap);
+-        rc = TRUE;
+-    } else if (nameRtrn)
+-        *nameRtrn = '\0';
+-
+-    return rc;
+-}
+-
+-typedef struct {
+-    const char *keymap;
+-    size_t len;
+-} XkbKeymapString;
+-
+-static void
+-xkb_write_keymap_string_cb(FILE *out, void *userdata)
+-{
+-    XkbKeymapString *s = userdata;
+-    fwrite(s->keymap, s->len, 1, out);
+-}
+-
+-static unsigned int
+-XkbDDXLoadKeymapFromString(DeviceIntPtr keybd,
+-                          const char *keymap, int keymap_length,
+-                          unsigned int want,
+-                          unsigned int need,
+-                          XkbDescPtr *xkbRtrn)
+-{
+-    unsigned int have;
+-    char *map_name;
+-    XkbKeymapString map = {
+-        .keymap = keymap,
+-        .len = keymap_length
+-    };
+-
+-    *xkbRtrn = NULL;
+-
+-    map_name = RunXkbComp(xkb_write_keymap_string_cb, &map);
+-    if (!map_name) {
+-        LogMessage(X_ERROR, "XKB: Couldn't compile keymap\n");
++load_keymap(unsigned want, unsigned need, XkbDescPtr *out)
++{
++    FILE *file = fopen("/usr/share/X11/default.xkm", "rb");
++    if (!file)
+         return 0;
+-    }
+-
+-    have = LoadXKM(want, need, map_name, xkbRtrn);
+-    free(map_name);
+-
+-    return have;
+-}
+-
+-static FILE *
+-XkbDDXOpenConfigFile(const char *mapName, char *fileNameRtrn, int fileNameRtrnLen)
+-{
+-    char buf[PATH_MAX], xkm_output_dir[PATH_MAX];
+-    FILE *file;
+-
+-    buf[0] = '\0';
+-    if (mapName != NULL) {
+-        OutputDirectory(xkm_output_dir, sizeof(xkm_output_dir));
+-        if ((XkbBaseDirectory != NULL) && (xkm_output_dir[0] != '/')
+-#ifdef WIN32
+-            && (!isalpha(xkm_output_dir[0]) || xkm_output_dir[1] != ':')
+-#endif
+-            ) {
+-            if (snprintf(buf, PATH_MAX, "%s/%s%s.xkm", XkbBaseDirectory,
+-                         xkm_output_dir, mapName) >= PATH_MAX)
+-                buf[0] = '\0';
+-        }
+-        else {
+-            if (snprintf(buf, PATH_MAX, "%s%s.xkm", xkm_output_dir, mapName)
+-                >= PATH_MAX)
+-                buf[0] = '\0';
+-        }
+-        if (buf[0] != '\0')
+-            file = fopen(buf, "rb");
+-        else
+-            file = NULL;
+-    }
+-    else
+-        file = NULL;
+-    if ((fileNameRtrn != NULL) && (fileNameRtrnLen > 0)) {
+-        strlcpy(fileNameRtrn, buf, fileNameRtrnLen);
+-    }
+-    return file;
+-}
+-
+-static unsigned
+-LoadXKM(unsigned want, unsigned need, const char *keymap, XkbDescPtr *xkbRtrn)
+-{
+-    FILE *file;
+-    char fileName[PATH_MAX];
+-    unsigned missing;
+-
+-    file = XkbDDXOpenConfigFile(keymap, fileName, PATH_MAX);
+-    if (file == NULL) {
+-        LogMessage(X_ERROR, "Couldn't open compiled keymap file %s\n",
+-                   fileName);
+-        return 0;
+-    }
+-    missing = XkmReadFile(file, need, want, xkbRtrn);
+-    if (*xkbRtrn == NULL) {
+-        LogMessage(X_ERROR, "Error loading keymap %s\n", fileName);
+-        fclose(file);
+-        (void) unlink(fileName);
+-        return 0;
+-    }
+-    else {
+-        DebugF("Loaded XKB keymap %s, defined=0x%x\n", fileName,
+-               (*xkbRtrn)->defined);
+-    }
++    *out = NULL;
++    unsigned missing = XkmReadFile(file, need, want, out);
+     fclose(file);
+-    (void) unlink(fileName);
+-    return (need | want) & (~missing);
++    return *out ? (need | want) & ~missing : 0;
+ }
+ 
+ unsigned
+-XkbDDXLoadKeymapByNames(DeviceIntPtr keybd,
+-                        XkbComponentNamesPtr names,
+-                        unsigned want,
+-                        unsigned need,
+-                        XkbDescPtr *xkbRtrn, char *nameRtrn, int nameRtrnLen)
+-{
+-    XkbDescPtr xkb;
+-
+-    *xkbRtrn = NULL;
+-    if ((keybd == NULL) || (keybd->key == NULL) ||
+-        (keybd->key->xkbInfo == NULL))
+-        xkb = NULL;
+-    else
+-        xkb = keybd->key->xkbInfo->desc;
+-    if ((names->keycodes == NULL) && (names->types == NULL) &&
+-        (names->compat == NULL) && (names->symbols == NULL) &&
+-        (names->geometry == NULL)) {
+-        LogMessage(X_ERROR, "XKB: No components provided for device %s\n",
+-                   keybd && keybd->name ? keybd->name : "(unnamed keyboard)");
+-        return 0;
+-    }
+-    else if (!XkbDDXCompileKeymapByNames(xkb, names, want, need,
+-                                         nameRtrn, nameRtrnLen)) {
+-        LogMessage(X_ERROR, "XKB: Couldn't compile keymap\n");
+-        return 0;
+-    }
+-
+-    return LoadXKM(want, need, nameRtrn, xkbRtrn);
++XkbDDXLoadKeymapByNames(DeviceIntPtr keybd, XkbComponentNamesPtr names,
++                        unsigned want, unsigned need, XkbDescPtr *out,
++                        char *name, int length)
++{
++    if (name && length > 0)
++        strlcpy(name, "default", length);
++    return load_keymap(want, need, out);
+ }
+ 
+ Bool
+@@ -470,22 +142,11 @@
+ {
+     XkbDescPtr xkb = NULL;
+     unsigned int provided;
+-    XkbComponentNamesRec kccgst = { 0 };
+-    char name[PATH_MAX];
+-
+-    if (XkbRMLVOtoKcCGST(dev, rmlvo, &kccgst)) {
+-        provided =
+-            XkbDDXLoadKeymapByNames(dev, &kccgst, XkmAllIndicesMask, need, &xkb,
+-                                    name, PATH_MAX);
+-        if ((need & provided) != need) {
+-            if (xkb) {
+-                XkbFreeKeyboard(xkb, 0, TRUE);
+-                xkb = NULL;
+-            }
+-        }
+-    }
+-
+-    XkbFreeComponentNames(&kccgst, FALSE);
++    provided = load_keymap(XkmAllIndicesMask, need, &xkb);
++    if ((need & provided) != need && xkb) {
++        XkbFreeKeyboard(xkb, 0, TRUE);
++        xkb = NULL;
++    }
+     return xkb;
+ }
+ 
+@@ -549,8 +210,7 @@
+            XkmKeyNamesMask | XkmVirtualModsMask;
+ 
+     provided =
+-        XkbDDXLoadKeymapFromString(dev, keymap, keymap_length,
+-                                   XkmAllIndicesMask, need, &xkb);
++        load_keymap(XkmAllIndicesMask, need, &xkb);
+     if ((need & provided) != need) {
+         if (xkb) {
+             XkbFreeKeyboard(xkb, 0, TRUE);
+--- a/hw/xwayland/xwayland.c
++++ b/hw/xwayland/xwayland.c
+@@ -51,6 +51,7 @@
+ #include "os/osdep.h"
+ 
+ #include "xwayland-screen.h"
++#include "transport.h"
+ #include "xwayland-vidmode.h"
+ 
+ #ifdef XF86VIDMODE
+@@ -102,7 +103,7 @@
+     ErrorF("-host-grab             disable host keyboard shortcuts when rootful\n");
+     ErrorF("-nokeymap              ignore keymap from the Wayland compositor\n");
+     ErrorF("-output                specify which output to use for fullscreen when rootful\n");
+-    ErrorF("-wm fd                 create X client for wm on given fd\n");
++    ErrorF("-wm-service name       connect to the Aether window manager\n");
+     ErrorF("-initfd fd             add given fd as a listen socket for initialization clients\n");
+     ErrorF("-listenfd fd           add given fd as a listen socket\n");
+     ErrorF("-listen fd             deprecated, use \"-listenfd\" instead\n");
+@@ -123,7 +124,7 @@
+ }
+ 
+ static int init_fd = -1;
+-static int wm_fd = -1;
++static const char *wm_service;
+ static int listen_fds[5] = { -1, -1, -1, -1, -1 };
+ static int listen_fd_count = 0;
+ 
+@@ -201,9 +202,10 @@
+         xwl_add_listen_fd (argc, argv, i);
+         return 2;
+     }
+-    else if (strcmp(argv[i], "-wm") == 0) {
+-        CHECK_FOR_REQUIRED_ARGUMENTS(1);
+-        wm_fd = atoi(argv[i + 1]);
++    else if (strcmp(argv[i], "-wm-service") == 0) {
++        CHECK_FOR_REQUIRED_ARGUMENTS(1);
++        wm_service = argv[i + 1];
++        NoListenAll = TRUE;
+         return 2;
+     }
+     else if (strcmp(argv[i], "-initfd") == 0) {
+@@ -268,6 +270,10 @@
+ static CARD32
+ add_client_fd(OsTimerPtr timer, CARD32 time, void *arg)
+ {
++    struct xwl_screen *xwl = xwl_screen_get(screenInfo.screens[0]);
++    int wm_fd = port_connect(wm_service);
++    if (wm_fd < 0 || port_peer(wm_fd) != port_peer(wl_display_get_fd(xwl->display)))
++        FatalError("Cannot connect to the compositor's window manager");
+     if (!AddClientOnOpenFD(wm_fd))
+         FatalError("Failed to add wm client\n");
+ 
+@@ -299,6 +305,8 @@
+         info->kind != SelectionSetOwner)
+         return;
+ 
++    if (wm_service)
++        xwl_listen();
+     listen_on_fds();
+ 
+     DeleteCallback(&SelectionCallback, wm_selection_callback, xwl_screen);
+@@ -448,10 +456,10 @@
+ 
+     xorgGlxCreateVendor();
+ 
+-    LocalAccessScopeUser();
+-
+-    if (wm_fd >= 0 || init_fd >= 0) {
+-        if (wm_fd >= 0)
++
++
++    if (wm_service != NULL || init_fd >= 0) {
++        if (wm_service != NULL)
+             TimerSet(NULL, 0, 1, add_client_fd, NULL);
+         if (init_fd >= 0)
+             ListenOnOpenFD(init_fd, FALSE);
+--- a/mi/miinitext.c
++++ b/mi/miinitext.c
+@@ -94,10 +94,13 @@
+ #include "globals.h"
+ 
+ #include "miinitext.h"
++#include "aether-image.h"
++#include <xcb/aether.h>
+ 
+ /* List of built-in (statically linked) extensions */
+ static const ExtensionModule staticExtensions[] = {
+     {GEExtensionInit, "Generic Event Extension", &noGEExtension},
++    {xwl_image_extension_init, XCB_AETHER_IMAGE_NAME, NULL},
+     {ShapeExtensionInit, "SHAPE", &noShapeExtension},
+ #ifdef MITSHM
+     {ShmExtensionInit, "MIT-SHM", &noMITShmExtension},
+--- a/fb/fb.h
++++ b/fb/fb.h
+@@ -30,6 +30,7 @@
+ #include "scrnintstr.h"
+ #include "pixmap.h"
+ #include "pixmapstr.h"
++#include "aether-image.h"
+ #include "region.h"
+ #include "gcstruct.h"
+ #include "colormap.h"
+@@ -462,6 +463,7 @@
+ 	(xoff) = __fbPixOffXPix(pixmap); 					\
+ 	(yoff) = __fbPixOffYPix(pixmap); 					\
+     } 										\
++    xwl_image_prepare(pixmap);\
+     fbPrepareAccess(pDrawable); 						\
+ }
+ 
+--- a/fb/fbpixmap.c
++++ b/fb/fbpixmap.c
+@@ -91,6 +91,7 @@
+ {
+     if (--pPixmap->refcnt)
+         return TRUE;
++    xwl_image_discard(pPixmap);
+     FreePixmap(pPixmap);
+     return TRUE;
+ }
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -45,6 +45,7 @@
+ #include "xwayland-present.h"
+ #include "xwayland-screen.h"
+ #include "xwayland-window.h"
++#include "aether-image.h"
+ #include "xwayland-window-buffers.h"
+ #include "xwayland-shm.h"
+ #include "xwayland-dmabuf.h"
+@@ -2079,6 +2080,7 @@
+     PixmapPtr pixmap;
+     int i;
+ 
++    xwl_image_prepare(xwl_screen->screen->GetWindowPixmap(surface_window));
+     pixmap = xwl_window_swap_pixmap(xwl_window, TRUE);
+     buffer = xwl_pixmap_get_wl_buffer(pixmap);
+ 
+--- a/composite/compwindow.c
++++ b/composite/compwindow.c
+@@ -46,6 +46,7 @@
+ #endif
+ 
+ #include "compint.h"
++#include "aether-image.h"
+ 
+ #ifdef PANORAMIX
+ #include "panoramiXsrv.h"
+@@ -700,6 +701,8 @@
+      * Clip against the "real" border clip
+      */
+     RegionIntersect(pRegion, pRegion, &cw->borderClip);
++    if (xwl_image_forward(pSrcPixmap, pParent, pRegion))
++        goto done;
+ 
+     /*
+      * Now translate from screen to dest coordinates
+@@ -720,6 +723,7 @@
+                      pSrcPixmap->screen_x - pParent->drawable.x,
+                      pSrcPixmap->screen_y - pParent->drawable.y,
+                      pSrcPixmap->drawable.width, pSrcPixmap->drawable.height);
++done:
+     FreePicture(pSrcPicture, 0);
+     FreePicture(pDstPicture, 0);
+     /*

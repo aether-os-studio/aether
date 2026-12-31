@@ -60,6 +60,8 @@ struct ddi_mapping {
 int ddi_map_region(aether_handle_t parent,
                    const struct aether_device_info *info, uint32_t protections,
                    struct ddi_mapping *out);
+int ddi_find_bar(const struct aether_device_info *function, uint8_t bar,
+                 struct aether_device_info *out);
 int ddi_map_bar(aether_handle_t parent,
                 const struct aether_device_info *function, uint8_t bar,
                 uint32_t protections, struct ddi_mapping *out);

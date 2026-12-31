@@ -1,4 +1,5 @@
 #include "port.h"
+#include "pty-internal.h"
 #include <aether/lock.h>
 #include <aether/ring.h>
 #include <aether/tty.h>
@@ -6,7 +7,12 @@
 #include <limits.h>
 #include <signal.h>
 #include <poll.h>
+#include <port-ipc.h>
+#include <port-watch.h>
+#include <sys/mman.h>
+#include <aether/wait-set.h>
 #include <termios.h>
+#include <time.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <sys/param.h>
@@ -14,7 +20,22 @@
 
 /* A descriptor is local to a port. Only the position or pipe cursors need
  * to follow duplicates across a process boundary. */
-enum kind { TERMINAL, DISCARD, REGULAR, DIRECTORY, PIPE_SOURCE, PIPE_SINK };
+enum kind {
+    TERMINAL,
+    DISCARD,
+    REGULAR,
+    DIRECTORY,
+    PIPE_SOURCE,
+    PIPE_SINK,
+    PTY_MASTER,
+    PTY_SLAVE,
+    MEMORY,
+    IMAGE,
+    QUEUE,
+    EVENT,
+    TIMER,
+    WATCH
+};
 struct state {
     struct ulock lock;
     uint64_t offset;
@@ -31,13 +52,59 @@ struct record {
     size_t mapped;
 };
 
+struct edge {
+    struct slot *watch, *source;
+    struct edge *next, **prev, *sibling, **back;
+    struct port_event event;
+};
+
+struct wait_item {
+    struct slot *source;
+    size_t parent;
+    struct pollfd poll;
+    uint32_t revision;
+    void *data;
+};
+
+struct wait_list {
+    struct uwait_set queues;
+    struct wait_item *items;
+    struct aether_futex_wait *words;
+    size_t count, capacity;
+};
+
+static void clear_list(struct wait_list *list) {
+    uwait_destroy(&list->queues);
+    free(list->items);
+    free(list->words);
+}
+
 struct slot {
     struct slot *next;
+    atomic_size_t references, cursor;
+    _Atomic uint32_t revision;
+    struct edge *members, *watchers;
+    struct wait_list cache;
+    int signal;
+    struct sigaction previous;
     struct record r;
     struct state *shared;
+    aether_handle_t queue;
+    const struct aether_queue_header *mapping;
+    struct port_channel *channel;
+    struct device_lane *lane;
     void *view;
     size_t length;
 };
+
+static void remove_edge(struct edge *e) {
+    if ((*e->prev = e->next))
+        e->next->prev = e->prev;
+    if ((*e->back = e->sibling))
+        e->sibling->back = e->back;
+    aether_ring_notify(&e->watch->revision);
+    free(e);
+}
 
 struct startup {
     size_t count, path_length, children;
@@ -49,17 +116,19 @@ struct startup {
 };
 
 static struct slot *slots;
+static struct ulock slots_lock = ULOCK_INITIALIZER;
 static char *cwd;
 static mode_t creation_mask = 0022;
 static struct device_session console, tree;
 static struct device_lane *input, *output;
+static bool terminal_reader;
 
 static int connect_console(void) {
     if (console.channel)
         return 0;
-    int status =
-        device_connect(&console, aether_entry_bootstrap()->endpoint, "tty/0",
-                       TTY_PROTOCOL, TTY_OUTPUT | TTY_INPUT, TTY_SETTINGS);
+    int status = device_connect(&console, aether_entry_bootstrap()->endpoint,
+                                "tty/0", TTY_PROTOCOL, TTY_OUTPUT | TTY_INPUT,
+                                TTY_SETTINGS | TTY_EVENTS);
     if (!status)
         status = device_attach(&console, TTY_INPUT, DEVICE_FROM_DRIVER,
                                AETHER_PAGE_SIZE, &input);
@@ -178,7 +247,9 @@ static struct slot **find(int fd) {
 }
 
 static struct slot *lookup(int fd) {
+    ulock_lock(&slots_lock);
     struct slot *s = *find(fd);
+    ulock_unlock(&slots_lock);
     if (s && s->r.fd == fd)
         return s;
     errno = EBADF;
@@ -189,7 +260,19 @@ static bool is_pipe(const struct slot *s) {
     return s->r.kind == PIPE_SOURCE || s->r.kind == PIPE_SINK;
 }
 
+static struct port_pty *terminal_pair(struct slot *s) {
+    if (!s || (s->r.kind != PTY_MASTER && s->r.kind != PTY_SLAVE))
+        return NULL;
+    return (struct port_pty *)s->shared;
+}
+
 static void release(struct slot *s) {
+    if (atomic_fetch_sub_explicit(&s->references, 1, memory_order_acq_rel) != 1)
+        return;
+    if (s->r.kind == WATCH)
+        clear_list(&s->cache);
+    if (s->channel)
+        port_destroy_channel(s->channel);
     if (s->shared)
         (void)aether_unmap(0, (uintptr_t)s->shared, s->r.mapped);
     if (s->view)
@@ -203,6 +286,50 @@ static void release(struct slot *s) {
     free(s);
 }
 
+/* Watch the foreground command and its terminal in the same kernel wait.
+ * The shell must not consume input or take focus away from a reading child. */
+int port_terminal_wait(const aether_handle_t *anchors, size_t count,
+                       uint64_t deadline) {
+    struct slot *s = NULL;
+    if (terminal_reader) {
+        ulock_lock(&slots_lock);
+        s = *find(STDIN_FILENO);
+        if (s && s->r.fd == STDIN_FILENO)
+            atomic_fetch_add(&s->references, 1);
+        else
+            s = NULL;
+        ulock_unlock(&slots_lock);
+    }
+    struct tty_events *events = NULL;
+    if (s && s->r.kind == PTY_SLAVE) {
+        events = &terminal_pair(s)->events;
+    } else if (s && s->r.kind == TERMINAL && (console.features & TTY_EVENTS)) {
+        struct device_lane *lane = device_lane_find(console.lanes, TTY_EVENTS);
+        struct device_rpc watch = {.method = TTY_WATCH, .arg = {1}};
+        if ((lane || !device_attach(&console, TTY_EVENTS, DEVICE_WINDOW,
+                                    sizeof(*events), &lane)) &&
+            !device_control(&console, &watch))
+            events = lane->mapping;
+    }
+    struct aether_futex_wait word = {0};
+    if (events)
+        word.address = (uintptr_t)&events->interrupt;
+    int status = aether_wait_programs(anchors, count, events ? &word : NULL,
+                                      events != NULL, deadline);
+    if (events) {
+        if (s->r.kind == TERMINAL)
+            device_control(&console, &(struct device_rpc){.method = TTY_WATCH});
+        if (atomic_exchange(&events->interrupt, 0))
+            for (size_t i = 0; i < count; ++i)
+                aether_stop_program(anchors[i], 128 + SIGINT);
+        if (status == AETHER_BUSY)
+            status = AETHER_OK;
+    }
+    if (s)
+        release(s);
+    return status;
+}
+
 static int install(struct record record) {
     struct slot *s = calloc(1, sizeof(*s));
     if (!s) {
@@ -214,6 +341,7 @@ static int install(struct record record) {
             (void)aether_destroy_handle(record.state);
         return port_error(ENOMEM);
     }
+    atomic_init(&s->references, 1);
     s->r = record;
     if (record.state) {
         int64_t address = aether_map_any(0, record.state, 0, record.mapped,
@@ -223,10 +351,15 @@ static int install(struct record record) {
             return port_status((int)address);
         }
         s->shared = (void *)(uintptr_t)address;
-        if (is_pipe(s) && !s->r.guard) {
-            _Atomic uint32_t *word = s->r.kind == PIPE_SOURCE
-                                         ? &s->shared->read_closed
-                                         : &s->shared->write_closed;
+        struct port_pty *pty = terminal_pair(s);
+        if ((is_pipe(s) || pty) && !s->r.guard) {
+            _Atomic uint32_t *word;
+            if (pty)
+                word = s->r.kind == PTY_MASTER ? &pty->master_closed
+                                               : &pty->slave_closed;
+            else
+                word = s->r.kind == PIPE_SOURCE ? &s->shared->read_closed
+                                                : &s->shared->write_closed;
             int64_t guard = aether_futex_guard((uint32_t *)word);
             if (guard < 0) {
                 release(s);
@@ -235,9 +368,11 @@ static int install(struct record record) {
             s->r.guard = (aether_handle_t)guard;
         }
     }
+    ulock_lock(&slots_lock);
     struct slot **link = find(record.fd);
     while (*link && (*link)->r.fd == s->r.fd) {
         if (s->r.fd == INT_MAX) {
+            ulock_unlock(&slots_lock);
             release(s);
             return port_error(EMFILE);
         }
@@ -246,15 +381,191 @@ static int install(struct record record) {
     }
     s->next = *link;
     *link = s;
+    ulock_unlock(&slots_lock);
     return s->r.fd;
 }
 
+static bool is_memory(const struct slot *s) {
+    return s->r.kind == MEMORY || s->r.kind == IMAGE;
+}
+
+aether_handle_t port_image_memory(int fd, size_t *length) {
+    struct slot *s = lookup(fd);
+    if (!s || s->r.kind != IMAGE)
+        return 0;
+    if (length)
+        *length = s->r.mapped;
+    return s->r.data;
+}
+
+int port_memory_import(aether_handle_t handle, size_t length,
+                       enum port_memory_type type) {
+    if (!handle || !length) {
+        if (handle)
+            (void)aether_destroy_handle(handle);
+        return port_error(EINVAL);
+    }
+    return install((struct record){
+        .kind = type == PORT_MEMORY_IMAGE ? IMAGE : MEMORY,
+        .data = handle,
+        .mapped = length,
+        .flags =
+            O_CLOEXEC | (type == PORT_MEMORY_WRITABLE ? O_RDWR : O_RDONLY)});
+}
+
+int port_memory_create(size_t size) {
+    int64_t handle = aether_memory_create_shared(size, PROT_READ | PROT_WRITE);
+    if (handle < 0)
+        return port_status((int)handle);
+    return port_memory_import((aether_handle_t)handle, size,
+                              PORT_MEMORY_WRITABLE);
+}
+
+int port_export(int fd, struct device_cap *cap, bool *event) {
+    struct slot *s = lookup(fd);
+    if (!s || (!is_memory(s) && s->r.kind != EVENT))
+        return port_error(EBADF);
+    *event = s->r.kind == EVENT;
+    *cap = (struct device_cap){.handle = *event ? s->r.state : s->r.data,
+                               .length = s->r.mapped,
+                               .rights = AETHER_RIGHT_TRANSFER |
+                                         AETHER_RIGHT_DUPLICATE |
+                                         AETHER_RIGHT_MAP | AETHER_RIGHT_READ};
+    if (s->r.flags & O_ACCMODE)
+        cap->rights |= AETHER_RIGHT_WRITE;
+    if (s->r.kind == IMAGE)
+        cap->rights |= AETHER_RIGHT_INSPECT;
+    return 0;
+}
+
+static size_t page_length(size_t length) {
+    size_t mask = AETHER_PAGE_SIZE - 1;
+    return length > SIZE_MAX - mask ? 0 : (length + mask) & ~mask;
+}
+
+void *mmap(void *hint, size_t size, int prot, int flags, int fd, off_t offset) {
+    size_t length = page_length(size);
+    int mode = flags & (MAP_SHARED | MAP_PRIVATE);
+    if (!length || offset < 0 || (offset & (AETHER_PAGE_SIZE - 1)) ||
+        (uint64_t)offset > SIZE_MAX ||
+        (mode != MAP_SHARED && mode != MAP_PRIVATE) ||
+        (flags & ~(MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS))) {
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
+    if ((flags & MAP_ANONYMOUS) && mode == MAP_PRIVATE) {
+        int64_t address = aether_map(
+            &(struct aether_map_options){.version = AETHER_MAP_OPTIONS_VERSION,
+                                         .flags = AETHER_MAP_ANONYMOUS,
+                                         .length = length,
+                                         .protections = (uint32_t)prot,
+                                         .hint = (uintptr_t)hint});
+        if (address >= 0)
+            return (void *)(uintptr_t)address;
+        port_status((int)address);
+        return MAP_FAILED;
+    }
+    aether_handle_t memory;
+    if (flags & MAP_ANONYMOUS) {
+        int64_t handle = aether_memory_create_shared(length, prot);
+        if (handle < 0) {
+            port_status((int)handle);
+            return MAP_FAILED;
+        }
+        memory = (aether_handle_t)handle;
+    } else {
+        struct slot *s = lookup(fd);
+        if (!s || (!is_memory(s) && s->r.kind != REGULAR)) {
+            errno = EBADF;
+            return MAP_FAILED;
+        }
+        memory = s->r.data;
+    }
+    int64_t address = aether_map(&(struct aether_map_options){
+        .version = AETHER_MAP_OPTIONS_VERSION,
+        .flags = mode == MAP_SHARED ? AETHER_MAP_SHARED : AETHER_MAP_PRIVATE,
+        .memory = memory,
+        .length = length,
+        .protections = (uint32_t)prot,
+        .offset = (uint64_t)offset,
+        .hint = (uintptr_t)hint});
+    if (flags & MAP_ANONYMOUS)
+        (void)aether_destroy_handle(memory);
+    if (address < 0) {
+        port_status((int)address);
+        return MAP_FAILED;
+    }
+    return (void *)(uintptr_t)address;
+}
+
+int munmap(void *address, size_t length) {
+    return port_status(
+        aether_unmap(0, (uintptr_t)address, page_length(length)));
+}
+
+int mprotect(void *address, size_t length, int prot) {
+    return port_status(aether_protect(0, (uintptr_t)address,
+                                      page_length(length), (uint32_t)prot));
+}
+
+int port_install_channel(struct port_channel *channel,
+                         const struct device_port *port) {
+    if (!port->queue || !port->mapping)
+        return port_error(EINVAL);
+    int fd = install((struct record){.kind = QUEUE,
+                                     .flags = O_CLOEXEC | O_NONBLOCK | O_RDWR});
+    if (fd >= 0) {
+        struct slot *s = lookup(fd);
+        s->queue = port->queue;
+        s->mapping = port->mapping;
+        s->channel = channel;
+    }
+    return fd;
+}
+
+int port_lane_open(struct device_lane *lane) {
+    if (!lane || lane->window)
+        return port_error(EINVAL);
+    int fd = install(
+        (struct record){.kind = QUEUE,
+                        .flags = O_CLOEXEC | O_NONBLOCK |
+                                 (lane->producer ? O_WRONLY : O_RDONLY)});
+    if (fd >= 0)
+        lookup(fd)->lane = lane;
+    return fd;
+}
+
+int port_queue_open(aether_handle_t queue,
+                    const struct aether_queue_header *mapping) {
+    return port_install_channel(
+        NULL, &(struct device_port){.queue = queue, .mapping = mapping});
+}
+
+struct port_channel *port_get_channel(int fd) {
+    struct slot *s = lookup(fd);
+    if (!s || !s->channel)
+        errno = EBADF;
+    return s ? s->channel : NULL;
+}
+
 int close(int fd) {
+    ulock_lock(&slots_lock);
     struct slot **link = find(fd);
     struct slot *s = *link;
-    if (!s || s->r.fd != fd)
+    if (!s || s->r.fd != fd) {
+        ulock_unlock(&slots_lock);
         return port_error(EBADF);
+    }
     *link = s->next;
+    while (s->members)
+        remove_edge(s->members);
+    while (s->watchers)
+        remove_edge(s->watchers);
+    if (s->r.kind == WATCH)
+        aether_ring_notify(&s->revision);
+    if (s->signal)
+        sigaction(s->signal, &s->previous, NULL);
+    ulock_unlock(&slots_lock);
     release(s);
     return 0;
 }
@@ -269,10 +580,12 @@ void port_close_all(void) {
 }
 
 void port_fork_child(void) {
+    ulock_init(&slots_lock);
     aether_channel_fork_child();
     device_abandon(&tree);
     device_abandon(&console);
     input = output = NULL;
+    terminal_reader = false;
 }
 
 static int copy_handles(struct record *r, aether_handle_t target) {
@@ -296,6 +609,8 @@ static int copy_handles(struct record *r, aether_handle_t target) {
         r->guard = (aether_handle_t)handle;
     }
     if (r->data) {
+        if (r->kind == IMAGE)
+            rights |= AETHER_RIGHT_INSPECT;
         if (r->flags & O_ACCMODE)
             rights |= AETHER_RIGHT_WRITE;
         int64_t handle = aether_duplicate_handle(r->data, target, rights);
@@ -310,6 +625,8 @@ static int copy_handles(struct record *r, aether_handle_t target) {
 }
 
 static int duplicate(struct slot *s, int minimum, bool cloexec) {
+    if (s->r.kind == QUEUE || s->r.kind == WATCH || s->signal)
+        return port_error(ENOTSUP);
     if (minimum < 0)
         return port_error(EINVAL);
     struct record r = s->r;
@@ -330,8 +647,7 @@ int dup2(int fd, int to) {
         return port_error(EBADF);
     if (fd == to)
         return fd;
-    struct slot **dest = find(to);
-    if (*dest && (*dest)->r.fd == to)
+    if (lookup(to))
         close(to);
     return duplicate(s, to, false);
 }
@@ -353,6 +669,9 @@ int fcntl(int fd, int command, ...) {
     case F_DUPFD_CLOEXEC:
         return duplicate(s, value, command == F_DUPFD_CLOEXEC);
     case F_SETFD:
+        if ((s->r.kind == QUEUE || s->r.kind == WATCH || s->signal) &&
+            !(value & FD_CLOEXEC))
+            return port_error(ENOTSUP);
         s->r.flags =
             (s->r.flags & ~O_CLOEXEC) | ((value & FD_CLOEXEC) ? O_CLOEXEC : 0);
         return 0;
@@ -367,11 +686,18 @@ int fcntl(int fd, int command, ...) {
 
 int isatty(int fd) {
     struct slot *s = lookup(fd);
-    return s && s->r.kind == TERMINAL;
+    return s && (s->r.kind == TERMINAL || terminal_pair(s));
 }
 char *ttyname(int fd) { return isatty(fd) ? "/dev/tty" : NULL; }
 
 int tcgetattr(int fd, struct termios *attrs) {
+    struct port_pty *pty = terminal_pair(lookup(fd));
+    if (pty) {
+        ulock_lock(&pty->lock);
+        *attrs = pty->attrs;
+        ulock_unlock(&pty->lock);
+        return 0;
+    }
     if (!isatty(fd))
         return port_error(ENOTTY);
     if (connect_console())
@@ -397,11 +723,14 @@ int tcsetattr(int fd, int action, const struct termios *attrs) {
         return port_error(ENOTTY);
     if (action != TCSANOW && action != TCSADRAIN && action != TCSAFLUSH)
         return port_error(EINVAL);
-    if (connect_console())
-        return -1;
     if (!(attrs->c_lflag & ICANON) &&
         (attrs->c_cc[VMIN] != 1 || attrs->c_cc[VTIME]))
         return port_error(ENOTSUP);
+    struct port_pty *pty = terminal_pair(lookup(fd));
+    if (pty)
+        return port_pty_configure(pty, action, attrs);
+    if (connect_console())
+        return -1;
     if (action != TCSANOW &&
         port_status(device_control(&console,
                                    &(struct device_rpc){.method = TTY_FLUSH})))
@@ -426,13 +755,44 @@ int tcsetattr(int fd, int action, const struct termios *attrs) {
     return 0;
 }
 
+int tcflow(int fd, int action) {
+    if (action != TCOON && action != TCOOFF)
+        return port_error(EINVAL);
+    struct port_pty *pty = terminal_pair(lookup(fd));
+    if (!pty)
+        return port_error(isatty(fd) ? ENOTSUP : ENOTTY);
+    ulock_lock(&pty->lock);
+    pty->stopped = action == TCOOFF;
+    ulock_unlock(&pty->lock);
+    aether_ring_notify(&pty->changed);
+    return 0;
+}
+
 int ioctl(int fd, unsigned long request, ...) {
-    if (!isatty(fd) || request != TIOCGWINSZ)
+    if (!isatty(fd) || (request != TIOCGWINSZ && request != TIOCSWINSZ))
         return port_error(ENOTTY);
     va_list ap;
     va_start(ap, request);
     struct winsize *size = va_arg(ap, struct winsize *);
     va_end(ap);
+    struct port_pty *pty = terminal_pair(lookup(fd));
+    if (pty) {
+        ulock_lock(&pty->lock);
+        bool resized =
+            request == TIOCSWINSZ && memcmp(&pty->size, size, sizeof(*size));
+        if (resized) {
+            pty->size = *size;
+            pty->resized = true;
+        } else if (request == TIOCGWINSZ) {
+            *size = pty->size;
+        }
+        ulock_unlock(&pty->lock);
+        if (resized)
+            aether_ring_notify(&pty->changed);
+        return 0;
+    }
+    if (request != TIOCGWINSZ)
+        return port_error(ENOTTY);
     if (connect_console())
         return -1;
     struct device_rpc rpc = {.method = TTY_DESCRIBE};
@@ -546,21 +906,23 @@ int port_io_init(const struct aether_bootstrap *boot) {
     return 0;
 }
 
-int pipe(int *ends) {
-    size_t length = AETHER_PAGE_SIZE + PIPE_BUF;
+int pipe(int *ends) { return pipe2(ends, 0); }
+
+static int open_pair(int *ends, int flags, size_t length, enum kind reader,
+                     enum kind writer, bool duplex) {
     int64_t memory = aether_memory_create_shared(length, AETHER_PROT_READ |
                                                              AETHER_PROT_WRITE);
     if (memory < 0)
         return port_status((int)memory);
-    struct record rec = {.kind = PIPE_SOURCE,
-                         .flags = O_RDONLY,
+    struct record rec = {.kind = reader,
+                         .flags = (duplex ? O_RDWR : O_RDONLY) | flags,
                          .state = (aether_handle_t)memory,
                          .mapped = length};
     ends[0] = install(rec);
     if (ends[0] < 0)
         return -1;
-    rec.kind = PIPE_SINK;
-    rec.flags = O_WRONLY;
+    rec.kind = writer;
+    rec.flags = (duplex ? O_RDWR : O_WRONLY) | flags;
     int result = copy_handles(&rec, 0);
     if (!result) {
         ends[1] = install(rec);
@@ -569,6 +931,28 @@ int pipe(int *ends) {
     }
     close(ends[0]);
     return result ? port_status(result) : -1;
+}
+
+int pipe2(int *ends, int flags) {
+    if (flags & ~(O_CLOEXEC | O_NONBLOCK))
+        return port_error(EINVAL);
+    return open_pair(ends, flags, AETHER_PAGE_SIZE + PIPE_BUF, PIPE_SOURCE,
+                     PIPE_SINK, false);
+}
+
+int openpty(int *master, int *slave, char *name, const struct termios *attrs,
+            const struct winsize *size) {
+    int ends[2];
+    size_t length =
+        page_length(sizeof(struct port_pty) + 2 * sizeof(uint16_t) * PIPE_BUF);
+    if (open_pair(ends, 0, length, PTY_MASTER, PTY_SLAVE, true))
+        return -1;
+    port_pty_init(terminal_pair(lookup(ends[0])), attrs, size);
+    *master = ends[0];
+    *slave = ends[1];
+    if (name)
+        strcpy(name, "/dev/tty");
+    return 0;
 }
 
 static ssize_t pipe_transfer(struct slot *s, void *buffer, size_t length) {
@@ -628,23 +1012,456 @@ static ssize_t pipe_transfer(struct slot *s, void *buffer, size_t length) {
     }
 }
 
+/* Shared counters and clock deadlines use the same wakeup word as streams.
+ * A counter uses atomics only. Its writer never takes a peer-owned lock. */
+struct counter {
+    _Atomic uint32_t changed;
+    _Atomic uint64_t count;
+    _Atomic bool semaphore;
+};
+struct timer {
+    _Atomic uint32_t changed;
+    struct ulock lock;
+    uint64_t deadline, interval;
+    clockid_t clock;
+};
+
+static int counter_open(enum kind kind, int flags) {
+    int64_t memory =
+        aether_memory_create_shared(AETHER_PAGE_SIZE, PROT_READ | PROT_WRITE);
+    if (memory < 0)
+        return port_status((int)memory);
+    return install((struct record){.kind = kind,
+                                   .flags = O_CLOEXEC | flags,
+                                   .state = (aether_handle_t)memory,
+                                   .mapped = AETHER_PAGE_SIZE});
+}
+
+int port_event_create(bool semaphore, bool nonblock) {
+    int fd = counter_open(EVENT, O_RDWR | (nonblock ? O_NONBLOCK : 0));
+    if (fd >= 0) {
+        struct counter *c = (void *)lookup(fd)->shared;
+        atomic_init(&c->semaphore, semaphore);
+    }
+    return fd;
+}
+
+int port_event_import(aether_handle_t memory, size_t length) {
+    if (length != AETHER_PAGE_SIZE) {
+        (void)aether_destroy_handle(memory);
+        return port_error(EPROTO);
+    }
+    return install((struct record){.kind = EVENT,
+                                   .flags = O_CLOEXEC | O_RDWR | O_NONBLOCK,
+                                   .state = memory,
+                                   .mapped = length});
+}
+
+static ssize_t counter_transfer(struct slot *s, void *data, size_t size,
+                                bool write) {
+    if (size < sizeof(uint64_t))
+        return port_error(EINVAL);
+    struct counter *c = (void *)s->shared;
+    uint64_t add = 0;
+    if (write) {
+        memcpy(&add, data, sizeof(add));
+        if (add == UINT64_MAX)
+            return port_error(EINVAL);
+    }
+    for (;;) {
+        uint32_t observed = atomic_load(&c->changed);
+        uint64_t old = atomic_load(&c->count);
+        if (write ? old < UINT64_MAX - add : old > 0) {
+            uint64_t take = atomic_load(&c->semaphore) ? 1 : old;
+            uint64_t next = write ? old + add : old - take;
+            if (!atomic_compare_exchange_weak(&c->count, &old, next))
+                continue;
+            if (!write)
+                memcpy(data, &take, sizeof(take));
+            aether_ring_notify(&c->changed);
+            return sizeof(uint64_t);
+        }
+        if (s->r.flags & O_NONBLOCK)
+            return port_error(EAGAIN);
+        if (!(observed & AETHER_RING_WAITERS)) {
+            (void)aether_ring_arm(&c->changed);
+            continue;
+        }
+        int status = aether_futex_wait((uint32_t *)&c->changed, observed,
+                                       AETHER_WAIT_FOREVER);
+        if (status && status != AETHER_BUSY)
+            return port_status(status);
+    }
+}
+
+#define NS_PER_SEC UINT64_C(1000000000)
+static struct timespec as_timespec(uint64_t ns) {
+    return (struct timespec){(time_t)(ns / NS_PER_SEC),
+                             (long)(ns % NS_PER_SEC)};
+}
+
+static bool as_ns(struct timespec value, uint64_t *ns) {
+    if (value.tv_sec < 0 || (uint64_t)value.tv_nsec >= NS_PER_SEC ||
+        (uint64_t)value.tv_sec > (UINT64_MAX - value.tv_nsec) / NS_PER_SEC)
+        return false;
+    *ns = (uint64_t)value.tv_sec * NS_PER_SEC + value.tv_nsec;
+    return true;
+}
+
+int port_timer_create(int clock) {
+    if (clock != CLOCK_MONOTONIC && clock != CLOCK_REALTIME)
+        return port_error(EINVAL);
+    int fd = counter_open(TIMER, O_RDONLY | O_NONBLOCK);
+    if (fd >= 0) {
+        struct timer *t = (void *)lookup(fd)->shared;
+        t->clock = clock;
+        ulock_init(&t->lock);
+    }
+    return fd;
+}
+
+static int timer_update(int fd, bool absolute, const struct itimerspec *value,
+                        struct itimerspec *old) {
+    struct slot *s = lookup(fd);
+    if (!s || s->r.kind != TIMER)
+        return port_error(EBADF);
+    struct timer *t = (void *)s->shared;
+    uint64_t when = 0, interval = 0;
+    if (value && (!as_ns(value->it_value, &when) ||
+                  !as_ns(value->it_interval, &interval)))
+        return port_error(EINVAL);
+    uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
+    if (when) {
+        uint64_t base =
+            absolute ? (uint64_t)aether_clock(t->clock == CLOCK_REALTIME
+                                                  ? AETHER_CLOCK_REALTIME
+                                                  : AETHER_CLOCK_MONOTONIC)
+                     : 0;
+        if (when < base)
+            when = now;
+        else if (__builtin_add_overflow(now, when - base, &when))
+            return port_error(EOVERFLOW);
+    }
+    ulock_lock(&t->lock);
+    if (old) {
+        old->it_interval = as_timespec(t->interval);
+        old->it_value = as_timespec(t->deadline > now ? t->deadline - now : 0);
+    }
+    if (value) {
+        t->deadline = when;
+        t->interval = interval;
+    }
+    ulock_unlock(&t->lock);
+    if (value)
+        aether_ring_notify(&t->changed);
+    return 0;
+}
+
+int port_timer_set(int fd, bool absolute, const struct itimerspec *value,
+                   struct itimerspec *old) {
+    return value ? timer_update(fd, absolute, value, old) : port_error(EINVAL);
+}
+
+int port_timer_get(int fd, struct itimerspec *value) {
+    return value ? timer_update(fd, false, NULL, value) : port_error(EINVAL);
+}
+
+static ssize_t timer_read(struct timer *t, void *data, size_t size) {
+    if (size < sizeof(uint64_t))
+        return port_error(EINVAL);
+    ulock_lock(&t->lock);
+    uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
+    if (!t->deadline || now < t->deadline) {
+        ulock_unlock(&t->lock);
+        return port_error(EAGAIN);
+    }
+    uint64_t elapsed = t->interval ? (now - t->deadline) / t->interval + 1 : 1;
+    if (!t->interval || elapsed > (UINT64_MAX - t->deadline) / t->interval)
+        t->deadline = 0;
+    else
+        t->deadline += elapsed * t->interval;
+    ulock_unlock(&t->lock);
+    memcpy(data, &elapsed, sizeof(elapsed));
+    return sizeof(elapsed);
+}
+
+int port_watch_create(void) {
+    return install((struct record){.kind = WATCH,
+                                   .flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK});
+}
+
+enum watch_op { ADD, CHANGE, REMOVE };
+
+static int edit_watch(int watch, int fd, enum watch_op op, short events,
+                      void *data) {
+    ulock_lock(&slots_lock);
+    struct slot *group = *find(watch);
+    struct slot *source = *find(fd);
+    int error = 0;
+    if (!group || group->r.fd != watch || group->r.kind != WATCH || !source ||
+        source->r.fd != fd) {
+        error = EBADF;
+        goto out;
+    }
+    if (group == source) {
+        error = ELOOP;
+        goto out;
+    }
+    struct edge *e = source->watchers;
+    while (e && e->watch != group)
+        e = e->sibling;
+    if (op == ADD) {
+        if (e) {
+            error = EEXIST;
+            goto out;
+        }
+        e = calloc(1, sizeof(*e));
+        if (!e) {
+            error = ENOMEM;
+            goto out;
+        }
+        e->watch = group;
+        e->source = source;
+        e->prev = &group->members;
+        if ((e->next = *e->prev))
+            e->next->prev = &e->next;
+        *e->prev = e;
+        e->back = &source->watchers;
+        if ((e->sibling = *e->back))
+            e->sibling->back = &e->sibling;
+        *e->back = e;
+    } else if (!e) {
+        error = ENOENT;
+        goto out;
+    }
+    if (op == REMOVE)
+        remove_edge(e);
+    else {
+        e->event = (struct port_event){fd, events, data};
+        aether_ring_notify(&group->revision);
+    }
+out:
+    ulock_unlock(&slots_lock);
+    return error ? port_error(error) : 0;
+}
+
+int port_watch_add(int watch, int fd, short events, void *data) {
+    return edit_watch(watch, fd, ADD, events, data);
+}
+int port_watch_change(int watch, int fd, short events, void *data) {
+    return edit_watch(watch, fd, CHANGE, events, data);
+}
+int port_watch_remove(int watch, int fd) {
+    return edit_watch(watch, fd, REMOVE, 0, NULL);
+}
+
+/* A signal delivered by the native runtime is synchronous. The handler only
+ * publishes to the counter. No process-wide signal thread is required. */
+static void signal_counter(int number) {
+    ulock_lock(&slots_lock);
+    for (struct slot *s = slots; s; s = s->next) {
+        if (s->signal != number)
+            continue;
+        struct counter *c = (void *)s->shared;
+        atomic_fetch_add(&c->count, 1);
+        aether_ring_notify(&c->changed);
+    }
+    ulock_unlock(&slots_lock);
+}
+
+int port_signal_open(int number) {
+    int fd = port_event_create(false, true);
+    if (fd < 0)
+        return -1;
+    struct slot *s = lookup(fd);
+    ulock_lock(&slots_lock);
+    int status = 0;
+    for (struct slot *other = slots; other; other = other->next) {
+        if (other->signal && other->signal == number) {
+            status = port_error(EBUSY);
+            break;
+        }
+    }
+    if (!status)
+        status =
+            sigaction(number, &(struct sigaction){.sa_handler = signal_counter},
+                      &s->previous);
+    if (!status)
+        s->signal = number;
+    ulock_unlock(&slots_lock);
+    if (status)
+        close(fd);
+    return status ? -1 : fd;
+}
+
+int port_signal_read(int fd, int *number) {
+    struct slot *s = lookup(fd);
+    if (!s || !s->signal)
+        return port_error(EBADF);
+    uint64_t count;
+    if (counter_transfer(s, &count, sizeof(count), false) < 0)
+        return -1;
+    *number = s->signal;
+    return 0;
+}
+
+/* Slot references prevent an editing thread from unmapping a futex under a
+ * sleeper. A revision change wakes the waiter and rebuilds the snapshot. */
+static int reserve_wait(struct wait_list *list, size_t count) {
+    const size_t per_fd = DEVICE_WAIT_WORDS > 2 ? DEVICE_WAIT_WORDS : 2;
+    if (count > INT_MAX ||
+        count > SIZE_MAX / per_fd / sizeof(*list->words) / 2 ||
+        count > SIZE_MAX / sizeof(*list->items) / 2)
+        return port_error(EOVERFLOW);
+    if (count <= list->capacity)
+        return 0;
+    size_t capacity = count * 2;
+    struct wait_item *items = realloc(list->items, capacity * sizeof(*items));
+    if (!items)
+        return port_error(ENOMEM);
+    list->items = items;
+    struct aether_futex_wait *words =
+        realloc(list->words, capacity * per_fd * sizeof(*words));
+    if (!words)
+        return port_error(ENOMEM);
+    list->words = words;
+    list->capacity = capacity;
+    return 0;
+}
+
+static int append_wait(struct wait_list *list, struct slot *s,
+                       struct port_event event, size_t parent) {
+    if (reserve_wait(list, list->count + 1))
+        return -1;
+    struct wait_item *item = &list->items[list->count++];
+    *item = (struct wait_item){.source = s,
+                               .parent = parent,
+                               .poll = {event.fd, event.events, 0},
+                               .data = event.data};
+    if (s)
+        atomic_fetch_add_explicit(&s->references, 1, memory_order_relaxed);
+    return 0;
+}
+
+static int gather(struct wait_list *list, struct pollfd *fds, size_t count) {
+    if (reserve_wait(list, count))
+        return -1;
+    for (size_t i = 0; i < count; ++i) {
+        fds[i].revents = 0;
+        struct slot *s = fds[i].fd < 0 ? NULL : *find(fds[i].fd);
+        if (s && s->r.fd != fds[i].fd)
+            s = NULL;
+        if (append_wait(list, s,
+                        (struct port_event){fds[i].fd, fds[i].events, NULL},
+                        SIZE_MAX))
+            return -1;
+    }
+    for (size_t i = 0; i < list->count; ++i) {
+        struct wait_item *item = &list->items[i];
+        struct slot *s = item->source;
+        if (!s || s->r.kind != WATCH || !(item->poll.events & POLLIN))
+            continue;
+        item->revision = aether_ring_arm(&s->revision);
+        for (struct edge *e = s->members; e; e = e->next) {
+            if (e->source->r.kind == WATCH) {
+                for (size_t p = i; p != SIZE_MAX; p = list->items[p].parent)
+                    if (list->items[p].source == e->source)
+                        return port_error(ELOOP);
+            }
+            if (append_wait(list, e->source, e->event, i))
+                return -1;
+        }
+    }
+    return 0;
+}
+
 /* Sample each object after arming its wakeup. If a peer changes a
  * generation between the sample and the syscall, the wait will retry. */
-static int wait_ready(struct pollfd *fds, nfds_t count, uint64_t deadline,
-                      struct aether_futex_wait *words) {
+static int wait_ready(struct wait_item *items, nfds_t count, uint64_t deadline,
+                      struct aether_futex_wait *words,
+                      struct uwait_set *queues) {
     for (;;) {
+        uwait_reset(queues);
+        uint64_t wake = deadline;
         int ready = 0;
         size_t n = 0;
         bool focused = false, contended = false;
         for (size_t i = 0; i < count; ++i) {
-            struct pollfd *fd = &fds[i];
+            struct pollfd *fd = &items[i].poll;
             fd->revents = 0;
             if (fd->fd < 0)
                 continue;
-            struct slot *s = lookup(fd->fd);
+            struct slot *s = items[i].source;
             if (!s)
                 fd->revents = POLLNVAL;
-            else if (is_pipe(s)) {
+            else if (s->r.kind == WATCH) {
+                if (items[i].revision) {
+                    words[n++] = (struct aether_futex_wait){
+                        .address = (uintptr_t)&s->revision,
+                        .expected = items[i].revision};
+                    if (atomic_load(&s->revision) != items[i].revision)
+                        fd->revents = POLLIN;
+                }
+            } else if (s->lane) {
+                void *data;
+                size_t bytes;
+                short interest = s->lane->producer ? POLLOUT : POLLIN;
+                if ((fd->events & interest) &&
+                    !device_arm(s->lane, &words[n])) {
+                    n += DEVICE_WAIT_WORDS;
+                    int status = device_span(s->lane, &data, &bytes);
+                    if (!status)
+                        fd->revents |= interest;
+                    else if (status != AETHER_BUSY)
+                        fd->revents |=
+                            status == AETHER_CLOSED ? POLLHUP : POLLERR;
+                }
+            } else if (s->r.kind == QUEUE) {
+                uint64_t seq = aether_queue_sequence(s->mapping);
+                int added = uwait_add(queues, s->queue, seq);
+                if (added) {
+                    if (focused) {
+                        device_disarm(input);
+                        release_focus();
+                    }
+                    return port_status(added);
+                }
+                if (aether_queue_pending(s->mapping))
+                    fd->revents |= fd->events & POLLIN;
+                else if (atomic_load(&s->mapping->closed))
+                    fd->revents |= POLLHUP;
+                if (s->channel)
+                    fd->revents |=
+                        port_channel_ready(s->channel, fd->events, &wake);
+            } else if (s->r.kind == EVENT) {
+                struct counter *c = (void *)s->shared;
+                words[n++] = (struct aether_futex_wait){
+                    .address = (uintptr_t)&c->changed,
+                    .expected = aether_ring_arm(&c->changed)};
+                uint64_t count = atomic_load(&c->count);
+                if (count)
+                    fd->revents |= fd->events & POLLIN;
+                if (count < UINT64_MAX - 1)
+                    fd->revents |= fd->events & POLLOUT;
+            } else if (s->r.kind == TIMER) {
+                struct timer *t = (void *)s->shared;
+                words[n++] = (struct aether_futex_wait){
+                    .address = (uintptr_t)&t->changed,
+                    .expected = aether_ring_arm(&t->changed)};
+                ulock_lock(&t->lock);
+                if (t->deadline && (fd->events & POLLIN)) {
+                    if ((uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) >=
+                        t->deadline)
+                        fd->revents |= POLLIN;
+                    else if (t->deadline < wake)
+                        wake = t->deadline;
+                }
+                ulock_unlock(&t->lock);
+            } else if (terminal_pair(s)) {
+                port_pty_arm(terminal_pair(s), s->r.kind == PTY_MASTER,
+                             s->r.mapped, fd, &words[n]);
+                n += 2;
+            } else if (is_pipe(s)) {
                 struct state *p = s->shared;
                 words[n++] = (struct aether_futex_wait){
                     .address = (uintptr_t)&p->changed,
@@ -697,15 +1514,21 @@ static int wait_ready(struct pollfd *fds, nfds_t count, uint64_t deadline,
         uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
         int status = AETHER_OK;
         if (!ready && now < deadline) {
-            uint64_t until = port_deadline(deadline);
+            uint64_t until = port_deadline(wake);
             /* No futex can report that another session dropped focus. */
             if (contended && until > now + UINT64_C(10000000))
                 until = now + UINT64_C(10000000);
-            if (!n && until == AETHER_WAIT_FOREVER)
+            if (!n && !queues->count && until == AETHER_WAIT_FOREVER)
                 until = now + UINT64_C(1000000000);
-            status = n ? aether_futex_wait_many(words, n, until)
-                       : aether_wait_queues(NULL, 0, until);
+            status = aether_wait_sources(queues->entries, queues->count,
+                                         n ? words : NULL, n, until);
         }
+        if (n)
+            for (size_t i = 0; i < count; ++i) {
+                struct slot *s = items[i].source;
+                if (s && s->lane)
+                    device_disarm(s->lane);
+            }
         if (focused) {
             device_disarm(input);
             release_focus();
@@ -719,34 +1542,119 @@ static int wait_ready(struct pollfd *fds, nfds_t count, uint64_t deadline,
     }
 }
 
-int ppoll(struct pollfd *fds, nfds_t count, const struct timespec *timeout,
-          const sigset_t *mask) {
+static int collect(struct pollfd *fds, nfds_t count,
+                   const struct timespec *timeout, port_watch_record_t record,
+                   void *out, size_t capacity) {
     uint64_t deadline = AETHER_WAIT_FOREVER;
     if (timeout) {
-        if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 ||
-            timeout->tv_nsec >= 1000000000)
+        uint64_t duration, now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
+        if (!as_ns(*timeout, &duration))
             return port_error(EINVAL);
-        uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
-        if ((uint64_t)timeout->tv_sec <=
-            (UINT64_MAX - now - timeout->tv_nsec) / 1000000000)
-            deadline =
-                now + (uint64_t)timeout->tv_sec * 1000000000 + timeout->tv_nsec;
+        if (duration < UINT64_MAX - now)
+            deadline = now + duration;
     }
     if (count && !fds)
         return port_error(EFAULT);
-    size_t per_fd = DEVICE_WAIT_WORDS > 2 ? DEVICE_WAIT_WORDS : 2;
-    if (count > INT_MAX ||
-        count > SIZE_MAX / per_fd / sizeof(struct aether_futex_wait))
+    struct wait_list list = {0};
+    struct slot *root = NULL;
+    if (record) {
+        ulock_lock(&slots_lock);
+        root = *find(fds[0].fd);
+        if (!root || root->r.fd != fds[0].fd || root->r.kind != WATCH) {
+            ulock_unlock(&slots_lock);
+            return port_error(EBADF);
+        }
+        atomic_fetch_add_explicit(&root->references, 1, memory_order_relaxed);
+        list = root->cache;
+        root->cache = (struct wait_list){0};
+        ulock_unlock(&slots_lock);
+    }
+    int result;
+    bool retry;
+    do {
+        retry = false;
+        ulock_lock(&slots_lock);
+        if (root && *find(fds[0].fd) != root)
+            result = port_error(EBADF);
+        else
+            result = gather(&list, fds, count);
+        ulock_unlock(&slots_lock);
+        if (!result)
+            result = wait_ready(list.items, list.count, deadline, list.words,
+                                &list.queues);
+        if (result >= 0) {
+            for (size_t i = list.count; i; --i) {
+                struct wait_item *item = &list.items[i - 1];
+                struct slot *s = item->source;
+                if (s && s->r.kind == WATCH && item->revision &&
+                    atomic_load(&s->revision) != item->revision)
+                    retry = true;
+                if (item->parent != SIZE_MAX && item->poll.revents)
+                    list.items[item->parent].poll.revents |= POLLIN;
+            }
+            result = 0;
+            if (!retry && record) {
+                /* Rotate the starting point when the caller's batch is full. */
+                size_t n = 0;
+                while (n + 1 < list.count && list.items[n + 1].parent == 0)
+                    ++n;
+                size_t start = n ? atomic_load(&root->cursor) % n : 0;
+                for (size_t off = 0; off < n; ++off) {
+                    size_t i = (start + off) % n;
+                    struct wait_item *item = &list.items[i + 1];
+                    if (!item->poll.revents)
+                        continue;
+                    record(out, result++,
+                           &(struct port_event){
+                               item->poll.fd, item->poll.revents, item->data});
+                    if ((size_t)result == capacity) {
+                        atomic_store(&root->cursor, i + 1);
+                        break;
+                    }
+                }
+            } else if (!retry) {
+                for (size_t i = 0; i < count; ++i) {
+                    fds[i].revents = list.items[i].poll.revents;
+                    result += fds[i].revents != 0;
+                }
+            }
+        }
+        for (size_t i = 0; i < list.count; ++i)
+            if (list.items[i].source)
+                release(list.items[i].source);
+        if (root && list.count && list.capacity / 4 > list.count) {
+            clear_list(&list);
+            list = (struct wait_list){0};
+        }
+        list.count = 0;
+    } while (retry);
+    if (root) {
+        ulock_lock(&slots_lock);
+        if (!root->cache.items) {
+            root->cache = list;
+            list = (struct wait_list){0};
+        }
+        ulock_unlock(&slots_lock);
+        release(root);
+    }
+    clear_list(&list);
+    return result;
+}
+
+int port_watch_wait(int watch, port_watch_record_t record, void *out,
+                    size_t capacity, const struct timespec *timeout) {
+    if (!capacity || !record)
         return port_error(EINVAL);
-    struct aether_futex_wait *words =
-        count ? malloc(count * per_fd * sizeof(*words)) : NULL;
-    if (count && !words)
-        return port_error(ENOMEM);
+    struct pollfd source = {watch, POLLIN, 0};
+    return collect(&source, 1, timeout, record, out, capacity);
+}
+
+int ppoll(struct pollfd *fds, nfds_t count, const struct timespec *timeout,
+          const sigset_t *mask) {
     sigset_t old;
     if (mask)
         sigprocmask(SIG_SETMASK, mask, &old);
-    int result = wait_ready(fds, count, deadline, words);
-    free(words);
+    int result = collect(fds, count, timeout, NULL, NULL, 0);
     if (mask)
         sigprocmask(SIG_SETMASK, &old, NULL);
     return result;
@@ -790,6 +1698,19 @@ int open(const char *path, int flags, ...) {
     struct record r = {.flags = flags};
     if (!strcmp(path, "/dev/tty") || !strcmp(path, "/dev/null")) {
         r.kind = !strcmp(path, "/dev/tty") ? TERMINAL : DISCARD;
+        if (r.kind == TERMINAL) {
+            for (struct slot *s = slots; s && s->r.fd <= 2; s = s->next) {
+                if (s->r.kind != PTY_SLAVE)
+                    continue;
+                r = s->r;
+                r.fd = 0;
+                r.flags = flags;
+                int status = copy_handles(&r, 0);
+                if (status)
+                    return port_status(status);
+                break;
+            }
+        }
         return install(r);
     }
     struct tree_info info;
@@ -886,9 +1807,12 @@ static ssize_t transfer(struct slot *s, void *buffer, size_t bytes,
         s->view = (void *)(uintptr_t)view;
         s->length = length;
     }
-    if (writing)
+    if (writing) {
         memcpy((uint8_t *)s->view + at, buffer, bytes);
-    else
+        status = tree_commit(&tree, s->r.id, at, bytes);
+        if (status)
+            goto error;
+    } else
         memcpy(buffer, (const uint8_t *)s->view + at, bytes);
     state->offset = end;
     ulock_unlock(&state->lock);
@@ -898,17 +1822,46 @@ error:
     return port_status(status);
 }
 
+ssize_t pread(int fd, void *buffer, size_t bytes, off_t offset) {
+    struct slot *s = lookup(fd);
+    if (!s || (s->r.flags & O_ACCMODE) == O_WRONLY)
+        return port_error(EBADF);
+    if (s->r.kind != MEMORY && s->r.kind != REGULAR)
+        return port_error(ESPIPE);
+    if (offset < 0)
+        return port_error(EINVAL);
+    struct stat info;
+    if (fstat(fd, &info))
+        return -1;
+    if (offset >= info.st_size)
+        return 0;
+    if ((uint64_t)(info.st_size - offset) < bytes)
+        bytes = (size_t)(info.st_size - offset);
+    int status = aether_memory_read(s->r.data, (uint64_t)offset, buffer, bytes);
+    return status ? port_status(status) : (ssize_t)bytes;
+}
+
 ssize_t read(int fd, void *buffer, size_t bytes) {
     struct slot *s = lookup(fd);
     if (!s || (s->r.flags & O_ACCMODE) == O_WRONLY)
         return port_error(EBADF);
     if (!bytes)
         return 0;
+    if (s->r.kind == TERMINAL || s->r.kind == PTY_SLAVE)
+        terminal_reader = true;
     switch (s->r.kind) {
+    case PTY_MASTER:
+    case PTY_SLAVE:
+        return port_pty_transfer(terminal_pair(s), s->r.kind == PTY_MASTER,
+                                 s->r.mapped, buffer, bytes, false, s->r.flags);
     case TERMINAL:
         return terminal_input(buffer, bytes, s->r.flags);
     case DISCARD:
         return 0;
+    case EVENT:
+        return counter_transfer(s, buffer, bytes, false);
+    case TIMER:
+        return timer_read((void *)s->shared, buffer, bytes);
     case PIPE_SOURCE:
         return pipe_transfer(s, buffer, bytes);
     case REGULAR:
@@ -925,10 +1878,17 @@ ssize_t write(int fd, const void *buffer, size_t bytes) {
     if (!bytes)
         return 0;
     switch (s->r.kind) {
+    case PTY_MASTER:
+    case PTY_SLAVE:
+        return port_pty_transfer(terminal_pair(s), s->r.kind == PTY_MASTER,
+                                 s->r.mapped, (void *)buffer, bytes, true,
+                                 s->r.flags);
     case TERMINAL:
         return terminal_output(buffer, bytes);
     case DISCARD:
         return (ssize_t)bytes;
+    case EVENT:
+        return counter_transfer(s, (void *)buffer, bytes, true);
     case PIPE_SINK:
         return pipe_transfer(s, (void *)buffer, bytes);
     case REGULAR:
@@ -966,6 +1926,15 @@ int ftruncate(int fd, off_t size) {
     struct slot *s = lookup(fd);
     if (!s || !(s->r.flags & O_ACCMODE))
         return port_error(EBADF);
+    if (s->r.kind == MEMORY) {
+        if (size <= 0 || (uint64_t)size > SIZE_MAX ||
+            (uint64_t)size < s->r.mapped)
+            return port_error(EINVAL);
+        int status = aether_memory_resize(s->r.data, (size_t)size);
+        if (!status)
+            s->r.mapped = (size_t)size;
+        return port_status(status);
+    }
     if (s->r.kind != REGULAR || size < 0)
         return port_error(EINVAL);
     return port_status(tree_resize(port_tree(), s->r.id, (uint64_t)size));
@@ -1003,7 +1972,12 @@ int fstat(int fd, struct stat *st) {
     struct slot *s = lookup(fd);
     if (!s)
         return -1;
-    if (s->r.id) {
+    if (is_memory(s)) {
+        *st = (struct stat){.st_mode = S_IFREG | 0600,
+                            .st_nlink = 1,
+                            .st_size = (off_t)s->r.mapped,
+                            .st_blksize = AETHER_PAGE_SIZE};
+    } else if (s->r.id) {
         struct tree_info info;
         if (port_status(tree_describe(port_tree(), s->r.id, &info)))
             return -1;
@@ -1199,4 +2173,57 @@ int closedir(DIR *dir) {
     free(dir->entry);
     free(dir);
     return 0;
+}
+
+int alphasort(const struct dirent **a, const struct dirent **b) {
+    return strcmp((*a)->d_name, (*b)->d_name);
+}
+
+int scandir(const char *path, struct dirent ***entries,
+            int (*select)(const struct dirent *),
+            int (*compare)(const struct dirent **, const struct dirent **)) {
+    DIR *dir = opendir(path);
+    if (!dir)
+        return -1;
+    struct dirent **list = NULL;
+    size_t count = 0, capacity = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno)
+                goto error;
+            break;
+        }
+        if (select && !select(entry))
+            continue;
+        if (count == INT_MAX) {
+            errno = EOVERFLOW;
+            goto error;
+        }
+        if (count == capacity) {
+            size_t next = capacity + capacity / 2 + 1;
+            struct dirent **grown = realloc(list, next * sizeof(*list));
+            if (!grown) {
+                errno = ENOMEM;
+                goto error;
+            }
+            list = grown;
+            capacity = next;
+        }
+        list[count++] = entry;
+        dir->entry = NULL;
+    }
+    closedir(dir);
+    if (compare && count > 1)
+        qsort(list, count, sizeof(*list),
+              (int (*)(const void *, const void *))compare);
+    *entries = list;
+    return (int)count;
+error:
+    while (count)
+        free(list[--count]);
+    free(list);
+    closedir(dir);
+    return -1;
 }
