@@ -12,6 +12,7 @@ struct range_lock {
 };
 
 static struct range_lock *locks;
+static aether_handle_t bus;
 
 static void disconnect(struct device_peer *peer) {
     for (struct range_lock **link = &locks; *link;) {
@@ -107,13 +108,32 @@ static int path_command(struct device_peer *peer, struct device_rpc *rpc,
         return AETHER_NO_MEMORY;
     int status = transfer(lane, path, bytes);
     path[bytes] = 0;
-    if (!status && strlen(path) != bytes)
+    size_t length = status ? 0 : strlen(path);
+    bool pair = rpc->method == TREE_MOUNT || rpc->method == TREE_SYMLINK;
+    const char *extra = path + length + (length < bytes);
+    if (!status && (pair ? length >= bytes || !length || length + 1 >= bytes ||
+                               strlen(extra) != bytes - length - 1
+                         : length != bytes))
         status = AETHER_INVALID;
     if (!status && rpc->method != TREE_LOOKUP &&
         !(peer->features & TREE_MUTATE))
         status = AETHER_DENIED;
-    if (!status)
-        status = change_path(rpc->method, path, rpc->arg[1], node);
+    if (!status) {
+        switch (rpc->method) {
+        case TREE_MOUNT:
+            status = mount_volume(bus, path, extra);
+            break;
+        case TREE_UNMOUNT:
+            status = unmount_volume(path);
+            break;
+        case TREE_SYMLINK:
+            status = make_symlink(path, extra);
+            break;
+        default:
+            status = change_path(rpc->method, path, rpc->arg[1], node);
+            break;
+        }
+    }
     ufree(path);
     return status;
 }
@@ -128,7 +148,45 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
     case TREE_FLUSH:
         if (!(peer->features & TREE_WRITEBACK))
             return AETHER_DENIED;
-        return volume_flush();
+        return flush_tree();
+    case TREE_MOUNT_NEXT: {
+        char *path = NULL;
+        const char *name;
+        uint64_t id;
+        struct device_lane *lane = device_lane_find(peer->lanes, TREE_ENTRIES);
+        if (!lane)
+            return AETHER_INVALID;
+        status = describe_mount(rpc->arg[0], &path, &name, &id);
+        if (status)
+            return status;
+        size_t first = strlen(path) + 1, second = strlen(name) + 1;
+        rpc->arg[0] = first;
+        rpc->arg[1] = second;
+        rpc->arg[2] = id;
+        if (first > lane->capacity || second > lane->capacity - first)
+            status = AETHER_NO_SPACE;
+        else {
+            status = transfer(lane, path, first);
+            if (!status)
+                status = transfer(lane, (char *)name, second);
+        }
+        ufree(path);
+        return status;
+    }
+    case TREE_SPACE: {
+        node = by_id(rpc->arg[0]);
+        if (!node)
+            return AETHER_NOT_FOUND;
+        struct device_lane *lane = device_lane_find(peer->lanes, TREE_ENTRIES);
+        struct aether_fs_space space;
+        if (!lane || lane->capacity < sizeof(space))
+            return AETHER_INVALID;
+        status = tree_space(node, &space);
+        return status ? status : transfer(lane, (char *)&space, sizeof(space));
+    }
+    case TREE_MOUNT:
+    case TREE_UNMOUNT:
+    case TREE_SYMLINK:
     case TREE_LOOKUP:
     case TREE_CREATE:
     case TREE_REMOVE:
@@ -168,7 +226,8 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
             return map_node(node, rpc->arg[1] != 0, result);
         }
         if (rpc->method == TREE_SET_MODE) {
-            if (node->source || !(peer->features & TREE_MUTATE))
+            if (node->source || !volume_writable(node) ||
+                !(peer->features & TREE_MUTATE))
                 return AETHER_DENIED;
             if (rpc->arg[1] > 07777U)
                 return AETHER_INVALID;
@@ -204,6 +263,8 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
             if (length > lane->capacity)
                 return AETHER_NO_SPACE;
             status = transfer(lane, node->name, length);
+            if (node->mounted)
+                node = node->mounted;
         }
         break;
     default:
@@ -219,15 +280,14 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
 }
 
 int aether_main(const struct aether_bootstrap *boot) {
+    bus = boot->endpoint;
     struct device_ops ops = {.protocol = TREE_PROTOCOL,
-                             .features = TREE_MUTATE | TREE_ADVISORY_LOCKS,
+                             .features = TREE_MUTATE | TREE_ADVISORY_LOCKS |
+                                         TREE_WRITEBACK,
                              .disconnect = disconnect,
                              .attach = attach,
                              .control = command};
     int status = mount_root(boot);
-    if (boot->argument_count == 2)
-        ops.features = TREE_ADVISORY_LOCKS |
-                       (volume_writable() ? TREE_MUTATE | TREE_WRITEBACK : 0);
     if (status)
         return status;
     struct device_server server;

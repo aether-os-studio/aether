@@ -47,48 +47,6 @@ packages:
           AETHER_SYSROOT: "@SYSROOT_DIR@"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-java-media.sh", "openal"]
-  - name: aether-sdl3
-    labels: [x86_64-only, config-SDL3, no-config-WAYLAND]
-    architecture: "@OPTION:arch@"
-    from_source: sdl3
-    pkgs_required: ["aether-openjdk25", "aether-libdriver"]
-    build:
-      - containerless: true
-        environ:
-          AETHER_ARCH: "@OPTION:arch@"
-          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
-          AETHER_SYSROOT: "@SYSROOT_DIR@"
-          DESTDIR: "@THIS_COLLECT_DIR@"
-        args: ["@SOURCE_ROOT@/tools/build-java-media.sh", "sdl3"]
-  - name: aether-sdl3-wayland
-    labels: [x86_64-only, config-SDL3, config-WAYLAND, no-config-WESTON]
-    architecture: "@OPTION:arch@"
-    from_source: sdl3
-    pkgs_required: ["aether-openjdk25", "aether-libdriver", "wayland"]
-    build:
-      - containerless: true
-        environ:
-          SDL_WAYLAND: "1"
-          AETHER_ARCH: "@OPTION:arch@"
-          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
-          AETHER_SYSROOT: "@SYSROOT_DIR@"
-          DESTDIR: "@THIS_COLLECT_DIR@"
-        args: ["@SOURCE_ROOT@/tools/build-java-media.sh", "sdl3"]
-  - name: aether-sdl3-weston
-    labels: [x86_64-only, config-SDL3, config-WAYLAND, config-WESTON]
-    architecture: "@OPTION:arch@"
-    from_source: sdl3
-    pkgs_required: ["aether-openjdk25", "aether-libdriver", "wayland", "weston-clients"]
-    build:
-      - containerless: true
-        environ:
-          SDL_WAYLAND: "1"
-          SDL_WESTON: "1"
-          AETHER_ARCH: "@OPTION:arch@"
-          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
-          AETHER_SYSROOT: "@SYSROOT_DIR@"
-          DESTDIR: "@THIS_COLLECT_DIR@"
-        args: ["@SOURCE_ROOT@/tools/build-java-media.sh", "sdl3"]
   - name: aether-jemalloc
     labels: [x86_64-only, config-LWJGL]
     architecture: "@OPTION:arch@"

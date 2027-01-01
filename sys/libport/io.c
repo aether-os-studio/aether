@@ -892,6 +892,7 @@ int64_t port_inherit(aether_handle_t target, void *context) {
                              .io.extension = PORT_STARTUP,
                              .count = count,
                              .io.path_length = path,
+                             .io.path_offset = bytes - path,
                              .parent = port_parent,
                              .group = port_group,
                              .children = children,

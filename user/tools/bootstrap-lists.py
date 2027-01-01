@@ -209,6 +209,12 @@ def input_paths(package, arch):
             paths.append(ROOT / "ports/native-net")
     elif script in ("build-port.sh", "build-media.sh"):
         paths.extend((ROOT / "tools/toolchain.sh", ROOT / "ports" / args[1]))
+        if args[1] == "sdl3":
+            paths.extend((ROOT / "ports/native-media", ROOT / "ports/pipewire/pcm.h"))
+        if args[1] == "busybox":
+            paths.extend((ROOT / "tools/build-native.sh",
+                          ROOT / "ports/musl/ctype.h",
+                          REPO_ROOT / "sys/libsys/arch" / arch / "start.S"))
         if args[1] in ("mesa", "mesa-venus", "mesa-demos"):
             paths.extend((ROOT / "tools/meson-media.sh",
                           ROOT / "tools/meson-compiler.sh"))

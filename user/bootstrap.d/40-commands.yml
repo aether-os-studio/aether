@@ -34,10 +34,12 @@ packages:
     labels: [config-BUSYBOX]
     architecture: "@OPTION:arch@"
     from_source: busybox
-    pkgs_required: ["aether-libport", "aether-libm"]
+    sources_required: ["musl"]
+    pkgs_required: ["aether-libport", "aether-libm", "aether-libdriver"]
     build:
       - containerless: true
         environ:
+          MUSL: "@SOURCE_ROOT@/sources/musl-1.2.6/musl"
           AETHER_ARCH: "@OPTION:arch@"
           AETHER_SOURCE: "@THIS_SOURCE_DIR@"
           AETHER_SYSROOT: "@SYSROOT_DIR@"

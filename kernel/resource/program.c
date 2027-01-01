@@ -14,7 +14,7 @@ struct program {
     struct thread *threads;
     size_t members;
     size_t references;
-    uint64_t identifier;
+    uint64_t identifier, parent;
     int64_t exit_code;
     uint32_t exit_reason;
     bool aborted;
@@ -104,6 +104,8 @@ int program_attach(struct thread *thread, struct address_space *space,
         for (size_t index = 0; index < cpu_count(); ++index)
             atomic_init(&program->placement[index], 0);
         program->handles = handles;
+        struct thread *creator = thread_current();
+        program->parent = creator ? thread_program_identifier(creator) : 0;
         program->identifier = next_identifier++;
         program->next = programs;
         programs = program;
@@ -374,13 +376,8 @@ uint64_t thread_program_identifier(const struct thread *thread) {
     return thread->group != NULL ? thread->group->identifier : 0;
 }
 
-int program_get_info(struct thread *anchor, struct aether_program_info *info) {
-    uint64_t flags = spin_lock_irqsave(&program_lock);
-    struct program *program = anchor->group;
-    if (program == NULL) {
-        spin_unlock_irqrestore(&program_lock, flags);
-        return AETHER_CLOSED;
-    }
+static void describe_program(struct program *program,
+                             struct aether_program_info *info) {
     *info = (struct aether_program_info){
         .identifier = program->identifier,
         .members = program->members,
@@ -402,8 +399,67 @@ int program_get_info(struct thread *anchor, struct aether_program_info *info) {
         info->exit_reason = program->exit_reason;
         info->exit_code = program->exit_code;
     }
+}
+
+int program_get_info(struct thread *anchor, struct aether_program_info *info) {
+    uint64_t flags = spin_lock_irqsave(&program_lock);
+    struct program *program = anchor->group;
+    if (program == NULL) {
+        spin_unlock_irqrestore(&program_lock, flags);
+        return AETHER_CLOSED;
+    }
+    describe_program(program, info);
     spin_unlock_irqrestore(&program_lock, flags);
     return AETHER_OK;
+}
+
+int program_next(uint64_t after, struct aether_program_sample *sample) {
+    uint64_t flags = spin_lock_irqsave(&program_lock);
+    struct program *next = NULL;
+    for (struct program *p = programs; p && p->identifier > after; p = p->next)
+        next = p;
+    if (next) {
+        describe_program(next, &sample->info);
+        sample->parent = next->parent;
+        sample->runtime_ns = program_runtime_ns(next);
+    }
+    spin_unlock_irqrestore(&program_lock, flags);
+    return next ? AETHER_OK : AETHER_NOT_FOUND;
+}
+
+int program_control(uint64_t id, uint32_t action, int64_t code) {
+    if (action > AETHER_PROGRAM_RESUME)
+        return AETHER_INVALID;
+    struct thread *caller = thread_current();
+    uint64_t flags = spin_lock_irqsave(&program_lock);
+    struct program *p = programs;
+    while (p && p->identifier > id)
+        p = p->next;
+
+    int status = AETHER_NOT_FOUND;
+    struct thread *anchor = NULL;
+    if (p && p->identifier == id && !p->aborted) {
+        struct program *source = caller->group;
+        if (p == source || p->parent == source->identifier ||
+            (p->parent && p->parent == source->parent)) {
+            anchor = p->threads;
+            if (resource_get(&anchor->resource))
+                status = AETHER_OK;
+            else
+                status = AETHER_LIMIT;
+        } else {
+            status = AETHER_DENIED;
+        }
+    }
+    spin_unlock_irqrestore(&program_lock, flags);
+    if (status)
+        return status;
+    if (action == AETHER_PROGRAM_TERMINATE)
+        status = program_stop(anchor, AETHER_EXIT_TERMINATED, code);
+    else if (action != AETHER_PROGRAM_CHECK)
+        status = program_set_paused(anchor, action == AETHER_PROGRAM_PAUSE);
+    resource_put(&anchor->resource);
+    return status;
 }
 
 /* The anchor's group outlives the last thread until all its resource

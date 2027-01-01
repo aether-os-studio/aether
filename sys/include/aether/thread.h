@@ -40,6 +40,19 @@ struct aether_program_info {
     uint32_t exit_reason;
 };
 
+struct aether_program_sample {
+    struct aether_program_info info;
+    uint64_t parent;
+    uint64_t runtime_ns;
+};
+
+enum aether_program_action {
+    AETHER_PROGRAM_CHECK,
+    AETHER_PROGRAM_TERMINATE,
+    AETHER_PROGRAM_PAUSE,
+    AETHER_PROGRAM_RESUME
+};
+
 struct aether_thread_options {
     aether_handle_t address_space;
     aether_handle_t handle_space;

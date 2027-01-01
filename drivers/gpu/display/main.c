@@ -151,7 +151,7 @@ struct display {
     struct connection *master;
     /* The resource the device is scanning out, so that giving a buffer back can
      * take the screen off it first. */
-    uint32_t scanout;
+    uint32_t scanout, scanout_width, scanout_height;
     struct buffer *buffers;
     struct uhashmap identifiers;
     struct uhashmap addresses;
@@ -941,6 +941,8 @@ static void present_done(void *context, int result) {
     if (result == AETHER_OK && connection->stage == STAGE_SCANOUT) {
         const struct buffer *scanning = connection->scanout;
         display.scanout = scanout_resource(scanning);
+        display.scanout_width = rect.width;
+        display.scanout_height = rect.height;
         connection->stage = STAGE_FLUSH;
         result = display_device_flush(&display.device, display.scanout, &rect,
                                       present_done, connection);
@@ -1088,6 +1090,8 @@ static int self_check(void) {
     log_value("height ", display.height);
     log_value("pattern ", checksum);
     display.scanout = buffer->resource;
+    display.scanout_width = buffer->width;
+    display.scanout_height = buffer->height;
     boot_buffer = buffer;
     return AETHER_OK;
 }
@@ -1149,7 +1153,8 @@ static void close_connection(struct connection *connection) {
      * objects. */
     release_context(connection);
     if (connection->response.capability &&
-        connection->operation == AETHER_DISPLAY_IDENTITY)
+        (connection->operation == AETHER_DISPLAY_IDENTITY ||
+         connection->operation == AETHER_DISPLAY_CAPTURE))
         aether_destroy_handle(connection->response.capability);
     if (connection->stream.progress) {
         connection->stream.error = AETHER_CLOSED;
@@ -1230,6 +1235,49 @@ static bool may_present(const struct connection *connection) {
     return display.master == connection;
 }
 
+static int capture(struct connection *connection, uint64_t *out) {
+    struct buffer *buffer = display.buffers;
+    while (buffer && scanout_resource(buffer) != display.scanout)
+        buffer = buffer->next;
+    if (!buffer)
+        return AETHER_NOT_FOUND;
+    if (!buffer->memory || buffer->resource3d)
+        return AETHER_NOT_SUPPORTED;
+    uint32_t width = display.scanout_width, height = display.scanout_height;
+    if (!width || width > buffer->width || !height || height > buffer->height)
+        return AETHER_INVALID;
+    size_t size = (size_t)buffer->stride * height;
+    if (size > buffer->size)
+        return AETHER_INVALID;
+    int64_t memory =
+        aether_memory_create(size, AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (memory < 0)
+        return (int)memory;
+    size_t mapped = round_to_page(size);
+    int64_t source =
+        aether_map_any(0, buffer->memory, 0, mapped, AETHER_PROT_READ);
+    int status = (int)source;
+    if (source >= 0) {
+        status = aether_memory_write((aether_handle_t)memory, 0,
+                                     (const void *)(uintptr_t)source, size);
+        (void)aether_unmap(0, (uintptr_t)source, mapped);
+    }
+    if (!status)
+        status = aether_memory_seal((aether_handle_t)memory);
+    if (status) {
+        (void)aether_destroy_handle((aether_handle_t)memory);
+        return status;
+    }
+    connection->response.capability = (aether_handle_t)memory;
+    connection->response.length = size;
+    connection->response.rights = AETHER_RIGHT_MAP | AETHER_RIGHT_READ;
+    out[0] = width;
+    out[1] = height;
+    out[2] = buffer->stride;
+    out[3] = buffer->format;
+    return AETHER_OK;
+}
+
 static void serve(struct connection *connection,
                   const struct aether_message *message) {
     struct aether_display_control control;
@@ -1249,6 +1297,11 @@ static void serve(struct connection *connection,
     connection->operation = control.operation;
     uint64_t out[AETHER_DISPLAY_SLOTS] = {0};
     switch (control.operation) {
+    case AETHER_DISPLAY_CAPTURE: {
+        int status = capture(connection, out);
+        answer(connection, status, status ? NULL : out);
+        return;
+    }
     case AETHER_DISPLAY_INFO:
         /* Asked of the device rather than answered from the last answer it
          * gave. */
@@ -1797,7 +1850,8 @@ static bool flush_response(struct connection *connection) {
             return stream_busy(&connection->stream);
         }
         if (connection->response.capability &&
-            connection->operation == AETHER_DISPLAY_IDENTITY)
+            (connection->operation == AETHER_DISPLAY_IDENTITY ||
+             connection->operation == AETHER_DISPLAY_CAPTURE))
             aether_destroy_handle(connection->response.capability);
         connection->responding = false;
         connection->response = (struct aether_message){0};

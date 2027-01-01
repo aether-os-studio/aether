@@ -241,6 +241,43 @@ virtio-sound)
 	link_program "$program" "$objects" "$libraries"
 	install_program "$program" "$destination"
 	;;
+busybox-native)
+    pool_add assemble "$root/sys/libsys/arch/$AETHER_ARCH/start.S" "$crt"
+    pool_drain
+    commands="$root/user/ports/busybox/native"
+    regex="$objects_dir/regex"
+    : "${MUSL:?musl source required for regular expressions}"
+    mkdir -p "$regex"
+    sed -e '/^#include <features.h>/d' -e '/^#define __NEED_/d' \
+        -e 's@#include <bits/alltypes.h>@#include <stddef.h>\ntypedef ptrdiff_t regoff_t;@' \
+        "$MUSL/include/regex.h" > "$regex/regex.h"
+    cp "$MUSL/src/regex/"*.h "$regex/"
+    sed -i '/^#include <wchar.h>/d; /^#include <wctype.h>/d' "$regex/tre.h"
+    (
+        CPPFLAGS="$CPPFLAGS -I$regex -I$root/sys/libport/include -include $commands/regex-build.h"
+        CFLAGS="--target=$AETHER_BARE_TRIPLE $AETHER_BARE_CFLAGS -fPIC -ffreestanding -fno-builtin -Dhidden= -O2"
+        for unit in regcomp regexec regerror tre-mem; do
+            sed -e '/^#include "locale_impl.h"/d' -e '/^#include <wchar.h>/d' \
+                -e '/^#include <wctype.h>/d' -e 's/LCTRANS_CUR(s)/s/' \
+                "$MUSL/src/regex/$unit.c" > "$regex/$unit.c"
+            pool_add compile "$regex/$unit.c" "$regex/$unit.o"
+        done
+        pool_drain
+    )
+    CPPFLAGS="$CPPFLAGS -I$regex"
+    support=$(compile_tree "$commands/regex-support.c")
+    "$AETHER_AR" rcs "$regex/libregex.a" "$regex/"*.o $support
+    common=$(compile_tree "$commands/io.c")
+    for source in "$commands/"*.c; do
+        command=$(basename "$source" .c)
+        case "$command" in io | regex-support) continue ;; esac
+        objects=$(compile_tree "$source")
+        link_program "$objects_dir/$command" "$common $objects" "$regex/libregex.a ${AETHER_BUILTINS:-}"
+        install_program "$objects_dir/$command" "/usr/share/busybox/bin/$command"
+    done
+    mkdir -p "$DESTDIR/usr/share/licenses/busybox/musl"
+    cp "$MUSL/COPYRIGHT" "$DESTDIR/usr/share/licenses/busybox/musl/COPYRIGHT"
+    ;;
 init | bus | ramfs | ext2 | ambus | dtb | console | tty | blockserver | netserver | display | simple | fbcon | ps2 | xhci | usbhid | lcompat-driver)
 	pool_add assemble "$root/sys/libsys/arch/$AETHER_ARCH/start.S" "$crt"
 	pool_drain

@@ -40,13 +40,13 @@ struct aether_output_startup {
 /* Standard streams shared by native launchers. A guard belongs to the same
  * endpoint as its binding and must follow it across subsequent launches.
  * With no extension the working directory follows this header directly. */
-#define AETHER_STDIO_STARTUP UINT64_C(0x4145535444494f31)
+#define AETHER_STDIO_STARTUP UINT64_C(0x4145535444494f32)
 struct aether_stdio_startup {
     struct aether_output_startup output;
     uint64_t version, extension;
     struct aether_output_binding input;
     aether_handle_t guards[3];
-    size_t path_length;
+    size_t path_length, path_offset;
 };
 
 struct aether_output {

@@ -11,11 +11,14 @@ config DASH file /bin/dash @sysroot/bin/dash
 config DASH link /bin/sh dash
 config BUSYBOX file /bin/busybox @sysroot/bin/busybox
 config BUSYBOX tree /bin @sysroot/usr/share/busybox/bin
+config BUSYBOX tree /usr/share/licenses/busybox @sysroot/usr/share/licenses/busybox 0644
 config BASH file /bin/bash @sysroot/bin/bash
 config BASH file /etc/termcap @sysroot/etc/termcap 0644
 config BASH&&!DASH link /bin/sh bash
 
 config PORTS file /lib/libm.so.1 @sysroot/usr/lib/libm.so.1 0755
+config SDL3 file /lib/libSDL3.so @sysroot/usr/lib/libSDL3.so 0755
+config SDL3 tree /usr/share/licenses/sdl3 @sysroot/usr/share/licenses/sdl3
 config WAYLAND file /lib/libwayland-server.so.0 @sysroot/usr/lib/libwayland-server.so.0 0755
 config WAYLAND file /lib/libwayland-client.so.0 @sysroot/usr/lib/libwayland-client.so.0 0755
 config WAYLAND file /lib/libwayland-cursor.so.0 @sysroot/usr/lib/libwayland-cursor.so.0 0755

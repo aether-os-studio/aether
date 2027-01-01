@@ -20,8 +20,6 @@ config LWJGL tree /usr/share/licenses/lwjgl @sysroot/usr/share/licenses/lwjgl
 config LWJGL tree /usr/share/licenses/libffi @sysroot/usr/share/licenses/libffi
 config LWJGL&&PIPEWIRE file /lib/libopenal.so @sysroot/usr/lib/libopenal.so
 config LWJGL&&PIPEWIRE tree /usr/share/licenses/openal @sysroot/usr/share/licenses/openal
-config SDL3 file /lib/libSDL3.so @sysroot/usr/lib/libSDL3.so 0755
-config SDL3 tree /usr/share/licenses/sdl3 @sysroot/usr/share/licenses/sdl3
 config LWJGL file /lib/libjemalloc.so @sysroot/usr/lib/libjemalloc.so 0755
 config LWJGL tree /usr/share/licenses/jemalloc @sysroot/usr/share/licenses/jemalloc
 config LWJGL&&VULKAN file /lib/libshaderc.so @sysroot/usr/lib/libshaderc.so 0755

@@ -593,6 +593,7 @@ int64_t aether_c_inherit_stdio(aether_handle_t target, void *context) {
     const struct aether_c_stdio *launch = context;
     struct aether_stdio_startup io = {.output.version = AETHER_OUTPUT_STARTUP,
                                       .version = AETHER_STDIO_STARTUP,
+                                      .path_offset = sizeof(io),
                                       .path_length =
                                           strlen(launch->directory) + 1};
     for (int fd = 0; fd < 3; ++fd) {

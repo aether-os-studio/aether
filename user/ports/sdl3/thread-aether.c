@@ -1,21 +1,16 @@
 #include "SDL_internal.h"
 #include "thread/SDL_systhread.h"
-#include "media-thread.h"
+#include <pthread.h>
 #include <aether/lock.h>
 #include <aether/ipc.h>
 #include <aether/syscall.h>
 #include <stdatomic.h>
 
 struct sdl_worker {
-    struct media_thread *native;
-    struct sdl_worker *next;
+    pthread_t native;
     SDL_Thread *thread;
     _Atomic uint32_t started;
-    _Atomic bool done;
 };
-
-static struct ulock detached_lock = ULOCK_INITIALIZER;
-static struct sdl_worker *detached;
 
 /* SDL_CleanupTLS owns the data and runs its destructors. The C runtime
  * supplies a distinct slot even for threads created outside SDL. */
@@ -94,54 +89,32 @@ void SDL_UnlockMutex(SDL_Mutex *mutex) {
     }
 }
 
-static int run(void *argument) {
+static void *run(void *argument) {
     struct sdl_worker *worker = argument;
-    worker->thread->threadid = SDL_GetCurrentThreadID();
+    SDL_Thread *thread = worker->thread;
+    thread->threadid = SDL_GetCurrentThreadID();
     atomic_store(&worker->started, 1);
     aether_futex_wake((const uint32_t *)&worker->started, 1);
-    SDL_RunThread(worker->thread);
-    atomic_store(&worker->done, true);
-    return 0;
-}
-
-static void join(struct sdl_worker *worker) {
-    media_thread_join(worker->native, NULL);
-    SDL_free(worker);
-}
-
-/* Never unmap the stack from the thread that is still running on it. */
-static void collect_detached(void) {
-    struct sdl_worker *finished = NULL;
-    ulock_lock(&detached_lock);
-    struct sdl_worker **link = &detached;
-    while (*link) {
-        struct sdl_worker *worker = *link;
-        if (atomic_load(&worker->done)) {
-            *link = worker->next;
-            worker->next = finished;
-            finished = worker;
-        } else {
-            link = &worker->next;
-        }
-    }
-    ulock_unlock(&detached_lock);
-    while (finished) {
-        struct sdl_worker *worker = finished;
-        finished = worker->next;
-        join(worker);
-    }
+    SDL_RunThread(thread);
+    return NULL;
 }
 
 bool SDL_SYS_CreateThread(SDL_Thread *thread, SDL_FunctionPointer begin,
                           SDL_FunctionPointer end) {
-    collect_detached();
     struct sdl_worker *worker = SDL_calloc(1, sizeof(*worker));
     if (!worker)
         return false;
     thread->handle = worker;
     worker->thread = thread;
-    int status =
-        media_thread_start(&worker->native, thread->stacksize, run, worker);
+    pthread_attr_t attr;
+    int status = pthread_attr_init(&attr);
+    if (!status) {
+        if (thread->stacksize)
+            status = pthread_attr_setstacksize(&attr, thread->stacksize);
+        if (!status)
+            status = pthread_create(&worker->native, &attr, run, worker);
+        pthread_attr_destroy(&attr);
+    }
     if (status) {
         SDL_free(worker);
         return SDL_SetError("Cannot start Aether thread (%d)", status);
@@ -159,17 +132,15 @@ bool SDL_SYS_SetThreadPriority(SDL_ThreadPriority priority) {
 }
 
 void SDL_SYS_WaitThread(SDL_Thread *thread) {
-    join(thread->handle);
-    collect_detached();
+    struct sdl_worker *worker = thread->handle;
+    pthread_join(worker->native, NULL);
+    SDL_free(worker);
 }
 
 void SDL_SYS_DetachThread(SDL_Thread *thread) {
     struct sdl_worker *worker = thread->handle;
-    ulock_lock(&detached_lock);
-    worker->next = detached;
-    detached = worker;
-    ulock_unlock(&detached_lock);
-    collect_detached();
+    pthread_detach(worker->native);
+    SDL_free(worker);
 }
 
 struct SDL_Semaphore {

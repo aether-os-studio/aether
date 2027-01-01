@@ -11,6 +11,13 @@ static struct uhashmap nodes;
 static struct node *root, *orphans;
 static uint64_t sequence, insertion;
 
+struct mount {
+    struct mount *next;
+    struct node *point, *root;
+};
+
+static struct mount *mounts;
+
 struct node *by_id(uint64_t id) { return uhashmap_get(&nodes, id); }
 
 static char *copy_name(const char *text, size_t length) {
@@ -38,6 +45,7 @@ struct node *create_node(struct node *parent, const char *name, uint32_t mode) {
     if (!node)
         return NULL;
     node->info.id = ++sequence;
+    node->volume = parent ? parent->volume : NULL;
     node->info.mode = mode;
     node->info.modified =
         (uint64_t)aether_clock(AETHER_CLOCK_REALTIME) / UINT64_C(1000000000);
@@ -124,6 +132,8 @@ static int walk(struct node *dir, char *path, bool follow, struct node **out) {
         int lookup = find_child(dir, name, &next);
         if (lookup)
             return lookup;
+        if (next->mounted)
+            next = next->mounted;
         if ((next->info.mode & TREE_KIND) == TREE_LINK && (*path || follow)) {
             if (next->resolving)
                 return AETHER_CYCLE;
@@ -183,6 +193,8 @@ int change_path(uint32_t method, char *path, uint64_t arg, struct node **out) {
     status = find_child(dir, name, &existing);
     if (status && status != AETHER_NOT_FOUND)
         return status;
+    if (!volume_writable(dir))
+        return AETHER_DENIED;
     if (method == TREE_CREATE) {
         if (existing)
             return AETHER_EXISTS;
@@ -200,6 +212,8 @@ int change_path(uint32_t method, char *path, uint64_t arg, struct node **out) {
     }
     if (method == TREE_REMOVE && !existing)
         return AETHER_NOT_FOUND;
+    if (existing && existing->mounted)
+        return AETHER_BUSY;
     if (existing && (existing->source || existing->children))
         return existing->source ? AETHER_DENIED : AETHER_BUSY;
     if (method == TREE_REMOVE) {
@@ -215,6 +229,10 @@ int change_path(uint32_t method, char *path, uint64_t arg, struct node **out) {
     struct node *node = by_id(arg);
     if (!node || !node->parent || node->source)
         return AETHER_DENIED;
+    if (node->mounted || (node->volume && node->inode == AETHER_FS_ROOT))
+        return AETHER_BUSY;
+    if (node->volume != dir->volume)
+        return AETHER_NOT_SUPPORTED;
     if (node == existing)
         return AETHER_OK;
     for (struct node *p = dir; p; p = p->parent)
@@ -237,6 +255,181 @@ int change_path(uint32_t method, char *path, uint64_t arg, struct node **out) {
     node->name = new_name;
     link_node(node, dir);
     return AETHER_OK;
+}
+
+int make_symlink(char *path, const char *target) {
+    if (!*target)
+        return AETHER_INVALID;
+    struct node *dir, *existing;
+    char *name;
+    int status = parent_of(path, &dir, &name);
+    if (status)
+        return status;
+    if (!volume_writable(dir))
+        return AETHER_DENIED;
+    status = find_child(dir, name, &existing);
+    if (status != AETHER_NOT_FOUND)
+        return status ? status : AETHER_EXISTS;
+    struct node *node = create_node(dir, name, TREE_LINK | 0777);
+    if (!node)
+        return AETHER_NO_MEMORY;
+    node->info.size = strlen(target);
+    node->target = copy_name(target, (size_t)node->info.size);
+    status = node->target ? AETHER_OK : AETHER_NO_MEMORY;
+    if (!status && dir->volume)
+        status = volume_create(node);
+    if (status)
+        orphan_node(node);
+    return status;
+}
+
+int mount_volume(aether_handle_t bus, char *path, const char *name) {
+    struct node *dir, *point;
+    int status = walk(root, path, true, &dir);
+    if (status)
+        return status;
+    if (dir == root || (dir->volume && dir->inode == AETHER_FS_ROOT))
+        return AETHER_BUSY;
+    point = dir;
+    if (uequal(volume_name(root), name))
+        return AETHER_BUSY;
+    for (struct mount *m = mounts; m; m = m->next)
+        if (uequal(volume_name(m->root), name))
+            return AETHER_BUSY;
+    if ((point->info.mode & TREE_KIND) != TREE_DIRECTORY)
+        return AETHER_WRONG_TYPE;
+    struct mount *mount = umalloc(sizeof(*mount));
+    if (!mount)
+        return AETHER_NO_MEMORY;
+    dir = create_node(NULL, point->name, TREE_DIRECTORY | 0755);
+    if (!dir) {
+        ufree(mount);
+        return AETHER_NO_MEMORY;
+    }
+    status = volume_open(dir, bus, name);
+    if (status) {
+        dir->next = orphans;
+        orphans = dir;
+        ufree(mount);
+        return status;
+    }
+    point->mounted = dir;
+    dir->parent = point->parent;
+    *mount = (struct mount){.next = mounts, .point = point, .root = dir};
+    mounts = mount;
+    return AETHER_OK;
+}
+
+static struct node *descend(struct node *node, const struct node *boundary) {
+    if (node->children)
+        return node->children;
+    while (node != boundary && !node->next)
+        node = node->parent;
+    return node == boundary ? NULL : node->next;
+}
+
+int unmount_volume(char *path) {
+    struct node *dir;
+    int status = walk(root, path, true, &dir);
+    if (status)
+        return status;
+    struct mount **link = &mounts;
+    while (*link && (*link)->root != dir)
+        link = &(*link)->next;
+    if (!*link)
+        return AETHER_NOT_FOUND;
+    for (struct node *node = dir; node; node = descend(node, dir))
+        if (node->mounted || (node->memory && aether_memory_busy(node->memory)))
+            return AETHER_BUSY;
+    for (struct node *node = orphans; node; node = node->next)
+        if (node->volume == dir->volume && node->memory &&
+            aether_memory_busy(node->memory))
+            return AETHER_BUSY;
+    status = volume_flush(dir);
+    if (status)
+        return status;
+    struct mount *mount = *link;
+    *link = mount->next;
+    mount->point->mounted = NULL;
+    struct volume *volume = dir->volume;
+    struct node *node = dir;
+    while (node) {
+        if (node->children) {
+            node = node->children;
+            continue;
+        }
+        struct node *parent = node->parent;
+        if (node == dir) {
+            node->parent = NULL;
+            node->next = orphans;
+            orphans = node;
+            node = NULL;
+        } else {
+            orphan_node(node);
+            node = parent;
+        }
+    }
+    reclaim_nodes();
+    volume_close(volume);
+    ufree(mount);
+    return AETHER_OK;
+}
+
+int describe_mount(uint64_t after, char **path, const char **name,
+                   uint64_t *id) {
+    const struct node *point = root, *volume = root;
+    if (after) {
+        struct mount *next = NULL;
+        for (struct mount *m = mounts; m && m->root->info.id > after;
+             m = m->next)
+            next = m;
+        if (!next)
+            return AETHER_NOT_FOUND;
+        point = next->point;
+        volume = next->root;
+    }
+    size_t length = 1;
+    for (const struct node *p = point; p != root; p = p->parent) {
+        if (__builtin_add_overflow(length, strlen(p->name) + 1, &length))
+            return AETHER_LIMIT;
+    }
+    *path = umalloc(length + (point == root));
+    if (!*path)
+        return AETHER_NO_MEMORY;
+    char *end = *path + length - 1;
+    *end = 0;
+    for (const struct node *p = point; p != root; p = p->parent) {
+        size_t size = strlen(p->name);
+        end -= size;
+        memcpy(end, p->name, size);
+        *--end = '/';
+    }
+    if (point == root)
+        memcpy(*path, "/", 2);
+    *id = volume->info.id;
+    *name = volume_name(volume);
+    return AETHER_OK;
+}
+
+int tree_space(const struct node *node, struct aether_fs_space *space) {
+    if (node->volume)
+        return volume_space(node, space);
+    struct aether_kernel_info info;
+    int64_t result =
+        aether_get_kernel_info(AETHER_INFO_BASIC, 0, &info, sizeof(info));
+    if (result != sizeof(info))
+        return result < 0 ? (int)result : AETHER_FAULT;
+    *space = (struct aether_fs_space){.block_size = info.page_size,
+                                      .blocks = info.total_pages,
+                                      .free_blocks = info.available_pages};
+    return AETHER_OK;
+}
+
+int flush_tree(void) {
+    int status = volume_flush(root);
+    for (struct mount *m = mounts; m && !status; m = m->next)
+        status = volume_flush(m->root);
+    return status;
 }
 
 int mount_root(const struct aether_bootstrap *boot) {
@@ -289,7 +482,8 @@ static size_t rounded(uint64_t size) {
 }
 
 int resize_node(struct node *node, uint64_t size) {
-    if (node->source || (node->info.mode & TREE_KIND) != TREE_REGULAR)
+    if (node->source || !volume_writable(node) ||
+        (node->info.mode & TREE_KIND) != TREE_REGULAR)
         return AETHER_DENIED;
     size_t bytes = rounded(size);
     if (!bytes)
@@ -325,11 +519,13 @@ int resize_node(struct node *node, uint64_t size) {
 int map_node(struct node *node, bool writable, struct device_cap *result) {
     if ((node->info.mode & TREE_KIND) == TREE_DIRECTORY)
         return AETHER_WRONG_TYPE;
-    if (writable && node->source)
+    if (writable && (node->source || !volume_writable(node)))
         return AETHER_DENIED;
     size_t size = rounded(node->info.size);
     if (!size)
         return AETHER_LIMIT;
+    if (writable && (node->info.mode & TREE_KIND) == TREE_LINK)
+        return AETHER_DENIED;
     if (!node->memory) {
         int64_t memory =
             node->source && node->info.size
@@ -341,8 +537,12 @@ int map_node(struct node *node, bool writable, struct device_cap *result) {
         if (memory < 0)
             return (int)memory;
         node->memory = (aether_handle_t)memory;
-        if (node->inode) {
-            int status = volume_load(node);
+        if (node->target || node->inode) {
+            int status =
+                node->target
+                    ? aether_memory_write(node->memory, 0, node->target,
+                                          (size_t)node->info.size)
+                    : volume_load(node);
             if (status) {
                 (void)aether_destroy_handle(node->memory);
                 node->memory = 0;

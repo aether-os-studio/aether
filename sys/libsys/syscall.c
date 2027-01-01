@@ -338,3 +338,13 @@ AETHER_NORETURN void aether_program_exit(int64_t code) {
     for (;;)
         (void)aether_yield();
 }
+
+int aether_program_next(uint64_t after, struct aether_program_sample *sample) {
+    return (int)aether_call6(AETHER_SYS_PROGRAM_NEXT, after, (uintptr_t)sample,
+                             0, 0, 0, 0);
+}
+
+int aether_program_control(uint64_t id, uint32_t action, int64_t code) {
+    return (int)aether_call6(AETHER_SYS_PROGRAM_CONTROL, id, action,
+                             (uint64_t)code, 0, 0, 0);
+}

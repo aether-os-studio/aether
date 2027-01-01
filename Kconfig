@@ -185,11 +185,6 @@ config JNA
 	depends on JAVA
 	default y if LWJGL
 
-config SDL3
-	bool "SDL3 with Aether display, Wayland and PipeWire"
-	depends on LWJGL
-	default y
-
 endmenu
 
 menu "Multimedia"
@@ -206,6 +201,11 @@ config PIPEWIRE_AUTOSTART
 config WAYLAND
 	bool "Wayland libraries and protocol SDK"
 	depends on PORTS
+	default y
+
+config SDL3
+	bool "SDL3 with Aether display, Wayland and PipeWire"
+	depends on PORTS && ARCH_X86_64
 	default y
 
 config WESTON

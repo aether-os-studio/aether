@@ -83,5 +83,4 @@
 #define HAVE_LROUND 1
 #define HAVE_ISNAN 1
 #define HAVE_ISINF 1
-#define HAVE__EXIT 1
 #endif

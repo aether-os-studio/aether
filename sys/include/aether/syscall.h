@@ -73,6 +73,8 @@
 #define AETHER_SYS_PROGRAM_REPLACE 0x49
 #define AETHER_SYS_WAIT_PROGRAMS 0x4a
 #define AETHER_SYS_WAIT_THREAD 0x4b
+#define AETHER_SYS_PROGRAM_NEXT 0x4c
+#define AETHER_SYS_PROGRAM_CONTROL 0x4d
 
 /* IPC queues and channels: 0x50-0x5f. */
 #define AETHER_SYS_QUEUE_CREATE 0x50
@@ -229,6 +231,8 @@ int64_t aether_program_thread_at(aether_handle_t anchor, uint64_t index);
 int aether_wait_programs(const aether_handle_t *anchors, size_t count,
                          const struct aether_futex_wait *words, size_t n_words,
                          uint64_t deadline);
+int aether_program_next(uint64_t after, struct aether_program_sample *sample);
+int aether_program_control(uint64_t id, uint32_t action, int64_t code);
 int aether_program_info(aether_handle_t anchor,
                         struct aether_program_info *info);
 uint64_t aether_thread_entry_stack(uint64_t top);

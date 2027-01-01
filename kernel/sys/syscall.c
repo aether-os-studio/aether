@@ -1287,6 +1287,20 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
         }
         return result;
     }
+    case AETHER_SYS_PROGRAM_NEXT: {
+        if (arguments[2] || arguments[3] || arguments[4] || arguments[5])
+            return AETHER_INVALID;
+        struct aether_program_sample sample;
+        int status = program_next(arguments[0], &sample);
+        return status ? status
+                      : copy_out(arguments[1], &sample, sizeof(sample));
+    }
+    case AETHER_SYS_PROGRAM_CONTROL:
+        if (arguments[1] > UINT32_MAX || arguments[3] || arguments[4] ||
+            arguments[5])
+            return AETHER_INVALID;
+        return program_control(arguments[0], (uint32_t)arguments[1],
+                               (int64_t)arguments[2]);
     case AETHER_SYS_PROGRAM_REPLACE:
         return replace_program(arguments);
     case AETHER_SYS_THREAD_CREATE:

@@ -55,11 +55,12 @@ enum aether_display_operation {
     AETHER_DISPLAY_ALLOCATE,
     /* A private one-way command queue. Its cookies number submissions
      * starting at one. The control session provides the ordered barriers. */
-    AETHER_DISPLAY_STREAM
+    AETHER_DISPLAY_STREAM,
+    AETHER_DISPLAY_CAPTURE
 };
 
 /* The highest operation a request may name. */
-#define AETHER_DISPLAY_OPERATION_MAX AETHER_DISPLAY_STREAM
+#define AETHER_DISPLAY_OPERATION_MAX AETHER_DISPLAY_CAPTURE
 
 /* What the device is, as the driver driving it describes it. */
 #define AETHER_DISPLAY_NAME_MAX 32U

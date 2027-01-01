@@ -2,6 +2,7 @@
 #define AETHER_TREE_H
 #include <aether/libdevice.h>
 #include <aether/process.h>
+#include <aether/fs.h>
 
 #define TREE_PROTOCOL UINT32_C(0x54520001)
 #define TREE_MUTATE UINT64_C(1)
@@ -28,7 +29,12 @@ enum tree_method {
     TREE_COMMIT,
     TREE_FLUSH,
     TREE_LOCK,
-    TREE_UNLOCK
+    TREE_UNLOCK,
+    TREE_MOUNT,
+    TREE_UNMOUNT,
+    TREE_MOUNT_NEXT,
+    TREE_SYMLINK,
+    TREE_SPACE
 };
 
 struct tree_info {
@@ -38,6 +44,15 @@ struct tree_info {
 
 /* Names and paths use the two shared lanes. File contents are memory
  * objects. Mapping a file does not create a shared file-position cursor. */
+int tree_mount(struct device_session *tree, const char *path,
+               const char *source);
+int tree_unmount(struct device_session *tree, const char *path);
+int tree_mount_next(struct device_session *tree, uint64_t *cursor, char **path,
+                    char **source);
+int tree_symlink(struct device_session *tree, const char *target,
+                 const char *path);
+int tree_query_space(struct device_session *tree, uint64_t inode,
+                     struct aether_fs_space *space);
 int tree_connect(struct device_session *tree, aether_handle_t bus,
                  const char *name, uint64_t required);
 int tree_lookup(struct device_session *tree, const char *path, bool follow,

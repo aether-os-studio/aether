@@ -21,3 +21,5 @@ mkdir -p "$links"
 while read -r name; do
     ln -sf busybox "$links/${name##*/}"
 done < "$recipe/applets"
+
+AETHER_LIBDIR="$lib" "$root/user/tools/build-native.sh" busybox-native

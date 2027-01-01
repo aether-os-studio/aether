@@ -33,6 +33,7 @@ struct aether_pty {
 
 #define AETHER_PTY_OPOST 1U
 #define AETHER_PTY_ONLCR 2U
+#define AETHER_PTY_EOF (1U << 8)
 
 /* Caller holds the PTY lock and publishes the queue change after unlocking. */
 bool aether_pty_put(struct aether_pty *pty, size_t mapped, unsigned char byte);

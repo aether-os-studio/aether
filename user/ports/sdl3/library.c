@@ -1,5 +1,5 @@
 #include "SDL_internal.h"
-#include <aether-c.h>
+#include <aether/boot.h>
 #include <aether/exec.h>
 #include <aether/library.h>
 
@@ -12,7 +12,9 @@ SDL_SharedObject *SDL_LoadObject(const char *name) {
     }
     if (!SDL_strchr(name, '/') && SDL_asprintf(&path, "/lib/%s", name) < 0)
         return NULL;
-    int status = aether_c_library_open(path ? path : name, &library);
+    int status =
+        aether_tree_library_open(aether_entry_bootstrap()->endpoint, "fs/root",
+                                 path ? path : name, &library);
     SDL_free(path);
     if (status != AETHER_OK) {
         SDL_SetError("Cannot load %s (%d)", name, status);
@@ -34,5 +36,5 @@ SDL_FunctionPointer SDL_LoadFunction(SDL_SharedObject *object,
 
 void SDL_UnloadObject(SDL_SharedObject *object) {
     if (object)
-        aether_c_library_close((struct aether_library *)object);
+        aether_library_close((struct aether_library *)object);
 }

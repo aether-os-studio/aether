@@ -2,9 +2,6 @@
 #include "pty-internal.h"
 #include <aether/ring.h>
 
-/* End-of-file is distinguishable from every input byte, including NUL. */
-enum { END_LINE = 1 << 8 };
-
 struct stream {
     struct aether_pty_queue *queue;
     uint16_t *data;
@@ -111,7 +108,7 @@ static bool input_char(struct stream input, struct stream output,
         if (c == pty->mode.character[VEOF]) {
             if (!available(input))
                 return false;
-            push(input, END_LINE, true);
+            push(input, AETHER_PTY_EOF, true);
             return true;
         }
     }
@@ -195,7 +192,7 @@ ssize_t port_pty_transfer(struct aether_pty *pty, bool master, size_t length,
                 q->head = (q->head + 1) % source.capacity;
                 --q->length;
                 --q->ready;
-                if (c == END_LINE) {
+                if (c == AETHER_PTY_EOF) {
                     end = true;
                     break;
                 }

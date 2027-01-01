@@ -1494,6 +1494,7 @@
   "profiles": {
     "files": {
       "sdl3": [
+        "config SDL3 file /lib/libSDL3.so @sysroot/usr/lib/libSDL3.so 0755",
         "config WAYLAND file /lib/libwayland-client.so.0 @sysroot/usr/lib/libwayland-client.so.0",
         "config WAYLAND file /lib/libwayland-cursor.so.0 @sysroot/usr/lib/libwayland-cursor.so.0",
         "config WESTON file /lib/libpixman-1.so.0 @sysroot/usr/lib/libpixman-1.so.0",

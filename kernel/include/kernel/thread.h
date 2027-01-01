@@ -112,6 +112,8 @@ void thread_panic_current(int64_t code);
 void program_exit_current(enum aether_exit_reason reason, int64_t code);
 int program_stop(struct thread *anchor, enum aether_exit_reason reason,
                  int64_t code);
+int program_next(uint64_t after, struct aether_program_sample *sample);
+int program_control(uint64_t id, uint32_t action, int64_t code);
 int program_get_info(struct thread *anchor, struct aether_program_info *info);
 uint64_t thread_program_identifier(const struct thread *thread);
 struct wait_source *program_exit_source(const struct thread *anchor);

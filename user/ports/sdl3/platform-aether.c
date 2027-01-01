@@ -1,7 +1,6 @@
 #include "SDL_internal.h"
 #include "filesystem/SDL_sysfilesystem.h"
 #include "time/SDL_time_c.h"
-#include <aether-c.h>
 #include <aether/exec.h>
 #include <aether/syscall.h>
 #include <stdlib.h>
@@ -42,7 +41,7 @@ bool SDL_TimeToDateTime(SDL_Time time, SDL_DateTime *date, bool local) {
         nanos += SDL_NS_PER_SECOND;
     }
     struct tm tm;
-    if (!aether_c_utc(seconds, &tm))
+    if (!gmtime_r(&seconds, &tm))
         return SDL_SetError("Time out of range");
     *date = (SDL_DateTime){
         tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
