@@ -17,8 +17,8 @@ ARCH_USER_CFLAGS := --target=x86_64-none-elf -mno-red-zone -fPIC
 
 QEMU ?= qemu-system-x86_64
 QEMU_SHARE := $(dir $(shell command -v $(QEMU) 2>/dev/null))../share/qemu
-QEMU_FIRMWARE ?= $(firstword $(wildcard $(QEMU_SHARE)/edk2-x86_64-code.fd) $(wildcard /usr/share/OVMF/OVMF_CODE_4M.fd) /usr/share/OVMF/OVMF_CODE.fd)
-QEMU_FIRMWARE_VARS ?= $(firstword $(wildcard $(QEMU_SHARE)/edk2-i386-vars.fd) $(wildcard /usr/share/OVMF/OVMF_VARS_4M.fd) /usr/share/OVMF/OVMF_VARS.fd)
+QEMU_FIRMWARE ?= $(firstword $(wildcard $(QEMU_SHARE)/edk2-x86_64-code.fd) $(wildcard /usr/share/OVMF/x64/OVMF_CODE*.fd) /usr/share/OVMF/OVMF_CODE*.fd)
+QEMU_FIRMWARE_VARS ?= $(firstword $(wildcard $(QEMU_SHARE)/edk2-i386-vars.fd) $(wildcard /usr/share/OVMF/x64/OVMF_VARS*.fd) /usr/share/OVMF/OVMF_VARS*.fd)
 # OVMF keeps its variables in the second flash; each build gets its own copy.
 QEMU_VARIABLES = file=$(BUILD)/efi-vars.fd
 # Booting many distinct test disks fills the persistent EFI boot list.

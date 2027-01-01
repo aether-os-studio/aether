@@ -1,0 +1,32 @@
+--- a/modules/lwjgl/core/src/main/java/org/lwjgl/system/Platform.java
++++ b/modules/lwjgl/core/src/main/java/org/lwjgl/system/Platform.java
+@@ -55,6 +55,18 @@
+         @Override
+         String mapLibraryName(String name) {
+             if (name.endsWith(".dll")) {
++                return name;
++            }
++
++            return System.mapLibraryName(name);
++        }
++    },
++    AETHER("Aether", "aether") {
++        private final Pattern SO = Pattern.compile("(?:^|/)lib\\w+[.]so(?:[.]\\d+)*$");
++
++        @Override
++        String mapLibraryName(String name) {
++            if (SO.matcher(name).find()) {
+                 return name;
+             }
+ 
+@@ -134,7 +146,9 @@
+         JAVA_VERSION = Math.max(8, Integer.parseInt(matcher.group(1)));
+ 
+         String osName = System.getProperty("os.name");
+-        if (osName.startsWith("Windows")) {
++        if (osName.equals("Aether")) {
++            current = AETHER;
++        } else if (osName.startsWith("Windows")) {
+             current = WINDOWS;
+         } else if (osName.startsWith("FreeBSD")) {
+             current = FREEBSD;

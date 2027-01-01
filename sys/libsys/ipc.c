@@ -386,7 +386,8 @@ static int receive_legacy(aether_handle_t queue,
             return AETHER_INVALID;
         int64_t handle = 0;
         if ((completion->flags &
-             (AETHER_COMPLETION_MEMORY | AETHER_COMPLETION_CHANNEL)) != 0) {
+             (AETHER_COMPLETION_MEMORY | AETHER_COMPLETION_CHANNEL |
+              AETHER_COMPLETION_GUARD)) != 0) {
             handle = aether_queue_claim(queue, completion->sequence);
             if (handle == AETHER_NOT_FOUND) {
                 (void)atomic_compare_exchange_strong_explicit(

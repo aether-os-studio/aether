@@ -6,6 +6,7 @@
 #include <kernel/resource.h>
 #include <kernel/address_space.h>
 #include <kernel/handle.h>
+#include <kernel/wait.h>
 
 struct cpu;
 struct program;
@@ -27,6 +28,8 @@ struct thread {
     struct program *program;
     struct program *group;
     struct wait_group *wait;
+    struct wait_source exited;
+    _Atomic uint64_t exit_sequence;
     struct thread *program_next;
     struct thread *program_previous;
     struct thread *queue_next;

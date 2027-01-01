@@ -4,6 +4,68 @@
 #include <aether/syscall.h>
 #include <aether/umalloc.h>
 
+struct range_lock {
+    struct range_lock *next;
+    struct device_peer *owner;
+    uint64_t inode, start, end;
+    bool shared;
+};
+
+static struct range_lock *locks;
+
+static void disconnect(struct device_peer *peer) {
+    for (struct range_lock **link = &locks; *link;) {
+        struct range_lock *lock = *link;
+        if (lock->owner != peer) {
+            link = &lock->next;
+            continue;
+        }
+        *link = lock->next;
+        ufree(lock);
+    }
+}
+
+static int range_command(struct device_peer *peer, const struct device_rpc *rpc,
+                         const struct node *node) {
+    uint64_t start = rpc->arg[1], length = rpc->arg[2], end;
+    bool shared = rpc->arg[3] != 0;
+    if ((node->info.mode & TREE_KIND) != TREE_REGULAR ||
+        __builtin_add_overflow(start, length, &end))
+        return AETHER_INVALID;
+    if (length == 0)
+        return AETHER_OK;
+    if (rpc->method == TREE_UNLOCK) {
+        for (struct range_lock **link = &locks; *link; link = &(*link)->next) {
+            struct range_lock *lock = *link;
+            if (lock->owner == peer && lock->inode == node->info.id &&
+                lock->start == start && lock->end == end) {
+                *link = lock->next;
+                ufree(lock);
+                return AETHER_OK;
+            }
+        }
+        return AETHER_NOT_FOUND;
+    }
+    if (!shared && !(peer->features & TREE_MUTATE))
+        return AETHER_DENIED;
+    for (struct range_lock *lock = locks; lock; lock = lock->next) {
+        if (lock->inode == node->info.id && lock->start < end &&
+            start < lock->end && !(shared && lock->shared))
+            return AETHER_BUSY;
+    }
+    struct range_lock *lock = umalloc(sizeof(*lock));
+    if (!lock)
+        return AETHER_NO_MEMORY;
+    *lock = (struct range_lock){.next = locks,
+                                .owner = peer,
+                                .inode = node->info.id,
+                                .start = start,
+                                .end = end,
+                                .shared = shared};
+    locks = lock;
+    return AETHER_OK;
+}
+
 static int attach(struct device_peer *peer, uint32_t key,
                   enum device_direction direction, size_t capacity) {
     (void)peer;
@@ -63,6 +125,10 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
     struct node *node = NULL;
     int status = AETHER_OK;
     switch (rpc->method) {
+    case TREE_FLUSH:
+        if (!(peer->features & TREE_WRITEBACK))
+            return AETHER_DENIED;
+        return volume_flush();
     case TREE_LOOKUP:
     case TREE_CREATE:
     case TREE_REMOVE:
@@ -76,9 +142,16 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
     case TREE_SET_MODE:
     case TREE_DESCRIBE:
     case TREE_CHILD:
+    case TREE_LOCK:
+    case TREE_UNLOCK:
         node = by_id(rpc->arg[0]);
         if (!node)
             return AETHER_NOT_FOUND;
+        if (rpc->method == TREE_LOCK || rpc->method == TREE_UNLOCK) {
+            if (!(peer->features & TREE_ADVISORY_LOCKS))
+                return AETHER_NOT_SUPPORTED;
+            return range_command(peer, rpc, node);
+        }
         if (rpc->method == TREE_COMMIT) {
             if (!(peer->features & TREE_WRITEBACK) ||
                 !(peer->features & TREE_MUTATE))
@@ -147,12 +220,14 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
 
 int aether_main(const struct aether_bootstrap *boot) {
     struct device_ops ops = {.protocol = TREE_PROTOCOL,
-                             .features = TREE_MUTATE,
+                             .features = TREE_MUTATE | TREE_ADVISORY_LOCKS,
+                             .disconnect = disconnect,
                              .attach = attach,
                              .control = command};
     int status = mount_root(boot);
     if (boot->argument_count == 2)
-        ops.features = volume_writable() ? TREE_MUTATE | TREE_WRITEBACK : 0;
+        ops.features = TREE_ADVISORY_LOCKS |
+                       (volume_writable() ? TREE_MUTATE | TREE_WRITEBACK : 0);
     if (status)
         return status;
     struct device_server server;

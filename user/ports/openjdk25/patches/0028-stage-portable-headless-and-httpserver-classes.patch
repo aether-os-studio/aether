@@ -1,0 +1,47 @@
+--- a/make/modules/java.desktop/Gensrc.gmk
++++ b/make/modules/java.desktop/Gensrc.gmk
+@@ -27,4 +27,13 @@
+ 
+ include GensrcCommon.gmk
++
++ifeq ($(call isTargetOs, aether), true)
++  $(eval $(call SetupCopyFiles, COPY_AETHER_DESKTOP, \
++      SRC := $(TOPDIR)/src/java.desktop/unix/classes, \
++      DEST := $(SUPPORT_OUTPUTDIR)/gensrc/java.desktop, \
++      FILES := sun/awt/FcFontManager.java sun/font/FcFontConfiguration.java, \
++  ))
++  TARGETS += $(COPY_AETHER_DESKTOP)
++endif
+ 
+ ifeq ($(call isTargetOs, windows aether), false)
+--- a/make/modules/jdk.httpserver/Gensrc.gmk
++++ b/make/modules/jdk.httpserver/Gensrc.gmk
+@@ -30,4 +30,13 @@
+ include Modules.gmk
+ 
++ifeq ($(call isTargetOs, aether), true)
++  $(eval $(call SetupCopyFiles, COPY_AETHER_HTTP_PATH, \
++      SRC := $(TOPDIR)/src/jdk.httpserver/unix/classes, \
++      DEST := $(SUPPORT_OUTPUTDIR)/gensrc/jdk.httpserver, \
++      FILES := sun/net/httpserver/simpleserver/URIPathSegment.java, \
++  ))
++  TARGETS += $(COPY_AETHER_HTTP_PATH)
++endif
++
+ # Use wildcard so as to avoid getting non-existing directories back
+ SIMPLESERVER_RESOURCES_DIRS := $(wildcard $(addsuffix /sun/net/httpserver/simpleserver/resources, \
+--- a/make/modules/java.smartcardio/Lib.gmk
++++ b/make/modules/java.smartcardio/Lib.gmk
+@@ -32,4 +32,6 @@
+ ################################################################################
+ 
++ifeq ($(call isTargetOs, aether), false)
++
+ $(eval $(call SetupJdkLibrary, BUILD_LIBJ2PCSC, \
+     NAME := j2pcsc, \
+@@ -45,3 +47,5 @@
+ TARGETS += $(BUILD_LIBJ2PCSC)
+ 
++endif
++
+ ################################################################################

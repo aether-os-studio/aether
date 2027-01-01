@@ -1,0 +1,9 @@
+--- a/make/modules/java.desktop/Gensrc.gmk
++++ b/make/modules/java.desktop/Gensrc.gmk
+@@ -28,5 +28,5 @@
+ include GensrcCommon.gmk
+ 
+-ifeq ($(call isTargetOs, windows), false)
++ifeq ($(call isTargetOs, windows aether), false)
+   include gensrc/GensrcIcons.gmk
+ endif

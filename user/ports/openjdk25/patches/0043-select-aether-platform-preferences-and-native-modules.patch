@@ -1,0 +1,103 @@
+--- a/make/modules/jdk.net/Lib.gmk
++++ b/make/modules/jdk.net/Lib.gmk
+@@ -31,6 +31,7 @@
+ ## Build libextnet
+ ################################################################################
+ 
++ifneq ($(call isTargetOs, aether), true)
+ $(eval $(call SetupJdkLibrary, BUILD_LIBEXTNET, \
+     NAME := extnet, \
+     OPTIMIZATION := LOW, \
+@@ -40,5 +41,6 @@
+ ))
+ 
+ TARGETS += $(BUILD_LIBEXTNET)
++endif
+ 
+ ################################################################################
+--- a/make/modules/jdk.attach/Lib.gmk
++++ b/make/modules/jdk.attach/Lib.gmk
+@@ -38,6 +38,7 @@
+   LIBATTACH_CFLAGS := -DPSAPI_VERSION=1
+ endif
+ 
++ifneq ($(call isTargetOs, aether), true)
+ $(eval $(call SetupJdkLibrary, BUILD_LIBATTACH, \
+     NAME := attach, \
+     OPTIMIZATION := LOW, \
+@@ -48,5 +49,6 @@
+ ))
+ 
+ TARGETS += $(BUILD_LIBATTACH)
++endif
+ 
+ ################################################################################
+--- a/make/modules/jdk.security.auth/Lib.gmk
++++ b/make/modules/jdk.security.auth/Lib.gmk
+@@ -31,6 +31,7 @@
+ ## Build libjaas
+ ################################################################################
+ 
++ifneq ($(call isTargetOs, aether), true)
+ $(eval $(call SetupJdkLibrary, BUILD_LIBJAAS, \
+     NAME := jaas, \
+     OPTIMIZATION := LOW, \
+@@ -39,5 +40,6 @@
+ ))
+ 
+ TARGETS += $(BUILD_LIBJAAS)
++endif
+ 
+ ################################################################################
+--- a/src/jdk.security.auth/share/classes/com/sun/security/auth/module/UnixSystem.java
++++ b/src/jdk.security.auth/share/classes/com/sun/security/auth/module/UnixSystem.java
+@@ -55,6 +55,8 @@
+      */
+     @SuppressWarnings("restricted")
+     public UnixSystem() {
++        if (System.getProperty("os.name").equals("Aether"))
++            throw new UnsupportedOperationException("Unix account identities are unavailable");
+         System.loadLibrary("jaas");
+         getUnixInfo();
+     }
+--- /dev/null
++++ b/make/modules/java.prefs/Gensrc.gmk
+@@ -0,0 +1,38 @@
++#
++# Copyright (c) 2011, 2025, Oracle and/or its affiliates. All rights reserved.
++# DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
++#
++# This code is free software; you can redistribute it and/or modify it
++# under the terms of the GNU General Public License version 2 only, as
++# published by the Free Software Foundation.  Oracle designates this
++# particular file as subject to the "Classpath" exception as provided
++# by Oracle in the LICENSE file that accompanied this code.
++#
++# This code is distributed in the hope that it will be useful, but WITHOUT
++# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++# FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
++# version 2 for more details (a copy is included in the LICENSE file that
++# accompanied this code).
++#
++# You should have received a copy of the GNU General Public License version
++# 2 along with this work; if not, write to the Free Software Foundation,
++# Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
++#
++# Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
++# or visit www.oracle.com if you need additional information or have any
++# questions.
++#
++
++################################################################################
++
++include GensrcCommon.gmk
++
++ifeq ($(call isTargetOs, aether), true)
++  $(eval $(call SetupCopyFiles, COPY_AETHER_FILE_PREFERENCES, \
++      SRC := $(TOPDIR)/src/java.prefs/unix/classes, \
++      DEST := $(SUPPORT_OUTPUTDIR)/gensrc/java.prefs, \
++      FILES := java/util/prefs/FileSystemPreferences.java \
++          java/util/prefs/FileSystemPreferencesFactory.java, \
++  ))
++  TARGETS += $(COPY_AETHER_FILE_PREFERENCES)
++endif

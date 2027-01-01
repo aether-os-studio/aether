@@ -1,0 +1,131 @@
+--- a/src/java.base/share/classes/sun/nio/ch/Util.java
++++ b/src/java.base/share/classes/sun/nio/ch/Util.java
+@@ -114,5 +114,5 @@
+     private static class BufferCache {
+         // the array of buffers
+-        private final ByteBuffer[] buffers;
++        private ByteBuffer[] buffers = new ByteBuffer[1];
+ 
+         // the number of buffers in the cache
+@@ -123,9 +123,27 @@
+ 
+         private int next(int i) {
+-            return (i + 1) % TEMP_BUF_POOL_SIZE;
+-        }
+-
+-        BufferCache() {
+-            buffers = new ByteBuffer[TEMP_BUF_POOL_SIZE];
++            return i + 1 == buffers.length ? 0 : i + 1;
++        }
++
++        private boolean ensureCapacity() {
++            if (count < buffers.length)
++                return true;
++            if (count >= TEMP_BUF_POOL_SIZE)
++                return false;
++
++            int length = (int)Math.min((long)buffers.length * 2, TEMP_BUF_POOL_SIZE);
++            ByteBuffer[] expanded;
++            try {
++                expanded = new ByteBuffer[length];
++            } catch (OutOfMemoryError exhausted) {
++                // Caching is optional. The caller releases the buffer.
++                return false;
++            }
++            int headLength = buffers.length - start;
++            System.arraycopy(buffers, start, expanded, 0, headLength);
++            System.arraycopy(buffers, 0, expanded, headLength, start);
++            buffers = expanded;
++            start = 0;
++            return true;
+         }
+ 
+@@ -178,8 +196,8 @@
+             assert !isBufferTooLarge(buf);
+ 
+-            if (count >= TEMP_BUF_POOL_SIZE) {
++            if (!ensureCapacity()) {
+                 return false;
+             } else {
+-                start = (start + TEMP_BUF_POOL_SIZE - 1) % TEMP_BUF_POOL_SIZE;
++                start = start == 0 ? buffers.length - 1 : start - 1;
+                 buffers[start] = buf;
+                 count++;
+@@ -192,8 +210,9 @@
+             assert !isBufferTooLarge(buf);
+ 
+-            if (count >= TEMP_BUF_POOL_SIZE) {
++            if (!ensureCapacity()) {
+                 return false;
+             } else {
+-                int next = (start + count) % TEMP_BUF_POOL_SIZE;
++                int tailLength = buffers.length - start;
++                int next = count < tailLength ? start + count : count - tailLength;
+                 buffers[next] = buf;
+                 count++;
+--- a/src/java.base/share/classes/sun/nio/ch/NativeObject.java
++++ b/src/java.base/share/classes/sun/nio/ch/NativeObject.java
+@@ -71,5 +71,5 @@
+     // Invoked only by AllocatedNativeObject
+     //
+-    protected NativeObject(int size, boolean pageAligned) {
++    protected NativeObject(long size, boolean pageAligned) {
+         if (!pageAligned) {
+             this.allocationAddress = unsafe.allocateMemory(size);
+--- a/src/java.base/share/classes/sun/nio/ch/AllocatedNativeObject.java
++++ b/src/java.base/share/classes/sun/nio/ch/AllocatedNativeObject.java
+@@ -50,5 +50,5 @@
+      *         If the request cannot be satisfied
+      */
+-    AllocatedNativeObject(int size, boolean pageAligned) {
++    AllocatedNativeObject(long size, boolean pageAligned) {
+         super(size, pageAligned);
+     }
+--- a/src/java.base/share/classes/sun/nio/ch/IOVecWrapper.java
++++ b/src/java.base/share/classes/sun/nio/ch/IOVecWrapper.java
+@@ -92,5 +92,5 @@
+         this.remaining = new int[size];
+         this.shadow    = new ByteBuffer[size];
+-        this.vecArray  = new AllocatedNativeObject(size * SIZE_IOVEC, false);
++        this.vecArray  = new AllocatedNativeObject((long)size * SIZE_IOVEC, false);
+         this.address   = vecArray.address();
+     }
+@@ -153,17 +153,14 @@
+ 
+     void putBase(int i, long base) {
+-        int offset = SIZE_IOVEC * i + BASE_OFFSET;
+-        if (addressSize == 4)
+-            vecArray.putInt(offset, (int)base);
+-        else
+-            vecArray.putLong(offset, base);
++        long baseAddress = address + (long) SIZE_IOVEC * i + BASE_OFFSET;
++        Util.unsafe().putAddress(baseAddress, base);
+     }
+ 
+     void putLen(int i, long len) {
+-        int offset = SIZE_IOVEC * i + LEN_OFFSET;
++        long lenAddress = address + (long) SIZE_IOVEC * i + LEN_OFFSET;
+         if (addressSize == 4)
+-            vecArray.putInt(offset, (int)len);
++            Util.unsafe().putInt(lenAddress, (int) len);
+         else
+-            vecArray.putLong(offset, len);
++            Util.unsafe().putLong(lenAddress, len);
+     }
+ 
+--- a/src/java.base/share/classes/sun/nio/ch/IOUtil.java
++++ b/src/java.base/share/classes/sun/nio/ch/IOUtil.java
+@@ -171,5 +171,5 @@
+         throws IOException
+     {
+-        IOVecWrapper vec = IOVecWrapper.get(length);
++        IOVecWrapper vec = IOVecWrapper.get(Math.min(length, IOV_MAX));
+ 
+         boolean completed = false;
+@@ -383,5 +383,5 @@
+         throws IOException
+     {
+-        IOVecWrapper vec = IOVecWrapper.get(length);
++        IOVecWrapper vec = IOVecWrapper.get(Math.min(length, IOV_MAX));
+ 
+         boolean completed = false;

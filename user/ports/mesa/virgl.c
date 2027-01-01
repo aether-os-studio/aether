@@ -7,6 +7,7 @@
 #include "virgl_resource.h"
 #include "virgl_encode.h"
 #include "virgl_public.h"
+#include "gallium/winsys/virgl/common/virgl_resource_cache.h"
 #include "virtio-gpu/virgl_protocol.h"
 #include "drm-uapi/virtgpu_drm.h"
 #include "util/format/u_format.h"
@@ -30,6 +31,7 @@ struct aether_winsys {
     struct sw_winsys *display;
     struct drmdrv drm;
     struct ulock lock;
+    struct virgl_resource_cache cache;
     struct virgl_drm_caps caps;
 };
 
@@ -39,7 +41,8 @@ struct virgl_hw_res {
     struct sw_displaytarget *front;
     unsigned width, height, stride;
     enum pipe_format format;
-    bool shareable;
+    bool shareable, cacheable;
+    struct virgl_resource_cache_entry cache_entry;
     uint64_t last_use;
 };
 
@@ -53,6 +56,7 @@ struct command {
 
 struct pipe_fence_handle {
     _Atomic unsigned refs;
+    uint64_t sequence;
 };
 
 static struct aether_winsys *native(struct virgl_winsys *ws) {
@@ -105,6 +109,7 @@ static int get_caps(struct virgl_winsys *vws, struct virgl_drm_caps *out) {
 }
 
 static void destroy(struct virgl_winsys *vws) {
+    virgl_resource_cache_flush(&native(vws)->cache);
     drmdrv_close(&native(vws)->drm);
     free(vws);
 }
@@ -123,8 +128,39 @@ static int alloc_bo(struct aether_winsys *ws, struct drmdrv_buffer *bo,
         &ws->drm, 1, 1, AETHER_DISPLAY_FORMAT_XRGB8888, bytes, bo, NULL);
 }
 
+static struct virgl_hw_res *
+cached_resource(struct virgl_resource_cache_entry *entry) {
+    return (struct virgl_hw_res *)((char *)entry -
+                                   offsetof(struct virgl_hw_res, cache_entry));
+}
+
+/* The cache is protected by the winsys lock. A submitted buffer remains
+ * unavailable until the service publishes its completion sequence. */
+static bool busy_locked(struct aether_winsys *ws, struct virgl_hw_res *res) {
+    return res->last_use > ws->drm.completed &&
+           drmdrv_wait_sequence(&ws->drm, res->last_use, 0) != AETHER_OK;
+}
+
+static bool cache_busy(struct virgl_resource_cache_entry *entry, void *data) {
+    return busy_locked(data, cached_resource(entry));
+}
+
+static void release_cached(struct virgl_resource_cache_entry *entry,
+                           void *data) {
+    struct aether_winsys *ws = data;
+    struct virgl_hw_res *res = cached_resource(entry);
+    drmdrv_buffer_destroy(&ws->drm, res->bo.handle);
+    free(res);
+}
+
 static void drop(struct aether_winsys *ws, struct virgl_hw_res *res) {
     if (res && atomic_fetch_sub(&res->refs, 1) == 1) {
+        if (res->cacheable) {
+            ulock_lock(&ws->lock);
+            virgl_resource_cache_add(&ws->cache, &res->cache_entry);
+            ulock_unlock(&ws->lock);
+            return;
+        }
         if (res->front)
             ws->display->displaytarget_destroy(ws->display, res->front);
         release_bo(ws, &res->bo);
@@ -147,6 +183,34 @@ create_resource(struct virgl_winsys *vws, enum pipe_texture_target target,
                 uint32_t layers, uint32_t last_level, uint32_t samples,
                 uint32_t flags, uint32_t size) {
     struct aether_winsys *ws = native(vws);
+    const bool cacheable =
+        target == PIPE_BUFFER &&
+        !(bind & (VIRGL_BIND_SHARED | VIRGL_BIND_DISPLAY_TARGET |
+                  VIRGL_BIND_SCANOUT)) &&
+        !(flags & (VIRGL_RESOURCE_FLAG_MAP_PERSISTENT |
+                   VIRGL_RESOURCE_FLAG_MAP_COHERENT));
+    const struct virgl_resource_params params = {.size = size,
+                                                 .bind = bind,
+                                                 .format = format,
+                                                 .flags = flags,
+                                                 .nr_samples = samples,
+                                                 .width = width,
+                                                 .height = height,
+                                                 .depth = depth,
+                                                 .array_size = layers,
+                                                 .last_level = last_level,
+                                                 .target = target};
+    if (cacheable) {
+        ulock_lock(&ws->lock);
+        struct virgl_resource_cache_entry *entry =
+            virgl_resource_cache_remove_compatible(&ws->cache, params);
+        ulock_unlock(&ws->lock);
+        if (entry) {
+            struct virgl_hw_res *cached = cached_resource(entry);
+            atomic_store(&cached->refs, 1);
+            return cached;
+        }
+    }
     struct virgl_hw_res *res = calloc(1, sizeof(*res));
     if (!res)
         return NULL;
@@ -197,6 +261,9 @@ create_resource(struct virgl_winsys *vws, enum pipe_texture_target target,
         if (!res->front)
             goto fail;
     }
+    res->cacheable = cacheable;
+    if (cacheable)
+        virgl_resource_cache_entry_init(&res->cache_entry, params);
     return res;
 fail:
     drop(ws, res);
@@ -355,39 +422,42 @@ static int drain(struct aether_winsys *ws) {
     return drmdrv_submit(&ws->drm, &sync);
 }
 
-/* Only complete frames with a single exported image may be queued. CPU
- * readbacks, resource operations and explicit fences keep their ordering. */
-static uint32_t frame_output(struct command *cmd) {
-    uint32_t output = 0;
-    if (cmd->base.end_of_frame) {
-        set_foreach(cmd->resources, entry) {
-            const struct virgl_hw_res *res = entry->key;
-            if (res->shareable) {
-                if (output)
-                    return 0;
-                output = res->bo.identifier;
-            }
+/* A fence can also publish a shared image before the end of a frame.
+ * The stream can name only one producer image per command. Submit
+ * synchronously if we cannot track all of its possible outputs. */
+static bool stream_output(struct command *cmd, bool fenced, uint32_t *output) {
+    if (!fenced && !cmd->base.end_of_frame)
+        return false;
+    uint32_t image = 0;
+    set_foreach(cmd->resources, entry) {
+        const struct virgl_hw_res *res = entry->key;
+        if (res->shareable) {
+            if (image)
+                return false;
+            image = res->bo.identifier;
         }
     }
-    return output;
+    *output = image;
+    return image || fenced;
 }
 
 static int submit(struct virgl_winsys *vws, struct virgl_cmd_buf *base,
                   struct pipe_fence_handle **fence) {
     struct command *cmd = (struct command *)base;
     struct aether_winsys *ws = native(vws);
-    uint32_t output = fence ? 0 : frame_output(cmd);
     struct aether_display_submit args = {
         .buffer = cmd->bo.identifier,
         .offset = (uintptr_t)base->buf - cmd->bo.address,
         .length = base->cdw * sizeof(uint32_t),
-        .output = output,
-        .flags = fence    ? AETHER_DISPLAY_SUBMIT_FENCE
-                 : output ? AETHER_DISPLAY_SUBMIT_APPEND
-                          : 0};
+        .flags = fence ? AETHER_DISPLAY_SUBMIT_FENCE : 0};
+    /* A fence may be inserted in the middle of a frame. Publish its
+     * sequence now and wait only when a consumer needs the result. */
+    bool queue = args.length && stream_output(cmd, fence != NULL, &args.output);
+    if (queue)
+        args.flags |= AETHER_DISPLAY_SUBMIT_APPEND;
     ulock_lock(&ws->lock);
     int status = AETHER_OK;
-    if (output &&
+    if (queue &&
         args.offset + (size_t)args.length > cmd->bo.size - cmd->capacity) {
         status = drain(ws);
         if (!status) {
@@ -397,7 +467,10 @@ static int submit(struct virgl_winsys *vws, struct virgl_cmd_buf *base,
     }
     if (!status && (args.length || fence))
         status = drmdrv_submit(&ws->drm, &args);
-    if (!status && output) {
+    /* Synchronous submissions are complete before releasing the lock.
+     * Their fences need no reads of mutable winsys state on other threads. */
+    uint64_t sequence = ws->drm.queued > ws->drm.completed ? ws->drm.queued : 0;
+    if (!status && queue && sequence) {
         set_foreach(cmd->resources, entry) {
             struct virgl_hw_res *res = (void *)entry->key;
             res->last_use = ws->drm.queued;
@@ -410,8 +483,10 @@ static int submit(struct virgl_winsys *vws, struct virgl_cmd_buf *base,
     clear_cmd(cmd);
     if (fence) {
         *fence = status ? NULL : malloc(sizeof(**fence));
-        if (*fence)
+        if (*fence) {
             atomic_init(&(*fence)->refs, 1);
+            (*fence)->sequence = sequence;
+        }
     }
     return status;
 }
@@ -419,7 +494,7 @@ static int submit(struct virgl_winsys *vws, struct virgl_cmd_buf *base,
 static void resource_wait(struct virgl_winsys *vws, struct virgl_hw_res *res) {
     struct aether_winsys *ws = native(vws);
     ulock_lock(&ws->lock);
-    if (res->last_use > ws->drm.completed)
+    if (busy_locked(ws, res))
         drain(ws);
     ulock_unlock(&ws->lock);
 }
@@ -427,14 +502,16 @@ static void resource_wait(struct virgl_winsys *vws, struct virgl_hw_res *res) {
 static bool resource_busy(struct virgl_winsys *vws, struct virgl_hw_res *res) {
     struct aether_winsys *ws = native(vws);
     ulock_lock(&ws->lock);
-    bool busy = res->last_use > ws->drm.completed;
+    bool busy = busy_locked(ws, res);
     ulock_unlock(&ws->lock);
     return busy;
 }
 
 static bool fence_wait(struct virgl_winsys *ws, struct pipe_fence_handle *fence,
                        uint64_t timeout) {
-    return fence != NULL;
+    return fence && (!fence->sequence ||
+                     drmdrv_wait_sequence(&native(ws)->drm, fence->sequence,
+                                          timeout) == AETHER_OK);
 }
 
 static void fence_reference(struct virgl_winsys *ws,
@@ -485,6 +562,9 @@ virgl_aether_create(struct sw_winsys *display,
         free(ws);
         return NULL;
     }
+    /* Match the expiry interval used by the other VirGL winsys backends. */
+    virgl_resource_cache_init(&ws->cache, 1000000, cache_busy, release_cached,
+                              ws);
     ws->display = display;
     ws->base = (struct virgl_winsys){
         .supports_encoded_transfers = 1,

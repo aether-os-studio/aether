@@ -15,6 +15,10 @@ USER_CONFIG_LABELS := $(shell $(KCONFIG) labels)
 ifneq ($(.SHELLSTATUS),0)
 $(error tools/kconfig.py cannot read $(CONFIG))
 endif
+# The freestanding compiler support is shared by these package groups.
+ifeq ($(filter-out $(USER_CONFIG_LABELS),config-PORTS config-NGINX config-SQLITE config-APACHEBENCH config-JAVA),)
+USER_CONFIG_LABELS += config-COMPILER_RT
+endif
 USER_BANNED_LABELS := $(subst $(space),$(comma),$(strip \
 	$(if $(filter-out x86_64,$(ARCH)),x86_64-only) $(USER_CONFIG_LABELS)))
 

@@ -1,0 +1,125 @@
+--- a/native/dispatch.c
++++ b/native/dispatch.c
+@@ -58,6 +58,86 @@
+ #define STR_ERROR(CODE) w32_format_error(CODE)
+ #define FREE_LIBRARY(HANDLE) (((HANDLE)==GetModuleHandleW(NULL) || FreeLibrary(HANDLE))?0:-1)
+ #define FIND_ENTRY(HANDLE, NAME) w32_find_entry(env, HANDLE, NAME)
++#elif defined(__aether__)
++#include <aether-c.h>
++#include <aether/exec.h>
++#include <aether/library.h>
++#include <errno.h>
++#include <assert.h>
++
++#define STRTYPE char*
++#define NAME2CSTR(ENV,JSTR) newCStringUTF8(ENV,JSTR)
++#define DEFAULT_LOAD_OPTS 0
++
++static _Thread_local int library_status;
++
++static char *LOAD_ERROR(void) {
++    char message[64];
++    snprintf(message, sizeof(message), "Aether library error %d", library_status);
++    return strdup(message);
++}
++
++static char *STR_ERROR(int code) {
++    return strdup(strerror(code));
++}
++
++static void *aether_jna_open(const char *name) {
++    if (name == NULL)
++        return aether_c_startup_library();
++    const struct aether_bootstrap *boot = aether_entry_bootstrap();
++    struct aether_library *library = NULL;
++    library_status = AETHER_BAD_HANDLE;
++    if (boot == NULL)
++        return NULL;
++    if (strchr(name, '/') != NULL) {
++        char *path = aether_c_absolute_path(name);
++        if (path == NULL) {
++            library_status = AETHER_NO_MEMORY;
++            return NULL;
++        }
++        library_status = aether_c_library_open(path, &library);
++        free(path);
++        return library;
++    }
++
++    static const char *const dirs[] = {"/lib/", "/usr/lib/"};
++    for (size_t index = 0; index < sizeof(dirs) / sizeof(dirs[0]); ++index) {
++        const char *dir = dirs[index];
++        size_t prefix = strlen(dir), length = strlen(name);
++        if (length > SIZE_MAX - prefix - 1) {
++            library_status = AETHER_LIMIT;
++            return NULL;
++        }
++        char *path = malloc(prefix + length + 1);
++        if (path == NULL) {
++            library_status = AETHER_NO_MEMORY;
++            return NULL;
++        }
++        memcpy(path, dir, prefix);
++        memcpy(path + prefix, name, length + 1);
++        library_status = aether_c_library_open(path, &library);
++        free(path);
++        if (library_status != AETHER_NOT_FOUND)
++            break;
++    }
++    return library;
++}
++
++static int aether_jna_close(void *handle) {
++    library_status = handle == aether_c_startup_library() ? AETHER_OK : aether_c_library_close(handle);
++    return library_status;
++}
++
++static void *aether_jna_find(void *handle, const char *name) {
++    void *address = handle == aether_c_startup_library()
++        ? aether_startup_symbol(name) : aether_library_find(handle, name);
++    library_status = address ? AETHER_OK : AETHER_NOT_FOUND;
++    return address;
++}
++
++#define LOAD_LIBRARY(NAME,OPTS) ((void)(OPTS), aether_jna_open(NAME))
++#define FREE_LIBRARY(HANDLE) aether_jna_close(HANDLE)
++#define FIND_ENTRY(HANDLE,NAME) aether_jna_find(HANDLE,NAME)
+ #else
+ #include <dlfcn.h>
+ #include <errno.h>
+--- a/native/dispatch.h
++++ b/native/dispatch.h
+@@ -29,7 +29,7 @@
+ #include "ffi.h"
+ #include "com_sun_jna_Function.h"
+ #include "com_sun_jna_Native.h"
+-#if defined(__sun__) || defined(_AIX) || defined(__linux__)
++#if defined(__sun__) || defined(_AIX) || defined(__linux__) || defined(__aether__)
+ #  include <alloca.h>
+ #endif
+ #ifdef _WIN32
+--- a/native/callback.c
++++ b/native/callback.c
+@@ -35,6 +35,22 @@
+ #  define TLS_SET(KEY,VALUE) TlsSetValue(KEY,VALUE)
+ #  define TLS_GET(KEY) TlsGetValue(KEY)
+ #  define TLS_KEY_T DWORD
++#elif defined(__aether__)
++#  include <errno.h>
++static void dispose_thread_data(void *data);
++extern int __cxa_thread_atexit(void (*callback)(void *), void *data, void *module);
++static _Thread_local void *aether_thread_data;
++
++static int set_aether_thread_data(void *data) {
++  if (data != NULL && __cxa_thread_atexit(dispose_thread_data, data, NULL))
++    return 0;
++  aether_thread_data = data;
++  return 1;
++}
++
++#  define TLS_SET(KEY,VALUE) ((void)(KEY), set_aether_thread_data(VALUE))
++#  define TLS_GET(KEY) ((void)(KEY), aether_thread_data)
++#  define TLS_KEY_T int
+ #else
+ #  include <sys/types.h>
+ #  include <sys/param.h>

@@ -1,0 +1,69 @@
+--- a/src/http/ngx_http_parse.c
++++ b/src/http/ngx_http_parse.c
+@@ -5,6 +5,9 @@
+  */
+
+
++#if (NGX_AETHER)
++#include <ngx_aether.h>
++#else
+ #include <ngx_config.h>
+ #include <ngx_core.h>
+ #include <ngx_http.h>
+@@ -13,6 +16,7 @@
+ static ngx_table_elt_t *ngx_http_parse_multi_header_lines_internal(
+     ngx_http_request_t *r, ngx_table_elt_t *headers, ngx_str_t *name,
+     ngx_str_t *value, u_char sep);
++#endif
+
+ static uint32_t  usual[] = {
+     0x00000000, /* 0000 0000 0000 0000  0000 0000 0000 0000 */
+@@ -990,6 +994,7 @@
+                 goto done;
+             }
+
++#if !(NGX_AETHER)
+             /* IIS may send the duplicate "HTTP/1.1 ..." lines */
+             if (ch == '/'
+                 && r->upstream
+@@ -999,6 +1004,7 @@
+                 state = sw_ignore_line;
+                 break;
+             }
++#endif
+
+             if (ch <= 0x20 || ch == 0x7f) {
+                 r->header_end = p;
+@@ -1130,6 +1136,8 @@
+     return NGX_HTTP_PARSE_HEADER_DONE;
+ }
+
++
++#if !(NGX_AETHER)
+
+ ngx_int_t
+ ngx_http_parse_uri(ngx_http_request_t *r)
+@@ -2467,3 +2475,5 @@
+
+     return NGX_ERROR;
+ }
++
++#endif /* !NGX_AETHER */
+--- a/src/http/ngx_http_request.h
++++ b/src/http/ngx_http_request.h
+@@ -154,6 +154,8 @@
+ #define NGX_HTTP_SUB_BUFFERED              0x02
+ #define NGX_HTTP_COPY_BUFFERED             0x04
+
++
++#if !(NGX_AETHER)
+
+ typedef enum {
+     NGX_HTTP_INITING_REQUEST_STATE = 0,
+@@ -630,4 +632,6 @@
+     ((ngx_http_log_ctx_t *) log->data)->current_request = r
+
+
++#endif /* !NGX_AETHER */
++
+ #endif /* _NGX_HTTP_REQUEST_H_INCLUDED_ */

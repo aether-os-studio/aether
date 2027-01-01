@@ -64,7 +64,7 @@ for module in access link-factory loopback combine-stream fallback-sink; do
 done
 flags="$baseflags"
 echo 'PW_MODULE("libpipewire-module-aether-sound", init_aether_sound)' >> plugins.inc
-sources "$recipe/sound.c"
+sources "$recipe/sound.c" "$recipe/pcm.c"
 sources "$recipe/registry.c"
 shared libpipewire-0.3.so.0 -lsnd -lregex -l:libm.so.1
 license COPYING LICENSE

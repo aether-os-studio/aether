@@ -1,0 +1,89 @@
+--- a/src/hotspot/share/runtime/os.cpp
++++ b/src/hotspot/share/runtime/os.cpp
+@@ -405,4 +405,5 @@
+ 
+ 
++#ifndef AETHER
+ static void signal_thread_entry(JavaThread* thread, TRAPS) {
+   os::set_priority(thread, NearMaxPriority);
+@@ -507,4 +508,6 @@
+ }
+ 
++#endif // !AETHER
++
+ void os::init_before_ergo() {
+   initialize_initial_active_processor_count();
+@@ -521,4 +524,5 @@
+ 
+ void os::initialize_jdk_signal_support(TRAPS) {
++#ifndef AETHER
+   if (!ReduceSignalUsage) {
+     // Setup JavaThread for processing signals
+@@ -531,10 +535,13 @@
+     JavaThread::start_internal_daemon(THREAD, thread, thread_oop, NearMaxPriority);
+   }
++#endif
+ }
+ 
+ 
+ void os::terminate_signal_thread() {
++#ifndef AETHER
+   if (!ReduceSignalUsage)
+     signal_notify(sigexitnum_pd());
++#endif
+ }
+ 
+--- a/src/hotspot/share/services/attachListener.hpp
++++ b/src/hotspot/share/services/attachListener.hpp
+@@ -145,5 +145,11 @@
+ 
+   // indicates if this VM supports attach-on-demand
+-  static bool is_attach_supported()             { return !DisableAttachMechanism; }
++  static bool is_attach_supported() {
++#ifdef AETHER
++    return false;
++#else
++    return !DisableAttachMechanism;
++#endif
++  }
+ 
+   // platform specific initialization
+--- a/make/hotspot/lib/CompileJvm.gmk
++++ b/make/hotspot/lib/CompileJvm.gmk
+@@ -60,7 +60,8 @@
+ 
+ ifeq ($(call isTargetOs, aether), true)
++  JVM_CFLAGS += -femulated-tls
+   JVM_CFLAGS += -DAETHER_JVM_VARIANT='"$(JVM_VARIANT)"'
+-  JVM_LDFLAGS += -Wl,-z,defs
+-  JVM_LIBS += -l:libaether-c.so.1 -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1
++  JVM_LDFLAGS += -Wl,-z,defs -Wl,--error-limit=0
++  JVM_LIBS += $(AETHER_SDK_LIBDIR)/module.o -l:libaether-c.so.1 -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1
+ endif
+ 
+--- a/make/autoconf/libraries.m4
++++ b/make/autoconf/libraries.m4
+@@ -113,4 +113,15 @@
+ AC_DEFUN_ONCE([LIB_SETUP_LIBRARIES],
+ [
++  AC_ARG_WITH([aether-sdk], [AS_HELP_STRING([--with-aether-sdk],
++      [path to the staged Aether native SDK])])
++  if test "x$OPENJDK_TARGET_OS" = xaether; then
++    if test ! -f "$with_aether_sdk/lib/module.o"; then
++      AC_MSG_ERROR([Use --with-aether-sdk to select a built Aether SDK])
++    fi
++    AETHER_SDK_LIBDIR="$with_aether_sdk/lib"
++    UTIL_FIXUP_PATH([AETHER_SDK_LIBDIR])
++  fi
++  AC_SUBST(AETHER_SDK_LIBDIR)
++
+   LIB_SETUP_STD_LIBS
+ 
+--- a/make/autoconf/spec.gmk.template
++++ b/make/autoconf/spec.gmk.template
+@@ -541,4 +541,5 @@
+ JVM_ASFLAGS := @JVM_ASFLAGS@
+ JVM_LIBS := @JVM_LIBS@
++AETHER_SDK_LIBDIR := @AETHER_SDK_LIBDIR@
+ 
+ BASIC_ASFLAGS := @BASIC_ASFLAGS@

@@ -1,4 +1,5 @@
 #pragma once
+#include <byteswap.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -28,6 +29,20 @@
 #define BUILD_BUG_ON(x) _Static_assert(!(x), #x)
 #define ENABLE_FEATURE_FANCY_ECHO 1
 #define ENABLE_FEATURE_WC_LARGE 1
+#define ENABLE_FEATURE_DD_IBS_OBS 1
+#define ENABLE_FEATURE_DD_STATUS 1
+#define ENABLE_FEATURE_DD_THIRD_STATUS_LINE 0
+#define ENABLE_FEATURE_DD_SIGNAL_HANDLING 0
+#define IF_FEATURE_DD_IBS_OBS(...) __VA_ARGS__
+#define IF_FEATURE_DD_STATUS(...) __VA_ARGS__
+#define ENABLE_LFS 1
+#define ENABLE_EGREP 0
+#define ENABLE_FGREP 0
+#define ENABLE_EXTRA_COMPAT 0
+#define IF_EXTRA_COMPAT(...)
+#define ENABLE_FEATURE_GREP_CONTEXT 1
+#define IF_FEATURE_GREP_CONTEXT(...) __VA_ARGS__
+#define Optional_argument "\1"
 #define ENABLE_FEATURE_CLEAN_UP 1
 #define ENABLE_DESKTOP 1
 #define ENABLE_UNAME 1
@@ -89,6 +104,15 @@ char *make_human_readable_str(off_t, unsigned long, unsigned long);
 #define CONFIG_FEATURE_COPYBUF_KB 4
 #define ENABLE_FEATURE_USE_SENDFILE 0
 #define bb_msg_standard_input "-"
+#define bb_msg_standard_output "-"
+#define bb_msg_invalid_arg_to "invalid argument '%s' to '%s'"
+#define LONE_DASH(s) LONE_CHAR(s, '-')
+#define exit_SUCCESS() exit(EXIT_SUCCESS)
+#define bb_simple_perror_msg_and_die(s)                                        \
+    do {                                                                       \
+        bb_perror_msg("%s", s);                                                \
+        xfunc_die();                                                           \
+    } while (0)
 #define bb_msg_read_error "read"
 #define bb_simple_error_msg_and_die(s) bb_error_msg_and_die("%s", s)
 #define xfunc_die() exit(xfunc_error_retval)
@@ -109,6 +133,8 @@ ssize_t safe_read(int, void *, size_t);
 #define minor(d) ((unsigned)((d) & 255))
 
 typedef unsigned char smallint;
+typedef unsigned char smalluint;
+typedef int exitcode_t;
 typedef unsigned duration_t;
 typedef struct llist {
     struct llist *link;
@@ -133,9 +159,19 @@ char *xmalloc_readlink_or_warn(const char *);
 char *last_char_is(const char *, int);
 
 void llist_add_to_end(llist_t **, void *);
+void llist_add_to(llist_t **, void *);
+void llist_free(llist_t *, void (*)(void *));
 unsigned xatoi_positive(const char *);
 unsigned xatou(const char *);
 unsigned long xatoul_sfx(const char *, void *);
+struct suffix_mult {
+    const char *suffix;
+    unsigned multiplier;
+};
+extern const struct suffix_mult cwbkMG_suffixes[];
+unsigned long long xatoull_sfx(const char *, const struct suffix_mult *);
+unsigned long xatoul_range_sfx(const char *, unsigned long, unsigned long,
+                               const struct suffix_mult *);
 unsigned string_array_len(char **);
 char *bb_mode_string(char *, mode_t);
 char *concat_path_file(const char *, const char *);
@@ -146,6 +182,9 @@ int bb_parse_mode(const char *, unsigned);
 int remove_file(const char *, int);
 int open_or_warn_stdin(const char *);
 FILE *fopen_or_warn_stdin(const char *);
+FILE *xfopen_stdin(const char *);
+#define fopen_for_read(path) fopen(path, "r")
+char *xmalloc_fgetline(FILE *);
 int fclose_if_not_stdin(FILE *);
 off_t bb_copyfd_eof(int, int);
 int bb_cat(char **);
@@ -156,6 +195,34 @@ char **skip_dash_dash(char **);
 char bb_process_escape_sequence(const char **);
 ssize_t safe_write(int, const void *, size_t);
 ssize_t full_write(int, const void *, size_t);
+ssize_t full_read(int, void *, size_t);
+int xopen(const char *, int);
+void xmove_fd(int, int);
+off_t xlseek(int, off_t, int);
+int index_in_strings(const char *, const char *);
+char *strcasestr(const char *, const char *);
+
+enum {
+    ACTION_RECURSE = 1,
+    ACTION_FOLLOWLINKS = 2,
+    ACTION_FOLLOWLINKS_L0 = 4,
+    ACTION_DEPTHFIRST = 8,
+    ACTION_QUIET = 16,
+    ACTION_DANGLING_OK = 32,
+    FALSE = 0,
+    TRUE = 1,
+    SKIP = 2
+};
+struct recursive_state;
+typedef int (*recursive_action_fn)(struct recursive_state *, const char *,
+                                   struct stat *);
+typedef struct recursive_state {
+    unsigned flags, depth;
+    void *userData;
+    recursive_action_fn fileAction, dirAction;
+} recursive_state_t;
+int recursive_action(const char *, unsigned, recursive_action_fn,
+                     recursive_action_fn, void *);
 static inline ssize_t full_write1_str(const char *text) {
     return full_write(STDOUT_FILENO, text, strlen(text));
 }

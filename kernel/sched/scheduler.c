@@ -699,6 +699,12 @@ int thread_block(struct thread *thread) {
     return state == AETHER_THREAD_BLOCKED ? AETHER_OK : AETHER_CLOSED;
 }
 
+static void finish_thread_exit(struct thread *thread) {
+    program_detach(thread);
+    atomic_store_explicit(&thread->exit_sequence, 1, memory_order_seq_cst);
+    wait_notify(&thread->exited);
+}
+
 void thread_stop(struct thread *thread, enum aether_exit_reason reason,
                  int64_t code) {
     uint64_t wait_flags = wait_lock();
@@ -734,7 +740,7 @@ void thread_stop(struct thread *thread, enum aether_exit_reason reason,
     if (kick)
         kick_cpu(cpu);
     if (detach)
-        program_detach(thread);
+        finish_thread_exit(thread);
     if (release)
         resource_put(&thread->resource);
 }
@@ -1070,7 +1076,7 @@ static struct thread *activate_thread(struct cpu *cpu, struct thread *thread) {
         cpu->run_queue.current = NULL;
         thread = pick_thread(cpu, arch_time_ns());
         spin_unlock_irqrestore(&cpu->run_queue.lock, flags);
-        program_detach(rejected);
+        finish_thread_exit(rejected);
         resource_put(&rejected->resource);
     }
     /* Keep the active space during the bounded idle poll. If work arrives,
@@ -1290,7 +1296,7 @@ void scheduler_exception(struct arch_frame *frame) {
             return;
         }
         if (dead)
-            program_detach(previous);
+            finish_thread_exit(previous);
         if (release)
             resource_put(&previous->resource);
         cpu->releasing = previous;

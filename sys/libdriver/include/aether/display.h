@@ -149,6 +149,17 @@ _Static_assert(sizeof(struct aether_display_transfer) <=
  * completes. DRAIN waits for earlier ranges without inserting a GPU fence. */
 #define AETHER_DISPLAY_SUBMIT_APPEND 2U
 #define AETHER_DISPLAY_SUBMIT_DRAIN 4U
+/* After opening a stream, request its completion page with STREAM argument
+ * zero set to PROGRESS. APPEND | FENCE completes at the device fence, even
+ * if the range has no exported output. Only the driver uses the page as
+ * output. Its scheduling decisions use the private stream counters. */
+#define AETHER_DISPLAY_STREAM_PROGRESS 1U
+struct aether_display_progress {
+    _Atomic uint64_t completed;
+    _Atomic int error;
+    _Atomic uint32_t changed;
+};
+
 struct aether_display_submit {
     uint32_t buffer;
     uint32_t offset;

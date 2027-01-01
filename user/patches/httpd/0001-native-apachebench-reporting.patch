@@ -1,0 +1,136 @@
+--- a/support/ab.c
++++ b/support/ab.c
+@@ -1,3 +1,4 @@
++/* Modified for Aether native networking. */
+ /* Licensed to the Apache Software Foundation (ASF) under one or more
+  * contributor license agreements.  See the NOTICE file distributed with
+  * this work for additional information regarding copyright ownership.
+@@ -112,6 +113,21 @@
+
+ /*  -------------------------------------------------------------------- */
+
++#include <stdint.h>
++
++#ifdef __aether__
++#include "ab_aether.h"
++const char ab_version[] = AP_AB_BASEREVISION;
++#define AB_PRINT ab_print
++#else
++#define AB_PRINT printf
++#endif
++
++static void print_rates(unsigned done, unsigned concurrency, double timetaken,
++                        uint64_t totalread);
++static void print_percentiles(unsigned done, uint64_t (*sample)(unsigned));
++
++#ifndef __aether__
+ #if 'A' != 0x41
+ /* Hmmm... This source code isn't being compiled in ASCII.
+  * In order for data that flows over the network to make
+@@ -394,8 +410,6 @@
+ /* one global throw-away buffer to read stuff into */
+ char buffer[8192];
+
+-/* interesting percentiles */
+-int percs[] = {50, 66, 75, 80, 90, 95, 98, 99, 100};
+
+ struct connection *con;     /* connection array */
+ struct data *stats;         /* data for each request */
+@@ -965,6 +979,11 @@
+     return 0;
+ }
+
++static uint64_t total_sample(unsigned index)
++{
++    return (uint64_t)stats[index].time;
++}
++
+ static void output_results(int sig)
+ {
+     double timetaken;
+@@ -1021,14 +1040,7 @@
+
+     /* avoid divide by zero */
+     if (timetaken && done) {
+-        printf("Requests per second:    %.2f [#/sec] (mean)\n",
+-               (double) done / timetaken);
+-        printf("Time per request:       %.3f [ms] (mean)\n",
+-               (double) concurrency * timetaken * 1000 / done);
+-        printf("Time per request:       %.3f [ms] (mean, across all concurrent requests)\n",
+-               (double) timetaken * 1000 / done);
+-        printf("Transfer rate:          %.2f [Kbytes/sec] received\n",
+-               (double) totalread / 1024 / timetaken);
++        print_rates(done, concurrency, timetaken, totalread);
+         if (send_body) {
+             printf("                        %.2f kb/s sent\n",
+                (double) totalposted / 1024 / timetaken);
+@@ -1189,18 +1201,8 @@
+
+
+         /* Sorted on total connect times */
+-        if (percentile && (done > 1)) {
+-            printf("\nPercentage of the requests served within a certain time (ms)\n");
+-            for (i = 0; i < sizeof(percs) / sizeof(int); i++) {
+-                if (percs[i] <= 0)
+-                    printf(" 0%%  <0> (never)\n");
+-                else if (percs[i] >= 100)
+-                    printf(" 100%%  %5" APR_TIME_T_FMT " (longest request)\n",
+-                           ap_round_ms(stats[done - 1].time));
+-                else
+-                    printf("  %d%%  %5" APR_TIME_T_FMT "\n", percs[i],
+-                           ap_round_ms(stats[(unsigned long)done * percs[i] / 100].time));
+-            }
++        if (percentile) {
++            print_percentiles(done, total_sample);
+         }
+         if (csvperc) {
+             FILE *out = fopen(csvperc, "w");
+@@ -2751,3 +2753,48 @@
+
+     return 0;
+ }
++
++#endif /* !__aether__ */
++
++static void print_rates(unsigned done, unsigned concurrency, double timetaken,
++                        uint64_t totalread)
++{
++    AB_PRINT("Requests per second:    %.2f [#/sec] (mean)\n",
++           (double) done / timetaken);
++    AB_PRINT("Time per request:       %.3f [ms] (mean)\n",
++           (double) concurrency * timetaken * 1000 / done);
++    AB_PRINT("Time per request:       %.3f [ms] (mean, across all concurrent requests)\n",
++           (double) timetaken * 1000 / done);
++    AB_PRINT("Transfer rate:          %.2f [Kbytes/sec] received\n",
++           (double) totalread / 1024 / timetaken);
++}
++
++static void print_percentiles(unsigned done, uint64_t (*sample)(unsigned))
++{
++    static const int percs[] = {50, 66, 75, 80, 90, 95, 98, 99, 100};
++    if (done <= 1) {
++        return;
++    }
++    AB_PRINT("\nPercentage of the requests served within a certain time (ms)\n");
++    for (unsigned i = 0; i < sizeof(percs) / sizeof(percs[0]); i++) {
++        unsigned index = (unsigned)((uint64_t)done * percs[i] / 100);
++        if (index >= done) {
++            index = done - 1;
++        }
++        AB_PRINT("  %3d%%  %9.3f%s\n", percs[i], (double)sample(index) / 1000,
++                 percs[i] == 100 ? " (longest request)" : "");
++    }
++}
++
++#ifdef __aether__
++void ab_print_rates(unsigned done, unsigned concurrency, double timetaken,
++                    uint64_t totalread)
++{
++    print_rates(done, concurrency, timetaken, totalread);
++}
++
++void ab_print_percentiles(unsigned done, uint64_t (*sample)(unsigned))
++{
++    print_percentiles(done, sample);
++}
++#endif

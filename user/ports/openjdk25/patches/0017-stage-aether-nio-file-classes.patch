@@ -1,0 +1,88 @@
+--- a/make/modules/java.base/gensrc/GensrcMisc.gmk
++++ b/make/modules/java.base/gensrc/GensrcMisc.gmk
+@@ -124,8 +124,18 @@
+   # File path parsing is shared with the slash-separated Java filesystem.
+   # The Aether JNI methods speak the native filesystem tree protocol.
++  AETHER_FILE_CLASSES := \
++      java/io/DefaultFileSystem.java java/io/UnixFileSystem.java \
++      jdk/internal/loader/ClassLoaderHelper.java \
++      jdk/internal/misc/OSEnvironment.java \
++      jdk/internal/platform/SystemMetrics.java \
++      sun/net/www/protocol/file/Handler.java sun/nio/ch/FileKey.java \
++      sun/nio/ch/UnixFileDispatcherImpl.java \
++      $(patsubst $(TOPDIR)/src/java.base/unix/classes/%,%, \
++          $(wildcard $(TOPDIR)/src/java.base/unix/classes/sun/nio/fs/*.java))
++
+   $(eval $(call SetupCopyFiles, COPY_AETHER_JAVA_IO, \
+       SRC := $(TOPDIR)/src/java.base/unix/classes, \
+       DEST := $(SUPPORT_OUTPUTDIR)/gensrc/java.base, \
+-      FILES := java/io/DefaultFileSystem.java java/io/UnixFileSystem.java, \
++      FILES := $(AETHER_FILE_CLASSES), \
+   ))
+   TARGETS += $(COPY_AETHER_JAVA_IO)
+@@ -145,10 +155,16 @@
+ ################################################################################
+ 
+-ifeq ($(call isTargetOs, windows aether), false)
++ifeq ($(call isTargetOs, windows), false)
+ 
+   GENSRC_UC_FILE := $(SUPPORT_OUTPUTDIR)/gensrc/java.base/sun/nio/fs/UnixConstants.java
+ 
++  ifeq ($(call isTargetOs, aether), true)
++    UNIX_CONSTANTS_PLATFORM := aether
++  else
++    UNIX_CONSTANTS_PLATFORM := unix
++  endif
++
+   $(GENSRC_UC_FILE): \
+-      $(TOPDIR)/src/java.base/unix/classes/sun/nio/fs/UnixConstants.java.template
++      $(TOPDIR)/src/java.base/$(UNIX_CONSTANTS_PLATFORM)/classes/sun/nio/fs/UnixConstants.java.template
+ 	$(generate-preproc-src)
+ 
+--- a/make/modules/java.base/Java.gmk
++++ b/make/modules/java.base/Java.gmk
+@@ -46,5 +46,5 @@
+ EXCLUDE_FILES += sun/text/resources/BreakIteratorRules.java
+ 
+-ifeq ($(call isTargetOs, macosx aix), false)
++ifeq ($(call isTargetOs, macosx aix aether), false)
+   EXCLUDE_FILES += sun/nio/fs/PollingWatchService.java
+ endif
+--- a/src/java.base/unix/classes/sun/nio/fs/UnixMountEntry.java
++++ b/src/java.base/unix/classes/sun/nio/fs/UnixMountEntry.java
+@@ -43,4 +43,11 @@
+     }
+ 
++    UnixMountEntry(String name, String directory, String type, String options) {
++        this.name = Util.toBytes(name);
++        this.dir = Util.toBytes(directory);
++        this.fstype = Util.toBytes(type);
++        this.opts = Util.toBytes(options);
++    }
++
+     String name() {
+         return Util.toString(name);
+--- a/src/java.base/share/classes/sun/nio/ch/IOUtil.java
++++ b/src/java.base/share/classes/sun/nio/ch/IOUtil.java
+@@ -610,5 +610,7 @@
+ 
+     static {
+-        jdk.internal.loader.BootLoader.loadLibrary("net");
++        if (!jdk.internal.util.OperatingSystem.isAether()) {
++            jdk.internal.loader.BootLoader.loadLibrary("net");
++        }
+         jdk.internal.loader.BootLoader.loadLibrary("nio");
+         initIDs();
+--- a/make/modules/java.base/Lib.gmk
++++ b/make/modules/java.base/Lib.gmk
+@@ -78,8 +78,10 @@
+         libnio/ch \
+         libnio/fs \
++        libjava \
+         libjvm, \
+     DISABLED_WARNINGS_clang_Net.c := unused-function unused-variable, \
+     DISABLED_WARNINGS_clang_UnixNativeDispatcher.c := unused-variable, \
+     JDK_LIBS := libjava libnet, \
++    LIBS_aether := -l:libaether-c.so.1 -l:libdevice.so.1 -l:libsys.so.1, \
+     LIBS_linux := $(LIBDL) $(LIBPTHREAD), \
+     LIBS_aix := $(LIBDL), \

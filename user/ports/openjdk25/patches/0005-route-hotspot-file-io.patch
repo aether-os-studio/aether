@@ -1,0 +1,800 @@
+--- a/src/hotspot/share/cds/aotClassLocation.cpp
++++ b/src/hotspot/share/cds/aotClassLocation.cpp
+@@ -45,7 +45,9 @@
+ #include "utilities/formatBuffer.hpp"
+ #include "utilities/stringUtils.hpp"
+ 
++#ifndef AETHER
+ #include <sys/stat.h>
++#endif
+ #include <errno.h>
+ 
+ Array<ClassPathZipEntry*>* AOTClassLocationConfig::_dumptime_jar_files = nullptr;
+@@ -187,7 +189,7 @@
+     if (dirp == nullptr && errno == ENOTDIR && has_jar_suffix(path)) {
+       add_one_path(path);
+     } else if (dirp != nullptr) {
+-      struct dirent* dentry;
++      JVMDirectoryEntry* dentry;
+       bool found_jar = false;
+       while ((dentry = os::readdir(dirp)) != nullptr) {
+         const char* file_name = dentry->d_name;
+@@ -230,7 +232,7 @@
+   const char* recorded_path = is_jrt ? "" : path;
+   path_length = strlen(recorded_path);
+ 
+-  struct stat st;
++  JVMFileInfo st;
+   if (os::stat(path, &st) == 0) {
+     if ((st.st_mode & S_IFMT) == S_IFDIR) {
+       type = FileType::DIR;
+@@ -298,7 +300,7 @@
+ char* AOTClassLocation::read_manifest(JavaThread* current, const char* path, size_t& manifest_length) {
+   manifest_length = 0;
+ 
+-  struct stat st;
++  JVMFileInfo st;
+   if (os::stat(path, &st) != 0) {
+     return nullptr;
+   }
+@@ -390,7 +392,7 @@
+ }
+ 
+ bool AOTClassLocation::check(const char* runtime_path, bool has_aot_linked_classes) const {
+-  struct stat st;
++  JVMFileInfo st;
+   if (os::stat(runtime_path, &st) != 0) {
+     if (_file_type != FileType::NOT_EXIST) {
+       aot_log_warning(aot)("Required classpath entry does not exist: %s", runtime_path);
+@@ -822,7 +824,7 @@
+ }
+ 
+ bool AOTClassLocationConfig::file_exists(const char* filename) const{
+-  struct stat st;
++  JVMFileInfo st;
+   return (os::stat(filename, &st) == 0 && st.st_size > 0);
+ }
+ 
+--- a/src/hotspot/share/cds/filemap.cpp
++++ b/src/hotspot/share/cds/filemap.cpp
+@@ -80,7 +80,9 @@
+ #include "gc/g1/g1HeapRegion.hpp"
+ #endif
+ 
++#ifndef AETHER
+ # include <sys/stat.h>
++#endif
+ # include <errno.h>
+ 
+ #ifndef O_BINARY       // if defined (Win32) use binary files.
+@@ -149,7 +151,7 @@
+   }
+ 
+   if (_file_open) {
+-    ::close(_fd);
++    os::close_file(_fd);
+   }
+ }
+ 
+@@ -401,7 +403,7 @@
+       FREE_C_HEAP_ARRAY(char, _header);
+     }
+     if (_fd != -1) {
+-      ::close(_fd);
++      os::close_file(_fd);
+     }
+   }
+ 
+@@ -424,7 +426,7 @@
+     GenericCDSFileMapHeader gen_header;
+     size_t size = sizeof(GenericCDSFileMapHeader);
+     os::lseek(fd, 0, SEEK_SET);
+-    size_t n = ::read(fd, (void*)&gen_header, (unsigned int)size);
++    size_t n = os::read_file(fd, (void*)&gen_header, (unsigned int)size);
+     if (n != size) {
+       aot_log_warning(aot)("Unable to read generic CDS file map header from %s", file_type);
+       return false;
+@@ -458,7 +460,7 @@
+     size = gen_header._header_size;
+     _header = (GenericCDSFileMapHeader*)NEW_C_HEAP_ARRAY(char, size, mtInternal);
+     os::lseek(fd, 0, SEEK_SET);
+-    n = ::read(fd, (void*)_header, (unsigned int)size);
++    n = os::read_file(fd, (void*)_header, (unsigned int)size);
+     if (n != size) {
+       aot_log_warning(aot)("Unable to read file map header from %s", file_type);
+       return false;
+@@ -647,7 +649,7 @@
+   _header = (FileMapHeader*)os::malloc(gen_header->_header_size, mtInternal);
+   os::lseek(fd, 0, SEEK_SET); // reset to begin of the archive
+   size_t size = gen_header->_header_size;
+-  size_t n = ::read(fd, (void*)_header, (unsigned int)size);
++  size_t n = os::read_file(fd, (void*)_header, (unsigned int)size);
+   if (n != size) {
+     aot_log_warning(aot)("Failed to read file header from the top archive file\n");
+     return false;
+@@ -1069,7 +1071,7 @@
+ 
+ void FileMapInfo::close() {
+   if (_file_open) {
+-    if (::close(_fd) < 0) {
++    if (os::close_file(_fd) < 0) {
+       MetaspaceShared::unrecoverable_loading_error("Unable to close the shared archive file.");
+     }
+     _file_open = false;
+@@ -1217,7 +1219,7 @@
+   if (MetaspaceShared::use_windows_memory_mapping() && rs.is_reserved()) {
+     // This is the second time we try to map the archive(s). We have already created a ReservedSpace
+     // that covers all the FileMapRegions to ensure all regions can be mapped. However, Windows
+-    // can't mmap into a ReservedSpace, so we just ::read() the data. We're going to patch all the
++    // can't mmap into a ReservedSpace, so we just os::read_file() the data. We're going to patch all the
+     // regions anyway, so there's no benefit for mmap anyway.
+     if (!read_region(i, requested_addr, size, /* do_commit = */ true)) {
+       aot_log_info(aot)("Failed to read %s shared space into reserved space at " INTPTR_FORMAT,
+@@ -1416,7 +1418,7 @@
+ 
+ size_t FileMapInfo::read_bytes(void* buffer, size_t count) {
+   assert(_file_open, "Archive file is not open");
+-  size_t n = ::read(_fd, buffer, (unsigned int)count);
++  size_t n = os::read_file(_fd, buffer, (unsigned int)count);
+   if (n != count) {
+     // Close the file if there's a problem reading it.
+     close();
+@@ -2112,7 +2114,7 @@
+   if (ent == nullptr) {
+     const AOTClassLocation* cl = AOTClassLocationConfig::runtime()->class_location_at(i);
+     const char* path = cl->path();
+-    struct stat st;
++    JVMFileInfo st;
+     if (os::stat(path, &st) != 0) {
+       char *msg = NEW_RESOURCE_ARRAY_IN_THREAD(THREAD, char, strlen(path) + 128);
+       jio_snprintf(msg, strlen(path) + 127, "error in finding JAR file %s", path);
+--- a/src/hotspot/share/cds/metaspaceShared.cpp
++++ b/src/hotspot/share/cds/metaspaceShared.cpp
+@@ -102,7 +102,9 @@
+ #include "utilities/ostream.hpp"
+ #include "utilities/resourceHash.hpp"
+ 
++#ifndef AETHER
+ #include <sys/stat.h>
++#endif
+ 
+ ReservedSpace MetaspaceShared::_symbol_rs;
+ VirtualSpace MetaspaceShared::_symbol_vs;
+@@ -847,7 +849,7 @@
+       // When the new -XX:AOTMode=create flag is used, we can't return
+       // to the JLI launcher, as the launcher will fail when trying to
+       // run the main class, which is not what we want.
+-      struct stat st;
++      JVMFileInfo st;
+       if (os::stat(AOTCache, &st) != 0) {
+         tty->print_cr("AOTCache creation failed: %s", AOTCache);
+       } else {
+@@ -907,7 +909,7 @@
+                                      ClassListParser::_parse_all, CHECK);
+   }
+   if (classlist_path != default_classlist) {
+-    struct stat statbuf;
++    JVMFileInfo statbuf;
+     if (os::stat(default_classlist, &statbuf) == 0) {
+       // File exists, let's use it.
+       ClassListParser::parse_classlist(default_classlist,
+@@ -962,7 +964,7 @@
+     log_info(aot)("Reading lambda form invokers from JDK default classlist ...");
+     char default_classlist[JVM_MAXPATHLEN];
+     get_default_classlist(default_classlist, JVM_MAXPATHLEN);
+-    struct stat statbuf;
++    JVMFileInfo statbuf;
+     if (os::stat(default_classlist, &statbuf) == 0) {
+       ClassListParser::parse_classlist(default_classlist,
+                                        ClassListParser::_parse_lambda_forms_invokers_only, CHECK);
+--- a/src/hotspot/share/classfile/classLoader.cpp
++++ b/src/hotspot/share/classfile/classLoader.cpp
+@@ -261,16 +261,16 @@
+   int len = jio_snprintf(path, path_len, "%s%s%s", _dir, os::file_separator(), name);
+   assert(len == (int)(path_len - 1), "sanity");
+   // check if file exists
+-  struct stat st;
++  JVMFileInfo st;
+   if (os::stat(path, &st) == 0) {
+     // found file, open it
+     int file_handle = os::open(path, 0, 0);
+     if (file_handle != -1) {
+       // read contents into resource array
+       u1* buffer = NEW_RESOURCE_ARRAY_IN_THREAD(current, u1, st.st_size);
+-      size_t num_read = ::read(file_handle, (char*) buffer, st.st_size);
++      size_t num_read = os::read_file(file_handle, (char*) buffer, st.st_size);
+       // close file
+-      ::close(file_handle);
++      os::close_file(file_handle);
+       // construct ClassFileStream
+       if (num_read == (size_t)st.st_size) {
+         if (UsePerfData) {
+@@ -558,7 +558,7 @@
+ 
+     while (cp_stream.has_next()) {
+       const char* path = cp_stream.get_next();
+-      struct stat st;
++      JVMFileInfo st;
+       if (os::stat(path, &st) == 0) {
+         // File or directory found
+         ClassPathEntry* new_entry = create_class_path_entry(current, path, &st);
+@@ -615,7 +615,7 @@
+       // image is present or this is an exploded module build situation.
+       assert(string_ends_with(path, MODULES_IMAGE_NAME) || string_ends_with(path, JAVA_BASE_NAME),
+              "Incorrect boot loader search path, no java runtime image or " JAVA_BASE_NAME " exploded build");
+-      struct stat st;
++      JVMFileInfo st;
+       if (os::stat(path, &st) == 0) {
+         // Directory found
+         if (JImage_file != nullptr) {
+@@ -663,7 +663,7 @@
+   const char *module_name = module_sym->as_C_string();
+   const char *path = get_exploded_module_path(module_name, false);
+ 
+-  struct stat st;
++  JVMFileInfo st;
+   if (os::stat(path, &st) == 0) {
+     // Directory found
+     ClassPathEntry* new_entry = create_class_path_entry(current, path, &st);
+@@ -692,7 +692,7 @@
+ }
+ 
+ ClassPathEntry* ClassLoader::create_class_path_entry(JavaThread* current,
+-                                                     const char *path, const struct stat* st) {
++                                                     const char *path, const JVMFileInfo* st) {
+   ClassPathEntry* new_entry = nullptr;
+   if ((st->st_mode & S_IFMT) == S_IFREG) {
+     ResourceMark rm(current);
+@@ -725,7 +725,7 @@
+ // or zip/JAR file cannot be opened)
+ ClassPathZipEntry* ClassLoader::create_class_path_zip_entry(const char *path) {
+   // check for a regular file
+-  struct stat st;
++  JVMFileInfo st;
+   if (os::stat(path, &st) == 0) {
+     if ((st.st_mode & S_IFMT) == S_IFREG) {
+       JavaThread* thread = JavaThread::current();
+@@ -761,7 +761,7 @@
+ 
+ // Returns true IFF the file/dir exists and the entry was successfully created.
+ bool ClassLoader::update_class_path_entry_list(JavaThread* current, const char *path) {
+-  struct stat st;
++  JVMFileInfo st;
+   if (os::stat(path, &st) == 0) {
+     // File or directory found
+     ClassPathEntry* new_entry = nullptr;
+@@ -1402,7 +1402,7 @@
+ bool ClassLoader::is_module_observable(const char* module_name) {
+   assert(JImageOpen != nullptr, "jimage library should have been opened");
+   if (JImage_file == nullptr) {
+-    struct stat st;
++    JVMFileInfo st;
+     const char *path = get_exploded_module_path(module_name, true);
+     bool res = os::stat(path, &st) == 0;
+     FREE_C_HEAP_ARRAY(char, path);
+--- a/src/hotspot/share/classfile/classLoader.hpp
++++ b/src/hotspot/share/classfile/classLoader.hpp
+@@ -34,7 +34,7 @@
+ #include "utilities/zipLibrary.hpp"
+ 
+ // The VM class loader.
+-#include <sys/stat.h>
++#include "runtime/osFileTypes.hpp"
+ 
+ // Name of boot "modules" image
+ #define  MODULES_IMAGE_NAME "modules"
+@@ -240,7 +240,7 @@
+   static void* zip_library_handle();
+   static jzfile* open_zip_file(const char* canonical_path, char** error_msg, JavaThread* thread);
+   static ClassPathEntry* create_class_path_entry(JavaThread* current,
+-                                                 const char *path, const struct stat* st);
++                                                 const char *path, const JVMFileInfo* st);
+ 
+   // Canonicalizes path names, so strcmp will work properly. This is mainly
+   // to avoid confusing the zip library
+--- a/src/hotspot/share/classfile/compactHashtable.cpp
++++ b/src/hotspot/share/classfile/compactHashtable.cpp
+@@ -35,7 +35,9 @@
+ #include "runtime/vmThread.hpp"
+ #include "utilities/numberSeq.hpp"
+ 
++#ifndef AETHER
+ #include <sys/stat.h>
++#endif
+ 
+ #if INCLUDE_CDS
+ /////////////////////////////////////////////////////
+@@ -217,7 +219,7 @@
+ // HashtableTextDump
+ //
+ HashtableTextDump::HashtableTextDump(const char* filename) : _fd(-1) {
+-  struct stat st;
++  JVMFileInfo st;
+   if (os::stat(filename, &st) != 0) {
+     quit("Unable to get hashtable dump file size", filename);
+   }
+@@ -240,7 +242,7 @@
+ HashtableTextDump::~HashtableTextDump() {
+   os::unmap_memory((char*)_base, _size);
+   if (_fd >= 0) {
+-    ::close(_fd);
++    os::close_file(_fd);
+   }
+ }
+ 
+--- a/src/hotspot/share/code/aotCodeCache.cpp
++++ b/src/hotspot/share/code/aotCodeCache.cpp
+@@ -60,7 +60,9 @@
+ #include "gc/z/zBarrierSetRuntime.hpp"
+ #endif
+ 
++#ifndef AETHER
+ #include <sys/stat.h>
++#endif
+ #include <errno.h>
+ 
+ const char* aot_code_entry_kind_name[] = {
+--- a/src/hotspot/share/compiler/compileLog.cpp
++++ b/src/hotspot/share/compiler/compileLog.cpp
+@@ -59,7 +59,11 @@
+   delete _out; // Close fd in fileStream::~fileStream()
+   _out = nullptr;
+   // Remove partial file after merging in CompileLog::finish_log_on_error
++#ifdef AETHER
++  remove(_file);
++#else
+   unlink(_file);
++#endif
+   FREE_C_HEAP_ARRAY(char, _identities);
+   FREE_C_HEAP_ARRAY(char, _file);
+ }
+@@ -206,7 +210,7 @@
+   while (log != nullptr) {
+     log->flush();
+     const char* partial_file = log->file();
+-    int partial_fd = open(partial_file, O_RDONLY);
++    int partial_fd = os::open_file_descriptor(partial_file, O_RDONLY);
+     if (partial_fd != -1) {
+       // print/print_cr may need to allocate large stack buffer to format
+       // strings, here we use snprintf() and print_raw() instead.
+@@ -224,7 +228,7 @@
+         if (to_read < (julong)buflen)
+               nr = (size_t)to_read;
+         else  nr = buflen;
+-        bytes_read = ::read(partial_fd, buf, (int)nr);
++        bytes_read = os::read_file(partial_fd, buf, (int)nr);
+         if (bytes_read <= 0) break;
+         nr = bytes_read;
+         to_read -= (julong)nr;
+@@ -234,7 +238,7 @@
+       // Copy any remaining data inside a quote:
+       bool saw_slop = false;
+       int end_cdata = 0;  // state machine [0..2] watching for too many "]]"
+-      while ((bytes_read = ::read(partial_fd, buf, buflen-1)) > 0) {
++      while ((bytes_read = os::read_file(partial_fd, buf, buflen-1)) > 0) {
+         nr = bytes_read;
+         buf[buflen-1] = '\0';
+         if (!saw_slop) {
+@@ -284,7 +288,7 @@
+         file->print_raw_cr("</fragment>");
+       }
+       file->print_raw_cr("</compilation_log>");
+-      ::close(partial_fd);
++      os::close_file(partial_fd);
+     }
+     CompileLog* next_log = log->_next;
+     delete log; // Removes partial file
+--- a/src/hotspot/share/compiler/compilerOracle.cpp
++++ b/src/hotspot/share/compiler/compilerOracle.cpp
+@@ -1148,7 +1148,7 @@
+       success = false;
+     }
+   } else {
+-    struct stat buf;
++    JVMFileInfo buf;
+     if (os::stat(default_cc_file, &buf) == 0) {
+       warning("%s file is present but has been ignored.  "
+               "Run with -XX:CompileCommandFile=%s to load the file.",
+--- a/src/hotspot/share/compiler/directivesParser.cpp
++++ b/src/hotspot/share/compiler/directivesParser.cpp
+@@ -89,7 +89,7 @@
+ }
+ 
+ bool DirectivesParser::parse_from_file_inner(const char* filename, outputStream* stream, bool silent) {
+-  struct stat st;
++  JVMFileInfo st;
+   ResourceMark rm;
+   if (os::stat(filename, &st) == 0) {
+     // found file, open it
+@@ -97,8 +97,8 @@
+     if (file_handle != -1) {
+       // read contents into resource array
+       char* buffer = NEW_RESOURCE_ARRAY(char, st.st_size+1);
+-      ssize_t num_read = ::read(file_handle, (char*) buffer, st.st_size);
+-      ::close(file_handle);
++      ssize_t num_read = os::read_file(file_handle, (char*) buffer, st.st_size);
++      os::close_file(file_handle);
+       if (num_read >= 0) {
+         buffer[num_read] = '\0';
+         return parse_string(buffer, stream, silent) > 0;
+--- a/src/hotspot/share/jfr/recorder/repository/jfrEmergencyDump.cpp
++++ b/src/hotspot/share/jfr/recorder/repository/jfrEmergencyDump.cpp
+@@ -106,7 +106,7 @@
+ 
+ static void close_emergency_dump_file() {
+   if (is_emergency_dump_file_open()) {
+-    ::close(emergency_fd);
++    os::close_file(emergency_fd);
+   }
+ }
+ 
+@@ -297,7 +297,7 @@
+     return nullptr;
+   }
+   const int64_t size = file_size(fd);
+-  ::close(fd);
++  os::close_file(fd);
+   if (size <= chunk_file_header_size) {
+     return nullptr;
+   }
+@@ -334,7 +334,7 @@
+       return;
+     }
+     // iterate files in the repository and append filtered file names to the files array
+-    struct dirent* dentry;
++    JVMDirectoryEntry* dentry;
+     while ((dentry = os::readdir(dirp)) != nullptr) {
+       const char* file_name = filter(dentry->d_name);
+       if (file_name != nullptr) {
+@@ -392,7 +392,7 @@
+         }
+         bytes_written = bytes_read;
+       }
+-      ::close(current_fd);
++      os::close_file(current_fd);
+     }
+   }
+ }
+--- a/src/hotspot/share/logging/logFileOutput.cpp
++++ b/src/hotspot/share/logging/logFileOutput.cpp
+@@ -97,7 +97,7 @@
+ }
+ 
+ static bool is_regular_file(const char* filename) {
+-  struct stat st;
++  JVMFileInfo st;
+   int ret = os::stat(filename, &st);
+   if (ret != 0) {
+     return false;
+@@ -106,12 +106,16 @@
+ }
+ 
+ static bool is_fifo_file(const char* filename) {
+-  struct stat st;
++  JVMFileInfo st;
+   int ret = os::stat(filename, &st);
+   if (ret != 0) {
+     return false;
+   }
++#ifdef AETHER
++  return false; // Aether pipes are capabilities outside the file tree.
++#else
+   return S_ISFIFO(st.st_mode);
++#endif
+ }
+ 
+ // Try to find the next number that should be used for file rotation.
+--- a/src/hotspot/share/memory/memoryReserver.cpp
++++ b/src/hotspot/share/memory/memoryReserver.cpp
+@@ -338,7 +338,7 @@
+ 
+ HeapReserver::Instance::~Instance() {
+   if (_fd != -1) {
+-    ::close(_fd);
++    os::close_file(_fd);
+   }
+ }
+ 
+--- a/src/hotspot/share/runtime/arguments.cpp
++++ b/src/hotspot/share/runtime/arguments.cpp
+@@ -3150,7 +3150,7 @@
+ 
+ jint Arguments::parse_vm_options_file(const char* file_name, ScopedVMInitArgs* vm_args) {
+   // read file into buffer
+-  int fd = ::open(file_name, O_RDONLY);
++  int fd = os::open_file_descriptor(file_name, O_RDONLY);
+   if (fd < 0) {
+     jio_fprintf(defaultStream::error_stream(),
+                 "Could not open options file '%s'\n",
+@@ -3158,19 +3158,19 @@
+     return JNI_ERR;
+   }
+ 
+-  struct stat stbuf;
++  JVMFileInfo stbuf;
+   int retcode = os::stat(file_name, &stbuf);
+   if (retcode != 0) {
+     jio_fprintf(defaultStream::error_stream(),
+                 "Could not stat options file '%s'\n",
+                 file_name);
+-    ::close(fd);
++    os::close_file(fd);
+     return JNI_ERR;
+   }
+ 
+   if (stbuf.st_size == 0) {
+     // tell caller there is no option data and that is ok
+-    ::close(fd);
++    os::close_file(fd);
+     return JNI_OK;
+   }
+ 
+@@ -3181,15 +3181,15 @@
+   if (nullptr == buf) {
+     jio_fprintf(defaultStream::error_stream(),
+                 "Could not allocate read buffer for options file parse\n");
+-    ::close(fd);
++    os::close_file(fd);
+     return JNI_ENOMEM;
+   }
+ 
+   memset(buf, 0, bytes_alloc);
+ 
+   // Fill buffer
+-  ssize_t bytes_read = ::read(fd, (void *)buf, (unsigned)bytes_alloc);
+-  ::close(fd);
++  ssize_t bytes_read = os::read_file(fd, (void *)buf, (unsigned)bytes_alloc);
++  os::close_file(fd);
+   if (bytes_read < 0) {
+     FREE_C_HEAP_ARRAY(char, buf);
+     jio_fprintf(defaultStream::error_stream(),
+@@ -3589,7 +3589,7 @@
+       return JNI_EINVAL;
+     }
+ #else
+-    struct stat buf;
++    JVMFileInfo buf;
+     if (os::stat(hotspotrc, &buf) == 0) {
+       needs_hotspotrc_warning = true;
+     }
+--- a/src/hotspot/share/runtime/os.cpp
++++ b/src/hotspot/share/runtime/os.cpp
+@@ -85,7 +85,7 @@
+ #include "osContainer_linux.hpp"
+ #endif
+ 
+-#ifndef _WINDOWS
++#if !defined(_WINDOWS) && !defined(AETHER)
+ # include <poll.h>
+ #endif
+ 
+@@ -293,7 +293,7 @@
+   int ret = jio_snprintf(printbuffer, printbuflen, "%s%s%s", pname, filesep, fname);
+   // Check whether file exists.
+   if (ret != -1) {
+-    struct stat statbuf;
++    JVMFileInfo statbuf;
+     return os::stat(buffer, &statbuf) == 0;
+   }
+   return false;
+@@ -1490,7 +1490,7 @@
+   os::snprintf_checked(modified_mode, sizeof(modified_mode), "%s" LINUX_ONLY("e") BSD_ONLY("e") WINDOWS_ONLY("N"), mode);
+   FILE* file = ::fopen(path, modified_mode);
+ 
+-#if !(defined LINUX || defined BSD || defined _WINDOWS)
++#if !(defined LINUX || defined BSD || defined _WINDOWS || defined AETHER)
+   // assume fcntl FD_CLOEXEC support as a backup solution when 'e' or 'N'
+   // is not supported as mode in fopen
+   if (file != nullptr) {
+@@ -1511,7 +1511,7 @@
+   const char* home = Arguments::get_java_home();
+   int home_len = (int)strlen(home);
+ 
+-  struct stat st;
++  JVMFileInfo st;
+ 
+   // modular image if "modules" jimage exists
+   char* jimage = format_boot_path("%/lib/" MODULES_IMAGE_NAME, home, home_len, fileSep, pathSep);
+@@ -1589,13 +1589,35 @@
+ }
+ 
+ bool os::file_exists(const char* filename) {
+-  struct stat statbuf;
++  JVMFileInfo statbuf;
+   if (filename == nullptr || strlen(filename) == 0) {
+     return false;
+   }
+   return os::stat(filename, &statbuf) == 0;
+ }
+ 
++int os::open_file_descriptor(const char* path, int flags, int mode) {
++#ifdef AETHER
++  return os::open(path, flags, mode);
++#else
++  return ::open(path, flags, mode);
++#endif
++}
++
++#ifndef AETHER
++int os::close_file(int fd) {
++  return ::close(fd);
++}
++
++ssize_t os::read_file(int fd, void* buffer, size_t length) {
++#ifdef _WINDOWS
++  return ::read(fd, buffer, static_cast<unsigned int>(length));
++#else
++  return ::read(fd, buffer, length);
++#endif
++}
++#endif
++
+ bool os::write(int fd, const void *buf, size_t nBytes) {
+   ssize_t res;
+ 
+@@ -1721,12 +1743,14 @@
+     jio_snprintf(filename, MAX_PATH, "./vm.paused.%d", current_process_id());
+   }
+ 
+-  int fd = ::open(filename, O_WRONLY | O_CREAT | O_TRUNC, 0666);
++  int fd = os::open_file_descriptor(filename, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+   if (fd != -1) {
+-    struct stat buf;
+-    ::close(fd);
+-    while (::stat(filename, &buf) == 0) {
+-#if defined(_WINDOWS)
++    JVMFileInfo buf;
++    os::close_file(fd);
++    while (os::stat(filename, &buf) == 0) {
++#if defined(AETHER)
++      os::naked_short_sleep(100);
++#elif defined(_WINDOWS)
+       Sleep(100);
+ #else
+       (void)::poll(nullptr, 0, 100);
+@@ -1867,7 +1891,7 @@
+ int os::create_binary_file(const char* path, bool rewrite_existing) {
+   int oflags = O_WRONLY | O_CREAT WINDOWS_ONLY(| O_BINARY);
+   oflags |= rewrite_existing ? O_TRUNC : O_EXCL;
+-  return ::open(path, oflags, S_IREAD | S_IWRITE);
++  return os::open_file_descriptor(path, oflags, S_IREAD | S_IWRITE);
+ }
+ 
+ void os::trace_page_sizes(const char* str,
+--- a/src/hotspot/share/runtime/os.hpp
++++ b/src/hotspot/share/runtime/os.hpp
+@@ -27,6 +27,7 @@
+ 
+ #include "jvm_md.h"
+ #include "runtime/osInfo.hpp"
++#include "runtime/osFileTypes.hpp"
+ #include "utilities/align.hpp"
+ #include "utilities/exceptions.hpp"
+ #include "utilities/globalDefinitions.hpp"
+@@ -669,6 +670,9 @@
+ 
+   // File i/o operations
+   static int open(const char *path, int oflag, int mode);
++  static int open_file_descriptor(const char* path, int flags, int mode = 0);
++  static int close_file(int fd);
++  static ssize_t read_file(int fd, void* buffer, size_t length);
+   static FILE* fdopen(int fd, const char* mode);
+   static FILE* fopen(const char* path, const char* mode);
+   static int64_t ftell(FILE* file);
+@@ -708,7 +712,7 @@
+ 
+   // Reading directories.
+   static DIR*           opendir(const char* dirname);
+-  static struct dirent* readdir(DIR* dirp);
++  static JVMDirectoryEntry* readdir(DIR* dirp);
+   static int            closedir(DIR* dirp);
+ 
+   static const char*    get_temp_directory();
+@@ -908,7 +912,7 @@
+   static void init_system_properties_values();
+ 
+   // IO operations, non-JVM_ version.
+-  static int stat(const char* path, struct stat* sbuf);
++  static int stat(const char* path, JVMFileInfo* sbuf);
+   static bool dir_is_empty(const char* path);
+ 
+   // IO operations on binary files
+@@ -936,12 +940,14 @@
+   // Like strdup, but exit VM when strdup() returns null
+   static char* strdup_check_oom(const char*, MemTag mem_tag = mtInternal);
+ 
++#ifndef AETHER
+   // SocketInterface (ex HPI SocketInterface )
+   static int socket_close(int fd);
+   static ssize_t recv(int fd, char* buf, size_t nBytes, uint flags);
+   static ssize_t send(int fd, char* buf, size_t nBytes, uint flags);
+   static ssize_t raw_send(int fd, char* buf, size_t nBytes, uint flags);
+   static ssize_t connect(int fd, struct sockaddr* him, socklen_t len);
++#endif
+ 
+   // Support for signals
+   static void  initialize_jdk_signal_support(TRAPS);
+--- a/src/hotspot/share/services/heapDumper.cpp
++++ b/src/hotspot/share/services/heapDumper.cpp
+@@ -2148,9 +2148,9 @@
+     return;
+   }
+ 
+-  struct stat st;
++  JVMFileInfo st;
+   if (os::stat(path, &st) != 0) {
+-    ::close(segment_fd);
++    os::close_file(segment_fd);
+     set_error("Can not get segmented heap file size during merging");
+     return;
+   }
+@@ -2161,7 +2161,7 @@
+   while (offset < st.st_size) {
+     int ret = os::Linux::sendfile(_writer->get_fd(), segment_fd, &offset, st.st_size);
+     if (ret == -1) {
+-      ::close(segment_fd);
++      os::close_file(segment_fd);
+       set_error("Failed to merge segmented heap file");
+       return;
+     }
+@@ -2172,7 +2172,7 @@
+   // accumulate bytes_written for the global writer in this case
+   julong accum = _writer->bytes_written() + st.st_size;
+   _writer->set_bytes_written(accum);
+-  ::close(segment_fd);
++  os::close_file(segment_fd);
+ }
+ #else
+ // Generic implementation using read+write
+--- a/src/hotspot/share/services/heapDumperCompression.cpp
++++ b/src/hotspot/share/services/heapDumperCompression.cpp
+@@ -43,7 +43,7 @@
+ 
+ FileWriter::~FileWriter() {
+   if (_fd >= 0) {
+-    ::close(_fd);
++    os::close_file(_fd);
+     _fd = -1;
+   }
+ }
+--- a/src/hotspot/share/utilities/vmError.cpp
++++ b/src/hotspot/share/utilities/vmError.cpp
+@@ -1538,7 +1538,7 @@
+     mode |= O_EXCL;
+   }
+   if (Arguments::copy_expand_pid(pattern, strlen(pattern), &buf[pos], buflen - pos)) {
+-    fd = open(buf, mode, 0666);
++    fd = os::open_file_descriptor(buf, mode, 0666);
+   }
+   return fd;
+ }
+@@ -1851,7 +1851,7 @@
+     _current_step_info = "";
+ 
+     if (fd_log > 3) {
+-      ::close(fd_log);
++      os::close_file(fd_log);
+       fd_log = -1;
+     }
+ 
+--- /dev/null
++++ b/src/hotspot/share/runtime/osFileTypes.hpp
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#ifndef SHARE_RUNTIME_OSFILETYPES_HPP
++#define SHARE_RUNTIME_OSFILETYPES_HPP
++
++#ifdef AETHER
++#include "aetherIO.hpp"
++
++using JVMFileInfo = AetherFileInfo;
++using JVMDirectoryEntry = AetherDirectoryEntry;
++#else
++#include <sys/stat.h>
++
++using JVMFileInfo = struct stat;
++using JVMDirectoryEntry = struct dirent;
++#endif
++
++#endif // SHARE_RUNTIME_OSFILETYPES_HPP

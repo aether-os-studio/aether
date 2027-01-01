@@ -1,0 +1,9 @@
+--- a/src/java.base/share/classes/java/net/InetAddress.java
++++ b/src/java.base/share/classes/java/net/InetAddress.java
+@@ -1405,4 +1405,6 @@
+         if (HOSTS_FILE_NAME != null) {
+             theResolver = new HostsFileResolver(HOSTS_FILE_NAME);
++        } else if (jdk.internal.util.OperatingSystem.isAether()) {
++            theResolver = new AetherInetAddressResolver(new HostsFileResolver("/etc/hosts"));
+         } else {
+             theResolver = new PlatformResolver();

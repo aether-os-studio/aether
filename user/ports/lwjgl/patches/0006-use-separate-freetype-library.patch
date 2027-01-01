@@ -1,0 +1,22 @@
+--- a/modules/lwjgl/freetype/src/generated/java/org/lwjgl/util/freetype/FreeType.java
++++ b/modules/lwjgl/freetype/src/generated/java/org/lwjgl/util/freetype/FreeType.java
+@@ -23,7 +23,7 @@
+ 
+ public class FreeType {
+ 
+-    private static final SharedLibrary FREETYPE = Library.loadNative(FreeType.class, "org.lwjgl.freetype", Configuration.FREETYPE_LIBRARY_NAME.get(Platform.mapLibraryNameBundled("freetype")), true);
++    private static final SharedLibrary FREETYPE = Library.loadNative(FreeType.class, "org.lwjgl.freetype", Configuration.FREETYPE_LIBRARY_NAME.get(Platform.mapLibraryNameBundled(Platform.get() == Platform.AETHER ? "lwjgl_freetype" : "freetype")), true);
+ 
+     /** Contains the function pointers loaded from the freetype {@link SharedLibrary}. */
+     public static final class Functions {
+--- a/modules/lwjgl/freetype/src/templates/kotlin/freetype/FreetypeTypes.kt
++++ b/modules/lwjgl/freetype/src/templates/kotlin/freetype/FreetypeTypes.kt
+@@ -8,7 +8,7 @@
+ 
+ val FREETYPE_BINDING = simpleBinding(
+     Module.FREETYPE,
+-    libraryExpression = """Configuration.FREETYPE_LIBRARY_NAME.get(Platform.mapLibraryNameBundled("freetype"))""",
++    libraryExpression = """Configuration.FREETYPE_LIBRARY_NAME.get(Platform.mapLibraryNameBundled(Platform.get() == Platform.AETHER ? "lwjgl_freetype" : "freetype"))""",
+     bundledWithLWJGL = true
+ )
+ val FREETYPE_BINDING_DELEGATE = FREETYPE_BINDING.delegate("FreeType.getLibrary()")

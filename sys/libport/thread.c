@@ -1,5 +1,6 @@
 #include "port.h"
 #include <aether/hashmap.h>
+#include <aether/c-thread.h>
 #include <limits.h>
 #include <locale.h>
 #include <pthread.h>
@@ -39,7 +40,47 @@ int port_thread_init(const struct aether_bootstrap *boot) {
     return aether_thread_set_tls((uintptr_t)&initial);
 }
 
+/* A dynamically loaded adapter must leave the process runtime's TLS
+ * pointer intact. In that case the runtime supplies emulated TLS, including
+ * on threads that predate the loading of this library. */
+extern int aether_c_thread_enter(struct aether_c_thread *)
+    __attribute__((weak));
+extern void aether_c_thread_leave(void) __attribute__((weak));
+struct emulated_tls {
+    uintptr_t size, alignment, index;
+    const void *initial;
+};
+void *__emutls_get_address(struct emulated_tls *);
+int __cxa_thread_atexit(void (*)(void *), void *, void *);
+
+static pthread_t *runtime_thread(void) {
+    static struct emulated_tls slot = {sizeof(pthread_t), _Alignof(pthread_t),
+                                       0, NULL};
+    return __emutls_get_address(&slot);
+}
+
+static void detach_runtime_thread(void *arg) {
+    pthread_t t = arg;
+    port_thread_cleanup();
+    *runtime_thread() = NULL;
+    free(t);
+}
+
 pthread_t pthread_self(void) {
+    if (aether_c_thread_enter) {
+        pthread_t *slot = runtime_thread();
+        if (!*slot) {
+            pthread_t t = calloc(1, sizeof(*t));
+            if (!t)
+                abort();
+            *slot = t;
+            t->self = t;
+            t->handle = AETHER_CURRENT_THREAD;
+            if (__cxa_thread_atexit(detach_runtime_thread, t, NULL))
+                abort();
+        }
+        return *slot;
+    }
     pthread_t self;
 #if defined(__x86_64__)
     __asm__("movq %%fs:0, %0" : "=r"(self));
@@ -183,11 +224,6 @@ void *pthread_getspecific(pthread_key_t key) {
 
 /* Compiler-emitted emulated TLS descriptors are immutable identifiers.
  * Each thread resolves just the variables it actually accesses. */
-struct emulated_tls {
-    uintptr_t size, alignment, index;
-    const void *initial;
-};
-
 void *__emutls_get_address(struct emulated_tls *variable) {
     struct uhashmap *map = &pthread_self()->locals;
     void *ptr = uhashmap_get(map, (uintptr_t)variable);
@@ -316,6 +352,8 @@ _Noreturn void pthread_exit(void *value) {
     while (self->cleanup)
         port_cleanup_pop(1);
     port_thread_cleanup();
+    if (aether_c_thread_leave)
+        aether_c_thread_leave();
     self->value = value;
     atomic_store_explicit(&self->done, 1, memory_order_release);
     (void)aether_futex_wake((uint32_t *)&self->done, UINT32_MAX);
@@ -324,6 +362,14 @@ _Noreturn void pthread_exit(void *value) {
 
 static _Noreturn void start_thread(uint64_t argument) {
     pthread_t thread = (pthread_t)(uintptr_t)argument;
+    struct aether_c_thread state = {0};
+    if (aether_c_thread_enter) {
+        state.stack_base = (uintptr_t)thread->stack + AETHER_PAGE_SIZE;
+        state.stack_size = thread->length - AETHER_PAGE_SIZE;
+        if (aether_c_thread_enter(&state))
+            abort();
+        *runtime_thread() = thread;
+    }
     pthread_exit(thread->function(thread->argument));
 }
 

@@ -1,0 +1,292 @@
+--- a/src/java.security.jgss/share/native/libj2gss/gssapi.h
++++ b/src/java.security.jgss/share/native/libj2gss/gssapi.h
+@@ -57,7 +57,9 @@
+ /*
+  * POSIX says that sys/types.h is where size_t is defined.
+  */
++#ifndef __aether__
+ #include <sys/types.h>
++#endif
+ 
+ struct gss_name_struct;
+ typedef struct gss_name_struct * gss_name_t;
+--- a/src/java.security.jgss/share/native/libj2gss/NativeFunc.h
++++ b/src/java.security.jgss/share/native/libj2gss/NativeFunc.h
+@@ -33,6 +33,11 @@
+ #define GETLIB(libName) LoadLibrary(libName)
+ #define GETFUNC(lib,name) GetProcAddress(lib,name)
+ #define CLOSELIB(lib) CloseHandle(lib)
++#elif defined(__aether__)
++#include "jvm.h"
++#define GETLIB(libName) JVM_LoadLibrary(libName, JNI_FALSE)
++#define GETFUNC(lib,name) JVM_FindLibraryEntry(lib,name)
++#define CLOSELIB(lib) JVM_UnloadLibrary(lib)
+ #else
+ #include <dlfcn.h>
+ #define GETLIB(libName) dlopen(libName, RTLD_NOW)
+--- a/src/java.security.jgss/share/native/libj2gss/GSSLibStub.c
++++ b/src/java.security.jgss/share/native/libj2gss/GSSLibStub.c
+@@ -103,6 +103,8 @@
+             } else {
+                 TRACE1("GSS-API: %s",szMsgBuf);
+             }
++#elif defined(__aether__)
++            TRACE0("GSS-API: unable to open the native provider");
+ #else
+             char* error = dlerror();
+             if (error) {
+--- a/make/modules/java.security.jgss/Lib.gmk
++++ b/make/modules/java.security.jgss/Lib.gmk
+@@ -31,12 +31,17 @@
+ ## Build libj2gss
+ ################################################################################
+ 
++ifeq ($(call isTargetOs, aether), true)
++  PROVIDER_JDK_LIBS := java.base:libjvm
++endif
++
+ $(eval $(call SetupJdkLibrary, BUILD_LIBJ2GSS, \
+     NAME := j2gss, \
+     OPTIMIZATION := LOW, \
+     EXTRA_HEADER_DIRS := java.base:libjava, \
+     DISABLED_WARNINGS_gcc := undef unused-but-set-variable, \
+     DISABLED_WARNINGS_clang := undef unused-but-set-variable, \
++    JDK_LIBS := $(PROVIDER_JDK_LIBS), \
+     LIBS_unix := $(LIBDL), \
+ ))
+ 
+--- a/make/modules/jdk.crypto.cryptoki/Lib.gmk
++++ b/make/modules/jdk.crypto.cryptoki/Lib.gmk
+@@ -31,11 +31,16 @@
+ ## Build libj2pkcs11
+ ################################################################################
+ 
++ifeq ($(call isTargetOs, aether), true)
++  PROVIDER_JDK_LIBS := java.base:libjvm
++endif
++
+ $(eval $(call SetupJdkLibrary, BUILD_LIBJ2PKCS11, \
+     NAME := j2pkcs11, \
+     OPTIMIZATION := LOW, \
+     EXTRA_HEADER_DIRS := java.base:libjava, \
+     DISABLED_WARNINGS_clang_p11_util.c := format-nonliteral, \
++    JDK_LIBS := $(PROVIDER_JDK_LIBS), \
+     LIBS_unix := $(LIBDL), \
+ ))
+ 
+--- a/src/jdk.crypto.cryptoki/unix/native/libj2pkcs11/p11_md.c
++++ b/src/jdk.crypto.cryptoki/unix/native/libj2pkcs11/p11_md.c
+@@ -63,7 +63,11 @@
+ #include <string.h>
+ #include <assert.h>
+ 
++#ifdef __aether__
++#include "jvm.h"
++#else
+ #include <dlfcn.h>
++#endif
+ 
+ #include <jni.h>
+ 
+@@ -78,14 +82,13 @@
+     (JNIEnv *env, jobject obj, jstring jPkcs11ModulePath,
+     jstring jGetFunctionList) {
+ 
+-    void *hModule;
++    void *hModule = NULL;
+     CK_C_GetInterface C_GetInterface = NULL;
+     CK_INTERFACE_PTR interface = NULL;
+     CK_C_GetFunctionList C_GetFunctionList = NULL;
+     CK_RV rv;
+     ModuleData *moduleData = NULL;
+-    jobject globalPKCS11ImplementationReference;
+-    char *systemErrorMessage;
++    const char *systemErrorMessage;
+     char *exceptionMessage;
+     const char *getFunctionListStr = NULL;
+ 
+@@ -99,14 +102,20 @@
+     /*
+      * Load the PKCS #11 DLL
+      */
+-#ifdef DEBUG
++#if defined(__aether__)
++    hModule = JVM_LoadLibrary(libraryNameStr, JNI_FALSE);
++#elif defined(DEBUG)
+     hModule = dlopen(libraryNameStr, RTLD_NOW);
+ #else
+     hModule = dlopen(libraryNameStr, RTLD_LAZY);
+ #endif /* DEBUG */
+ 
+     if (hModule == NULL) {
++#ifdef __aether__
++        systemErrorMessage = "Cannot open Aether PKCS#11 library: ";
++#else
+         systemErrorMessage = dlerror();
++#endif
+         exceptionMessage = (char *) malloc(sizeof(char) * (strlen(systemErrorMessage) + strlen(libraryNameStr) + 1));
+         if (exceptionMessage == NULL) {
+             p11ThrowOutOfMemoryError(env, 0);
+@@ -120,7 +129,12 @@
+     }
+ 
+ #ifdef DEBUG
+-    CK_C_GetInterfaceList C_GetInterfaceList = (CK_C_GetInterfaceList) dlsym(hModule, "C_GetInterfaceList");
++    CK_C_GetInterfaceList C_GetInterfaceList = (CK_C_GetInterfaceList)
++#ifdef __aether__
++        JVM_FindLibraryEntry(hModule, "C_GetInterfaceList");
++#else
++        dlsym(hModule, "C_GetInterfaceList");
++#endif
+     if (C_GetInterfaceList != NULL) {
+         CK_ULONG ulCount = 0;
+         TRACE0("Connect: Found C_GetInterfaceList func\n");
+@@ -156,7 +170,12 @@
+ 
+     // if none specified, then we try 3.0 API first before trying 2.40
+     if (jGetFunctionList == NULL) {
+-        C_GetInterface = (CK_C_GetInterface) dlsym(hModule, "C_GetInterface");
++        C_GetInterface = (CK_C_GetInterface)
++#ifdef __aether__
++            JVM_FindLibraryEntry(hModule, "C_GetInterface");
++#else
++            dlsym(hModule, "C_GetInterface");
++#endif
+         if (C_GetInterface != NULL) {
+             TRACE0("Connect: Found C_GetInterface func\n");
+             rv = (C_GetInterface)(NULL, NULL, &interface, 0L);
+@@ -175,6 +194,13 @@
+         }
+     }
+ 
++#ifdef __aether__
++    C_GetFunctionList = (CK_C_GetFunctionList) JVM_FindLibraryEntry(hModule, getFunctionListStr);
++    if (C_GetFunctionList == NULL) {
++        p11ThrowIOException(env, "PKCS#11 function list export is missing");
++        goto cleanup;
++    }
++#else
+     dlerror(); // clear any old error message not fetched
+     C_GetFunctionList = (CK_C_GetFunctionList) dlsym(hModule,
+             getFunctionListStr);
+@@ -189,6 +215,7 @@
+         }
+         goto cleanup;
+     }
++#endif
+     TRACE1("Connect: Found %s func\n", getFunctionListStr);
+ 
+ setModuleData:
+@@ -197,7 +224,6 @@
+      */
+     moduleData = (ModuleData *) malloc(sizeof(ModuleData));
+     if (moduleData == NULL) {
+-        dlclose(hModule);
+         p11ThrowOutOfMemoryError(env, 0);
+         goto cleanup;
+     }
+@@ -226,10 +252,21 @@
+         ((CK_VERSION *)moduleData->ckFunctionListPtr)->major,
+         ((CK_VERSION *)moduleData->ckFunctionListPtr)->minor);
+ 
+-    globalPKCS11ImplementationReference = (*env)->NewGlobalRef(env, obj);
+-    putModuleEntry(env, globalPKCS11ImplementationReference, moduleData);
++    putModuleEntry(env, obj, moduleData);
++    if (!(*env)->ExceptionCheck(env)) {
++        hModule = NULL;
++    }
+ 
+ cleanup:
++    if (hModule != NULL) {
++#ifdef __aether__
++        JVM_UnloadLibrary(hModule);
++#else
++        dlclose(hModule);
++#endif
++        free(moduleData);
++        moduleData = NULL;
++    }
+     if (jPkcs11ModulePath != NULL && libraryNameStr != NULL) {
+         (*env)->ReleaseStringUTFChars(env, jPkcs11ModulePath, libraryNameStr);
+     }
+@@ -260,7 +297,11 @@
+         ModuleData *moduleData = jlong_to_ptr(ckpNativeData);
+ 
+         if (moduleData->hModule != NULL) {
++#ifdef __aether__
++            JVM_UnloadLibrary(moduleData->hModule);
++#else
+             dlclose(moduleData->hModule);
++#endif
+         }
+ 
+         free(moduleData);
+--- a/src/jdk.crypto.cryptoki/unix/native/libj2pkcs11/j2secmod_md.c
++++ b/src/jdk.crypto.cryptoki/unix/native/libj2pkcs11/j2secmod_md.c
+@@ -27,7 +27,11 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#ifdef __aether__
++#include "jvm.h"
++#else
+ #include <dlfcn.h>
++#endif
+ 
+ #include <jni_util.h>
+ 
+@@ -36,7 +40,11 @@
+ 
+ void *p11FindFunction(JNIEnv *env, jlong jHandle, const char *functionName) {
+     void *hModule = (void*)jlong_to_ptr(jHandle);
++#ifdef __aether__
++    void *fAddress = JVM_FindLibraryEntry(hModule, functionName);
++#else
+     void *fAddress = dlsym(hModule, functionName);
++#endif
+     if (fAddress == NULL) {
+         char errorMessage[256];
+         snprintf(errorMessage, sizeof(errorMessage), "Symbol not found: %s", functionName);
+@@ -56,7 +64,9 @@
+     }
+ 
+     // look up existing handle only, do not load
+-#if defined(AIX)
++#if defined(__aether__)
++    hModule = NULL;
++#elif defined(AIX)
+     hModule = dlopen(libName, RTLD_LAZY);
+ #else
+     hModule = dlopen(libName, RTLD_NOLOAD);
+@@ -76,12 +86,20 @@
+     }
+ 
+     debug_printf("-lib %s\n", libName);
++#ifdef __aether__
++    hModule = JVM_LoadLibrary(libName, JNI_FALSE);
++#else
+     hModule = dlopen(libName, RTLD_LAZY);
++#endif
+     (*env)->ReleaseStringUTFChars(env, jLibName, libName);
+     debug_printf("-handle: %u (0X%X)\n", hModule, hModule);
+ 
+     if (hModule == NULL) {
++#ifdef __aether__
++        p11ThrowIOException(env, "Cannot open Aether NSS library");
++#else
+         p11ThrowIOException(env, dlerror());
++#endif
+         return 0;
+     }
+ 
+--- a/make/autoconf/jdk-options.m4
++++ b/make/autoconf/jdk-options.m4
+@@ -193,7 +193,7 @@
+   if HOTSPOT_CHECK_JVM_VARIANT(zero); then
+     INCLUDE_SA=false
+   fi
+-  if test "x$OPENJDK_TARGET_OS" = xaix ; then
++  if test "x$OPENJDK_TARGET_OS" = xaix || test "x$OPENJDK_TARGET_OS" = xaether; then
+     INCLUDE_SA=false
+   fi
+   if test "x$OPENJDK_TARGET_CPU" = xs390x ; then

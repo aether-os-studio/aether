@@ -16,6 +16,7 @@ done
 pool_drain
 "$AETHER_AR" rcs "$out/lib/libtoytoolkit.a" $objects
 mkdir -p "$out/include/weston" "$out/include/libweston"
+cp upstream/shared/cairo-util.h "$out/include/weston/"
 sed '/^#include "config.h"/d; /^#include "shared\/platform.h"/d' \
     upstream/clients/window.h >"$out/include/weston/window.h"
 cp upstream/include/libweston/config-parser.h upstream/include/libweston/zalloc.h "$out/include/libweston/"

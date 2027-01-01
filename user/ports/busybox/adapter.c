@@ -158,3 +158,101 @@ char *xmalloc_readlink_or_warn(const char *path) {
     }
     bb_error_msg_and_die("link target too long");
 }
+
+const struct suffix_mult cwbkMG_suffixes[] = {
+    {"c", 1},           {"w", 2},
+    {"b", 512},         {"kB", 1000},
+    {"k", 1024},        {"K", 1024},
+    {"MB", 1000000},    {"M", 1024 * 1024},
+    {"GB", 1000000000}, {"G", 1024 * 1024 * 1024},
+    {NULL, 0}};
+
+unsigned long long xatoull_sfx(const char *text,
+                               const struct suffix_mult *suffix) {
+    char *end;
+    errno = 0;
+    unsigned long long value = strtoull(text, &end, 10);
+    unsigned factor = 1;
+    if (*end) {
+        while (suffix->suffix && strcmp(suffix->suffix, end))
+            ++suffix;
+        if (!suffix->suffix)
+            bb_error_msg_and_die("invalid number '%s'", text);
+        factor = suffix->multiplier;
+    }
+    if (errno || *text < '0' || *text > '9' || value > INT64_MAX / factor)
+        bb_error_msg_and_die("invalid number '%s'", text);
+    return value * factor;
+}
+
+unsigned long xatoul_range_sfx(const char *text, unsigned long minimum,
+                               unsigned long maximum,
+                               const struct suffix_mult *suffix) {
+    unsigned long long value = xatoull_sfx(text, suffix);
+    if (value < minimum || value > maximum)
+        bb_error_msg_and_die("number out of range '%s'", text);
+    return (unsigned long)value;
+}
+
+int xopen(const char *path, int flags) {
+    int fd = open(path, flags, 0666);
+    if (fd < 0)
+        bb_simple_perror_msg_and_die(path);
+    return fd;
+}
+
+void xmove_fd(int from, int to) {
+    if (from != to && (dup2(from, to) < 0 || close(from)))
+        bb_simple_perror_msg_and_die("redirect descriptor");
+}
+
+off_t xlseek(int fd, off_t offset, int whence) {
+    off_t result = lseek(fd, offset, whence);
+    if (result < 0)
+        bb_simple_perror_msg_and_die("seek");
+    return result;
+}
+
+ssize_t full_read(int fd, void *buffer, size_t length) {
+    size_t used = 0;
+    while (used < length) {
+        ssize_t bytes = safe_read(fd, (uint8_t *)buffer + used, length - used);
+        if (bytes < 0)
+            return used ? (ssize_t)used : -1;
+        if (!bytes)
+            break;
+        used += (size_t)bytes;
+    }
+    return (ssize_t)used;
+}
+
+FILE *xfopen_stdin(const char *path) {
+    FILE *file = fopen_or_warn_stdin(path);
+    if (!file)
+        xfunc_die();
+    return file;
+}
+
+char *xmalloc_fgetline(FILE *file) {
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t count = getline(&line, &capacity, file);
+    if (count < 0) {
+        free(line);
+        if (!feof(file) && !ferror(file))
+            bb_simple_perror_msg_and_die("read line");
+        return NULL;
+    }
+    if (count && line[count - 1] == '\n')
+        line[count - 1] = 0;
+    return line;
+}
+
+char *strcasestr(const char *text, const char *needle) {
+    size_t length = strlen(needle);
+    do {
+        if (strncasecmp(text, needle, length) == 0)
+            return (char *)text;
+    } while (*text++);
+    return NULL;
+}

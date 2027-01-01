@@ -1,6 +1,27 @@
 # Source trees the userland packages are built from.
 #
 sources:
+  - name: httpd
+    subdir: sources/httpd-2.4.72
+    url: https://dlcdn.apache.org/httpd/httpd-2.4.72.tar.bz2
+    format: tar.bz2
+    extract_path: httpd-2.4.72
+    patch-path-strip: 1
+    checksum: sha256:da1f6afbe82a8f4425a0b1990c7faf1f8dc0432e12ed540680c6d9054ec37051
+  - name: nginx
+    subdir: sources/nginx-1.30.9
+    url: https://nginx.org/download/nginx-1.30.9.tar.gz
+    format: tar.gz
+    extract_path: nginx-1.30.9
+    patch-path-strip: 1
+    checksum: sha256:ac9d2bdee6da1f98e12eedf25775048dab2ca2253a4979f54f0402eaaf414039
+  - name: sqlite
+    subdir: sources/sqlite-3550000
+    url: https://sqlite.org/2026/sqlite-autoconf-3550000.tar.gz
+    format: tar.gz
+    extract_path: sqlite-autoconf-3550000
+    patch-path-strip: 1
+    checksum: sha256:1d9c4569215c99f8e8e1c4a8aa405a89105de45bb1ce010a6bfba9dfa74049e8
   - name: sys
     subdir: ..
   - name: drivers
@@ -104,10 +125,10 @@ sources:
     checksum: sha256:49dd87d18cb229384264d2f69cb5a51f14f61a111e9227bfedb91b3ca8c39643
   - name: pipewire
     subdir: sources/pipewire-1.6.12
-    url: https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/1.6.12/pipewire-1.6.12.tar.bz2
-    format: tar.bz2
+    url: https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/1.6.12/pipewire-1.6.12.tar.gz
+    format: tar.gz
     extract_path: pipewire-1.6.12
-    checksum: sha256:21f8e48f8cd0eaf9ade514c5088c267317d2e99c947277841a8480e721147e23
+    checksum: sha256:73dd5d5c7e67993d33de0930df5189bd5cb8883d8e3c81ab7866b1370f029eb3
   - name: musl
     subdir: sources/musl-1.2.6
     url: https://musl.libc.org/releases/musl-1.2.6.tar.gz
@@ -242,10 +263,10 @@ sources:
     checksum: sha256:fd87e0aba7e43ae054837afd6cd4db03a3f2693deb3619085e6ed9d8d9604ad8
   - name: fontconfig
     subdir: sources/fontconfig-2.19.0
-    url: https://gitlab.freedesktop.org/fontconfig/fontconfig/-/archive/2.19.0/fontconfig-2.19.0.tar.bz2
-    format: tar.bz2
+    url: https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.19.0/fontconfig-2.19.0.tar.xz
+    format: tar.xz
     extract_path: fontconfig-2.19.0
-    checksum: sha256:43e992d973ba35fe36f6499b0de8d65b9778e22ffa6cd7fc48af4a4ef871a48b
+    checksum: sha256:726aa8ef573c08ae3a721ed537dea45070bd23f531b369a5b65034f4e3553227
   - name: dejavu
     subdir: sources/dejavu-fonts-ttf-2.37
     url: https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2
@@ -366,3 +387,75 @@ sources:
     format: tar.gz
     extract_path: venus-protocol-v1.1.3
     checksum: sha256:c5a362ca28e0a35042db1baeadaf9183500b216841e49d72714b80bae50b4445
+  - name: openjdk25
+    subdir: sources/jdk-25.0.5.1-ga
+    url: https://codeload.github.com/openjdk/jdk25u/tar.gz/refs/tags/jdk-25.0.5.1-ga
+    format: raw
+    filename: jdk.tar.gz
+    checksum: sha256:b4a28f325bc5f38f87c13489a5825613bba78a0e55ebe4202a993e982c62922e
+  - name: lwjgl
+    subdir: sources/lwjgl-30fac9b95f99
+    url: https://codeload.github.com/LWJGL/lwjgl3/tar.gz/30fac9b95f99cda97312232be25ba55297bf9951
+    format: tar.gz
+    extract_path: lwjgl3-30fac9b95f99cda97312232be25ba55297bf9951
+    checksum: sha256:db97020d78fb6f6086121fba9c99ac07a50c4188a7658b06d488a2eae021de40
+  - name: jspecify
+    subdir: sources/jspecify-1.0.0
+    url: https://repo.maven.apache.org/maven2/org/jspecify/jspecify/1.0.0/jspecify-1.0.0.jar
+    format: raw
+    filename: jspecify.jar
+    checksum: sha256:1fad6e6be7557781e4d33729d49ae1cdc8fdda6fe477bb0cc68ce351eafdfbab
+  - name: openal-soft
+    subdir: sources/openal-soft-1.19.1
+    url: https://codeload.github.com/kcat/openal-soft/tar.gz/refs/tags/openal-soft-1.19.1
+    format: tar.gz
+    extract_path: openal-soft-openal-soft-1.19.1
+    checksum: sha256:9f3536ab2bb7781dbafabc6a61e0b34b17edd16bd6c2eaf2ae71bc63078f98c7
+  - name: sdl3
+    subdir: sources/sdl3-3.4.14
+    url: https://codeload.github.com/libsdl-org/SDL/tar.gz/147a8ee32dbf9ac02f3794964490687b6bbda1bc
+    format: tar.gz
+    extract_path: SDL-147a8ee32dbf9ac02f3794964490687b6bbda1bc
+    checksum: sha256:29d9362282d347b8ae25c7f572a535e72de0749e60528abb1523daaf43d072fd
+  - name: jemalloc
+    subdir: sources/jemalloc-5.3.0
+    url: https://codeload.github.com/jemalloc/jemalloc/tar.gz/refs/tags/5.3.0
+    format: tar.gz
+    extract_path: jemalloc-5.3.0
+    checksum: sha256:ef6f74fd45e95ee4ef7f9e19ebe5b075ca6b7fbe0140612b2a161abafb7ee179
+  - name: shaderc-glslang
+    subdir: sources/shaderc-glslang-f0bd0257c308
+    url: https://codeload.github.com/KhronosGroup/glslang/tar.gz/f0bd0257c308b9a26562c1a30c4748a0219cc951
+    format: tar.gz
+    extract_path: glslang-f0bd0257c308b9a26562c1a30c4748a0219cc951
+    checksum: sha256:bd58dca4dac67dcf7640292d7d63e0416274d40ee2200f7301878cec11ac6647
+  - name: shaderc-headers
+    subdir: sources/shaderc-headers-04f10f650d51
+    url: https://codeload.github.com/KhronosGroup/SPIRV-Headers/tar.gz/04f10f650d514df88b76d25e83db360142c7b174
+    format: tar.gz
+    extract_path: SPIRV-Headers-04f10f650d514df88b76d25e83db360142c7b174
+    checksum: sha256:1b220e3eec1714f0451b0e3652979bd280edf10893f617837b88e6359a804ded
+  - name: shaderc-tools
+    subdir: sources/shaderc-tools-fbe4f3ad913c
+    url: https://codeload.github.com/KhronosGroup/SPIRV-Tools/tar.gz/fbe4f3ad913c44fe8700545f8ffe35d1382b7093
+    format: tar.gz
+    extract_path: SPIRV-Tools-fbe4f3ad913c44fe8700545f8ffe35d1382b7093
+    checksum: sha256:cabb35f4eef0da3ef72ad9edd596af4191d7507a8f35c05df526d2d5ff889f59
+  - name: shaderc
+    subdir: sources/shaderc-2026.1
+    url: https://codeload.github.com/google/shaderc/tar.gz/refs/tags/v2026.1
+    format: tar.gz
+    extract_path: shaderc-2026.1
+    checksum: sha256:245002feccbe7f8361b223545a5654cea69780745886872d7efff50a38d96c66
+  - name: spirv-cross
+    subdir: sources/spirv-cross-1.4.341.0
+    url: https://codeload.github.com/KhronosGroup/SPIRV-Cross/tar.gz/refs/tags/vulkan-sdk-1.4.341.0
+    format: tar.gz
+    extract_path: SPIRV-Cross-vulkan-sdk-1.4.341.0
+    checksum: sha256:b2665ac9ddb65ff75a7ca2f6d410e73da443692742a1e3a5b7728ca6069a400c
+  - name: jna
+    subdir: sources/jna-5.19.1
+    url: https://codeload.github.com/java-native-access/jna/tar.gz/refs/tags/5.19.1
+    format: tar.gz
+    extract_path: jna-5.19.1
+    checksum: sha256:33a9e27b5a6eaa024bb117325392d1ccba7ca63f95d201230ad7c33d60f54c23

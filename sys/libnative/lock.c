@@ -3,6 +3,10 @@
 #include <aether/syscall.h>
 #include <aether/cpu.h>
 
+_Static_assert(sizeof(atomic_uint) == sizeof(unsigned int) &&
+                   _Alignof(atomic_uint) == _Alignof(unsigned int),
+               "ulock uses the same storage in C and C++");
+
 /* A deadline that has not arrived and will not: the kernel reads the same
  * value as "no deadline at all" when it is asked to wait. */
 #define ULOCK_FOREVER UINT64_MAX

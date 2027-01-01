@@ -1,0 +1,44 @@
+# Upstream applications with native Aether platform backends.
+packages:
+  - name: aether-apachebench
+    labels: [config-APACHEBENCH]
+    architecture: "@OPTION:arch@"
+    from_source: httpd
+    pkgs_required: ["aether-libdevice", "compiler-rt"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native-port.sh", "apachebench"]
+  - name: aether-nginx
+    labels: [config-NGINX]
+    architecture: "@OPTION:arch@"
+    from_source: nginx
+    pkgs_required: ["aether-libdevice", "compiler-rt"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native-port.sh", "nginx"]
+  - name: aether-sqlite
+    labels: [config-SQLITE]
+    architecture: "@OPTION:arch@"
+    from_source: sqlite
+    pkgs_required: ["aether-libdevice", "compiler-rt"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native-port.sh", "sqlite"]

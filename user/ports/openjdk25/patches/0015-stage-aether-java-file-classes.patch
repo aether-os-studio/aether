@@ -1,0 +1,27 @@
+--- a/make/modules/java.base/gensrc/GensrcMisc.gmk
++++ b/make/modules/java.base/gensrc/GensrcMisc.gmk
+@@ -120,4 +120,17 @@
+ endef
+ 
++ifeq ($(call isTargetOs, aether), true)
++
++  # File path parsing is shared with the slash-separated Java filesystem.
++  # The Aether JNI methods speak the native filesystem tree protocol.
++  $(eval $(call SetupCopyFiles, COPY_AETHER_JAVA_IO, \
++      SRC := $(TOPDIR)/src/java.base/unix/classes, \
++      DEST := $(SUPPORT_OUTPUTDIR)/gensrc/java.base, \
++      FILES := java/io/DefaultFileSystem.java java/io/UnixFileSystem.java, \
++  ))
++  TARGETS += $(COPY_AETHER_JAVA_IO)
++
++else
++
+ GENSRC_SOR_FILE += $(SUPPORT_OUTPUTDIR)/gensrc/java.base/sun/nio/ch/SocketOptionRegistry.java
+ 
+@@ -128,4 +141,6 @@
+ TARGETS += $(GENSRC_SOR_FILE)
+ 
++endif
++
+ ################################################################################
+ 

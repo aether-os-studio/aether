@@ -468,6 +468,31 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         say("virgl: the machine would not take a command stream\n");
         return result;
     }
+    /* Adjacent ranges carry separate fence points. Confirm that waiting for
+     * the first never consumes the second or loses its completion. */
+    struct aether_display_submit queued = {
+        .buffer = window.identifier,
+        .length = sizeof(*stream),
+        .flags = AETHER_DISPLAY_SUBMIT_APPEND | AETHER_DISPLAY_SUBMIT_FENCE};
+    uint64_t first_sequence = drm.queued + 1;
+    result = drmdrv_submit(&drm, &queued);
+    if (result)
+        return result;
+    queued.offset += queued.length;
+    result = drmdrv_submit(&drm, &queued);
+    if (result)
+        return result;
+    if (drm.queued != first_sequence + 1 || !drm.progress)
+        return AETHER_FAULT;
+    result = drmdrv_wait_sequence(&drm, first_sequence, 0);
+    if (result != AETHER_OK && result != AETHER_BUSY)
+        return result;
+    if (drmdrv_wait_sequence(&drm, first_sequence, AETHER_WAIT_FOREVER) ||
+        drmdrv_wait_sequence(&drm, drm.queued, AETHER_WAIT_FOREVER) ||
+        drmdrv_wait_sequence(&drm, first_sequence, 0))
+        return AETHER_FAULT;
+    say("virgl: ordered GPU fence completions passed\n");
+
     /* And the same stream out of memory that is not a buffer, which is where a
      * renderer really builds one: Mesa assembles its stream in an ordinary
      * allocation and hands the address to the ioctl. */

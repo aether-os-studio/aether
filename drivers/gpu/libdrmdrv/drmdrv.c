@@ -4,6 +4,7 @@
 #include <drmioctl.h>
 #include <aether/boot.h>
 #include <aether/lock.h>
+#include <aether/ring.h>
 #include <aether/monitor.h>
 #include <aether/umalloc.h>
 #include <aether/string.h>
@@ -322,6 +323,8 @@ void drmdrv_close(struct drmdrv *drm) {
     /* The session is a capability the server handed over, and destroying it is
      * how the server is told the compositor is gone: it takes the screen back
      * and gives it to whatever was waiting for it. */
+    if (drm->progress)
+        (void)aether_unmap(0, (uintptr_t)drm->progress, AETHER_PAGE_SIZE);
     if (drm->command_channel)
         (void)aether_destroy_handle(drm->command_channel);
     if (drm->session != 0)
@@ -614,8 +617,10 @@ int drmdrv_transfer(struct drmdrv *drm,
  * only command ranges and image IDs; the actual bytes stay in DMA memory. */
 static int queue_stream(struct drmdrv *drm,
                         const struct aether_display_submit *settings) {
-    if (!settings->length || !settings->output || !settings->buffer ||
-        ((settings->length | settings->offset) & 3U))
+    if (!settings->length ||
+        (!settings->output &&
+         !(settings->flags & AETHER_DISPLAY_SUBMIT_FENCE)) ||
+        !settings->buffer || ((settings->length | settings->offset) & 3U))
         return AETHER_INVALID;
     if (settings->length > drm->max_stream_bytes || drm->queued == UINT64_MAX)
         return AETHER_LIMIT;
@@ -632,6 +637,26 @@ static int queue_stream(struct drmdrv *drm,
                                   : AETHER_INVALID;
         }
         drm->command_channel = channel;
+    }
+    if (!drm->progress && (settings->flags & AETHER_DISPLAY_SUBMIT_FENCE)) {
+        uint64_t args[AETHER_DISPLAY_SLOTS] = {AETHER_DISPLAY_STREAM_PROGRESS};
+        struct aether_display_control reply;
+        aether_handle_t memory = 0;
+        int status = ask(drm, AETHER_DISPLAY_STREAM, args, &reply, &memory);
+        if (!status && !reply.status && memory) {
+            int64_t address =
+                aether_map_any(0, memory, 0, AETHER_PAGE_SIZE,
+                               AETHER_PROT_READ | AETHER_PROT_WRITE);
+            if (address >= 0)
+                drm->progress = (void *)(uintptr_t)address;
+        }
+        if (memory)
+            aether_destroy_handle(memory);
+        if (!drm->progress) {
+            struct aether_display_submit sync = *settings;
+            sync.flags = AETHER_DISPLAY_SUBMIT_FENCE;
+            return drmdrv_submit(drm, &sync);
+        }
     }
     struct aether_message message = {.cookie = drm->queued + 1,
                                      .control_length = sizeof(*settings)};
@@ -651,11 +676,50 @@ static int queue_stream(struct drmdrv *drm,
     return status;
 }
 
+int drmdrv_wait_sequence(struct drmdrv *drm, uint64_t sequence,
+                         uint64_t timeout) {
+    struct aether_display_progress *p = drm->progress;
+    if (!p)
+        return sequence <= drm->completed ? AETHER_OK : AETHER_BUSY;
+    uint64_t deadline = AETHER_WAIT_FOREVER;
+    if (timeout && timeout != AETHER_WAIT_FOREVER) {
+        uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
+        if (timeout < UINT64_MAX - now)
+            deadline = now + timeout;
+    }
+    for (;;) {
+        uint32_t seen = atomic_load_explicit(&p->changed, memory_order_acquire);
+        uint64_t done =
+            atomic_load_explicit(&p->completed, memory_order_acquire);
+        int error = atomic_load_explicit(&p->error, memory_order_acquire);
+        if (error || done >= sequence)
+            return error;
+        if (!timeout)
+            return AETHER_BUSY;
+        uint32_t armed = seen | AETHER_RING_WAITERS;
+        if (!atomic_compare_exchange_strong(&p->changed, &seen, armed))
+            continue;
+        uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
+        if (now >= deadline)
+            return AETHER_TIMED_OUT;
+        uint64_t until = deadline - now > REPLY_TIMEOUT_NS
+                             ? now + REPLY_TIMEOUT_NS
+                             : deadline;
+        int result = aether_futex_wait((uint32_t *)&p->changed, armed, until);
+        if (result == AETHER_TIMED_OUT) {
+            if (aether_channel_status(drm->session) != AETHER_OK)
+                return AETHER_CLOSED;
+        } else if (result && result != AETHER_BUSY &&
+                   result != AETHER_INTERRUPTED)
+            return result;
+    }
+}
+
 int drmdrv_submit(struct drmdrv *drm,
                   const struct aether_display_submit *settings) {
     if (!drm || !drm->session || !settings)
         return AETHER_INVALID;
-    if (settings->flags == AETHER_DISPLAY_SUBMIT_APPEND)
+    if (settings->flags & AETHER_DISPLAY_SUBMIT_APPEND)
         return queue_stream(drm, settings);
     uint64_t arguments[AETHER_DISPLAY_SLOTS] = {0};
     memcpy(arguments, settings, sizeof(*settings));

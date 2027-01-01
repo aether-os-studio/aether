@@ -1,0 +1,9 @@
+--- a/src/java.base/unix/classes/sun/nio/ch/PollSelectorImpl.java
++++ b/src/java.base/unix/classes/sun/nio/ch/PollSelectorImpl.java
+@@ -382,5 +382,5 @@
+     }
+ 
+-    private static native int poll(long pollAddress, int numfds, int timeout);
++    static native int poll(long pollAddress, int numfds, int timeout);
+ 
+     static {

@@ -9,6 +9,9 @@
 #define AETHER_AT_STACK_BASE UINT64_C(0xae01)
 #define AETHER_AT_STACK_SIZE UINT64_C(0xae02)
 #define AETHER_AT_MODULES UINT64_C(0xae03)
+#define AETHER_AT_LINK_MAP UINT64_C(0xae04)
+/* Path passed to the image loader, independent of argv[0]. */
+#define AETHER_AT_EXEC_PATH UINT64_C(0xae05)
 
 struct aether_module {
     uintptr_t init, init_array;
@@ -41,5 +44,9 @@ int aether_initial_stack(void *buffer, size_t capacity, uint64_t top,
                          const struct aether_spawn_options *options,
                          uint64_t bootstrap, uintptr_t modules,
                          struct aether_stack_layout *layout);
+
+/* Look up an exported symbol in the executable and its startup libraries. */
+void *aether_startup_symbol(const char *name);
+const char *aether_executable_path(void);
 
 #endif

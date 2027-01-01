@@ -132,6 +132,10 @@ void net_link_notify(struct net_service *service, struct netif *netif,
 
 void net_client_destroy(struct net_service *service,
                         struct net_client *client) {
+    if (client->window) {
+        (void)aether_unmap(0, client->window_mapping, client->window_size);
+        (void)aether_destroy_handle(client->window);
+    }
     if (service->transfer_owner == client) {
         (void)aether_unmap(0, service->transfer_mapping,
                            service->transfer_size);
@@ -214,14 +218,23 @@ static int interface_info(struct net_service *service, void *bytes,
             (struct aether_net_interface *)bytes + count++;
         memset(out, 0, sizeof(*out));
         out->index = netif_get_index(netif);
-        out->flags = (netif_is_up(netif) ? 1U : 0U) |
-                     (netif_is_link_up(netif) ? 2U : 0U);
+        out->flags =
+            (netif_is_up(netif) ? AETHER_NET_INTERFACE_UP : 0U) |
+            (netif_is_link_up(netif) ? AETHER_NET_INTERFACE_LINK_UP : 0U) |
+            (netif->flags & (NETIF_FLAG_IGMP | NETIF_FLAG_MLD6)
+                 ? AETHER_NET_INTERFACE_MULTICAST
+                 : 0U) |
+            (netif->flags & NETIF_FLAG_BROADCAST
+                 ? AETHER_NET_INTERFACE_BROADCAST
+                 : 0U);
         out->mtu = netif->mtu;
         memcpy(out->mac, netif->hwaddr,
                netif->hwaddr_len <= 6 ? netif->hwaddr_len : 6);
         out->name[0] = netif->name[0];
         out->name[1] = netif->name[1];
         bool loopback = netif->name[0] == 'l' && netif->name[1] == 'o';
+        if (loopback)
+            out->flags |= AETHER_NET_INTERFACE_LOOPBACK;
         uint8_t number = netif->num;
         if (number >= 100) {
             out->name[2] = (char)('0' + number / 100U);
@@ -324,6 +337,48 @@ void net_process_request(struct net_service *service,
     size_t mapped_size = 0;
     void *bytes = NULL;
     size_t capacity = 0;
+    aether_handle_t memory = capability;
+    uint64_t data_offset = completion->offset;
+    if (control.operation == AETHER_NET_ATTACH) {
+        if (client->window || !capability || control.socket || control.flags ||
+            control.length || control.value || completion->offset ||
+            completion->flags != AETHER_COMPLETION_MEMORY ||
+            !completion->length || completion->length > AETHER_NET_WINDOW_MAX ||
+            completion->length % service->page_size)
+            goto respond;
+        int64_t address =
+            aether_map_any(0, capability, 0, (size_t)completion->length,
+                           AETHER_PROT_READ | AETHER_PROT_WRITE);
+        if (address < 0) {
+            control.status = (int)address;
+        } else {
+            client->window = capability;
+            client->window_mapping = (uintptr_t)address;
+            client->window_size = (size_t)completion->length;
+            capability = 0;
+            control.status = AETHER_OK;
+        }
+        goto respond;
+    }
+    if (control.flags & AETHER_NET_SHARED &&
+        (control.operation == AETHER_NET_SEND ||
+         control.operation == AETHER_NET_RECEIVE)) {
+        if (capability || completion->flags || completion->offset ||
+            completion->length || !client->window || !socket ||
+            socket->protocol != AETHER_NET_TCP ||
+            control.value > client->window_size ||
+            control.length > client->window_size - control.value ||
+            control.length > AETHER_NET_TRANSFER_MAX ||
+            (control.flags & AETHER_NET_ERRQUEUE))
+            goto respond;
+        data_offset = control.value;
+        memory = client->window;
+        bytes = (void *)(client->window_mapping + control.value);
+        capacity = control.length;
+        control.flags &= ~AETHER_NET_SHARED;
+        control.value = 0;
+        goto perform;
+    }
     if (capability != 0) {
         if (completion->flags != AETHER_COMPLETION_MEMORY ||
             completion->length > AETHER_NET_TRANSFER_MAX ||
@@ -470,7 +525,7 @@ perform:
         } else
             control.status =
                 net_socket_request(service, socket, &control, bytes, capacity,
-                                   capability, completion->offset);
+                                   memory, data_offset);
         if ((control.operation == AETHER_NET_SEND ||
              control.operation == AETHER_NET_RECEIVE) &&
             socket != NULL && socket->protocol == AETHER_NET_TCP) {

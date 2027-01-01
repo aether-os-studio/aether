@@ -9,12 +9,19 @@
 #include <aether/umalloc.h>
 #include <blockfs.h>
 
+struct file_lock {
+    struct file_lock *next;
+    struct device_peer *peer;
+    uint64_t inode, token, level;
+};
+
 /* One driver instance per parent volume. Requests within a volume are
  * serialized, so a metadata transaction owns the disk window until its
  * last callback. Other volumes have their own processes and queues. */
 struct volume {
     struct blockfs fs;
     struct blockfs_request request;
+    struct file_lock *locks;
     struct block_session disk;
     void *data;
     enum block_method method;
@@ -25,6 +32,84 @@ struct volume {
     int status;
     uint32_t completed;
 };
+
+static void disconnect(struct device_peer *peer) {
+    struct volume *v = peer->service;
+    for (struct file_lock **link = &v->locks; *link;) {
+        struct file_lock *lock = *link;
+        if (lock->peer == peer) {
+            *link = lock->next;
+            ufree(lock);
+        } else {
+            link = &lock->next;
+        }
+    }
+}
+
+static int lock_file(struct device_peer *peer, struct device_rpc *rpc) {
+    struct volume *v = peer->service;
+    uint64_t inode = rpc->arg[0], token = rpc->arg[1], level = rpc->arg[2];
+    if (!(peer->features & AETHER_FS_LOCKS))
+        return AETHER_NOT_SUPPORTED;
+    if (!inode || inode > v->fs.inodes || rpc->arg[3] || rpc->arg[4] ||
+        rpc->arg[5] || level > AETHER_FS_EXCLUSIVE ||
+        (rpc->method == AETHER_FS_LOCK_QUERY ? token || level : !token))
+        return AETHER_INVALID;
+
+    struct file_lock **owned = NULL;
+    uint64_t other = AETHER_FS_UNLOCKED;
+    for (struct file_lock **link = &v->locks; *link; link = &(*link)->next) {
+        struct file_lock *lock = *link;
+        if (lock->inode != inode)
+            continue;
+        if (lock->peer == peer && lock->token == token)
+            owned = link;
+        else if (other < lock->level)
+            other = lock->level;
+    }
+    if (rpc->method == AETHER_FS_LOCK_QUERY) {
+        rpc->arg[0] = other;
+        return AETHER_OK;
+    }
+    if (level == AETHER_FS_UNLOCKED) {
+        if (owned) {
+            struct file_lock *lock = *owned;
+            *owned = lock->next;
+            ufree(lock);
+        }
+        return AETHER_OK;
+    }
+    if (owned && level <= (*owned)->level) {
+        (*owned)->level = level;
+        return AETHER_OK;
+    }
+    if (!owned && level != AETHER_FS_SHARED)
+        return AETHER_INVALID;
+    if (other >= AETHER_FS_PENDING ||
+        (level >= AETHER_FS_RESERVED && other >= AETHER_FS_RESERVED)) {
+        rpc->arg[2] = owned ? (*owned)->level : AETHER_FS_UNLOCKED;
+        return AETHER_BUSY;
+    }
+    if (level == AETHER_FS_EXCLUSIVE && other == AETHER_FS_SHARED) {
+        (*owned)->level = AETHER_FS_PENDING;
+        rpc->arg[2] = AETHER_FS_PENDING;
+        return AETHER_BUSY;
+    }
+    if (owned) {
+        (*owned)->level = level;
+    } else {
+        struct file_lock *lock = umalloc(sizeof(*lock));
+        if (!lock)
+            return AETHER_NO_MEMORY;
+        *lock = (struct file_lock){.next = v->locks,
+                                   .peer = peer,
+                                   .inode = inode,
+                                   .token = token,
+                                   .level = level};
+        v->locks = lock;
+    }
+    return AETHER_OK;
+}
 
 static int stage(struct volume *v, enum block_method method, uint64_t sector,
                  uint32_t length, const void *data, void *context,
@@ -91,6 +176,9 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
     if (offer->handle || rpc->arg[2] > SIZE_MAX || rpc->arg[3] > UINT32_MAX ||
         rpc->arg[4] > UINT32_MAX)
         return AETHER_INVALID;
+    if (rpc->method == AETHER_FS_LOCK_SET ||
+        rpc->method == AETHER_FS_LOCK_QUERY)
+        return lock_file(peer, rpc);
     if (rpc->method >= AETHER_FS_CREATE && !(peer->features & AETHER_FS_MUTATE))
         return AETHER_DENIED;
     struct volume *v = peer->service;
@@ -117,7 +205,9 @@ static int serve(struct volume *v, aether_handle_t bus) {
     uint64_t features = v->disk.device.features;
     const struct device_ops ops = {
         .protocol = AETHER_FS_PROTOCOL,
-        .features = (features & BLOCK_COMMIT) ? AETHER_FS_MUTATE : 0,
+        .features = AETHER_FS_LOCKS |
+                    ((features & BLOCK_COMMIT) ? AETHER_FS_MUTATE : 0),
+        .disconnect = disconnect,
         .attach = attach,
         .control = command};
     char name[AMBUS_NAME_SIZE], aliases[2][AMBUS_NAME_SIZE];

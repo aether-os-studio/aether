@@ -2,7 +2,9 @@
  * The same source supplies executables and dependencies, whether an archive
  * or a filesystem driver. No code from an image runs in the caller. */
 #include "link.h"
+#include <aether/boot.h>
 #include <aether/exec.h>
+#include <aether/library.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
 #include <stdbool.h>
@@ -43,6 +45,7 @@ enum {
     DT_SYMENT = 11,
     DT_INIT = 12,
     DT_FINI = 13,
+    DT_SONAME = 14,
     DT_REL = 17,
     DT_PLTREL = 20,
     DT_TEXTREL = 22,
@@ -61,23 +64,50 @@ struct writable {
     uintptr_t window;
     size_t length;
 };
+
+struct symbol_table {
+    word base, end, string_size;
+    const uint8_t *strings, *symbols, *buckets, *chains;
+    const char *soname;
+    uint32_t symbol_count, bucket_count;
+};
+
+struct link_map {
+    size_t count;
+    struct symbol_table tables[];
+};
+
 struct module {
     struct module *next;
     struct aether_image image;
     const char *name;
     word base;
+    bool mapped;
     struct aether_module hooks;
     struct module *parent;
     size_t visit;
     bool seen;
     struct writable *writable;
-    const uint8_t *strings, *symbols, *buckets, *chains;
-    word string_size;
-    uint32_t symbol_count, bucket_count;
+    word string_address, symbol_address, hash_address;
+    struct symbol_table exports;
     struct {
         const uint8_t *data;
         size_t count;
     } tables[2];
+};
+
+struct borrowed_library {
+    struct borrowed_library *next;
+    struct aether_library *owner;
+};
+
+struct aether_library {
+    struct module root;
+    struct aether_modules *hooks;
+    size_t hooks_size;
+    size_t references;
+    void (*finalize)(const struct aether_library *);
+    struct borrowed_library *borrowed;
 };
 
 /* libsys itself cannot require a heap. Scratch objects are page-backed
@@ -130,6 +160,8 @@ static struct dynamic tag_at(const struct module *m, size_t index) {
 
 static int parse(struct module *m) {
     word strings = 0, symbols = 0, hash = 0;
+    word soname = 0;
+    bool has_soname = false;
     word rela[] = {0, 0}, sizes[] = {0, 0};
     size_t count = m->image.dynamic_size / sizeof(struct dynamic);
     size_t i;
@@ -145,7 +177,7 @@ static int parse(struct module *m) {
             strings = d.value;
             break;
         case DT_STRSZ:
-            m->string_size = d.value;
+            m->exports.string_size = d.value;
             break;
         case DT_SYMTAB:
             symbols = d.value;
@@ -180,6 +212,10 @@ static int parse(struct module *m) {
         case DT_FINI:
             m->hooks.fini = d.value;
             break;
+        case DT_SONAME:
+            soname = d.value;
+            has_soname = true;
+            break;
         case DT_INIT_ARRAY:
             m->hooks.init_array = d.value;
             break;
@@ -202,25 +238,39 @@ static int parse(struct module *m) {
             return AETHER_NOT_SUPPORTED;
         }
     }
-    if (i == count || !strings || !hash || !symbols || !m->string_size)
+    if (i == count || !strings || !hash || !symbols || !m->exports.string_size)
         return AETHER_INVALID;
-    m->strings = file_range(m, strings, m->string_size);
+    m->string_address = strings;
+    m->symbol_address = symbols;
+    m->hash_address = hash;
+    m->exports.base = m->base;
+    m->exports.end = m->image.end;
+    m->exports.strings = file_range(m, strings, m->exports.string_size);
     const uint8_t *table = file_range(m, hash, 8);
-    if (!table || !m->strings || m->strings[m->string_size - 1] != 0)
+    if (!table || !m->exports.strings ||
+        m->exports.strings[m->exports.string_size - 1] != 0)
         return AETHER_INVALID;
-    m->bucket_count = load32(table, 0);
-    m->symbol_count = load32(table, 1);
-    uint64_t entries = (uint64_t)m->bucket_count + m->symbol_count + 2;
-    if (!m->bucket_count || !m->symbol_count || entries > SIZE_MAX / 4 ||
-        (uint64_t)m->symbol_count * sizeof(struct symbol) > SIZE_MAX ||
+    m->exports.bucket_count = load32(table, 0);
+    m->exports.symbol_count = load32(table, 1);
+    uint64_t entries =
+        (uint64_t)m->exports.bucket_count + m->exports.symbol_count + 2;
+    if (!m->exports.bucket_count || !m->exports.symbol_count ||
+        entries > SIZE_MAX / 4 ||
+        (uint64_t)m->exports.symbol_count * sizeof(struct symbol) > SIZE_MAX ||
         !file_range(m, hash, (size_t)entries * 4))
         return AETHER_INVALID;
-    m->buckets = table + 8;
-    m->chains = m->buckets + (size_t)m->bucket_count * 4;
-    m->symbols =
-        file_range(m, symbols, (size_t)m->symbol_count * sizeof(struct symbol));
-    if (!m->symbols)
+    m->exports.buckets = table + 8;
+    m->exports.chains =
+        m->exports.buckets + (size_t)m->exports.bucket_count * 4;
+    m->exports.symbols = file_range(
+        m, symbols, (size_t)m->exports.symbol_count * sizeof(struct symbol));
+    if (!m->exports.symbols)
         return AETHER_INVALID;
+    if (has_soname) {
+        if (soname >= m->exports.string_size)
+            return AETHER_INVALID;
+        m->exports.soname = (const char *)m->exports.strings + soname;
+    }
     for (i = 0; i < sizeof(sizes) / sizeof(*sizes); ++i) {
         if (!sizes[i])
             continue;
@@ -281,8 +331,56 @@ static int dependency(const struct aether_image_source *source,
     return AETHER_OK;
 }
 
+static bool startup_has(const struct link_map *map, const char *name) {
+    if (map)
+        for (size_t i = 0; i < map->count; ++i)
+            if (map->tables[i].soname && same(map->tables[i].soname, name))
+                return true;
+    return false;
+}
+
+static bool loaded_has(const struct aether_library *library, const char *name) {
+    for (const struct module *m = &library->root; m; m = m->next)
+        if (m->exports.soname && same(m->exports.soname, name))
+            return true;
+    for (const struct borrowed_library *entry = library->borrowed; entry;
+         entry = entry->next)
+        if (loaded_has(entry->owner, name))
+            return true;
+    return false;
+}
+
+static int reuse_dependency(struct aether_library *library, const char *name,
+                            struct aether_library *const *scope, size_t count) {
+    if (!library)
+        return AETHER_NOT_FOUND;
+    for (struct borrowed_library *entry = library->borrowed; entry;
+         entry = entry->next)
+        if (loaded_has(entry->owner, name))
+            return AETHER_OK;
+    for (size_t index = 0; index < count; ++index) {
+        struct aether_library *candidate = scope[index];
+        const struct module *m = &candidate->root;
+        while (m && (!m->exports.soname || !same(m->exports.soname, name)))
+            m = m->next;
+        if (!m)
+            continue;
+        struct borrowed_library *entry = scratch(sizeof(*entry));
+        if (!entry)
+            return AETHER_NO_MEMORY;
+        aether_library_retain(candidate);
+        *entry = (struct borrowed_library){.next = library->borrowed,
+                                           .owner = candidate};
+        library->borrowed = entry;
+        return AETHER_OK;
+    }
+    return AETHER_NOT_FOUND;
+}
+
 static int collect(struct module *root,
-                   const struct aether_image_source *source, uint64_t limit) {
+                   const struct aether_image_source *source, uint64_t limit,
+                   const struct link_map *startup, struct aether_library *lib,
+                   struct aether_library *const *scope, size_t scope_count) {
     struct module *tail = root;
     uint64_t base = AETHER_PAGE_SIZE;
     for (struct module *m = root; m; m = m->next) {
@@ -293,6 +391,8 @@ static int collect(struct module *root,
         int status = parse(m);
         if (status)
             return status;
+        if (m == root && m->name && m->exports.soname)
+            m->name = m->exports.soname;
         size_t count = m->image.dynamic_size / sizeof(struct dynamic);
         for (size_t i = 0; i < count; ++i) {
             struct dynamic d = tag_at(m, i);
@@ -300,14 +400,16 @@ static int collect(struct module *root,
                 break;
             if (d.tag != DT_NEEDED)
                 continue;
-            if (d.value >= m->string_size)
+            if (d.value >= m->exports.string_size)
                 return AETHER_INVALID;
-            const char *name = (const char *)m->strings + d.value;
-            struct module *existing = root->next;
-            while (existing && !same(name, existing->name))
+            const char *name = (const char *)m->exports.strings + d.value;
+            struct module *existing = root;
+            while (existing && (!existing->name || !same(name, existing->name)))
                 existing = existing->next;
-            if (!existing) {
-                status = dependency(source, &tail, name);
+            if (!existing && !startup_has(startup, name)) {
+                status = reuse_dependency(lib, name, scope, scope_count);
+                if (status == AETHER_NOT_FOUND)
+                    status = dependency(source, &tail, name);
                 if (status)
                     return status;
             }
@@ -317,7 +419,8 @@ static int collect(struct module *root,
 }
 
 static int map_segments(struct module *m, aether_handle_t space,
-                        const struct aether_image_source *source) {
+                        const struct aether_image_source *source,
+                        bool replace) {
     for (size_t i = 0; i < m->image.header_count; ++i) {
         struct aether_image_segment seg;
         if (aether_image_segment(&m->image, i, &seg))
@@ -329,8 +432,12 @@ static int map_segments(struct module *m, aether_handle_t space,
         const void *data = m->image.data + seg.offset;
         if (!(seg.protections & AETHER_PROT_WRITE)) {
             int status =
-                image_install_memory(space, address, length, seg.protections,
-                                     data, seg.file_size, prefix, source);
+                replace ? image_install_reserved(address, length,
+                                                 seg.protections, data,
+                                                 seg.file_size, prefix, source)
+                        : image_install_memory(space, address, length,
+                                               seg.protections, data,
+                                               seg.file_size, prefix, source);
             if (status)
                 return status;
             continue;
@@ -354,8 +461,8 @@ static int map_segments(struct module *m, aether_handle_t space,
         }
         w->window = (uintptr_t)window;
         memcpy((uint8_t *)w->window + prefix, data, seg.file_size);
-        int status = aether_map_fixed(space, address, memory, 0, length,
-                                      seg.protections);
+        int status = image_map_segment(space, address, memory, length,
+                                       seg.protections, replace);
         (void)aether_destroy_handle(memory);
         if (status)
             return status;
@@ -363,12 +470,12 @@ static int map_segments(struct module *m, aether_handle_t space,
     return AETHER_OK;
 }
 
-static bool symbol_at(const struct module *m, uint32_t index,
+static bool symbol_at(const struct symbol_table *table, uint32_t index,
                       struct symbol *sym) {
-    if (index >= m->symbol_count)
+    if (index >= table->symbol_count)
         return false;
-    memcpy(sym, m->symbols + (size_t)index * sizeof(*sym), sizeof(*sym));
-    return sym->name < m->string_size && (sym->info & 15U) <= 3;
+    memcpy(sym, table->symbols + (size_t)index * sizeof(*sym), sizeof(*sym));
+    return sym->name < table->string_size && (sym->info & 15U) <= 3;
 }
 
 static uint32_t elf_hash(const char *name) {
@@ -382,33 +489,78 @@ static uint32_t elf_hash(const char *name) {
     return hash;
 }
 
+static int exported_symbol(const struct symbol_table *table, const char *name,
+                           uint32_t hash, word *value) {
+    uint32_t i = load32(table->buckets, hash % table->bucket_count);
+    for (uint32_t steps = 0; i; ++steps) {
+        struct symbol sym;
+        if (steps >= table->symbol_count || !symbol_at(table, i, &sym))
+            return AETHER_INVALID;
+        if (sym.section && (sym.info >> 4) && (sym.visibility & 3U) != 2 &&
+            same(name, (const char *)table->strings + sym.name)) {
+            if (sym.value > table->end || sym.size > table->end - sym.value)
+                return AETHER_INVALID;
+            *value = table->base + sym.value;
+            return AETHER_OK;
+        }
+        i = load32(table->chains, i);
+    }
+    return AETHER_NOT_FOUND;
+}
+
+static int map_symbol(const struct link_map *map, const char *name,
+                      uint32_t hash, word *value) {
+    if (map)
+        for (size_t index = 0; index < map->count; ++index) {
+            int status =
+                exported_symbol(&map->tables[index], name, hash, value);
+            if (status != AETHER_NOT_FOUND)
+                return status;
+        }
+    return AETHER_NOT_FOUND;
+}
+
+static int library_symbol(const struct aether_library *library,
+                          const char *name, uint32_t hash, word *value) {
+    for (const struct module *m = &library->root; m; m = m->next) {
+        int status = exported_symbol(&m->exports, name, hash, value);
+        if (status != AETHER_NOT_FOUND)
+            return status;
+    }
+    for (const struct borrowed_library *entry = library->borrowed; entry;
+         entry = entry->next) {
+        int status = library_symbol(entry->owner, name, hash, value);
+        if (status != AETHER_NOT_FOUND)
+            return status;
+    }
+    return AETHER_NOT_FOUND;
+}
+
 static int resolve(const struct module *root, const struct module *from,
-                   uint32_t index, word *value) {
+                   uint32_t index, word *value, const struct link_map *startup,
+                   const struct borrowed_library *borrowed) {
     struct symbol need;
-    if (!symbol_at(from, index, &need))
+    if (!symbol_at(&from->exports, index, &need))
         return AETHER_INVALID;
     if (need.section && (!(need.info >> 4) || (need.visibility & 3U))) {
         *value = from->base + need.value;
         return AETHER_OK;
     }
-    const char *name = (const char *)from->strings + need.name;
+    const char *name = (const char *)from->exports.strings + need.name;
     uint32_t hash = elf_hash(name);
+    int status = map_symbol(startup, name, hash, value);
+    if (status != AETHER_NOT_FOUND)
+        return status;
     for (const struct module *m = root; m; m = m->next) {
-        uint32_t i = load32(m->buckets, hash % m->bucket_count);
-        for (uint32_t steps = 0; i; ++steps) {
-            struct symbol sym;
-            if (steps >= m->symbol_count || !symbol_at(m, i, &sym))
-                return AETHER_INVALID;
-            if (sym.section && (sym.info >> 4) && (sym.visibility & 3U) != 2 &&
-                same(name, (const char *)m->strings + sym.name)) {
-                if (sym.value > m->image.end ||
-                    sym.size > m->image.end - sym.value)
-                    return AETHER_INVALID;
-                *value = m->base + sym.value;
-                return AETHER_OK;
-            }
-            i = load32(m->chains, i);
-        }
+        status = exported_symbol(&m->exports, name, hash, value);
+        if (status != AETHER_NOT_FOUND)
+            return status;
+    }
+    for (const struct borrowed_library *entry = borrowed; entry;
+         entry = entry->next) {
+        status = library_symbol(entry->owner, name, hash, value);
+        if (status != AETHER_NOT_FOUND)
+            return status;
     }
     if ((need.info >> 4) == 2) {
         *value = 0;
@@ -417,8 +569,9 @@ static int resolve(const struct module *root, const struct module *from,
     return AETHER_NOT_FOUND;
 }
 
-static int relocate(struct module *root, struct module *m,
-                    struct relocation r) {
+static int relocate(struct module *root, struct module *m, struct relocation r,
+                    const struct link_map *startup,
+                    const struct borrowed_library *borrowed) {
 #if UINTPTR_MAX == UINT64_MAX
     uint32_t type = (uint32_t)r.info, index = (uint32_t)(r.info >> 32);
 #else
@@ -428,7 +581,7 @@ static int relocate(struct module *root, struct module *m,
         return AETHER_OK;
     word value = 0;
     if (index) {
-        int status = resolve(root, m, index, &value);
+        int status = resolve(root, m, index, &value, startup, borrowed);
         if (status)
             return status;
     }
@@ -476,12 +629,14 @@ static int relocate(struct module *root, struct module *m,
     return AETHER_DENIED;
 }
 
-static int fixup(struct module *root, struct module *m, aether_handle_t space) {
+static int fixup(struct module *root, struct module *m, aether_handle_t space,
+                 const struct link_map *startup,
+                 const struct borrowed_library *borrowed) {
     for (size_t i = 0; i < sizeof(m->tables) / sizeof(*m->tables); ++i)
         for (size_t j = 0; j < m->tables[i].count; ++j) {
             struct relocation r;
             memcpy(&r, m->tables[i].data + j * sizeof(r), sizeof(r));
-            int status = relocate(root, m, r);
+            int status = relocate(root, m, r, startup, borrowed);
             if (status)
                 return status;
         }
@@ -523,16 +678,14 @@ static bool module_entry(struct module *m, word *address) {
     return false;
 }
 
-/* The child calls its own initializers after TLS and descriptors are ready.
- * Keep lookup order independent from dependency-first initialization order. */
-static int install_hooks(struct module *root, aether_handle_t space,
-                         uint64_t limit, uintptr_t *address) {
+/* Keep lookup order independent from dependency-first initialization order. */
+static int prepare_hooks(struct module *root, struct aether_modules **out,
+                         size_t *bytes) {
     size_t count = 0;
-    uint64_t end = 0;
-    *address = 0;
+    *out = NULL;
+    *bytes = 0;
     for (struct module *m = root; m; m = m->next) {
         struct aether_module *h = &m->hooks;
-        end = m->base + m->image.end;
         if (!module_address(m, &h->init_array, h->init_count) ||
             !module_address(m, &h->fini_array, h->fini_count) ||
             !module_entry(m, &h->init) || !module_entry(m, &h->fini))
@@ -545,13 +698,9 @@ static int install_hooks(struct module *root, aether_handle_t space,
     if (count > (SIZE_MAX - AETHER_PAGE_SIZE - sizeof(struct aether_modules)) /
                     sizeof(struct aether_module))
         return AETHER_LIMIT;
-    size_t bytes =
+    *bytes =
         sizeof(struct aether_modules) + count * sizeof(struct aether_module);
-    size_t length =
-        (bytes + AETHER_PAGE_SIZE - 1) & ~(size_t)(AETHER_PAGE_SIZE - 1);
-    if (end > limit || length > limit - end)
-        return AETHER_LIMIT;
-    struct aether_modules *list = scratch(length);
+    struct aether_modules *list = scratch(*bytes);
     if (!list)
         return AETHER_NO_MEMORY;
     struct module *m = root;
@@ -564,7 +713,7 @@ static int install_hooks(struct module *root, aether_handle_t space,
                 list->entries[list->count++] = h;
             m = m->parent;
         } else if (d.tag == DT_NEEDED) {
-            const char *name = (const char *)m->strings + d.value;
+            const char *name = (const char *)m->exports.strings + d.value;
             struct module *dep = root->next;
             while (dep && !same(name, dep->name))
                 dep = dep->next;
@@ -575,41 +724,365 @@ static int install_hooks(struct module *root, aether_handle_t space,
             }
         }
     }
-    int result = image_install_memory(space, end, length, AETHER_PROT_READ,
-                                      list, bytes, 0, NULL);
-    discard(list, length);
-    if (!result)
+    *out = list;
+    return AETHER_OK;
+}
+
+/* The child calls its own initializers after TLS and descriptors are ready. */
+static int install_hooks(struct module *root, aether_handle_t space,
+                         uint64_t limit, uintptr_t *address, uint64_t *next) {
+    uint64_t end = 0;
+    for (struct module *m = root; m; m = m->next)
+        end = m->base + m->image.end;
+    *address = 0;
+    *next = end;
+    struct aether_modules *list;
+    size_t bytes;
+    int result = prepare_hooks(root, &list, &bytes);
+    if (result || !list)
+        return result;
+    size_t length =
+        (bytes + AETHER_PAGE_SIZE - 1) & ~(size_t)(AETHER_PAGE_SIZE - 1);
+    result = end > limit || length > limit - end
+                 ? AETHER_LIMIT
+                 : image_install_memory(space, end, length, AETHER_PROT_READ,
+                                        list, bytes, 0, NULL);
+    discard(list, bytes);
+    if (!result) {
         *address = (uintptr_t)end;
+        *next += length;
+    }
     return result;
+}
+
+static bool readable_range(const struct module *m, word address,
+                           size_t length) {
+    for (size_t i = 0; i < m->image.header_count; ++i) {
+        struct aether_image_segment segment;
+        if (aether_image_segment(&m->image, i, &segment) ||
+            !(segment.protections & AETHER_PROT_READ) ||
+            address < segment.address)
+            continue;
+        uint64_t offset = address - segment.address;
+        if (offset <= segment.file_size && length <= segment.file_size - offset)
+            return true;
+    }
+    return false;
+}
+
+static bool live_exports(const struct module *m, struct symbol_table *view) {
+    size_t bucket_bytes = (size_t)m->exports.bucket_count * sizeof(uint32_t);
+    size_t chain_bytes = (size_t)m->exports.symbol_count * sizeof(uint32_t);
+    size_t symbol_bytes =
+        (size_t)m->exports.symbol_count * sizeof(struct symbol);
+    if (!readable_range(m, m->hash_address, 8 + bucket_bytes + chain_bytes) ||
+        !readable_range(m, m->symbol_address, symbol_bytes) ||
+        !readable_range(m, m->string_address, m->exports.string_size))
+        return false;
+    *view = m->exports;
+    view->strings = (const uint8_t *)(m->base + m->string_address);
+    view->symbols = (const uint8_t *)(m->base + m->symbol_address);
+    view->buckets = (const uint8_t *)(m->base + m->hash_address + 8);
+    view->chains = view->buckets + bucket_bytes;
+    if (view->soname)
+        view->soname = (const char *)view->strings +
+                       (m->exports.soname - (const char *)m->exports.strings);
+    return true;
+}
+
+/* Keep only live symbol metadata. The parent can release the image source
+ * immediately and the program can still use its startup export scope. */
+static int install_link_map(struct module *root, aether_handle_t space,
+                            uint64_t address, uint64_t limit, uintptr_t *out) {
+    size_t count = 0;
+    for (struct module *m = root; m; m = m->next)
+        ++count;
+    if (count > (SIZE_MAX - AETHER_PAGE_SIZE - sizeof(struct link_map)) /
+                    sizeof(struct symbol_table))
+        return AETHER_LIMIT;
+    size_t bytes =
+        sizeof(struct link_map) + count * sizeof(struct symbol_table);
+    size_t length =
+        (bytes + AETHER_PAGE_SIZE - 1) & ~(size_t)(AETHER_PAGE_SIZE - 1);
+    if (address > limit || length > limit - address)
+        return AETHER_LIMIT;
+    struct link_map *map = scratch(length);
+    if (!map)
+        return AETHER_NO_MEMORY;
+    for (struct module *m = root; m; m = m->next)
+        if (live_exports(m, &map->tables[map->count]))
+            ++map->count;
+    int status = image_install_memory(space, address, length, AETHER_PROT_READ,
+                                      map, bytes, 0, NULL);
+    discard(map, length);
+    if (status == AETHER_OK)
+        *out = (uintptr_t)address;
+    return status;
+}
+
+static const struct link_map *startup_link_map(void) {
+    const struct aether_bootstrap *boot = aether_entry_bootstrap();
+    if (boot && boot->auxv)
+        for (const uintptr_t *aux = (const void *)(uintptr_t)boot->auxv; aux[0];
+             aux += 2)
+            if (aux[0] == AETHER_AT_LINK_MAP)
+                return (const struct link_map *)aux[1];
+    return NULL;
+}
+
+void *aether_startup_symbol(const char *name) {
+    if (!name || !*name)
+        return NULL;
+    word address;
+    return map_symbol(startup_link_map(), name, elf_hash(name), &address) ==
+                   AETHER_OK
+               ? (void *)address
+               : NULL;
+}
+
+static void close_relocation_windows(struct module *m) {
+    while (m->writable) {
+        struct writable *w = m->writable;
+        m->writable = w->next;
+        if (w->window)
+            (void)aether_unmap(0, w->window, w->length);
+        discard(w, sizeof(*w));
+    }
 }
 
 int image_link(aether_handle_t space, struct aether_image *image,
                uint64_t limit, const struct aether_image_source *source,
-               uintptr_t *modules) {
+               uintptr_t *modules, uintptr_t *link_map) {
     struct module executable = {.image = *image};
-    int status = collect(&executable, source, limit);
+    int status = collect(&executable, source, limit, NULL, NULL, NULL, 0);
     for (struct module *m = &executable; !status && m; m = m->next) {
-        status = map_segments(m, space, source);
+        status = map_segments(m, space, source, false);
         if (!status)
-            status = fixup(&executable, m, space);
+            status = fixup(&executable, m, space, NULL, NULL);
     }
+    uint64_t metadata_end;
     if (!status)
-        status = install_hooks(&executable, space, limit, modules);
+        status =
+            install_hooks(&executable, space, limit, modules, &metadata_end);
+    if (!status)
+        status =
+            install_link_map(&executable, space, metadata_end, limit, link_map);
     if (!status)
         image->entry += executable.base;
     for (struct module *m = &executable, *next; m; m = next) {
         next = m->next;
-        while (m->writable) {
-            struct writable *w = m->writable;
-            m->writable = w->next;
-            if (w->window)
-                (void)aether_unmap(0, w->window, w->length);
-            discard(w, sizeof(*w));
-        }
+        close_relocation_windows(m);
         if (m != &executable) {
             source->close(source->context, m->image.data);
             discard(m, sizeof(*m));
         }
     }
+    return status;
+}
+
+typedef void (*module_callback)(void);
+
+static void call_initializers(const struct aether_modules *modules) {
+    if (!modules)
+        return;
+    for (size_t i = 0; i < modules->count; ++i) {
+        const struct aether_module *module = &modules->entries[i];
+        if (module->init)
+            ((module_callback)module->init)();
+        const module_callback *callbacks = (const void *)module->init_array;
+        for (size_t j = 0; j < module->init_count; ++j)
+            callbacks[j]();
+    }
+}
+
+static void call_finalizers(const struct aether_modules *modules) {
+    if (!modules)
+        return;
+    for (size_t i = modules->count; i; --i) {
+        const struct aether_module *module = &modules->entries[i - 1];
+        const module_callback *callbacks = (const void *)module->fini_array;
+        for (size_t j = module->fini_count; j; --j)
+            callbacks[j - 1]();
+        if (module->fini)
+            ((module_callback)module->fini)();
+    }
+}
+
+static int unmap_library(struct aether_library *library) {
+    int result = AETHER_OK;
+    for (struct module *m = &library->root; m; m = m->next) {
+        if (m->mapped) {
+            int status = aether_unmap(0, m->base, m->image.end);
+            if (status == AETHER_OK)
+                m->mapped = false;
+            else if (result == AETHER_OK)
+                result = status;
+        }
+    }
+    return result;
+}
+
+static void discard_library(struct aether_library *library) {
+    struct module *m = library->root.next;
+    while (m) {
+        struct module *next = m->next;
+        discard(m, sizeof(*m));
+        m = next;
+    }
+    if (library->hooks)
+        discard(library->hooks, library->hooks_size);
+    while (library->borrowed) {
+        struct borrowed_library *entry = library->borrowed;
+        library->borrowed = entry->next;
+        (void)aether_library_close(entry->owner);
+        discard(entry, sizeof(*entry));
+    }
+    discard(library, sizeof(*library));
+}
+
+static int map_library(struct aether_library *library,
+                       const struct aether_image_source *source,
+                       const struct link_map *startup) {
+    struct module *root = &library->root;
+    for (struct module *m = root; m; m = m->next) {
+        const struct aether_map_options options = {
+            .version = AETHER_MAP_OPTIONS_VERSION,
+            .flags = AETHER_MAP_ANONYMOUS,
+            .length = m->image.end};
+        int64_t base = aether_map(&options);
+        if (base < 0)
+            return (int)base;
+        m->base = (word)base;
+        m->exports.base = m->base;
+        m->mapped = true;
+        int status = map_segments(m, 0, source, true);
+        if (status)
+            return status;
+    }
+    for (struct module *m = root; m; m = m->next) {
+        int status = fixup(root, m, 0, startup, library->borrowed);
+        if (status)
+            return status;
+    }
+    int status = prepare_hooks(root, &library->hooks, &library->hooks_size);
+    if (status)
+        return status;
+    for (struct module *m = root; m; m = m->next) {
+        struct symbol_table exports;
+        if (!live_exports(m, &exports))
+            return AETHER_INVALID;
+        m->exports = exports;
+    }
+    return AETHER_OK;
+}
+
+int aether_library_open(const struct aether_image_source *source,
+                        const char *path, struct aether_library **out) {
+    return aether_library_open_scoped(source, path, NULL, 0, out);
+}
+
+int aether_library_open_scoped(const struct aether_image_source *source,
+                               const char *path,
+                               struct aether_library *const *scope,
+                               size_t count, struct aether_library **out) {
+    if (!source || !source->open || !source->close || !path || !*path || !out)
+        return AETHER_INVALID;
+    if (count && !scope)
+        return AETHER_INVALID;
+    for (size_t i = 0; i < count; ++i)
+        if (!scope[i])
+            return AETHER_INVALID;
+    *out = NULL;
+    struct aether_library *library = scratch(sizeof(*library));
+    if (!library)
+        return AETHER_NO_MEMORY;
+    library->references = 1;
+    const void *data;
+    size_t bytes;
+    int status = source->open(source->context, path, &data, &bytes);
+    if (status) {
+        discard(library, sizeof(*library));
+        return status;
+    }
+
+    uint64_t limit = UINTPTR_MAX;
+    struct aether_kernel_info info;
+    if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &info, sizeof(info)) ==
+        sizeof(info))
+        limit = info.user_address_limit;
+    struct module *root = &library->root;
+    root->name = path;
+    for (const char *p = path; *p; ++p)
+        if (*p == '/')
+            root->name = p + 1;
+    status = aether_image_dynamic(
+        &root->image, data, bytes, aether_native_machine(),
+        aether_native_class(), AETHER_PAGE_SIZE, limit, true);
+    const struct link_map *startup = startup_link_map();
+    if (status == AETHER_OK)
+        status = collect(root, source, limit, startup, library, scope, count);
+    if (status == AETHER_OK)
+        status = map_library(library, source, startup);
+    for (struct module *m = root; m; m = m->next) {
+        close_relocation_windows(m);
+        source->close(source->context, m == root ? data : m->image.data);
+    }
+    if (status) {
+        (void)unmap_library(library);
+        discard_library(library);
+        return status;
+    }
+    call_initializers(library->hooks);
+    *out = library;
+    return AETHER_OK;
+}
+
+void *aether_library_find(const struct aether_library *library,
+                          const char *name) {
+    if (!library || !name || !*name)
+        return NULL;
+    word address;
+    return library_symbol(library, name, elf_hash(name), &address) == AETHER_OK
+               ? (void *)address
+               : NULL;
+}
+
+bool aether_library_contains(const struct aether_library *library,
+                             const void *address) {
+    for (const struct module *m = &library->root; m; m = m->next)
+        if (m->mapped && (uintptr_t)address - m->base < m->image.end)
+            return true;
+    return false;
+}
+
+void aether_library_set_finalizer(
+    struct aether_library *library,
+    void (*finalize)(const struct aether_library *)) {
+    library->finalize = finalize;
+}
+
+void aether_library_retain(struct aether_library *library) {
+    __atomic_add_fetch(&library->references, 1, __ATOMIC_RELAXED);
+}
+
+int aether_library_close(struct aether_library *library) {
+    if (!library)
+        return AETHER_INVALID;
+    if (__atomic_sub_fetch(&library->references, 1, __ATOMIC_ACQ_REL))
+        return AETHER_OK;
+    if (library->finalize) {
+        library->finalize(library);
+        library->finalize = NULL;
+    }
+    if (library->hooks) {
+        call_finalizers(library->hooks);
+        discard(library->hooks, library->hooks_size);
+        library->hooks = NULL;
+    }
+    int status = unmap_library(library);
+    if (status == AETHER_OK)
+        discard_library(library);
+    else
+        __atomic_store_n(&library->references, 1, __ATOMIC_RELEASE);
     return status;
 }

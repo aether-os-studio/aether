@@ -1,0 +1,216 @@
+--- a/src/jdk.jdwp.agent/unix/native/libjdwp/util_md.h
++++ b/src/jdk.jdwp.agent/unix/native/libjdwp/util_md.h
+@@ -30,7 +30,9 @@
+ #include <stdint.h>  /* To get uintptr_t */
+ 
+ #include <limits.h>
++#ifndef __aether__
+ #include <sys/types.h>
++#endif
+ #ifdef _ALLBSD_SOURCE
+ #include <machine/endian.h>
+ #elif defined(__linux__)
+@@ -45,7 +47,7 @@
+ typedef unsigned long UNSIGNED_JINT;
+ #endif /* _LP64 */
+ 
+-#ifndef MAXPATHLEN
++#if !defined(__aether__) && !defined(MAXPATHLEN)
+ #define MAXPATHLEN              PATH_MAX
+ #endif
+ 
+--- a/src/jdk.jdwp.agent/share/native/libjdwp/utf_util.c
++++ b/src/jdk.jdwp.agent/share/native/libjdwp/utf_util.c
+@@ -444,6 +444,26 @@
+ }
+ 
+ 
++#elif defined(__aether__)
++
++#include <string.h>
++
++static int copy_utf8(const void *input, int length, void *output, int capacity) {
++    if (length < 0 || length >= capacity)
++        return -1;
++    memcpy(output, input, (size_t)length);
++    ((char *) output)[length] = '\0';
++    return length;
++}
++
++int JNICALL utf8ToPlatform(jbyte *input, int length, char *output, int capacity) {
++    return copy_utf8(input, length, output, capacity);
++}
++
++int JNICALL utf8FromPlatform(char *input, int length, jbyte *output, int capacity) {
++    return copy_utf8(input, length, output, capacity);
++}
++
+ #else
+ // *NIX specific part
+ 
+--- a/src/jdk.jdwp.agent/share/native/libjdwp/log_messages.c
++++ b/src/jdk.jdwp.agent/share/native/libjdwp/log_messages.c
+@@ -27,7 +27,9 @@
+ 
+ #include <time.h>
+ #include <errno.h>
++#ifndef __aether__
+ #include <sys/types.h>
++#endif
+ 
+ #include "proc_md.h"
+ 
+--- a/src/jdk.jdwp.agent/share/native/libjdwp/error_messages.c
++++ b/src/jdk.jdwp.agent/share/native/libjdwp/error_messages.c
+@@ -55,7 +55,9 @@
+  * Use at most one pathname per message. NOTE, we use MAXPATHLEN*2
+  * in case each character in the pathname takes 2 bytes.
+  */
++#ifndef __aether__
+ #define MAX_MESSAGE_BUF MAXPATHLEN*2+512
++#endif
+ 
+ /* Print message in platform encoding (assume all input is UTF-8 safe)
+  *    NOTE: This function is at the lowest level of the call tree.
+@@ -67,6 +69,11 @@
+ vprint_message(FILE *fp, const char *prefix, const char *suffix,
+                const char *format, va_list ap)
+ {
++#ifdef __aether__
++    (void)fputs(prefix, fp);
++    (void)vfprintf(fp, format, ap);
++    (void)fputs(suffix, fp);
++#else
+     jbyte  utf8buf[MAX_MESSAGE_BUF];
+     int    len;
+     char   pbuf[MAX_MESSAGE_BUF];
+@@ -80,6 +87,7 @@
+     (void)utf8ToPlatform(utf8buf, len, pbuf, (int)sizeof(pbuf));
+ 
+     (void)fprintf(fp, "%s%s%s", prefix, pbuf, suffix);
++#endif
+ }
+ 
+ /* Print message in platform encoding (assume all input is UTF-8 safe)
+@@ -335,7 +343,11 @@
+                     /*LINTED*/
+                     (int)(intptr_t)pid, (int)(intptr_t)tid, (int)(intptr_t)tid);
+     while ( p && timeleft > 0 ) {
+-        (void)sleep(interval); /* 'assign p = 0;' to get out of loop */
++#ifdef __aether__
++        jdwp_aether_sleep(interval);
++#else
++        (void)sleep(interval);
++#endif /* 'assign p = 0;' to get out of loop */
+         timeleft -= interval;
+     }
+     if ( timeleft <= 0 ) {
+--- a/src/jdk.jdwp.agent/share/native/libjdwp/transport.c
++++ b/src/jdk.jdwp.agent/share/native/libjdwp/transport.c
+@@ -114,6 +114,9 @@
+ static void *
+ loadTransportLibrary(const char *libdir, const char *name)
+ {
++#ifdef __aether__
++    return dbgsysLoadTransportAether(libdir, name);
++#else
+     char buf[MAXPATHLEN*2+100];
+ 
+     if (JVM_IsStaticallyLinked()) {
+@@ -143,6 +146,7 @@
+     /* dlopen (unix) / LoadLibrary (windows) the transport library */
+     handle = dbgsysLoadLibrary(libname, buf, sizeof(buf));
+     return handle;
++#endif
+ }
+ 
+ /*
+@@ -460,12 +464,30 @@
+     return JDWP_ERROR(NONE);
+ }
+ 
++static jvmtiError
++spawnTransportThread(jvmtiStartFunction function, TransportInfo *info, const char *name)
++{
++    static const char prefix[] = "JDWP Transport Listener: ";
++    size_t nameLength = strlen(name);
++    if (nameLength > INT_MAX - sizeof(prefix)) {
++        return JVMTI_ERROR_OUT_OF_MEMORY;
++    }
++    char *threadName = jvmtiAllocate((int)(nameLength + sizeof(prefix)));
++    if (threadName == NULL) {
++        return JVMTI_ERROR_OUT_OF_MEMORY;
++    }
++    memcpy(threadName, prefix, sizeof(prefix) - 1);
++    memcpy(threadName + sizeof(prefix) - 1, name, nameLength + 1);
++    jvmtiError error = spawnNewThread(function, (void*)info, threadName);
++    jvmtiDeallocate(threadName);
++    return error;
++}
++
+ jdwpError
+ transport_startTransport(jboolean isServer, char *name, char *address,
+                          long timeout, char *allowed_peers)
+ {
+     jvmtiStartFunction func;
+-    char threadName[MAXPATHLEN + 100];
+     jint err;
+     jdwpError serror;
+     jdwpTransportConfiguration cfg = {0};
+@@ -577,11 +599,8 @@
+         jvmtiDeallocate(prop_value);
+ 
+ 
+-        (void)strcpy(threadName, "JDWP Transport Listener: ");
+-        (void)strcat(threadName, name);
+-
+         func = &acceptThread;
+-        error = spawnNewThread(func, (void*)info, threadName);
++        error = spawnTransportThread(func, info, name);
+         if (error != JVMTI_ERROR_NONE) {
+             serror = map2jdwpError(error);
+             goto handleError;
+@@ -635,11 +654,8 @@
+          /*
+           * Start the transport loop in a separate thread
+           */
+-         (void)strcpy(threadName, "JDWP Transport Listener: ");
+-         (void)strcat(threadName, name);
+-
+          func = &attachThread;
+-         err = spawnNewThread(func, (void*)info, threadName);
++         err = spawnTransportThread(func, info, name);
+          serror = map2jdwpError(err);
+     }
+     return serror;
+--- a/src/jdk.jdwp.agent/share/native/libjdwp/export/sys.h
++++ b/src/jdk.jdwp.agent/share/native/libjdwp/export/sys.h
+@@ -42,6 +42,10 @@
+ void    dbgsysUnloadLibrary(void *);
+ void *  dbgsysFindLibraryEntry(void *, const char *);
+ 
++#ifdef __aether__
++void *dbgsysLoadTransportAether(const char *directories, const char *name);
++#endif
++
+ /* Implemented in exec_md.c */
+ int     dbgsysExec(char *cmdLine);
+ 
+--- a/make/modules/jdk.jdwp.agent/Lib.gmk
++++ b/make/modules/jdk.jdwp.agent/Lib.gmk
+@@ -31,6 +31,7 @@
+ ## Build libdt_socket
+ ################################################################################
+ 
++ifneq ($(call isTargetOs, aether), true)
+ $(eval $(call SetupJdkLibrary, BUILD_LIBDT_SOCKET, \
+     NAME := dt_socket, \
+     OPTIMIZATION := LOW, \
+@@ -44,6 +45,7 @@
+ 
+ # Include socket transport with JDWP agent to allow for remote debugging
+ TARGETS += $(BUILD_LIBDT_SOCKET)
++endif
+ 
+ ################################################################################
+ ## Build libjdwp

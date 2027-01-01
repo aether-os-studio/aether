@@ -3,24 +3,42 @@
 #include <aether/image.h>
 #include <aether/boot.h>
 #include <aether/syscall.h>
+#include <aether/string.h>
 #include <aether/exec.h>
 
 extern uint16_t aether_native_machine(void);
 extern uint8_t aether_native_class(void);
-extern void *memcpy(void *destination, const void *source, size_t size);
+
+int image_map_segment(aether_handle_t space, uint64_t address,
+                      aether_handle_t memory, size_t length,
+                      uint32_t protections, bool replace) {
+    if (!replace)
+        return aether_map_fixed(space, address, memory, 0, length, protections);
+    const struct aether_map_options options = {
+        .version = AETHER_MAP_OPTIONS_VERSION,
+        .flags = AETHER_MAP_FIXED | AETHER_MAP_REPLACE,
+        .address_space = space,
+        .memory = memory,
+        .hint = address,
+        .length = length,
+        .protections = protections};
+    int64_t result = aether_map(&options);
+    return result < 0 ? (int)result : AETHER_OK;
+}
 
 /* The segment bytes are staged through a window in the calling program's own
  * address space, which is unmapped again before this returns. */
-int image_install_memory(aether_handle_t space, uint64_t address, size_t length,
-                         uint32_t protections, const void *data,
-                         size_t data_size, size_t prefix,
-                         const struct aether_image_source *source) {
+static int install_segment(aether_handle_t space, uint64_t address,
+                           size_t length, uint32_t protections,
+                           const void *data, size_t data_size, size_t prefix,
+                           const struct aether_image_source *source,
+                           bool replace) {
     if (source != NULL && source->view != NULL && data_size != 0) {
         int64_t view = source->view(source->context, data, data_size, length,
                                     prefix, protections);
         if (view >= 0) {
-            int result = aether_map_fixed(space, address, (uint64_t)view, 0,
-                                          length, protections);
+            int result = image_map_segment(space, address, (uint64_t)view,
+                                           length, protections, replace);
             (void)aether_destroy_handle((uint64_t)view);
             return result;
         }
@@ -45,10 +63,26 @@ int image_install_memory(aether_handle_t space, uint64_t address, size_t length,
     if (result == AETHER_OK && (protections & AETHER_PROT_EXECUTE) != 0)
         result = aether_memory_seal((uint64_t)memory);
     if (result == AETHER_OK)
-        result = aether_map_fixed(space, address, (uint64_t)memory, 0, length,
-                                  protections);
+        result = image_map_segment(space, address, (uint64_t)memory, length,
+                                   protections, replace);
     (void)aether_destroy_handle((uint64_t)memory);
     return result;
+}
+
+int image_install_memory(aether_handle_t space, uint64_t address, size_t length,
+                         uint32_t protections, const void *data,
+                         size_t data_size, size_t prefix,
+                         const struct aether_image_source *source) {
+    return install_segment(space, address, length, protections, data, data_size,
+                           prefix, source, false);
+}
+
+int image_install_reserved(uint64_t address, size_t length,
+                           uint32_t protections, const void *data,
+                           size_t data_size, size_t prefix,
+                           const struct aether_image_source *source) {
+    return install_segment(0, address, length, protections, data, data_size,
+                           prefix, source, true);
 }
 
 /* An archive as a source: its entries are already in memory, so opening one is
@@ -58,6 +92,52 @@ struct archive_source {
     aether_handle_t memory;
 };
 
+/* Archive symlinks contain bytes without a trailing NUL. Resolve executable
+ * aliases inside the same immutable archive, including relative targets. */
+static int archive_link(const struct aether_archive *archive,
+                        struct aether_archive_entry *entry) {
+    const char *parent = entry->name;
+    const uint8_t *target = entry->data;
+    size_t length = entry->size;
+    if (!length)
+        return AETHER_INVALID;
+    size_t prefix = target[0] == '/' ? 0 : strlen(parent);
+    while (prefix && parent[prefix - 1] != '/')
+        --prefix;
+    while (length) {
+        if (target[0] == '/') {
+            ++target;
+            --length;
+        } else if (length >= 2 && !memcmp(target, "./", 2)) {
+            target += 2;
+            length -= 2;
+        } else if (length >= 3 && !memcmp(target, "../", 3)) {
+            if (!prefix)
+                return AETHER_DENIED;
+            --prefix;
+            while (prefix && parent[prefix - 1] != '/')
+                --prefix;
+            target += 3;
+            length -= 3;
+        } else {
+            break;
+        }
+    }
+    if (!length)
+        return AETHER_INVALID;
+    size_t cursor = 0;
+    int result;
+    while ((result = aether_archive_next(archive, &cursor, entry)) ==
+           AETHER_OK) {
+        size_t size = strlen(entry->name);
+        if (size >= prefix && size - prefix == length &&
+            !memcmp(entry->name, parent, prefix) &&
+            !memcmp(entry->name + prefix, target, length))
+            return AETHER_OK;
+    }
+    return result;
+}
+
 static int archive_open(void *context, const char *path, const void **data,
                         size_t *size) {
     const struct aether_archive *archive =
@@ -66,6 +146,21 @@ static int archive_open(void *context, const char *path, const void **data,
     int result = aether_archive_find(archive, path, &entry);
     if (result != AETHER_OK)
         return result;
+    /* Brent's cycle detector requires no heap or fixed link-depth limit. */
+    uint64_t checkpoint = entry.identifier;
+    size_t period = 1, steps = 0;
+    while ((entry.mode & 0170000U) == 0120000U) {
+        result = archive_link(archive, &entry);
+        if (result != AETHER_OK)
+            return result;
+        if (entry.identifier == checkpoint)
+            return AETHER_INVALID;
+        if (++steps == period) {
+            checkpoint = entry.identifier;
+            steps = 0;
+            period *= 2;
+        }
+    }
     if ((entry.mode & 0170000U) != 0100000U || (entry.mode & 0111U) == 0)
         return AETHER_DENIED;
     *data = entry.data;
@@ -209,10 +304,10 @@ static int64_t prepare_image(const struct aether_image_source *source,
         result = handles;
         goto release;
     }
-    uintptr_t modules = 0;
+    uintptr_t modules = 0, link_map = 0;
     if (image.dynamic_size)
-        result =
-            image_link((uint64_t)space, &image, image_limit, source, &modules);
+        result = image_link((uint64_t)space, &image, image_limit, source,
+                            &modules, &link_map);
     else
         result = install_image((uint64_t)space, &image, page, source);
     if (result != AETHER_OK)
@@ -282,9 +377,9 @@ static int64_t prepare_image(const struct aether_image_source *source,
     result = window < 0 ? (int)window : AETHER_OK;
     struct aether_stack_layout layout = {0};
     if (result == AETHER_OK) {
-        result = aether_initial_stack((void *)(uintptr_t)window, initial_size,
-                                      stack_top, path, &stack_options, argument,
-                                      modules, &layout);
+        result = initial_stack_with_link_map(
+            (void *)(uintptr_t)window, initial_size, stack_top, path,
+            &stack_options, argument, modules, link_map, &layout);
         int unmapped = aether_unmap(0, (uint64_t)window, initial_size);
         if (result == AETHER_OK)
             result = unmapped;

@@ -413,8 +413,8 @@ struct cdev_file *cdev_file_from_fd(int fd) {
 int cdev_next_fd(unsigned int first) {
     if (first >= AETHER_CDEV_FD_LIMIT)
         return -1;
-    uint64_t arguments[AETHER_CDEV_SLOTS] = {
-        [AETHER_CDEV_FILE_FD] = first, [AETHER_CDEV_FILE_NEXT] = 1};
+    uint64_t arguments[AETHER_CDEV_SLOTS] = {[AETHER_CDEV_FILE_FD] = first,
+                                             [AETHER_CDEV_FILE_NEXT] = 1};
     struct aether_cdev_control answer = {0};
     int ret = callback(AETHER_CDEV_FILE, arguments, &answer, 0, 0, NULL);
     /* Older clients only implement exact lookup. Let the caller probe each

@@ -1,0 +1,46 @@
+--- a/make/autoconf/libraries.m4
++++ b/make/autoconf/libraries.m4
+@@ -52,8 +52,10 @@
+   fi
+ 
+   # Check if fontconfig is needed
+-  if test "x$OPENJDK_TARGET_OS" = xwindows || test "x$OPENJDK_TARGET_OS" = xmacosx; then
+-    # No fontconfig support on windows or macosx
++  if test "x$OPENJDK_TARGET_OS" = xwindows ||
++     test "x$OPENJDK_TARGET_OS" = xmacosx ||
++     test "x$OPENJDK_TARGET_OS" = xaether; then
++    # These platforms use their own font backend.
+     NEEDS_LIB_FONTCONFIG=false
+   else
+     # All other instances need fontconfig, even if building headless only,
+@@ -62,8 +64,9 @@
+   fi
+ 
+   # Check if cups is needed
+-  if test "x$OPENJDK_TARGET_OS" = xwindows; then
+-    # Windows have a separate print system
++  if test "x$OPENJDK_TARGET_OS" = xwindows ||
++     test "x$OPENJDK_TARGET_OS" = xaether; then
++    # CUPS is unavailable on these platforms.
+     NEEDS_LIB_CUPS=false
+   else
+     NEEDS_LIB_CUPS=true
+@@ -182,13 +185,16 @@
+   # Setup libdl (for dynamic library loading)
+   save_LIBS="$LIBS"
+   LIBS=""
+-  AC_CHECK_LIB(dl, dlopen)
++  if test "x$OPENJDK_TARGET_OS" != xaether; then
++    AC_CHECK_LIB(dl, dlopen)
++  fi
+   LIBDL="$LIBS"
+   AC_SUBST(LIBDL)
+   LIBS="$save_LIBS"
+ 
+   # Setup posix pthread support
+-  if test "x$OPENJDK_TARGET_OS" != "xwindows"; then
++  if test "x$OPENJDK_TARGET_OS" != xwindows &&
++     test "x$OPENJDK_TARGET_OS" != xaether; then
+     LIBPTHREAD="-lpthread"
+   else
+     LIBPTHREAD=""

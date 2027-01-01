@@ -240,8 +240,9 @@ def build_programs(args):
         output=output,
         sysroot=sysroot,
     )
-    cc, ld, objcopy = [
-        shlex.split(tc[key]) for key in ("AETHER_CC", "AETHER_LD", "AETHER_OBJCOPY")
+    cc, cxx, ld, objcopy = [
+        shlex.split(tc[key])
+        for key in ("AETHER_CC", "AETHER_CXX", "AETHER_LD", "AETHER_OBJCOPY")
     ]
     includes = [
         "sys/include",
@@ -255,7 +256,6 @@ def build_programs(args):
     ]
     native = [
         *("-I" + str(ROOT / path) for path in includes),
-        "-std=c11",
         "-O3",
         "-g",
         "-ffreestanding",
@@ -267,7 +267,6 @@ def build_programs(args):
         "-Werror",
         "-Wshadow",
         "-Wconversion",
-        "-Wstrict-prototypes",
         "--target=" + tc["AETHER_BARE_TRIPLE"],
         *shlex.split(tc["AETHER_BARE_CFLAGS"]),
     ]
@@ -290,7 +289,7 @@ def build_programs(args):
                 ], timeout=generator.get("timeout", 300)
             )
         sources = [source.format(**context) for source in recipe["sources"]]
-        if profile == "native":
+        if profile in ("native", "native-dynamic"):
             sources.insert(0, f"sys/libsys/arch/{args.arch}/start.S")
         for index, source in enumerate(sources):
             source = Path(source)
@@ -302,7 +301,12 @@ def build_programs(args):
                 extra += ["-fPIC", "-nostdinc", "-I" + str(sysroot / "usr/include/aether/port"),
                           "-isystem", str(sysroot / "usr/include"),
                           "-isystem", builtin_include, "-D__aether__=1"]
-            step([*cc, *native, *extra, "-MMD", "-MP", "-c", source, "-o", obj])
+            compiler, language = (
+                (cxx, ["-std=c++17", "-fno-exceptions", "-fno-rtti"])
+                if source.suffix == ".cpp"
+                else (cc, ["-std=c11", "-Wstrict-prototypes"])
+            )
+            step([*compiler, *native, *language, *extra, "-MMD", "-MP", "-c", source, "-o", obj])
             objects.append(obj)
         elf = output / (name + ".elf")
         libraries = list(recipe.get("libraries", []))
@@ -317,6 +321,11 @@ def build_programs(args):
             step([*ld, *shlex.split(tc["AETHER_PIE_FLAGS"]), "-o", elf,
                   lib / "port-start.o", lib / "port-entry.o", *objects, "-L", lib,
                   "--as-needed", *("-l:" + soname for soname in recipe.get("shared", [])),
+                  *("-l:lib" + name + ".so.1" for name in libraries)])
+        elif profile == "native-dynamic":
+            step([*ld, *shlex.split(tc["AETHER_PIE_FLAGS"]),
+                  *recipe.get("ldflags", []), "-o", elf, *objects,
+                  "-L", sysroot / "usr/lib",
                   *("-l:lib" + name + ".so.1" for name in libraries)])
         elif profile in ("native", "main"):
             linker = ROOT / (

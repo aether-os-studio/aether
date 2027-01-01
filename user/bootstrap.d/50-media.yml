@@ -201,7 +201,7 @@ packages:
           XCBPROTO: "@SOURCE_ROOT@/sources/xcb-proto-1.17.0/xcb-proto"
         args: ["@SOURCE_ROOT@/tools/build-media.sh", "libxcb"]
   - name: compiler-rt
-    labels: [config-PORTS]
+    labels: [config-COMPILER_RT]
     architecture: "@OPTION:arch@"
     from_source: compiler-rt
     pkgs_required: []

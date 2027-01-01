@@ -20,6 +20,7 @@ void orphan_node(struct node *node);
 int find_child(struct node *dir, const char *name, struct node **out);
 int volume_open(struct node *root, aether_handle_t bus, const char *name);
 bool volume_writable(void);
+int volume_flush(void);
 int volume_child(struct node *dir, const char *name, struct node **out);
 int volume_scan(struct node *dir);
 int volume_load(struct node *node);

@@ -1,0 +1,24 @@
+--- a/src/java.base/share/classes/jdk/internal/foreign/SystemLookup.java
++++ b/src/java.base/share/classes/jdk/internal/foreign/SystemLookup.java
+@@ -67,4 +67,6 @@
+             if (OperatingSystem.isWindows()) {
+                 return makeWindowsLookup();
++            } else if (OperatingSystem.isAether()) {
++                return SystemLookup::lookupAether;
+             } else {
+                 return sysLookup();
+@@ -78,4 +80,14 @@
+     }
+ 
++    private static Optional<MemorySegment> lookupAether(String name) {
++        Objects.requireNonNull(name);
++        if (Utils.containsNullChars(name))
++            return Optional.empty();
++        long address = findAetherSymbol(name);
++        return address == 0 ? Optional.empty() : Optional.of(MemorySegment.ofAddress(address));
++    }
++
++    private static native long findAetherSymbol(String name);
++
+     private static SymbolLookup makeWindowsLookup() {
+         String systemRoot = System.getenv("SystemRoot");

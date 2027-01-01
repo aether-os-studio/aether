@@ -1,0 +1,27 @@
+--- a/make/modules/java.base/gensrc/GensrcMisc.gmk
++++ b/make/modules/java.base/gensrc/GensrcMisc.gmk
+@@ -124,6 +124,16 @@
+   # File path parsing is shared with the slash-separated Java filesystem.
+   # The Aether JNI methods speak the native filesystem tree protocol.
+-  AETHER_FILE_CLASSES := \
++  AETHER_PLATFORM_CLASSES := \
+       java/io/DefaultFileSystem.java java/io/UnixFileSystem.java \
++      java/lang/ProcessEnvironment.java java/lang/Terminator.java \
++      java/net/DefaultInterface.java \
++      jdk/internal/loader/FileURLMapper.java \
++      sun/nio/ch/DatagramDispatcher.java sun/nio/ch/PipeImpl.java \
++      sun/nio/ch/PollSelectorImpl.java sun/nio/ch/PollSelectorProvider.java \
++      sun/nio/ch/SocketDispatcher.java sun/nio/ch/UnixDispatcher.java \
++      sun/nio/ch/SinkChannelImpl.java sun/nio/ch/SourceChannelImpl.java \
++      sun/nio/ch/UnixDomainSocketsUtil.java \
++      sun/nio/ch/Port.java sun/nio/ch/UnixAsynchronousServerSocketChannelImpl.java \
++      sun/nio/ch/UnixAsynchronousSocketChannelImpl.java \
+       jdk/internal/loader/ClassLoaderHelper.java \
+       jdk/internal/misc/OSEnvironment.java \
+@@ -137,5 +147,5 @@
+       SRC := $(TOPDIR)/src/java.base/unix/classes, \
+       DEST := $(SUPPORT_OUTPUTDIR)/gensrc/java.base, \
+-      FILES := $(AETHER_FILE_CLASSES), \
++      FILES := $(AETHER_PLATFORM_CLASSES), \
+   ))
+   TARGETS += $(COPY_AETHER_JAVA_IO)

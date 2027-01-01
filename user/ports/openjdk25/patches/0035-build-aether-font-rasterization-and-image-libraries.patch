@@ -1,0 +1,107 @@
+--- a/make/modules/java.desktop/lib/ClientLibraries.gmk
++++ b/make/modules/java.desktop/lib/ClientLibraries.gmk
+@@ -44,4 +44,5 @@
+ $(eval $(call SetupJdkLibrary, BUILD_LIBMLIB_IMAGE, \
+     NAME := mlib_image, \
++    LIBS_aether := -l:libaether-c.so.1 -l:libm.so.1, \
+     EXTRA_SRC := common/awt/medialib, \
+     EXTRA_HEADER_DIRS := java.base:libjava, \
+@@ -79,4 +80,5 @@
+ $(eval $(call SetupJdkLibrary, BUILD_LIBLCMS, \
+     NAME := lcms, \
++    LIBS_aether := -l:libaether-c.so.1 -l:libm.so.1, \
+     INCLUDE_FILES := $(LIBLCMS_INCLUDE_FILES), \
+     OPTIMIZATION := HIGHEST, \
+@@ -288,4 +290,5 @@
+   $(eval $(call SetupJdkLibrary, BUILD_LIBFREETYPE, \
+       NAME := freetype, \
++      LIBS_aether := -l:libaether-c.so.1 -l:libm.so.1, \
+       OPTIMIZATION := HIGHEST, \
+       CFLAGS := -DFT2_BUILD_LIBRARY, \
+@@ -310,5 +313,5 @@
+   LIBFONTMANAGER_EXTRA_SRC = libharfbuzz
+ 
+-  ifeq ($(call isTargetOs, windows), false)
++  ifeq ($(call isTargetOs, windows aether), false)
+     HARFBUZZ_CFLAGS += -DGETPAGESIZE -DHAVE_MPROTECT -DHAVE_PTHREAD \
+         -DHAVE_SYSCONF -DHAVE_SYS_MMAN_H -DHAVE_UNISTD_H \
+@@ -393,4 +396,5 @@
+ $(eval $(call SetupJdkLibrary, BUILD_LIBFONTMANAGER, \
+     NAME := fontmanager, \
++    LIBS_aether := -l:libaether-c.so.1 -l:libnative.so.1 -l:libm.so.1, \
+     LINK_TYPE := C++, \
+     EXCLUDE_FILES := $(LIBFONTMANAGER_EXCLUDE_FILES) \
+@@ -403,4 +407,5 @@
+     CFLAGS_windows = -DCC_NOEX, \
+     EXTRA_HEADER_DIRS := $(LIBFONTMANAGER_EXTRA_HEADER_DIRS), \
++    EXTRA_HEADER_DIRS_aether := $(TOPDIR)/src/$(MODULE)/unix/native/libawt/java2d, \
+     EXTRA_SRC := $(LIBFONTMANAGER_EXTRA_SRC), \
+     DISABLED_WARNINGS_gcc := $(HARFBUZZ_DISABLED_WARNINGS_gcc), \
+--- a/src/java.desktop/share/native/libfontmanager/freetypeScaler.c
++++ b/src/java.desktop/share/native/libfontmanager/freetypeScaler.c
+@@ -31,5 +31,5 @@
+ 
+ #include <stdlib.h>
+-#if !defined(_WIN32) && !defined(__APPLE_)
++#if !defined(_WIN32) && !defined(__APPLE_) && !defined(__aether__)
+ #include <dlfcn.h>
+ #include "jvm.h"
+@@ -297,5 +297,5 @@
+      * to use directly in those cases.
+      */
+-#if defined(_WIN32) || defined(__APPLE__)
++#if defined(_WIN32) || defined(__APPLE__) || defined(__aether__)
+     FT_Property_Set(library, module, property, (void*)(&version));
+ #else
+--- a/src/java.desktop/share/native/libharfbuzz/hb-mutex.hh
++++ b/src/java.desktop/share/native/libharfbuzz/hb-mutex.hh
+@@ -47,4 +47,13 @@
+ /* Defined externally, i.e. in config.h; must have typedef'ed hb_mutex_impl_t as well. */
+ 
++
++#elif !defined(HB_NO_MT) && defined(__aether__)
++
++#include <aether/lock.h>
++typedef struct ulock hb_mutex_impl_t;
++#define hb_mutex_impl_init(M)   ulock_init (M)
++#define hb_mutex_impl_lock(M)   ulock_lock (M)
++#define hb_mutex_impl_unlock(M) ulock_unlock (M)
++#define hb_mutex_impl_finish(M) HB_STMT_START {} HB_STMT_END
+ 
+ #elif !defined(HB_NO_MT) && !defined(HB_MUTEX_IMPL_STD_MUTEX) && (defined(HAVE_PTHREAD) || defined(__APPLE__))
+--- a/src/java.desktop/share/native/common/awt/medialib/mlib_sys.c
++++ b/src/java.desktop/share/native/common/awt/medialib/mlib_sys.c
+@@ -31,5 +31,5 @@
+ #include <sys/param.h>
+ #else
+-#include <malloc.h>
++#include <stdlib.h>
+ #endif
+ #include <mlib_types.h>
+--- a/src/java.desktop/share/native/liblcms/LCMS.c
++++ b/src/java.desktop/share/native/liblcms/LCMS.c
+@@ -26,5 +26,5 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+-#include <memory.h>
++#include <string.h>
+ #include "sun_java2d_cmm_lcms_LCMS.h"
+ #include "sun_java2d_cmm_lcms_LCMSImageLayout.h"
+--- a/src/java.desktop/share/native/liblcms/lcms2_plugin.h
++++ b/src/java.desktop/share/native/liblcms/lcms2_plugin.h
+@@ -80,5 +80,5 @@
+ #include <math.h>
+ #include <stdarg.h>
+-#include <memory.h>
++#include <string.h>
+ #include <string.h>
+ 
+--- a/src/java.desktop/share/native/libjsound/DirectAudioDevice.c
++++ b/src/java.desktop/share/native/libjsound/DirectAudioDevice.c
+@@ -38,5 +38,5 @@
+ #include <stdlib.h>
+ #else
+-#include <malloc.h>
++#include <stdlib.h>
+ #endif
+ #include "SoundDefs.h"

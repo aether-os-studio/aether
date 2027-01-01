@@ -1,12 +1,14 @@
+#include "link.h"
 #include <aether/exec.h>
 #include <aether/process.h>
 #include <aether/string.h>
 
 extern uint64_t aether_native_stack_alignment(void);
 
-/* argc, argv/envp terminators, bootstrap, stack extent and AT_NULL. */
+/* argc, argv/envp terminators, bootstrap, ELF metadata, executable path, stack
+ * extent and AT_NULL. */
 static size_t table_words(const struct aether_spawn_options *options) {
-    return 3 + (options->stack_size ? 5 : 3) * 2;
+    return 3 + (options->stack_size ? 7 : 5) * 2;
 }
 
 int aether_stack_required(const char *path,
@@ -22,6 +24,10 @@ int aether_stack_required(const char *path,
     if (words > SIZE_MAX / sizeof(uintptr_t))
         return AETHER_LIMIT;
     size_t size = (size_t)words * sizeof(uintptr_t);
+    size_t path_length = strlen(path);
+    if (path_length >= SIZE_MAX - size)
+        return AETHER_LIMIT;
+    size += path_length + 1;
     for (unsigned group = 0; group < 2; ++group) {
         uint32_t count = group ? options->environment_count : argc;
         const char *const *list = group                     ? options->envp
@@ -45,11 +51,12 @@ int aether_stack_required(const char *path,
 
 /* Place pointers directly in the target-sized startup table. There is no
  * temporary pointer vector on the parent's stack. */
-int aether_initial_stack(void *buffer, size_t capacity, uint64_t top,
-                         const char *path,
-                         const struct aether_spawn_options *options,
-                         uint64_t bootstrap, uintptr_t modules,
-                         struct aether_stack_layout *layout) {
+int initial_stack_with_link_map(void *buffer, size_t capacity, uint64_t top,
+                                const char *path,
+                                const struct aether_spawn_options *options,
+                                uint64_t bootstrap, uintptr_t modules,
+                                uintptr_t link_map,
+                                struct aether_stack_layout *layout) {
     size_t required;
     int result = aether_stack_required(path, options, &required);
     if (result)
@@ -97,6 +104,11 @@ int aether_initial_stack(void *buffer, size_t capacity, uint64_t top,
     table[at++] = (uintptr_t)bootstrap;
     table[at++] = AETHER_AT_MODULES;
     table[at++] = modules;
+    table[at++] = AETHER_AT_LINK_MAP;
+    table[at++] = link_map;
+    table[at++] = AETHER_AT_EXEC_PATH;
+    table[at++] = (uintptr_t)layout->pointer + cursor;
+    memcpy((uint8_t *)table + cursor, path, strlen(path) + 1);
     if (options->stack_size) {
         table[at++] = AETHER_AT_STACK_BASE;
         table[at++] = (uintptr_t)(top - options->stack_size);
@@ -106,4 +118,13 @@ int aether_initial_stack(void *buffer, size_t capacity, uint64_t top,
     table[at++] = 0;
     table[at] = 0;
     return AETHER_OK;
+}
+
+int aether_initial_stack(void *buffer, size_t capacity, uint64_t top,
+                         const char *path,
+                         const struct aether_spawn_options *options,
+                         uint64_t bootstrap, uintptr_t modules,
+                         struct aether_stack_layout *layout) {
+    return initial_stack_with_link_map(buffer, capacity, top, path, options,
+                                       bootstrap, modules, 0, layout);
 }

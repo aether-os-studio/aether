@@ -113,6 +113,18 @@
  }
  
  static int
+@@ -309,7 +241,10 @@
+ 	connection->fds_out.max_size_bits = max_size_bits;
+ 	ring_buffer_ensure_space(&connection->fds_out, 0);
+ 
+-	connection->in.max_size_bits = max_size_bits;
++	/* A channel delivers whole packets, unlike recvmsg. The last packet
++	 * can also contain the start of the next request. Let the input ring
++	 * grow to hold that tail until dispatch consumes complete messages. */
++	connection->in.max_size_bits = 0;
+ 	ring_buffer_ensure_space(&connection->in, 0);
+ 
+ 	connection->out.max_size_bits = max_size_bits;
 @@ -388,124 +320,40 @@
  	connection->in.tail += size;
  }
@@ -262,7 +274,7 @@
  }
  
  uint32_t
-@@ -517,52 +365,32 @@
+@@ -517,52 +368,35 @@
  int
  wl_connection_read(struct wl_connection *connection)
  {
@@ -282,15 +294,18 @@
 +	struct wl_ring_buffer *in = &connection->in;
 +	struct wl_ring_buffer *fds = &connection->fds_in;
 +	struct port_packet packet;
++	size_t initial = ring_buffer_size(in);
 +
 +	for (;;) {
 +		size_t available = ring_buffer_size(in);
-+		if (in->max_size_bits &&
-+		    size_pot(in->max_size_bits) - available < sizeof packet.data &&
-+		    available >= WL_MAX_MESSAGE_SIZE)
++		/* Dispatch a batch as soon as even the longest legal message
++		 * fits. A partial message stays in the ring for the next read. */
++		if (available >= WL_MAX_MESSAGE_SIZE)
 +			return available;
 +		int ret = port_receive(connection->fd, &packet);
-+		if (!ret || (ret < 0 && errno == EAGAIN && available))
++		if (!ret)
++			return available > initial ? available : 0;
++		if (ret < 0 && errno == EAGAIN && available)
 +			return available;
 +		if (ret < 0)
  			return -1;
@@ -543,7 +558,15 @@
  	int terminate_efd;
  	struct wl_event_source *term_source;
  
-@@ -599,8 +582,8 @@
+@@ -404,1 +387,6 @@
+-		if (len == 0 || (len < 0 && errno != EAGAIN)) {
++		/* Aether signals an orderly disconnect with an empty packet. */
++		if (!len && !wl_connection_pending_input(connection)) {
++			wl_client_destroy(client);
++			return 1;
++		}
++		if (len == 0 || (len < 0 && errno != EAGAIN)) {
+@@ -599,8 +587,8 @@
  	if (!client->source)
  		goto err_client;
  
@@ -594,6 +617,17 @@
  
  	if (display->term_source == NULL)
  		goto err_term_source;
+@@ -1331,7 +1317,9 @@
+ 	display->global_filter = NULL;
+ 	display->global_filter_data = NULL;
+-	display->max_buffer_size = WL_BUFFER_DEFAULT_MAX_SIZE;
++	/* A full IPC queue may temporarily defer a flush. Use libwayland's
++	 * dynamic default unless the compositor sets its own output limit. */
++	display->max_buffer_size = 0;
+ 
+ 	wl_array_init(&display->additional_shm_formats);
+ 
+ 	return display;
 @@ -1339,6 +1325,7 @@
  err_term_source:
  	close(display->terminate_efd);

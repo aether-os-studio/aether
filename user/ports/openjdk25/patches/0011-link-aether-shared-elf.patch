@@ -1,0 +1,14 @@
+--- a/make/autoconf/flags-cflags.m4
++++ b/make/autoconf/flags-cflags.m4
+@@ -53,4 +53,11 @@
+       SET_SHARED_LIBRARY_NAME='-Wl,-install_name,@rpath/[$]1'
+ 
++    elif test "x$OPENJDK_TARGET_OS" = xaether; then
++      # Clang's freestanding ELF driver does not forward -shared.
++      SHARED_LIBRARY_FLAGS='-Wl,-shared,-z,relro,-z,now'
++      SET_EXECUTABLE_ORIGIN=''
++      SET_SHARED_LIBRARY_ORIGIN=''
++      SET_SHARED_LIBRARY_NAME='-Wl,-soname=[$]1'
++
+     elif test "x$OPENJDK_TARGET_OS" = xaix; then
+       # Linking is different on aix

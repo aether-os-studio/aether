@@ -404,9 +404,9 @@ def weston_main(argv):
                 offset = (y * width + x) * 3
                 actual = tuple(pixels[offset:offset + 3])
                 if actual != expected:
-                    print(f"Weston pixel ({x}, {y}) was {actual}, expected {expected}")
+                    print(f"Scanout pixel ({x}, {y}) was {actual}, expected {expected}")
                     return 1
-    print(f"Weston presented all four SHM color bands at {width}x{height}")
+    print(f"Verified all four color bands at {width}x{height}")
     return 0
 
 
@@ -653,7 +653,42 @@ def markers_main(argv):
     return 0
 
 
+def pcm_main(argv):
+    import array
+    import wave
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("recording", type=Path)
+    options = parser.parse_args(argv)
+    with wave.open(str(options.recording), "rb") as stream:
+        if stream.getsampwidth() != 2 or stream.getnchannels() != 2:
+            raise ValueError("Expected stereo 16-bit PCM")
+        samples = array.array("h", stream.readframes(stream.getnframes()))
+        rate = stream.getframerate()
+    if sys.byteorder != "little":
+        samples.byteswap()
+    # The probe alternates polarity every 32 input frames at 48 kHz.
+    # Count transitions after resampling, ignoring quiet launch/exit frames.
+    for channel in (samples[::2], samples[1::2]):
+        active = [v > 0 for v in channel if abs(v) > 500]
+        edges = sum(a != b for a, b in zip(active, active[1:]))
+        if len(active) < rate * 0.85 or not 1400 <= edges <= 1600:
+            raise ValueError(f"Unexpected PCM output ({len(active)} active frames, {edges} transitions)")
+    print(f"Verified stereo output at {rate} Hz")
+    return 0
+
+
+def sdl3_main(argv):
+    parser = argparse.ArgumentParser(description="Check SDL3 video and audio output")
+    parser.add_argument("--recording", required=True)
+    parser.add_argument("screendump")
+    options = parser.parse_args(argv)
+    return pcm_main([options.recording]) or weston_main([options.screendump])
+
+
 CHECKERS = {
+    "sdl3": sdl3_main,
+    "pcm": pcm_main,
     "ext2": ext2_main,
     "display": display_main,
     "fbcon": fbcon_main,

@@ -424,13 +424,7 @@ _Noreturn void exit(int status) {
     _exit(status);
 }
 
-int port_start(const struct aether_bootstrap *boot,
-               int (*entry)(int, char **, char **)) {
-    if (port_thread_init(boot))
-        return AETHER_FAULT;
-    if (boot->version != AETHER_BOOT_VERSION || boot->devices || boot->ddi ||
-        !boot->endpoint || !boot->argument_count)
-        return AETHER_INVALID;
+static int process_info(const struct aether_bootstrap *boot) {
     struct aether_program_info info;
     if (aether_program_info(boot->self, &info))
         return AETHER_FAULT;
@@ -440,6 +434,42 @@ int port_start(const struct aether_bootstrap *boot,
     char *last = strrchr(name, '/');
     program_invocation_short_name = last ? last + 1 : name;
     environ = (void *)(uintptr_t)boot->envp;
+    return AETHER_OK;
+}
+
+/* A native executable may load a ported library after startup. Its runtime
+ * owns the inherited capabilities and TLS. Create a separate descriptor
+ * table for the adapter without consuming the startup record twice. */
+static bool attached;
+
+__attribute__((constructor)) static void attach_runtime(void) {
+    if (port_pid)
+        return;
+    const struct aether_bootstrap *boot = aether_entry_bootstrap();
+    if (!boot || !boot->argument_count || process_info(boot))
+        return;
+    struct aether_bootstrap local = *boot;
+    local.startup = AETHER_INVALID_HANDLE;
+    if (port_io_init(&local))
+        port_close_all();
+    else
+        attached = true;
+}
+
+__attribute__((destructor)) static void detach_runtime(void) {
+    if (attached)
+        port_close_all();
+}
+
+int port_start(const struct aether_bootstrap *boot,
+               int (*entry)(int, char **, char **)) {
+    if (port_thread_init(boot))
+        return AETHER_FAULT;
+    if (boot->version != AETHER_BOOT_VERSION || boot->devices || boot->ddi ||
+        !boot->endpoint || !boot->argument_count)
+        return AETHER_INVALID;
+    if (process_info(boot))
+        return AETHER_FAULT;
     if (port_io_init(boot))
         return AETHER_INVALID;
     start_modules(boot);

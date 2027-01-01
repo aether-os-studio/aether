@@ -1,0 +1,218 @@
+--- a/make/autoconf/build-aux/config.sub
++++ b/make/autoconf/build-aux/config.sub
+@@ -29,6 +29,14 @@
+ 
+ DIR=`dirname $0`
+ 
++# Aether is not recognized by older versions of GNU config.sub.
++case "$1" in
++  x86_64-aether | x86_64-*-aether)
++    echo x86_64-unknown-aether
++    exit 0
++    ;;
++esac
++
+ # Allow wsl
+ if echo $* | grep pc-wsl >/dev/null ; then
+     echo $*
+--- a/make/autoconf/platform.m4
++++ b/make/autoconf/platform.m4
+@@ -186,6 +186,10 @@
+ AC_DEFUN([PLATFORM_EXTRACT_VARS_FROM_OS],
+ [
+   case "$1" in
++    aether)
++      VAR_OS=aether
++      VAR_OS_TYPE=aether
++      ;;
+     *linux*)
+       VAR_OS=linux
+       VAR_OS_TYPE=unix
+--- a/make/autoconf/flags-cflags.m4
++++ b/make/autoconf/flags-cflags.m4
+@@ -452,6 +452,9 @@
+   if test "x$OPENJDK_TARGET_OS" = xlinux; then
+     CFLAGS_OS_DEF_JVM="-DLINUX -D_FILE_OFFSET_BITS=64"
+     CFLAGS_OS_DEF_JDK="-D_GNU_SOURCE -D_REENTRANT -D_FILE_OFFSET_BITS=64"
++  elif test "x$OPENJDK_TARGET_OS" = xaether; then
++    CFLAGS_OS_DEF_JVM="-DAETHER -D__aether__"
++    CFLAGS_OS_DEF_JDK="-D__aether__"
+   elif test "x$OPENJDK_TARGET_OS" = xmacosx; then
+     CFLAGS_OS_DEF_JVM="-D_ALLBSD_SOURCE -D_DARWIN_C_SOURCE -D_XOPEN_SOURCE"
+     CFLAGS_OS_DEF_JDK="-D_ALLBSD_SOURCE -D_DARWIN_UNLIMITED_SELECT"
+@@ -504,7 +507,9 @@
+ 
+   #### TOOLCHAIN DEFINES
+ 
+-  if test "x$TOOLCHAIN_TYPE" = xgcc; then
++  if test "x$OPENJDK_TARGET_OS" = xaether; then
++    ALWAYS_DEFINES_JVM=""
++  elif test "x$TOOLCHAIN_TYPE" = xgcc; then
+     ALWAYS_DEFINES_JVM="-D_GNU_SOURCE -D_REENTRANT"
+   elif test "x$TOOLCHAIN_TYPE" = xclang; then
+     ALWAYS_DEFINES_JVM="-D_GNU_SOURCE"
+--- a/src/hotspot/share/utilities/globalDefinitions_gcc.hpp
++++ b/src/hotspot/share/utilities/globalDefinitions_gcc.hpp
+@@ -32,5 +32,12 @@
+ // declarations and a few frequently used utility functions.
+ 
++#ifdef AETHER
++#include "aetherIO.hpp"
++#ifndef alloca
++#define alloca(size) __builtin_alloca(size)
++#endif
++#else
+ #include <alloca.h>
++#endif
+ #include <ctype.h>
+ #include <inttypes.h>
+@@ -53,7 +60,9 @@
+ #include <math.h>
+ #include <time.h>
++#ifndef AETHER
+ #include <fcntl.h>
+ #include <dlfcn.h>
+ #include <pthread.h>
++#endif
+ 
+ #include <limits.h>
+@@ -75,5 +84,5 @@
+ #if defined(__APPLE__)
+ inline int g_isnan(double f) { return isnan(f); }
+-#elif defined(LINUX) || defined(_ALLBSD_SOURCE) || defined(_AIX)
++#elif defined(LINUX) || defined(_ALLBSD_SOURCE) || defined(_AIX) || defined(AETHER)
+ inline int g_isnan(float  f) { return isnan(f); }
+ inline int g_isnan(double f) { return isnan(f); }
+--- a/src/hotspot/share/runtime/thread.hpp
++++ b/src/hotspot/share/runtime/thread.hpp
+@@ -115,7 +115,9 @@
+  private:
+ 
+   // Current thread is maintained as a thread-local variable
++#ifndef AETHER
+   static THREAD_LOCAL Thread* _thr_current;
++#endif
+ 
+   // On AArch64, the high order 32 bits are used by a "patching epoch" number
+   // which reflects if this thread has executed the required fences, after
+@@ -662,7 +664,11 @@
+ }
+ 
+ inline Thread* Thread::current_or_null() {
++#ifdef AETHER
++  return ThreadLocalStorage::thread();
++#else
+   return _thr_current;
++#endif
+ }
+ 
+ inline Thread* Thread::current_or_null_safe() {
+--- a/src/hotspot/share/runtime/thread.cpp
++++ b/src/hotspot/share/runtime/thread.cpp
+@@ -52,7 +52,9 @@
+ #include "jfr/jfr.hpp"
+ #endif
+ 
++#ifndef AETHER
+ THREAD_LOCAL Thread* Thread::_thr_current = nullptr;
++#endif
+ 
+ // ======= Thread ========
+ // Base class for all threads: VMThread, WatcherThread, ConcurrentMarkSweepThread,
+@@ -174,8 +176,10 @@
+ }
+ 
+ void Thread::initialize_thread_current() {
++#ifndef AETHER
+   assert(_thr_current == nullptr, "Thread::current already initialized");
+   _thr_current = this;
++#endif
+   assert(ThreadLocalStorage::thread() == nullptr, "ThreadLocalStorage::thread already initialized");
+   ThreadLocalStorage::set_thread(this);
+   assert(Thread::current() == ThreadLocalStorage::thread(), "TLS mismatch!");
+@@ -183,7 +187,14 @@
+ 
+ void Thread::clear_thread_current() {
+   assert(Thread::current() == ThreadLocalStorage::thread(), "TLS mismatch!");
++#ifdef AETHER
++  Thread* current = ThreadLocalStorage::thread();
++  if (current != nullptr && current->osthread() != nullptr) {
++    current->osthread()->remove_fault_handler();
++  }
++#else
+   _thr_current = nullptr;
++#endif
+   ThreadLocalStorage::set_thread(nullptr);
+ }
+ 
+@@ -195,6 +206,11 @@
+   address base;
+   size_t size;
+   os::current_stack_base_and_size(&base, &size);
++#ifdef AETHER
++  if (base == nullptr) {
++    return;
++  }
++#endif
+   set_stack_base(base);
+   set_stack_size(size);
+ 
+--- a/src/hotspot/share/utilities/forbiddenFunctions.hpp
++++ b/src/hotspot/share/utilities/forbiddenFunctions.hpp
+@@ -40,7 +40,7 @@
+ 
+ #ifdef _WINDOWS
+ #include "forbiddenFunctions_windows.hpp"
+-#else
++#elif !defined(AETHER)
+ #include "forbiddenFunctions_posix.hpp"
+ #endif
+ 
+@@ -53,7 +53,9 @@
+ FORBID_IMPORTED_NORETURN_C_FUNCTION(void _Exit(int), "use os::exit")
+ 
+ // Windows puts _exit in <stdlib.h>, POSIX in <unistd.h>.
++#ifndef AETHER
+ FORBID_IMPORTED_NORETURN_C_FUNCTION(void _exit(int), "use os::exit")
++#endif
+ 
+ FORBID_IMPORTED_C_FUNCTION(char* strerror(int), "use os::strerror");
+ FORBID_IMPORTED_C_FUNCTION(char* strtok(char*, const char*), "use strtok_r");
+--- a/make/hotspot/lib/CompileJvm.gmk
++++ b/make/hotspot/lib/CompileJvm.gmk
+@@ -57,6 +57,10 @@
+         -I$(TOPDIR)/src/hotspot/os/$(HOTSPOT_TARGET_OS) \
+         -I$(TOPDIR)/src/hotspot/os/$(HOTSPOT_TARGET_OS_TYPE) \
+         #
++
++ifeq ($(call isTargetOs, aether), true)
++  JVM_LIBS += -l:libaether-c.so.1 -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1
++endif
+ 
+ JVM_LIBS += \
+     $(JVM_LIBS_FEATURES) \
+--- a/src/hotspot/share/prims/jni.cpp
++++ b/src/hotspot/share/prims/jni.cpp
+@@ -3788,6 +3788,12 @@
+   // be set in order for the Safepoint code to deal with it correctly.
+   thread->set_thread_state(_thread_in_vm);
+   thread->record_stack_base_and_size();
++#ifdef AETHER
++  if (thread->stack_size() == 0) {
++    thread->smr_delete();
++    return JNI_ERR;
++  }
++#endif
+   thread->initialize_thread_current();
+   thread->register_thread_stack_with_NMT();
+   MACOS_AARCH64_ONLY(thread->init_wx());
+@@ -3944,6 +3950,9 @@
+   // maintenance work?)
+   thread->exit(false, JavaThread::jni_detach);
+   thread->unregister_thread_stack_with_NMT();
++#ifdef AETHER
++  Thread::clear_thread_current();
++#endif
+   thread->smr_delete();
+ 
+   // Go to the execute mode, the initial state of the thread on creation.

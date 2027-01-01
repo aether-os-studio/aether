@@ -3,7 +3,7 @@ cp -R "$src/." upstream/
 patch -s -d upstream -p1 <"$recipe/native.patch"
 patch -s -d upstream/src/egl/eglut -p1 <"$recipe/eglut.patch"
 cp "$recipe/eglut-wayland.c" upstream/src/egl/eglut/eglut_wayland.c
-entry_flags="['-Wl,-pie,--no-dynamic-linker,--gc-sections,--defsym=port_main=main', '$lib/port-start.o', '$lib/port-entry.o']"
+entry_flags="['-Wl,-pie,--gc-sections,--defsym=port_main=main', '$lib/port-start.o', '$lib/port-entry.o']"
 . "$tools_dir/meson-media.sh"
 metadata gl 1.2 "-L$lib -l:libGL.so.1"
 metadata glx 1.4 "-L$lib -l:libGL.so.1"

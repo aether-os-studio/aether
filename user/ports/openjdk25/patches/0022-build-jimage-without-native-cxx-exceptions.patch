@@ -1,0 +1,8 @@
+--- a/make/modules/java.base/lib/CoreLibraries.gmk
++++ b/make/modules/java.base/lib/CoreLibraries.gmk
+@@ -115,4 +115,5 @@
+ $(eval $(call SetupJdkLibrary, BUILD_LIBJIMAGE, \
+     NAME := jimage, \
++    CXXFLAGS_aether := -fno-exceptions -fno-rtti, \
+     LINK_TYPE := C++, \
+     OPTIMIZATION := LOW, \

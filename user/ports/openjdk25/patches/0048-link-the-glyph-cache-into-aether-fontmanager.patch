@@ -1,0 +1,19 @@
+--- a/make/modules/java.desktop/lib/ClientLibraries.gmk
++++ b/make/modules/java.desktop/lib/ClientLibraries.gmk
+@@ -388,6 +388,8 @@
+ endif
+ 
+ ifeq ($(call isTargetOs, aether), true)
++  LIBFONTMANAGER_EXTRA_FILES := $(TOPDIR)/src/$(MODULE)/share/native/common/font/AccelGlyphCache.c
++  LIBFONTMANAGER_EXTRA_HEADER_DIRS += common/awt/debug
+   LIBFONTMANAGER_PLATFORM_HEADERS += $(TOPDIR)/src/$(MODULE)/unix/native/libawt/java2d
+ endif
+ 
+@@ -411,6 +413,7 @@
+     CFLAGS_windows = -DCC_NOEX, \
+     EXTRA_HEADER_DIRS := $(LIBFONTMANAGER_EXTRA_HEADER_DIRS) $(LIBFONTMANAGER_PLATFORM_HEADERS), \
+     EXTRA_SRC := $(LIBFONTMANAGER_EXTRA_SRC), \
++    EXTRA_FILES := $(LIBFONTMANAGER_EXTRA_FILES), \
+     DISABLED_WARNINGS_gcc := $(HARFBUZZ_DISABLED_WARNINGS_gcc), \
+     DISABLED_WARNINGS_CXX_gcc := $(HARFBUZZ_DISABLED_WARNINGS_CXX_gcc), \
+     DISABLED_WARNINGS_clang := $(HARFBUZZ_DISABLED_WARNINGS_clang), \

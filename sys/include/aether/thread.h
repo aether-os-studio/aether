@@ -96,6 +96,25 @@ struct aether_registers {
 #define AETHER_X86_SEGMENTS_REGISTER 16
 #define AETHER_X86_DATA_SEGMENTS_REGISTER 17
 
+enum aether_x86_register {
+    AETHER_X86_RAX,
+    AETHER_X86_RBX,
+    AETHER_X86_RCX,
+    AETHER_X86_RDX,
+    AETHER_X86_RSI,
+    AETHER_X86_RDI,
+    AETHER_X86_RBP,
+    AETHER_X86_R8,
+    AETHER_X86_R9,
+    AETHER_X86_R10,
+    AETHER_X86_R11,
+    AETHER_X86_R12,
+    AETHER_X86_R13,
+    AETHER_X86_R14,
+    AETHER_X86_R15,
+    AETHER_X86_GS_BASE
+};
+
 struct aether_thread_info {
     uint64_t identifier;
     uint64_t runtime_ns;

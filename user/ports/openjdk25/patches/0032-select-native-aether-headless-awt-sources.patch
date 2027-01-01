@@ -1,0 +1,82 @@
+--- a/make/modules/java.desktop/lib/AwtLibraries.gmk
++++ b/make/modules/java.desktop/lib/AwtLibraries.gmk
+@@ -48,7 +48,9 @@
+ ################################################################################
+ 
++AETHER_AWT_UNIX := $(TOPDIR)/src/$(MODULE)/unix/native
++
+ LIBAWT_EXTRA_SRC := \
+     common/awt/debug \
+-    $(TOPDIR)/src/$(MODULE)/$(OPENJDK_TARGET_OS_TYPE)/native/common/awt \
++    $(if $(filter aether,$(OPENJDK_TARGET_OS)),$(AETHER_AWT_UNIX),$(TOPDIR)/src/$(MODULE)/$(OPENJDK_TARGET_OS_TYPE)/native)/common/awt \
+     #
+ 
+@@ -58,9 +60,9 @@
+       $(TOPDIR)/src/$(MODULE)/share/native/common/font \
+       $(TOPDIR)/src/$(MODULE)/share/native/common/java2d/opengl \
+-      $(TOPDIR)/src/$(MODULE)/$(OPENJDK_TARGET_OS_TYPE)/native/common/awt/systemscale \
++      $(if $(filter aether,$(OPENJDK_TARGET_OS)),$(AETHER_AWT_UNIX),$(TOPDIR)/src/$(MODULE)/$(OPENJDK_TARGET_OS_TYPE)/native)/common/awt/systemscale \
+       #
+ endif
+ 
+-ifeq ($(call isTargetOs, linux macosx aix), true)
++ifeq ($(call isTargetOs, linux macosx aix aether), true)
+   LIBAWT_EXCLUDE_FILES += awt_Font.c CUPSfuncs.c fontpath.c X11Color.c
+ endif
+@@ -87,4 +89,10 @@
+     #
+ 
++ifeq ($(call isTargetOs, aether), true)
++  LIBAWT_EXTRA_FILES += $(AETHER_AWT_UNIX)/libawt/awt/initIDs.c
++  LIBAWT_EXTRA_HEADER_DIRS += $(AETHER_AWT_UNIX)/common/awt \
++      $(AETHER_AWT_UNIX)/common/awt/utility $(AETHER_AWT_UNIX)/libawt/java2d
++endif
++
+ LIBAWT_CFLAGS := -D__MEDIALIB_OLD_NAMES -D__USE_J2D_NAMES -DMLIB_NO_LIBSUNMATH
+ 
+@@ -114,4 +122,6 @@
+ $(eval $(call SetupJdkLibrary, BUILD_LIBAWT, \
+     NAME := awt, \
++    EXTRA_FILES := $(LIBAWT_EXTRA_FILES), \
++    LIBS_aether := -l:libaether-c.so.1 -l:libm.so.1 -l:libsys.so.1, \
+     EXTRA_SRC := $(LIBAWT_EXTRA_SRC), \
+     EXCLUDE_FILES := $(LIBAWT_EXCLUDE_FILES), \
+@@ -169,5 +179,5 @@
+       common/font \
+       common/java2d \
+-      $(TOPDIR)/src/$(MODULE)/$(OPENJDK_TARGET_OS_TYPE)/native/common/awt \
++      $(if $(filter aether,$(OPENJDK_TARGET_OS)),$(AETHER_AWT_UNIX),$(TOPDIR)/src/$(MODULE)/$(OPENJDK_TARGET_OS_TYPE)/native)/common/awt \
+       #
+ 
+@@ -193,4 +203,10 @@
+   # --whole-archive linker option. The duplicate objects in different
+   # static libraries cause linking errors due to duplicate symbols.
++  ifeq ($(call isTargetOs, aether), true)
++    LIBAWT_HEADLESS_EXTRA_SRC += $(AETHER_AWT_UNIX)/libawt_headless
++    LIBAWT_HEADLESS_EXCLUDE_FILES += CUPSfuncs.c fontpath.c X11Color.c awt_Font.c
++    LIBAWT_HEADLESS_EXTRA_HEADER_DIRS += $(AETHER_AWT_UNIX)/common/awt \
++        $(AETHER_AWT_UNIX)/libawt/java2d
++  endif
+   LIBAWT_HEADLESS_STATIC_EXCLUDE_OBJS := systemScale.o
+ 
+@@ -202,4 +218,5 @@
+   $(eval $(call SetupJdkLibrary, BUILD_LIBAWT_HEADLESS, \
+       NAME := awt_headless, \
++      LIBS_aether := -l:libaether-c.so.1 -l:libm.so.1 -l:libsys.so.1, \
+       EXTRA_SRC := $(LIBAWT_HEADLESS_EXTRA_SRC), \
+       EXCLUDES := medialib opengl, \
+@@ -441,6 +458,14 @@
+ endif
+ 
++ifeq ($(call isTargetOs, aether), true)
++  LIBJAWT_EXTRA_SRC := $(AETHER_AWT_UNIX)/libjawt
++  LIBJAWT_EXTRA_HEADER_DIRS += $(AETHER_AWT_UNIX)/common/awt
++  LIBJAWT_CFLAGS += -DHEADLESS
++endif
++
+ $(eval $(call SetupJdkLibrary, BUILD_LIBJAWT, \
+     NAME := jawt, \
++    EXTRA_SRC := $(LIBJAWT_EXTRA_SRC), \
++    JDK_LIBS_aether := libawt, \
+     EXCLUDE_SRC_PATTERNS := $(LIBJAWT_EXCLUDE_SRC_PATTERNS), \
+     OPTIMIZATION := LOW, \

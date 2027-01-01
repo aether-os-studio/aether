@@ -72,6 +72,7 @@
 #define AETHER_SYS_PROGRAM_THREAD_AT 0x46
 #define AETHER_SYS_PROGRAM_REPLACE 0x49
 #define AETHER_SYS_WAIT_PROGRAMS 0x4a
+#define AETHER_SYS_WAIT_THREAD 0x4b
 
 /* IPC queues and channels: 0x50-0x5f. */
 #define AETHER_SYS_QUEUE_CREATE 0x50
@@ -264,6 +265,9 @@ AETHER_NORETURN void aether_thread_exit(int64_t code);
 AETHER_NORETURN void aether_program_exit(int64_t code);
 int aether_yield(void);
 int aether_thread_info(aether_handle_t thread, struct aether_thread_info *info);
+/* Wait for a thread to exit or the absolute monotonic deadline to arrive.
+ * AETHER_OK means either occurred. Use UINT64_MAX for an indefinite wait. */
+int aether_wait_thread(aether_handle_t thread, uint64_t deadline);
 int aether_thread_set_tls(uint64_t pointer);
 int64_t aether_thread_pointer(uint32_t operation, uint64_t pointer);
 int aether_sync_code(void);

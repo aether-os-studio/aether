@@ -54,6 +54,17 @@ config NETSERVER
 	  host controller, hotplugged RNDIS network devices such as a
 	  phone sharing its connection.
 
+config NGINX
+	bool "Native nginx HTTP/1.1 server"
+	depends on NETSERVER
+
+config APACHEBENCH
+	bool "Native ApacheBench HTTP load generator"
+	depends on NETSERVER
+
+config SQLITE
+	bool "Native SQLite library and SQL command"
+
 config SOUND
 	bool "Sound drivers"
 	default y
@@ -157,6 +168,28 @@ config DASH
 	bool "dash interactive shell"
 	depends on PORTS
 	default y
+endmenu
+
+menu "Java"
+
+config JAVA
+	bool "OpenJDK 25 with HotSpot C1 and C2"
+	depends on ARCH_X86_64
+
+config LWJGL
+	bool "LWJGL core, STB, graphics and audio bindings"
+	depends on JAVA
+
+config JNA
+	bool "Java Native Access (JNA) native dispatch library"
+	depends on JAVA
+	default y if LWJGL
+
+config SDL3
+	bool "SDL3 with Aether display, Wayland and PipeWire"
+	depends on LWJGL
+	default y
+
 endmenu
 
 menu "Multimedia"

@@ -6,6 +6,7 @@
 
 #define AETHER_NET_VERSION UINT32_C(0x4e450001)
 #define AETHER_NET_TRANSFER_MAX 65536U
+#define AETHER_NET_WINDOW_MAX (4U * 1024U * 1024U)
 #define AETHER_NET_READABLE 1U
 #define AETHER_NET_WRITABLE 2U
 #define AETHER_NET_ERROR 4U
@@ -17,6 +18,7 @@
 #define AETHER_NET_READ_HANGUP 256U
 #define AETHER_NET_REPLY_STATE 512U
 #define AETHER_NET_EOF 1024U
+#define AETHER_NET_SHARED 2048U
 #define AETHER_NET_STATE_SHIFT 12U
 #define AETHER_NET_HOPLIMIT_SHIFT 24U
 #define AETHER_NET_TCP 1U
@@ -78,7 +80,12 @@ enum aether_net_operation {
     AETHER_NET_WIFI_CLOSE,
     AETHER_NET_WIFI_EVENT,
     AETHER_NET_WIFI_LINK,
-    AETHER_NET_GET_OPTION
+    AETHER_NET_GET_OPTION,
+    /* Attach a single read/write capability to a session. Subsequent TCP
+     * SEND/RECEIVE requests set AETHER_NET_SHARED and put the offset in value.
+     */
+    AETHER_NET_ATTACH,
+    AETHER_NET_DISCONNECT
 };
 
 #define AETHER_NET_CONTROL_SERVICE "net/control"
@@ -114,7 +121,14 @@ struct aether_net_control {
 _Static_assert(sizeof(struct aether_net_control) == AETHER_IPC_CONTROL_SIZE,
                "network control must fit in an IPC completion");
 
-#define AETHER_NET_INTERFACE_WIRELESS 4U
+enum aether_net_interface_flags {
+    AETHER_NET_INTERFACE_UP = 1U,
+    AETHER_NET_INTERFACE_LINK_UP = 2U,
+    AETHER_NET_INTERFACE_WIRELESS = 4U,
+    AETHER_NET_INTERFACE_LOOPBACK = 8U,
+    AETHER_NET_INTERFACE_MULTICAST = 16U,
+    AETHER_NET_INTERFACE_BROADCAST = 32U,
+};
 
 struct aether_net_interface {
     uint32_t index;

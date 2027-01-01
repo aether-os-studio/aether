@@ -415,9 +415,235 @@
  #include <wchar.h>
  #include <locale.h>
  #include <errno.h>
-@@ -3025,6 +3026,9 @@
+@@ -100,6 +101,7 @@
+ #define MODE_IRM		0x00000020
+ #define MODE_DELETE_SENDS_DEL	0x00000040
+ #define MODE_ALT_SENDS_ESC	0x00000080
++#define MODE_BRACKETED_PASTE	0x00000100
+ 
+ union utf8_char {
+ 	unsigned char byte[4];
+@@ -439,6 +441,11 @@
+ 	char *title;
+ 	union utf8_char *data;
+ 	struct task io_task;
++	struct task paste_task;
++	int paste_fd;
++	bool paste_started, paste_bracketed;
++	struct wl_array pending_input;
++	size_t input_offset;
+ 	char *tab_ruler;
+ 	struct attr *data_attr;
+ 	struct attr curr_attr;
+@@ -939,6 +946,37 @@
+ 			      terminal->color_table[index].a);
+ }
+ 
++/* The source and the receiver may run on the same display loop. Do not
++ * block that loop when a selection fills a pipe. */
++struct selection_write {
++	struct task task;
++	struct display *display;
++	int fd;
++	char *text;
++	size_t size, offset;
++};
++
++static void
++selection_send(struct task *task, uint32_t events)
++{
++	struct selection_write *out = container_of(task, struct selection_write, task);
++	while (out->offset < out->size) {
++		ssize_t n = write(out->fd, out->text + out->offset,
++				  out->size - out->offset);
++		if (n < 0 && errno == EINTR)
++			continue;
++		if (n < 0 && errno == EAGAIN)
++			return;
++		if (n <= 0)
++			break;
++		out->offset += n;
++	}
++	display_unwatch_fd(out->display, out->fd);
++	close(out->fd);
++	free(out->text);
++	free(out);
++}
++
+ static void
+ terminal_send_selection(struct terminal *terminal, int fd)
+ {
+@@ -948,9 +986,11 @@
+ 	FILE *fp;
+ 	int len;
+ 
+-	fp = fdopen(fd, "w");
+-	if (fp == NULL){
++	struct selection_write *out = calloc(1, sizeof *out);
++	if (!out || fcntl(fd, F_SETFL, O_NONBLOCK) < 0 ||
++	    !(fp = open_memstream(&out->text, &out->size))) {
+ 		close(fd);
++		free(out);
+ 		return;
+ 	}
+ 	for (row = terminal->selection_start_row; row < terminal->height; row++) {
+@@ -972,6 +1012,11 @@
+ 		}
+ 	}
+ 	fclose(fp);
++	out->fd = fd;
++	out->display = terminal->display;
++	out->task.run = selection_send;
++	display_watch_fd(out->display, fd, POLLOUT, &out->task);
++	selection_send(&out->task, POLLOUT);
+ }
+ 
+ struct glyph_run {
+@@ -1170,10 +1215,59 @@
+ }
+ 
+ static void
++terminal_flush_input(struct terminal *terminal)
++{
++	struct wl_array *queue = &terminal->pending_input;
++
++	while (terminal->input_offset < queue->size) {
++		ssize_t n = write(terminal->master,
++				  (char *)queue->data + terminal->input_offset,
++				  queue->size - terminal->input_offset);
++		if (n < 0 && errno == EINTR)
++			continue;
++		if (n < 0 && errno == EAGAIN)
++			return;
++		if (n <= 0)
++			break;
++		terminal->input_offset += n;
++	}
++	terminal->input_offset = 0;
++	wl_array_release(queue);
++	wl_array_init(queue);
++}
++
++static void
++terminal_watch_input(struct terminal *terminal)
++{
++	display_unwatch_fd(terminal->display, terminal->master);
++	display_watch_fd(terminal->display, terminal->master,
++			 POLLIN | POLLHUP | (terminal->pending_input.size ? POLLOUT : 0),
++			 &terminal->io_task);
++}
++
++static void
+ terminal_write(struct terminal *terminal, const char *data, size_t length)
+ {
+-	if (write(terminal->master, data, length) < 0)
+-		abort();
++	bool queued = terminal->pending_input.size != 0;
++	if (!queued && length) {
++		ssize_t n = write(terminal->master, data, length);
++		if (n > 0) {
++			terminal->send_cursor_position = 1;
++			data += n;
++			length -= n;
++		}
++	}
++	if (!length)
++		return;
++	char *dest = wl_array_add(&terminal->pending_input, length);
++	if (!dest)
++		return;
++	memcpy(dest, data, length);
++	if (!queued) {
++		terminal_flush_input(terminal);
++		if (terminal->pending_input.size)
++			terminal_watch_input(terminal);
++	}
+ 	terminal->send_cursor_position = 1;
+ }
+ 
+@@ -1255,6 +1349,10 @@
+ 		case 1039:   /* altSendsEscape */
+ 			if (sr)	terminal->mode |=  MODE_ALT_SENDS_ESC;
+ 			else	terminal->mode &= ~MODE_ALT_SENDS_ESC;
++			break;
++		case 2004:
++			if (sr)	terminal->mode |= MODE_BRACKETED_PASTE;
++			else	terminal->mode &= ~MODE_BRACKETED_PASTE;
+ 			break;
+ 		case 1049:   /* rmcup/smcup, alternate screen */
+ 			/* Ignore.  Should be possible to implement,
+@@ -2298,12 +2396,49 @@
+ }
+ 
+ static void
++paste_read(struct task *task, uint32_t events)
++{
++	struct terminal *terminal = container_of(task, struct terminal, paste_task);
++	char data[4096];
++	ssize_t n = read(terminal->paste_fd, data, sizeof data);
++
++	if (n < 0 && (errno == EAGAIN || errno == EINTR))
++		return;
++	if (n > 0) {
++		if (terminal->paste_bracketed && !terminal->paste_started) {
++			terminal_write(terminal, "\033[200~", 6);
++			terminal->paste_started = true;
++		}
++		terminal_write(terminal, data, n);
++		return;
++	}
++	if (terminal->paste_started)
++		terminal_write(terminal, "\033[201~", 6);
++	display_unwatch_fd(terminal->display, terminal->paste_fd);
++	close(terminal->paste_fd);
++	terminal->paste_fd = -1;
++}
++
++static void
+ terminal_paste(struct terminal *terminal, struct input *input)
+ {
+-	input_receive_selection_data_to_fd(input,
+-					   "text/plain;charset=utf-8",
+-					   terminal->master);
+-
++	const char *type = "text/plain;charset=utf-8";
++	int fds[2];
++
++	if (terminal->paste_fd >= 0)
++		return;
++
++	/* The selection is sent asynchronously. Close the bracket at EOF. */
++	if (pipe2(fds, O_CLOEXEC) < 0)
++		return;
++	terminal->paste_fd = fds[0];
++	terminal->paste_started = false;
++	terminal->paste_bracketed = terminal->mode & MODE_BRACKETED_PASTE;
++	terminal->paste_task.run = paste_read;
++	display_watch_fd(terminal->display, fds[0], POLLIN | POLLHUP,
++			 &terminal->paste_task);
++	input_receive_selection_data_to_fd(input, type, fds[1]);
++	close(fds[1]);
+ }
+ 
+ static void
+@@ -2942,6 +3077,8 @@
+ 	cairo_text_extents_t text_extents;
+ 
+ 	terminal = xzalloc(sizeof *terminal);
++	terminal->paste_fd = -1;
++	wl_array_init(&terminal->pending_input);
+ 	terminal->color_scheme = &DEFAULT_COLORS;
+ 	terminal_init(terminal);
+ 	terminal->margin_top = 0;
+@@ -3024,7 +3161,15 @@
+ terminal_destroy(struct terminal *terminal)
  {
  	display_unwatch_fd(terminal->display, terminal->master);
++	if (terminal->paste_fd >= 0) {
++		display_unwatch_fd(terminal->display, terminal->paste_fd);
++		close(terminal->paste_fd);
++	}
++	wl_array_release(&terminal->pending_input);
  	close(terminal->master);
 +	if (terminal->pace_pipe >= 0)
 +		close(terminal->pace_pipe);
@@ -425,7 +651,7 @@
  
  	cairo_scaled_font_destroy(terminal->font_bold);
  	cairo_scaled_font_destroy(terminal->font_normal);
-@@ -3052,13 +3056,15 @@
+@@ -3052,13 +3197,22 @@
  	char buffer[256];
  	int len;
  
@@ -435,6 +661,13 @@
  		return;
  	}
  
++	if (events & POLLOUT) {
++		terminal_flush_input(terminal);
++		if (!terminal->pending_input.size)
++			terminal_watch_input(terminal);
++		if (!(events & POLLIN))
++			return;
++	}
  	len = read(terminal->master, buffer, sizeof buffer);
 -	if (len < 0) {
 +	if (len < 0 && (errno == EAGAIN || errno == EINTR))
@@ -443,7 +676,7 @@
  		terminal_destroy(terminal);
  		return;
  	}
-@@ -3104,11 +3110,13 @@
+@@ -3104,11 +3258,13 @@
  
  		sigaction(SIGPIPE, &oldact, NULL);
  
@@ -458,7 +691,7 @@
  		fprintf(stderr, "failed to fork and create pty (%s).\n",
  			strerror(errno));
  		return -1;
-@@ -3120,7 +3128,7 @@
+@@ -3120,7 +3276,7 @@
  	fcntl(master, F_SETFL, O_NONBLOCK);
  	terminal->io_task.run = io_handler;
  	display_watch_fd(terminal->display, terminal->master,

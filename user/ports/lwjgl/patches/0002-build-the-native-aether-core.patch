@@ -1,0 +1,144 @@
+--- a/modules/lwjgl/core/src/main/c/common_tools.h
++++ b/modules/lwjgl/core/src/main/c/common_tools.h
+@@ -3,6 +3,13 @@
+  * License terms: https://www.lwjgl.org/license
+  */
+ #pragma once
++
++#ifdef LWJGL_AETHER
++    #include <stdint.h>
++    #include <stdarg.h>
++    #define DISABLE_WARNINGS()
++    #define ENABLE_WARNINGS()
++#endif
+ 
+ #ifdef LWJGL_FREEBSD
+     #include "FreeBSDConfig.h"
+--- a/modules/lwjgl/core/src/main/c/common_tools.c
++++ b/modules/lwjgl/core/src/main/c/common_tools.c
+@@ -128,6 +128,46 @@
+         }
+         return data;
+     }
++#elif defined(LWJGL_AETHER)
++    extern int __cxa_thread_atexit(void (*callback)(void *), void *data, void *module);
++    static _Thread_local EnvData *envData;
++
++    static void disposeEnvData(void *value) {
++        EnvData *data = value;
++        if (data->async && getThreadEnv() != NULL) {
++            detachCurrentThread();
++        }
++        free((void *)data->envCopy);
++        free(data);
++        envData = NULL;
++    }
++
++    static inline void tlsInit(void) {}
++    static inline void tlsDestroy(void) {}
++
++    EnvData *tlsCreateEnvData(void) {
++        JNIEnv *env = getThreadEnv();
++        jboolean async = env == NULL;
++        if (async) {
++            env = attachCurrentThreadAsDaemon();
++        }
++        EnvData *data = createEnvData(async, env);
++        if (__cxa_thread_atexit(disposeEnvData, data, NULL) != 0) {
++            fprintf(stderr, "[LWJGL] Cannot register Aether thread cleanup.");
++            abort();
++        }
++        return envData = data;
++    }
++
++    EnvData *tlsCreateEnvDataWithCopy(JNIEnv *env) {
++        EnvData *data = envData ? envData : tlsCreateEnvData();
++        linkEnvData(data, env);
++        return data;
++    }
++
++    static inline EnvData *tlsGetEnvData(void) {
++        return envData ? envData : tlsCreateEnvData();
++    }
+ #else
+     #include <pthread.h>
+     pthread_key_t envTLS = 0;
+--- a/modules/lwjgl/core/src/main/c/org_lwjgl_system_MemoryUtil.c
++++ b/modules/lwjgl/core/src/main/c/org_lwjgl_system_MemoryUtil.c
+@@ -4,7 +4,9 @@
+  */
+ #include "common_tools.h"
+ 
+-#if defined(LWJGL_WINDOWS)
++#if defined(LWJGL_AETHER)
++    #include <aether/syscall.h>
++#elif defined(LWJGL_WINDOWS)
+     #include "WindowsLWJGL.h"
+ #elif defined(LWJGL_LINUX)
+     #include <unistd.h>
+@@ -42,7 +44,9 @@
+ #endif
+ 
+ static int64_t queryPageSize(void) {
+-#if defined(LWJGL_MACOS) || defined(LWJGL_FREEBSD)
++#if defined(LWJGL_AETHER)
++    return AETHER_PAGE_SIZE;
++#elif defined(LWJGL_MACOS) || defined(LWJGL_FREEBSD)
+     return getpagesize();
+ #elif defined(LWJGL_LINUX)
+     return sysconf(_SC_PAGESIZE);
+--- a/modules/lwjgl/core/src/generated/c/org_lwjgl_system_libc_LibCStdlib.c
++++ b/modules/lwjgl/core/src/generated/c/org_lwjgl_system_libc_LibCStdlib.c
+@@ -9,7 +9,7 @@
+     #define __aligned_alloc(alignment, size) _aligned_malloc(size, alignment)
+     #define __aligned_free _aligned_free
+ #else
+-    #if defined(__USE_ISOC11)
++    #if defined(__USE_ISOC11) || defined(LWJGL_AETHER)
+         #define __aligned_alloc aligned_alloc
+     #else
+         static inline void* __aligned_alloc(size_t alignment, size_t size) {
+--- a/modules/lwjgl/core/src/main/java/org/lwjgl/system/APIUtil.java
++++ b/modules/lwjgl/core/src/main/java/org/lwjgl/system/APIUtil.java
+@@ -124,6 +124,8 @@
+ 
+     public static SharedLibrary apiCreateLibrary(String name) {
+         switch (Platform.get()) {
++            case AETHER:
++                return new org.lwjgl.system.aether.AetherLibrary(name);
+             case FREEBSD:
+                 return new FreeBSDLibrary(name);
+             case LINUX:
+--- a/modules/lwjgl/core/src/generated/c/org_lwjgl_system_MemoryAccessJNI.c
++++ b/modules/lwjgl/core/src/generated/c/org_lwjgl_system_MemoryAccessJNI.c
+@@ -12,7 +12,7 @@
+     }
+     #define __aligned_free _aligned_free
+ #else
+-    #if defined(__USE_ISOC11)
++    #if defined(__USE_ISOC11) || defined(LWJGL_AETHER)
+         #define __aligned_alloc aligned_alloc
+     #else
+         static void* __aligned_alloc(size_t alignment, size_t size) {
+--- a/modules/lwjgl/core/src/templates/kotlin/core/templates/MemoryAccessJNI.kt
++++ b/modules/lwjgl/core/src/templates/kotlin/core/templates/MemoryAccessJNI.kt
+@@ -39,7 +39,7 @@
+     }
+     #define __aligned_free _aligned_free
+ #else
+-    #if defined(__USE_ISOC11)
++    #if defined(__USE_ISOC11) || defined(LWJGL_AETHER)
+         #define __aligned_alloc aligned_alloc
+     #else
+         static void* __aligned_alloc(size_t alignment, size_t size) {
+--- a/modules/lwjgl/core/src/templates/kotlin/core/libc/templates/stdlib.kt
++++ b/modules/lwjgl/core/src/templates/kotlin/core/libc/templates/stdlib.kt
+@@ -16,7 +16,7 @@
+     #define __aligned_alloc(alignment, size) _aligned_malloc(size, alignment)
+     #define __aligned_free _aligned_free
+ #else
+-    #if defined(__USE_ISOC11)
++    #if defined(__USE_ISOC11) || defined(LWJGL_AETHER)
+         #define __aligned_alloc aligned_alloc
+     #else
+         static inline void* __aligned_alloc(size_t alignment, size_t size) {

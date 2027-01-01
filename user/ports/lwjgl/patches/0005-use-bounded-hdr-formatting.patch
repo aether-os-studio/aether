@@ -1,0 +1,17 @@
+--- a/modules/lwjgl/stb/src/main/c/stb_image_write.h
++++ b/modules/lwjgl/stb/src/main/c/stb_image_write.h
+@@ -773,8 +773,12 @@
+ #ifdef __STDC_LIB_EXT1__
+       len = sprintf_s(buffer, sizeof(buffer), "EXPOSURE=          1.0000000000000\n\n-Y %d +X %d\n", y, x);
+ #else
+-      len = sprintf(buffer, "EXPOSURE=          1.0000000000000\n\n-Y %d +X %d\n", y, x);
+-#endif
++      len = snprintf(buffer, sizeof(buffer), "EXPOSURE=          1.0000000000000\n\n-Y %d +X %d\n", y, x);
++#endif
++      if (len < 0 || (size_t)len >= sizeof(buffer)) {
++         STBIW_FREE(scratch);
++         return 0;
++      }
+       s->func(s->context, buffer, len);
+ 
+       for(i=0; i < y; i++)

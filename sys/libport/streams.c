@@ -1,6 +1,7 @@
 #include "port.h"
 #include <stdio.h>
 #include <limits.h>
+#include <sys/param.h>
 
 static FILE standard[] = {{.fd = 0, .pushback = EOF},
                           {.fd = 1, .pushback = EOF},
@@ -207,6 +208,23 @@ int fclose(FILE *file) {
     return result;
 }
 
+static bool refill(FILE *file) {
+    if (file->eof || file->error || ensure_buffer(file))
+        return false;
+    ssize_t count =
+        file->ops.read
+            ? file->ops.read(file->cookie, (char *)file->buffer, file->capacity)
+            : read(file->fd, file->buffer, file->capacity);
+    if (count <= 0) {
+        file->error = count < 0 ? errno : 0;
+        file->eof = !count;
+        return false;
+    }
+    file->length = (size_t)count;
+    file->position = 0;
+    return true;
+}
+
 int fgetc(FILE *file) {
     if (file->writing && fflush(file))
         return EOF;
@@ -215,23 +233,8 @@ int fgetc(FILE *file) {
         file->pushback = EOF;
         return c;
     }
-    if (file->position == file->length) {
-        if (file->eof || file->error)
-            return EOF;
-        if (ensure_buffer(file))
-            return EOF;
-        ssize_t count = file->ops.read
-                            ? file->ops.read(file->cookie, (char *)file->buffer,
-                                             file->capacity)
-                            : read(file->fd, file->buffer, file->capacity);
-        if (count <= 0) {
-            file->error = count < 0 ? errno : 0;
-            file->eof = !count;
-            return EOF;
-        }
-        file->length = (size_t)count;
-        file->position = 0;
-    }
+    if (file->position == file->length && !refill(file))
+        return EOF;
     return file->buffer[file->position++];
 }
 
@@ -261,24 +264,51 @@ char *fgets(char *text, int size, FILE *file) {
 }
 
 ssize_t getline(char **text, size_t *size, FILE *file) {
+    if (!text || !size)
+        return port_error(EINVAL);
+    if (file->writing && fflush(file))
+        return -1;
     size_t length = 0;
     for (;;) {
-        int c = fgetc(file);
-        if (c == EOF)
-            return length ? (ssize_t)length : -1;
-        if (!*text || length + 1 >= *size) {
-            if (length > (SIZE_MAX - 2) / 2)
-                return port_error(ENOMEM);
-            size_t capacity = length ? (length + 1) * 2 : 128;
+        const uint8_t *data;
+        size_t count;
+        uint8_t pushed = (uint8_t)file->pushback;
+        bool have_pushback = file->pushback != EOF;
+        if (have_pushback) {
+            data = &pushed;
+            count = 1;
+        } else {
+            if (file->position == file->length && !refill(file))
+                return length ? (ssize_t)length : -1;
+            data = file->buffer + file->position;
+            count = file->length - file->position;
+        }
+        const uint8_t *newline = memchr(data, '\n', count);
+        if (newline)
+            count = (size_t)(newline - data) + 1;
+        if (count > SSIZE_MAX - length)
+            return port_error(EOVERFLOW);
+        size_t needed = length + count + 1;
+        if (!*text || needed > *size) {
+            size_t capacity = *text && *size > 128 ? *size : 128;
+            if (capacity <= SIZE_MAX / 2)
+                capacity *= 2;
+            if (capacity < needed)
+                capacity = needed;
             char *next = realloc(*text, capacity);
             if (!next)
                 return port_error(ENOMEM);
             *text = next;
             *size = capacity;
         }
-        (*text)[length++] = (char)c;
+        memcpy(*text + length, data, count);
+        length += count;
         (*text)[length] = 0;
-        if (c == '\n')
+        if (have_pushback)
+            file->pushback = EOF;
+        else
+            file->position += count;
+        if (newline)
             return (ssize_t)length;
     }
 }

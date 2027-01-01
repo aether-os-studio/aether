@@ -5,6 +5,7 @@
 #include <arch/thread.h>
 
 static atomic_uint_fast64_t next_identifier = 1;
+static const _Atomic uint32_t exit_source_closed;
 
 static void last_thread_capability(struct resource *resource) {
     thread_stop((struct thread *)resource, AETHER_EXIT_HANDLE_CLOSED, 0);
@@ -38,6 +39,9 @@ static struct thread *allocate_thread(const struct aether_registers *registers,
     thread->registers = *registers;
     resource_init(&thread->resource, AETHER_THREAD, &thread_ops);
     atomic_init(&thread->state, AETHER_THREAD_BLOCKED);
+    atomic_init(&thread->exit_sequence, 0);
+    thread->exited.sequence = &thread->exit_sequence;
+    thread->exited.closed = &exit_source_closed;
     atomic_init(&thread->interrupt_pending, false);
     atomic_init(&thread->cpu, cpu);
     thread->affinity = affinity;

@@ -1,0 +1,21 @@
+--- a/make/common/modules/LauncherCommon.gmk
++++ b/make/common/modules/LauncherCommon.gmk
+@@ -75,4 +75,10 @@
+   $1_MAIN_MODULE := $(MODULE)
+ 
++  ifeq ($(call isTargetOs, aether), true)
++    $1_LDFLAGS += -Wl,-pie,--no-dynamic-linker,-z,now,-z,relro
++    $1_LIBS += $(AETHER_SDK_LIBDIR)/start.o $(AETHER_SDK_LIBDIR)/entry.o \
++        -l:libaether-c.so.1 -l:libsys.so.1
++  endif
++
+   ifneq ($$($1_MAIN_CLASS), )
+     $1_JAVA_ARGS += -Xms8m
+@@ -157,7 +163,4 @@
+       DISABLED_WARNINGS_clang := unused-function, \
+       LDFLAGS := $$($1_LDFLAGS), \
+-      LDFLAGS_aether := -Wl$(COMMA)-pie$(COMMA)--no-dynamic-linker$(COMMA)-z$(COMMA)now$(COMMA)-z$(COMMA)relro, \
+-      LIBS_aether := $(AETHER_SDK_LIBDIR)/start.o $(AETHER_SDK_LIBDIR)/entry.o \
+-          -l:libaether-c.so.1 -l:libsys.so.1, \
+       LDFLAGS_linux := $$(call SET_EXECUTABLE_ORIGIN,/../lib), \
+       LDFLAGS_macosx := $$(call SET_EXECUTABLE_ORIGIN,/../lib), \

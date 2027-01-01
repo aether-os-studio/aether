@@ -1,0 +1,52 @@
+--- a/modules/lwjgl/core/src/main/java/org/lwjgl/system/Configuration.java
++++ b/modules/lwjgl/core/src/main/java/org/lwjgl/system/Configuration.java
+@@ -521,6 +521,7 @@
+     /** Returns the default EGL library names for the current platform. */
+     public static String[] EGL_LIBRARY_NAME_DEFAULTS() {
+         switch (Platform.get()) {
++            case AETHER:
+             case FREEBSD:
+             case LINUX:
+                 return new String[] {"libEGL.so.1"};
+@@ -686,6 +687,7 @@
+     /** Returns the default OpenGL library names for the current platform. */
+     public static String[] OPENGL_LIBRARY_NAME_DEFAULTS() {
+         switch (Platform.get()) {
++            case AETHER:
+             case FREEBSD:
+             case LINUX:
+                 return new String[] {"libGLX.so.0", "libGL.so.1", "libGL.so"};
+@@ -703,6 +705,7 @@
+     /** Returns the default OSMEsa library names for the current platform. */
+     public static String[] OPENGL_OSMESA_LIBRARY_NAME_DEFAULTS() {
+         switch (Platform.get()) {
++            case AETHER:
+             case FREEBSD:
+             case LINUX:
+                 return new String[] {"libOSMesa.so.8", "libOSMesa.so.6", "libOSMesa.so"};
+@@ -779,6 +782,7 @@
+     /** Returns the default OpenGL ES library names for the current platform. */
+     public static String[] OPENGLES_LIBRARY_NAME_DEFAULTS() {
+         switch (Platform.get()) {
++            case AETHER:
+             case FREEBSD:
+             case LINUX:
+                 return new String[] {"libGLESv2.so.2"};
+--- a/modules/lwjgl/opengl/src/main/java/org/lwjgl/opengl/GL.java
++++ b/modules/lwjgl/opengl/src/main/java/org/lwjgl/opengl/GL.java
+@@ -121,6 +121,7 @@
+ 
+     private static boolean isWayland() {
+         switch (Platform.get()) {
++            case AETHER:
+             case FREEBSD:
+             case LINUX:
+                 // The following matches the test GLFW does to enable the Wayland backend.
+@@ -176,6 +177,7 @@
+                     long GetProcAddress = NULL;
+ 
+                     switch (Platform.get()) {
++                        case AETHER:
+                         case FREEBSD:
+                         case LINUX:
+                             GetProcAddress = library.getFunctionAddress("glXGetProcAddress");

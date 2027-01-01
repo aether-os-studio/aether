@@ -1,0 +1,80 @@
+--- a/src/java.base/share/classes/sun/nio/ch/Net.java
++++ b/src/java.base/share/classes/sun/nio/ch/Net.java
+@@ -209,38 +209,40 @@
+     }
+ 
+-    private static final InetAddress ANY_LOCAL_INET4ADDRESS;
+-    private static final InetAddress ANY_LOCAL_INET6ADDRESS;
+-    private static final InetAddress INET4_LOOPBACK_ADDRESS;
+-    private static final InetAddress INET6_LOOPBACK_ADDRESS;
+-    static {
+-        try {
+-            ANY_LOCAL_INET4ADDRESS = inet4FromInt(0);
+-            assert ANY_LOCAL_INET4ADDRESS instanceof Inet4Address
+-                    && ANY_LOCAL_INET4ADDRESS.isAnyLocalAddress();
+-
+-            ANY_LOCAL_INET6ADDRESS = InetAddress.getByAddress(new byte[16]);
+-            assert ANY_LOCAL_INET6ADDRESS instanceof Inet6Address
+-                    && ANY_LOCAL_INET6ADDRESS.isAnyLocalAddress();
+-
+-            INET4_LOOPBACK_ADDRESS = inet4FromInt(0x7f000001);
+-            assert INET4_LOOPBACK_ADDRESS instanceof Inet4Address
+-                    && INET4_LOOPBACK_ADDRESS.isLoopbackAddress();
+-
+-            byte[] bytes = new byte[16];
+-            bytes[15] = 0x01;
+-            INET6_LOOPBACK_ADDRESS = InetAddress.getByAddress(bytes);
+-            assert INET6_LOOPBACK_ADDRESS instanceof Inet6Address
+-                    && INET6_LOOPBACK_ADDRESS.isLoopbackAddress();
+-        } catch (Exception e) {
+-            throw new InternalError(e);
++    private static class Addresses {
++        private static final InetAddress ANY_LOCAL_INET4ADDRESS;
++        private static final InetAddress ANY_LOCAL_INET6ADDRESS;
++        private static final InetAddress INET4_LOOPBACK_ADDRESS;
++        private static final InetAddress INET6_LOOPBACK_ADDRESS;
++        static {
++            try {
++                ANY_LOCAL_INET4ADDRESS = inet4FromInt(0);
++                assert ANY_LOCAL_INET4ADDRESS instanceof Inet4Address
++                        && ANY_LOCAL_INET4ADDRESS.isAnyLocalAddress();
++
++                ANY_LOCAL_INET6ADDRESS = InetAddress.getByAddress(new byte[16]);
++                assert ANY_LOCAL_INET6ADDRESS instanceof Inet6Address
++                        && ANY_LOCAL_INET6ADDRESS.isAnyLocalAddress();
++
++                INET4_LOOPBACK_ADDRESS = inet4FromInt(0x7f000001);
++                assert INET4_LOOPBACK_ADDRESS instanceof Inet4Address
++                        && INET4_LOOPBACK_ADDRESS.isLoopbackAddress();
++
++                byte[] bytes = new byte[16];
++                bytes[15] = 0x01;
++                INET6_LOOPBACK_ADDRESS = InetAddress.getByAddress(bytes);
++                assert INET6_LOOPBACK_ADDRESS instanceof Inet6Address
++                        && INET6_LOOPBACK_ADDRESS.isLoopbackAddress();
++            } catch (Exception e) {
++                throw new InternalError(e);
++            }
+         }
+     }
+ 
+     static InetAddress inet4LoopbackAddress() {
+-        return INET4_LOOPBACK_ADDRESS;
++        return Addresses.INET4_LOOPBACK_ADDRESS;
+     }
+ 
+     static InetAddress inet6LoopbackAddress() {
+-        return INET6_LOOPBACK_ADDRESS;
++        return Addresses.INET6_LOOPBACK_ADDRESS;
+     }
+ 
+@@ -252,7 +254,7 @@
+     static InetAddress anyLocalAddress(ProtocolFamily family) {
+         if (family == StandardProtocolFamily.INET) {
+-            return ANY_LOCAL_INET4ADDRESS;
++            return Addresses.ANY_LOCAL_INET4ADDRESS;
+         } else if (family == StandardProtocolFamily.INET6) {
+-            return ANY_LOCAL_INET6ADDRESS;
++            return Addresses.ANY_LOCAL_INET6ADDRESS;
+         } else {
+             throw new IllegalArgumentException();

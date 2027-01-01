@@ -101,6 +101,25 @@ static void streams(void) {
     CHECK(!fclose(file));
 }
 
+static void channel_pipe(void) {
+    int channel[2], ends[2];
+    CHECK(!port_pair(channel) && !pipe2(ends, O_NONBLOCK));
+    CHECK(port_send(channel[0], "a", 1, ends[1]) == 1);
+    CHECK(!close(ends[1]));
+    char byte;
+    CHECK(read(ends[0], &byte, 1) < 0 && errno == EAGAIN);
+    struct port_packet p;
+    CHECK(port_receive(channel[1], &p) == 1 && p.fd >= 0 && p.size == 1 &&
+          p.data[0] == 'a');
+    CHECK(port_send(channel[1], NULL, 0, p.fd) == 0 && !close(p.fd));
+    CHECK(port_receive(channel[0], &p) == 1 && p.fd >= 0);
+    CHECK(fcntl(p.fd, F_GETFL) & O_NONBLOCK);
+    CHECK(write(p.fd, "b", 1) == 1 && !close(p.fd));
+    CHECK(read(ends[0], &byte, 1) == 1 && byte == 'b');
+    CHECK(read(ends[0], &byte, 1) == 0);
+    CHECK(!close(ends[0]) && !close(channel[0]) && !close(channel[1]));
+}
+
 static void channel_stream(void) {
     int fds[2];
     CHECK(port_pair(fds) == 0);
@@ -190,6 +209,14 @@ static volatile sig_atomic_t fired;
 static void catch_alarm(int sig) { fired = sig; }
 
 static void timers(void) {
+#if defined(__x86_64__)
+    for (unsigned op = AETHER_THREAD_READ_TLS; op <= AETHER_THREAD_READ_AUX;
+         op += 2) {
+        CHECK(aether_thread_pointer(op, 0) ==
+              aether_call6(AETHER_SYS_THREAD_POINTER, op, 0, 0, 0, 0, 0));
+        CHECK(aether_thread_pointer(op, 1) == AETHER_INVALID);
+    }
+#endif
     struct timespec ts;
     CHECK(clock_gettime(123, &ts) == -1 && errno == EINVAL);
     CHECK(nanosleep(&(struct timespec){0, 1000000000}, NULL) == -1 &&
@@ -380,6 +407,7 @@ int port_main(int argc, char **argv, char **envp) {
     CHECK(mkdtemp(temp) && !chdir(temp));
     streams();
     channels();
+    channel_pipe();
     channel_stream();
     abrupt_close();
     images();

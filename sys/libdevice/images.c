@@ -1,4 +1,5 @@
 #include <aether/tree.h>
+#include <aether/library.h>
 #include <aether/syscall.h>
 #include <aether/umalloc.h>
 
@@ -87,4 +88,26 @@ struct aether_image_source tree_images_open(struct tree_images *images,
                                         .open = image_open,
                                         .close = image_close,
                                         .view = image_view};
+}
+
+int aether_tree_library_open(aether_handle_t bus, const char *name,
+                             const char *path,
+                             struct aether_library **library) {
+    return aether_tree_library_open_scoped(bus, name, path, NULL, 0, library);
+}
+
+int aether_tree_library_open_scoped(aether_handle_t bus, const char *name,
+                                    const char *path,
+                                    struct aether_library *const *scope,
+                                    size_t count,
+                                    struct aether_library **library) {
+    struct device_session tree;
+    int status = tree_connect(&tree, bus, name, 0);
+    if (status)
+        return status;
+    struct tree_images images;
+    struct aether_image_source source = tree_images_open(&images, &tree);
+    status = aether_library_open_scoped(&source, path, scope, count, library);
+    device_disconnect(&tree);
+    return status;
 }

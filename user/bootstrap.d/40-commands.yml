@@ -34,7 +34,7 @@ packages:
     labels: [config-BUSYBOX]
     architecture: "@OPTION:arch@"
     from_source: busybox
-    pkgs_required: ["aether-libport"]
+    pkgs_required: ["aether-libport", "aether-libm"]
     build:
       - containerless: true
         environ:

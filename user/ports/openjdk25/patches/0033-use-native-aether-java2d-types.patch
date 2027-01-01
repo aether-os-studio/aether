@@ -1,0 +1,13 @@
+--- a/src/java.desktop/unix/native/libawt/java2d/j2d_md.h
++++ b/src/java.desktop/unix/native/libawt/java2d/j2d_md.h
+@@ -26,5 +26,10 @@
+ #ifndef j2d_md_h_Included
+ #define j2d_md_h_Included
++#ifdef __aether__
++#include <stddef.h>
++#include <stdint.h>
++#else
+ #include <sys/types.h>
++#endif
+ 
+ /*

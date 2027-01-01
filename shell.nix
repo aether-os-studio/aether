@@ -20,6 +20,10 @@ pkgs.mkShell {
     llvm.llvm
     pkgs.clang-tools
     pkgs.gnumake
+    pkgs.autoconf
+    pkgs.jdk25_headless
+    pkgs.zip
+    pkgs.unzip
     pkgs.qemu
     pkgs.iproute2
     pkgs.util-linux

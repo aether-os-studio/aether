@@ -768,19 +768,20 @@
  libvirgl = static_library(
    'virgl',
    [ files_libvirgl ],
-@@ -25,7 +29,10 @@
+@@ -25,7 +29,11 @@
  )
  
  virgl_deps = [libvirgl]
 -if not with_platform_windows
 +virgl_args = []
 +if host_machine.system() == 'aether'
++  virgl_deps += libvirglcommon
 +  virgl_args += ['-ldrmdrv', '-l:libdriver.so.1', '-l:libdevice.so.1']
 +elif not with_platform_windows
    virgl_deps += libvirgldrm
    virgl_deps += libvirglvtest
  endif
-@@ -33,6 +40,7 @@
+@@ -33,6 +41,7 @@
  driver_virgl = declare_dependency(
    compile_args : '-DGALLIUM_VIRGL',
    link_with : virgl_deps,

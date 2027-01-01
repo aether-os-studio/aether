@@ -1,0 +1,20 @@
+--- a/src/jdk.jlink/share/classes/jdk/tools/jlink/builder/DefaultImageBuilder.java
++++ b/src/jdk.jlink/share/classes/jdk/tools/jlink/builder/DefaultImageBuilder.java
+@@ -210,10 +210,13 @@
+                 // jspawnhelper is in lib or lib/<arch>
+                 Path lib = root.resolve(LIB_DIRNAME);
+                 if (Files.isDirectory(lib)) {
+-                    forEachPath(lib,
+-                        (path, attrs) -> path.getFileName().toString().equals("jspawnhelper")
+-                                      || path.getFileName().toString().equals("jexec"),
+-                        this::setExecutable);
++                    forEachPath(lib, (path, attrs) -> {
++                        String name = path.getFileName().toString();
++                        return attrs.isRegularFile() &&
++                                (name.equals("jspawnhelper") || name.equals("jexec") ||
++                                 (platform.os() == OperatingSystem.AETHER &&
++                                  (name.endsWith(".so") || name.contains(".so."))));
++                    }, this::setExecutable);
+                 }
+ 
+                 // read-only legal notices/license files

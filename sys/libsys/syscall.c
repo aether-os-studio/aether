@@ -2,6 +2,9 @@
 #include <aether/ipc.h>
 #include <aether/cpu.h>
 #include <aether/info.h>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
 
 int64_t aether_memory_view(aether_handle_t source, size_t source_offset,
                            size_t file_size, size_t total, size_t prefix,
@@ -217,6 +220,11 @@ int aether_wait_programs(const aether_handle_t *anchors, size_t count,
                              count, deadline, (uintptr_t)words, n_words, 0);
 }
 
+int aether_wait_thread(aether_handle_t thread, uint64_t deadline) {
+    return (int)aether_call6(AETHER_SYS_WAIT_THREAD, thread, deadline, 0, 0, 0,
+                             0);
+}
+
 int aether_program_info(aether_handle_t anchor,
                         struct aether_program_info *info) {
     return (int)aether_call6(AETHER_SYS_PROGRAM_INFO, anchor, (uintptr_t)info,
@@ -238,7 +246,35 @@ int aether_thread_info(aether_handle_t thread,
 int aether_thread_set_tls(uint64_t pointer) {
     return (int)aether_call6(AETHER_SYS_THREAD_SET_TLS, pointer, 0, 0, 0, 0, 0);
 }
+#if defined(__x86_64__)
+/* Aether sets CR4.FSGSBASE on CPUs advertising the instructions. Avoid
+ * serializing on CPUID again when switching between application threads. */
+static bool user_base_registers(void) {
+    static _Atomic int available;
+    int state = atomic_load_explicit(&available, memory_order_relaxed);
+    if (!state) {
+        unsigned int a, b, c, d;
+        state = __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & 1) ? 1 : -1;
+        atomic_store_explicit(&available, state, memory_order_relaxed);
+    }
+    return state > 0;
+}
+#endif
+
 int64_t aether_thread_pointer(uint32_t operation, uint64_t pointer) {
+#if defined(__x86_64__)
+    if (!pointer &&
+        (operation == AETHER_THREAD_READ_TLS ||
+         operation == AETHER_THREAD_READ_AUX) &&
+        user_base_registers()) {
+        int64_t base;
+        if (operation == AETHER_THREAD_READ_TLS)
+            __asm__ volatile("rdfsbase %0" : "=r"(base));
+        else
+            __asm__ volatile("rdgsbase %0" : "=r"(base));
+        return base;
+    }
+#endif
     return aether_call6(AETHER_SYS_THREAD_POINTER, operation, pointer, 0, 0, 0,
                         0);
 }

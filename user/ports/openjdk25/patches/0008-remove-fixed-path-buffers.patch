@@ -1,0 +1,381 @@
+--- a/src/hotspot/share/runtime/arguments.hpp
++++ b/src/hotspot/share/runtime/arguments.hpp
+@@ -519,4 +519,5 @@
+ 
+   // Utility: copies src into buf, replacing "%%" with "%" and "%p" with pid.
++  static size_t expanded_pid_path_capacity(const char* source, size_t length);
+   static bool copy_expand_pid(const char* src, size_t srclen, char* buf, size_t buflen);
+ 
+--- a/src/hotspot/share/runtime/arguments.cpp
++++ b/src/hotspot/share/runtime/arguments.cpp
+@@ -4028,4 +4028,27 @@
+ // expanded one.
+ // 2. The passed in "buflen" should be large enough to hold the null terminator.
++size_t Arguments::expanded_pid_path_capacity(const char* source, size_t length) {
++  char pid[sizeof(jint) * CHAR_BIT + 2];
++  const int pid_length = os::snprintf(pid, sizeof(pid), "%d", os::current_process_id());
++  guarantee(pid_length > 0, "invalid process identifier");
++  size_t capacity = 1;
++  for (size_t i = 0; i < length; ++i) {
++    size_t bytes = 1;
++    if (source[i] == '%' && i + 1 < length) {
++      if (source[i + 1] == '%') {
++        ++i;
++      } else if (source[i + 1] == 'p') {
++        ++i;
++        bytes = static_cast<size_t>(pid_length);
++      }
++    }
++    if (bytes > SIZE_MAX - capacity) {
++      vm_exit_out_of_memory(SIZE_MAX, OOM_MALLOC_ERROR, "expanded file name");
++    }
++    capacity += bytes;
++  }
++  return capacity;
++}
++
+ bool Arguments::copy_expand_pid(const char* src, size_t srclen,
+                                 char* buf, size_t buflen) {
+--- a/src/hotspot/share/services/diagnosticArgument.cpp
++++ b/src/hotspot/share/services/diagnosticArgument.cpp
+@@ -195,6 +195,7 @@
+     // Use realloc as we may have a default set.
+     if (strcmp(type(), "FILE") == 0) {
+-      _value = REALLOC_C_HEAP_ARRAY(char, _value, JVM_MAXPATHLEN, mtInternal);
+-      if (!Arguments::copy_expand_pid(str, len, _value, JVM_MAXPATHLEN)) {
++      const size_t capacity = Arguments::expanded_pid_path_capacity(str, len);
++      _value = REALLOC_C_HEAP_ARRAY(char, _value, capacity, mtInternal);
++      if (!Arguments::copy_expand_pid(str, len, _value, capacity)) {
+         stringStream error_msg;
+         error_msg.print("File path invalid or too long: %s", str);
+--- a/src/hotspot/share/runtime/perfMemory.cpp
++++ b/src/hotspot/share/runtime/perfMemory.cpp
+@@ -247,7 +247,8 @@
+     // dest_file_name stores the validated file name if file_name
+     // contains %p which will be replaced by pid.
+-    dest_file = NEW_C_HEAP_ARRAY(char, JVM_MAXPATHLEN, mtInternal);
+-    if(!Arguments::copy_expand_pid(PerfDataSaveFile, strlen(PerfDataSaveFile),
+-                                   dest_file, JVM_MAXPATHLEN)) {
++    const size_t length = strlen(PerfDataSaveFile);
++    const size_t capacity = Arguments::expanded_pid_path_capacity(PerfDataSaveFile, length);
++    dest_file = NEW_C_HEAP_ARRAY(char, capacity, mtInternal);
++    if (!Arguments::copy_expand_pid(PerfDataSaveFile, length, dest_file, capacity)) {
+       FREE_C_HEAP_ARRAY(char, dest_file);
+       if (PrintMiscellaneous && Verbose) {
+--- a/src/hotspot/share/services/diagnosticCommand.cpp
++++ b/src/hotspot/share/services/diagnosticCommand.cpp
+@@ -1216,7 +1216,9 @@
+     MemMapPrinter::print_all_mappings(&fs);
+     // For the readers convenience, resolve path name.
++#ifndef AETHER
+     char tmp[JVM_MAXPATHLEN];
+     const char* absname = os::realpath(name, tmp, sizeof(tmp));
+     name = absname != nullptr ? absname : name;
++#endif
+     output()->print_cr("Memory map dumped to \"%s\".", name);
+   } else {
+--- a/src/hotspot/share/prims/jvmtiAgentList.cpp
++++ b/src/hotspot/share/prims/jvmtiAgentList.cpp
+@@ -265,7 +265,9 @@
+   assert(env != nullptr, "invariant");
+   assert(f_ptr != nullptr, "invariant");
+-  static char buffer[JVM_MAXPATHLEN];
++  os::PathBuffer path(os::jvm_path_capacity());
++  char* buffer = path.data();
+   int offset;
+-  if (!os::dll_address_to_library_name(reinterpret_cast<address>(f_ptr), &buffer[0], JVM_MAXPATHLEN, &offset)) {
++  if (!os::dll_address_to_library_name(reinterpret_cast<address>(f_ptr), buffer,
++                                       checked_cast<int>(path.capacity()), &offset)) {
+     return nullptr;
+   }
+--- a/src/hotspot/share/classfile/classLoader.cpp
++++ b/src/hotspot/share/classfile/classLoader.cpp
+@@ -1493,13 +1493,36 @@
+ char* ClassLoader::get_canonical_path(const char* orig, Thread* thread) {
+   assert(orig != nullptr, "bad arguments");
+-  // caller needs to allocate ResourceMark for the following output buffer
++  // The caller owns the ResourceMark for the returned path.
++#ifdef AETHER
++  const char* cwd = ::getenv("PWD");
++  size_t capacity = (cwd == nullptr ? 1 : strlen(cwd)) + strlen(orig) + 2;
++  for (;;) {
++    {
++      os::PathBuffer path(capacity);
++      int status;
++      {
++        ResourceMark rm(thread);
++        char* orig_copy = ResourceArea::strdup(thread, orig);
++        status = CanonicalizeEntry(os::native_path(orig_copy), path.data(), capacity);
++      }
++      if (status < 0) {
++        if (errno != ENAMETOOLONG || capacity > SIZE_MAX / 2) {
++          return nullptr;
++        }
++      } else {
++        return ResourceArea::strdup(thread, path.data());
++      }
++    }
++    capacity *= 2;
++  }
++#else
+   char* canonical_path = NEW_RESOURCE_ARRAY_IN_THREAD(thread, char, JVM_MAXPATHLEN);
+   ResourceMark rm(thread);
+-  // os::native_path writes into orig_copy
+   char* orig_copy = ResourceArea::strdup(thread, orig);
+-  if ((CanonicalizeEntry)(os::native_path(orig_copy), canonical_path, JVM_MAXPATHLEN) < 0) {
++  if (CanonicalizeEntry(os::native_path(orig_copy), canonical_path, JVM_MAXPATHLEN) < 0) {
+     return nullptr;
+   }
+   return canonical_path;
++#endif
+ }
+ 
+--- a/src/hotspot/share/services/heapDumper.cpp
++++ b/src/hotspot/share/services/heapDumper.cpp
+@@ -2749,46 +2749,43 @@
+ 
+ void HeapDumper::dump_heap(bool oome) {
+-  static char base_path[JVM_MAXPATHLEN] = {'\0'};
++  static char* base_path = nullptr;
+   static uint dump_file_seq = 0;
+-  char my_path[JVM_MAXPATHLEN];
+-  const int max_digit_chars = 20;
+   const char* dump_file_name = HeapDumpGzipLevel > 0 ? "java_pid%p.hprof.gz" : "java_pid%p.hprof";
+ 
+-  // The dump file defaults to java_pid<pid>.hprof in the current working
+-  // directory. HeapDumpPath=<file> can be used to specify an alternative
+-  // dump file name or a directory where dump file is created.
+-  if (dump_file_seq == 0) { // first time in, we initialize base_path
+-    // Set base path (name or directory, default or custom, without seq no), doing %p substitution.
+-    const char *path_src = (HeapDumpPath != nullptr && HeapDumpPath[0] != '\0') ? HeapDumpPath : dump_file_name;
+-    if (!Arguments::copy_expand_pid(path_src, strlen(path_src), base_path, JVM_MAXPATHLEN - max_digit_chars)) {
+-      warning("Cannot create heap dump file.  HeapDumpPath is too long.");
++  if (base_path == nullptr) {
++    const char* source = HeapDumpPath != nullptr && HeapDumpPath[0] != '\0'
++        ? HeapDumpPath : dump_file_name;
++    const size_t length = strlen(source);
++    os::PathBuffer path(Arguments::expanded_pid_path_capacity(source, length));
++    if (!Arguments::copy_expand_pid(source, length, path.data(), path.capacity())) {
++      warning("Cannot expand heap dump file path.");
+       return;
+     }
+-    // Check if the path is an existing directory
+-    DIR* dir = os::opendir(base_path);
+-    if (dir != nullptr) {
+-      os::closedir(dir);
+-      // Path is a directory.  Append a file separator (if needed).
+-      size_t fs_len = strlen(os::file_separator());
+-      if (strlen(base_path) >= fs_len) {
+-        char* end = base_path;
+-        end += (strlen(base_path) - fs_len);
+-        if (strcmp(end, os::file_separator()) != 0) {
+-          strcat(base_path, os::file_separator());
+-        }
+-      }
+-      // Then add the default name, with %p substitution.  Use my_path temporarily.
+-      if (!Arguments::copy_expand_pid(dump_file_name, strlen(dump_file_name), my_path, JVM_MAXPATHLEN - max_digit_chars)) {
+-        warning("Cannot create heap dump file.  HeapDumpPath is too long.");
++
++    if (DIR* directory = os::opendir(path.data())) {
++      os::closedir(directory);
++      const size_t name_length = strlen(dump_file_name);
++      os::PathBuffer name(Arguments::expanded_pid_path_capacity(dump_file_name, name_length));
++      if (!Arguments::copy_expand_pid(dump_file_name, name_length, name.data(), name.capacity())) {
++        warning("Cannot expand heap dump file name.");
+         return;
+       }
+-      const size_t dlen = strlen(base_path);
+-      jio_snprintf(&base_path[dlen], sizeof(base_path) - dlen, "%s", my_path);
++      stringStream full_path;
++      full_path.print_raw(path.data());
++      const char separator = *os::file_separator();
++      if (full_path.base()[full_path.size() - 1] != separator) {
++        full_path.put(separator);
++      }
++      full_path.print_raw(name.data());
++      base_path = full_path.as_string(true);
++    } else {
++      base_path = os::strdup_check_oom(path.data(), mtServiceability);
+     }
+-    strncpy(my_path, base_path, JVM_MAXPATHLEN);
+-  } else {
+-    // Append a sequence number id for dumps following the first
+-    const size_t len = strlen(base_path) + max_digit_chars + 2; // for '.' and \0
+-    jio_snprintf(my_path, len, "%s.%d", base_path, dump_file_seq);
++  }
++
++  stringStream path;
++  path.print_raw(base_path);
++  if (dump_file_seq != 0) {
++    path.print(".%u", dump_file_seq);
+   }
+   dump_file_seq++;   // increment seq number for next time we dump
+@@ -2796,4 +2793,4 @@
+   HeapDumper dumper(false /* no GC before heap dump */,
+                     oome  /* pass along out-of-memory-error flag */);
+-  dumper.dump(my_path, tty, HeapDumpGzipLevel);
++  dumper.dump(path.base(), tty, HeapDumpGzipLevel);
+ }
+--- a/src/hotspot/share/utilities/elfFile.cpp
++++ b/src/hotspot/share/utilities/elfFile.cpp
+@@ -24,5 +24,5 @@
+ 
+ 
+-#if !defined(_WINDOWS) && !defined(__APPLE__)
++#if !defined(AETHER) && !defined(_WINDOWS) && !defined(__APPLE__)
+ 
+ #include "jvm_io.h"
+--- a/src/hotspot/share/utilities/elfFile.hpp
++++ b/src/hotspot/share/utilities/elfFile.hpp
+@@ -26,5 +26,5 @@
+ #define SHARE_UTILITIES_ELFFILE_HPP
+ 
+-#if !defined(_WINDOWS) && !defined(__APPLE__) && !defined(_AIX)
++#if !defined(AETHER) && !defined(_WINDOWS) && !defined(__APPLE__) && !defined(_AIX)
+ 
+ #if defined(__OpenBSD__)
+--- a/src/hotspot/share/utilities/elfStringTable.cpp
++++ b/src/hotspot/share/utilities/elfStringTable.cpp
+@@ -24,5 +24,5 @@
+ 
+ 
+-#if !defined(_WINDOWS) && !defined(__APPLE__)
++#if !defined(AETHER) && !defined(_WINDOWS) && !defined(__APPLE__)
+ 
+ #include "jvm.h"
+--- a/src/hotspot/share/utilities/elfStringTable.hpp
++++ b/src/hotspot/share/utilities/elfStringTable.hpp
+@@ -26,5 +26,5 @@
+ #define SHARE_UTILITIES_ELFSTRINGTABLE_HPP
+ 
+-#if !defined(_WINDOWS) && !defined(__APPLE__)
++#if !defined(AETHER) && !defined(_WINDOWS) && !defined(__APPLE__)
+ 
+ #include "memory/allocation.hpp"
+--- a/src/hotspot/share/utilities/elfSymbolTable.cpp
++++ b/src/hotspot/share/utilities/elfSymbolTable.cpp
+@@ -24,5 +24,5 @@
+ 
+ 
+-#if !defined(_WINDOWS) && !defined(__APPLE__)
++#if !defined(AETHER) && !defined(_WINDOWS) && !defined(__APPLE__)
+ 
+ #include "memory/allocation.inline.hpp"
+--- a/src/hotspot/share/utilities/elfSymbolTable.hpp
++++ b/src/hotspot/share/utilities/elfSymbolTable.hpp
+@@ -26,5 +26,5 @@
+ #define SHARE_UTILITIES_ELFSYMBOLTABLE_HPP
+ 
+-#if !defined(_WINDOWS) && !defined(__APPLE__)
++#if !defined(AETHER) && !defined(_WINDOWS) && !defined(__APPLE__)
+ 
+ 
+--- a/src/hotspot/share/utilities/elfFuncDescTable.cpp
++++ b/src/hotspot/share/utilities/elfFuncDescTable.cpp
+@@ -25,5 +25,5 @@
+ 
+ 
+-#if !defined(_WINDOWS) && !defined(__APPLE__)
++#if !defined(AETHER) && !defined(_WINDOWS) && !defined(__APPLE__)
+ 
+ #include "memory/allocation.inline.hpp"
+--- a/src/hotspot/share/utilities/elfFuncDescTable.hpp
++++ b/src/hotspot/share/utilities/elfFuncDescTable.hpp
+@@ -27,5 +27,5 @@
+ #define SHARE_UTILITIES_ELFFUNCDESCTABLE_HPP
+ 
+-#if !defined(_WINDOWS) && !defined(__APPLE__)
++#if !defined(AETHER) && !defined(_WINDOWS) && !defined(__APPLE__)
+ 
+ 
+--- a/src/hotspot/share/utilities/decoder_elf.cpp
++++ b/src/hotspot/share/utilities/decoder_elf.cpp
+@@ -24,5 +24,5 @@
+ 
+ 
+-#if !defined(_WINDOWS) && !defined(__APPLE__)
++#if !defined(AETHER) && !defined(_WINDOWS) && !defined(__APPLE__)
+ #include "decoder_elf.hpp"
+ #include "logging/log.hpp"
+--- a/src/hotspot/share/utilities/decoder_elf.hpp
++++ b/src/hotspot/share/utilities/decoder_elf.hpp
+@@ -26,5 +26,5 @@
+ #define SHARE_UTILITIES_DECODER_ELF_HPP
+ 
+-#if !defined(_WINDOWS) && !defined(__APPLE__)
++#if !defined(AETHER) && !defined(_WINDOWS) && !defined(__APPLE__)
+ 
+ #include "utilities/decoder.hpp"
+--- a/src/hotspot/share/utilities/decoder.cpp
++++ b/src/hotspot/share/utilities/decoder.cpp
+@@ -34,5 +34,5 @@
+ #elif defined(AIX)
+   #include "decoder_aix.hpp"
+-#else
++#elif !defined(AETHER)
+   #include "decoder_elf.hpp"
+ #endif
+@@ -65,4 +65,6 @@
+ #elif defined(AIX)
+   decoder = new (std::nothrow)AIXDecoder();
++#elif defined(AETHER)
++  return &_do_nothing_decoder;
+ #else
+   decoder = new (std::nothrow)ElfDecoder();
+--- a/src/hotspot/share/prims/whitebox.cpp
++++ b/src/hotspot/share/prims/whitebox.cpp
+@@ -2610,5 +2610,5 @@
+ // Elf decoder
+ WB_ENTRY(void, WB_DisableElfSectionCache(JNIEnv* env))
+-#if !defined(_WINDOWS) && !defined(__APPLE__) && !defined(_AIX)
++#if !defined(AETHER) && !defined(_WINDOWS) && !defined(__APPLE__) && !defined(_AIX)
+   ElfFile::_do_not_cache_elf_section = true;
+ #endif
+--- a/src/hotspot/share/runtime/os.cpp
++++ b/src/hotspot/share/runtime/os.cpp
+@@ -302,5 +302,5 @@
+   const char* home = Arguments::get_java_home();
+   return (home == nullptr ? 0 : strlen(home)) +
+-      sizeof("/lib/" JVM_VARIANT "/" JNI_LIB_NAME("jvm")) + suffix;
++      sizeof("/lib/" AETHER_JVM_VARIANT "/" JNI_LIB_NAME("jvm")) + suffix;
+ #else
+   return JVM_MAXPATHLEN;
+--- a/src/hotspot/share/prims/jvmtiAgent.cpp
++++ b/src/hotspot/share/prims/jvmtiAgent.cpp
+@@ -277,5 +277,7 @@
+   assert(!agent->is_instrument_lib(), "invariant");
+   void* const library = os::dll_load(agent->name(), &ebuf[0], sizeof ebuf);
+-  if (library == nullptr && vm_exit_on_error) {
++  if (library != nullptr) {
++    agent->set_os_lib_path(agent->name());
++  } else if (vm_exit_on_error) {
+     vm_exit(agent, " in absolute path, with error: ", nullptr);
+   }
+@@ -295,8 +297,11 @@
+     library = os::dll_load(&buffer[0], &ebuf[0], sizeof ebuf);
+   }
+-  if (library == nullptr && os::dll_build_name(buffer, path.capacity(), name)) {
++  if (library != nullptr) {
++    agent->set_os_lib_path(buffer);
++  } else if (os::dll_build_name(buffer, path.capacity(), name)) {
+     // Try the library path directory.
+     library = os::dll_load(&buffer[0], &ebuf[0], sizeof ebuf);
+     if (library != nullptr) {
++      agent->set_os_lib_path(buffer);
+       return library;
+     }
+@@ -516,5 +521,4 @@
+       return false;
+     }
+-    agent->set_os_lib_path(&buffer[0]);
+     agent->set_os_lib(library);
+     agent->set_loaded();
+--- a/make/hotspot/lib/CompileJvm.gmk
++++ b/make/hotspot/lib/CompileJvm.gmk
+@@ -60,4 +60,6 @@
+ 
+ ifeq ($(call isTargetOs, aether), true)
++  JVM_CFLAGS += -DAETHER_JVM_VARIANT='"$(JVM_VARIANT)"'
++  JVM_LDFLAGS += -Wl,-z,defs
+   JVM_LIBS += -l:libaether-c.so.1 -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1
+ endif

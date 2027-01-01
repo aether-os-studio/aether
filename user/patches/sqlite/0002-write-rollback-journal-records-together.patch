@@ -1,0 +1,50 @@
+--- a/sqlite3.c
++++ b/sqlite3.c
+@@ -15936,6 +15936,9 @@
+ #include <assert.h>
+ #include <stddef.h>
+ #include <ctype.h>
++#ifdef __aether__
++# include "journal.h"
++#endif
+
+ /*
+ ** Use a macro to replace memcpy() if compiled with SQLITE_INLINE_MEMCPY.
+@@ -66386,12 +66389,31 @@
+   */
+   pPg->flags |= PGHDR_NEED_SYNC;
+
+-  rc = write32bits(pPager->jfd, iOff, pPg->pgno);
+-  if( rc!=SQLITE_OK ) return rc;
+-  rc = sqlite3OsWrite(pPager->jfd, pData2, pPager->pageSize, iOff+4);
+-  if( rc!=SQLITE_OK ) return rc;
+-  rc = write32bits(pPager->jfd, iOff+pPager->pageSize+4, cksum);
+-  if( rc!=SQLITE_OK ) return rc;
++#ifdef __aether__
++  if( pPager->jfd->pMethods && pPager->jfd->pMethods->xFileControl ){
++    struct aether_sqlite_journal_record record = {
++      .offset = iOff, .page = pData2, .page_size = (u32)pPager->pageSize
++    };
++    put32bits(record.number, pPg->pgno);
++    put32bits(record.checksum, cksum);
++    rc = sqlite3OsFileControl(pPager->jfd, AETHER_SQLITE_FCNTL_JOURNAL_RECORD,
++                              &record);
++  }else{
++    /* An in-memory journal has no xFileControl method. */
++    rc = SQLITE_NOTFOUND;
++  }
++  if( rc!=SQLITE_NOTFOUND && rc!=SQLITE_OK ) return rc;
++  if( rc==SQLITE_NOTFOUND ){
++#endif
++    rc = write32bits(pPager->jfd, iOff, pPg->pgno);
++    if( rc!=SQLITE_OK ) return rc;
++    rc = sqlite3OsWrite(pPager->jfd, pData2, pPager->pageSize, iOff+4);
++    if( rc!=SQLITE_OK ) return rc;
++    rc = write32bits(pPager->jfd, iOff+pPager->pageSize+4, cksum);
++    if( rc!=SQLITE_OK ) return rc;
++#ifdef __aether__
++  }
++#endif
+
+   IOTRACE(("JOUT %p %d %lld %d\n", pPager, pPg->pgno,
+            pPager->journalOff, pPager->pageSize));

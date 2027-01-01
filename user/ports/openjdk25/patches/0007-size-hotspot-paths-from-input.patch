@@ -1,0 +1,341 @@
+--- a/src/hotspot/share/runtime/os.hpp
++++ b/src/hotspot/share/runtime/os.hpp
+@@ -721,4 +721,17 @@
+   static void           prepare_native_symbols();
+ 
++  class PathBuffer : public StackObj {
++    char* const _data;
++    const size_t _capacity;
++   public:
++    explicit PathBuffer(size_t capacity);
++    ~PathBuffer();
++    char* data() const { return _data; }
++    size_t capacity() const { return _capacity; }
++  };
++
++  static size_t library_path_capacity(const char* search, const char* name);
++  static size_t jvm_path_capacity(size_t suffix = 0);
++
+   // Builds the platform-specific name of a library.
+   // Returns false if the buffer is too small.
+--- a/src/hotspot/share/runtime/os.cpp
++++ b/src/hotspot/share/runtime/os.cpp
+@@ -277,4 +277,35 @@
+ }
+ 
++os::PathBuffer::PathBuffer(size_t capacity)
++    : _data(NEW_C_HEAP_ARRAY(char, capacity, mtInternal)), _capacity(capacity) {
++  _data[0] = '\0';
++}
++
++os::PathBuffer::~PathBuffer() {
++  FREE_C_HEAP_ARRAY(char, _data);
++}
++
++size_t os::library_path_capacity(const char* search, const char* name) {
++#ifdef AETHER
++  if (search == nullptr || *search == '\0') {
++    search = ::getenv("PWD");
++  }
++  return (search == nullptr ? 1 : strlen(search)) +
++      strlen(name) + sizeof(JNI_LIB_PREFIX) + sizeof(JNI_LIB_SUFFIX) + 1;
++#else
++  return JVM_MAXPATHLEN;
++#endif
++}
++
++size_t os::jvm_path_capacity(size_t suffix) {
++#ifdef AETHER
++  const char* home = Arguments::get_java_home();
++  return (home == nullptr ? 0 : strlen(home)) +
++      sizeof("/lib/" JVM_VARIANT "/" JNI_LIB_NAME("jvm")) + suffix;
++#else
++  return JVM_MAXPATHLEN;
++#endif
++}
++
+ bool os::dll_build_name(char* buffer, size_t size, const char* fname) {
+   int n = jio_snprintf(buffer, size, "%s%s%s", JNI_LIB_PREFIX, fname, JNI_LIB_SUFFIX);
+@@ -523,9 +554,10 @@
+     }
+ 
+-    char buffer[JVM_MAXPATHLEN];
+-    char ebuf[1024];
++    PathBuffer path(library_path_capacity(Arguments::get_dll_dir(), "java"));
++    char* buffer = path.data();
++    char ebuf[1024] = {};
+ 
+     // Load java dll
+-    if (dll_locate_lib(buffer, sizeof(buffer), Arguments::get_dll_dir(),
++    if (dll_locate_lib(buffer, path.capacity(), Arguments::get_dll_dir(),
+                        "java")) {
+       _native_java_library = dll_load(buffer, ebuf, sizeof(ebuf));
+@@ -538,5 +570,5 @@
+     // Work-around OpenBSD's lack of $ORIGIN support by pre-loading libnet.so
+     // ignore errors
+-    if (dll_locate_lib(buffer, sizeof(buffer), Arguments::get_dll_dir(),
++    if (dll_locate_lib(buffer, path.capacity(), Arguments::get_dll_dir(),
+                        "net")) {
+       dll_load(buffer, ebuf, sizeof(ebuf));
+@@ -1673,4 +1705,5 @@
+   for (size_t i = 0 ; i < count ; i++) {
+     size_t len = strcspn(p, os::path_separator());
++#ifndef AETHER
+     if (len + file_name_length > JVM_MAXPATHLEN) {
+       // release allocated storage before exiting the vm
+@@ -1680,4 +1713,5 @@
+                                     "sun.boot.library.path, to identify potential sources for this path.");
+     }
++#endif
+     // allocate the string and add terminator storage
+     char* s = NEW_C_HEAP_ARRAY(char, len + 1, mtInternal);
+--- a/src/hotspot/share/classfile/classLoader.cpp
++++ b/src/hotspot/share/classfile/classLoader.cpp
+@@ -869,8 +869,9 @@
+     }
+ 
+-  char path[JVM_MAXPATHLEN];
++  os::PathBuffer library_path(os::library_path_capacity(Arguments::get_dll_dir(), "jimage"));
++  char* path = library_path.data();
+   char ebuf[1024];
+   void* handle = nullptr;
+-  if (os::dll_locate_lib(path, sizeof(path), Arguments::get_dll_dir(), "jimage")) {
++  if (os::dll_locate_lib(path, library_path.capacity(), Arguments::get_dll_dir(), "jimage")) {
+     handle = os::dll_load(path, ebuf, sizeof ebuf);
+   }
+@@ -1379,11 +1380,13 @@
+ char* ClassLoader::lookup_vm_options() {
+   jint error;
+-  char modules_path[JVM_MAXPATHLEN];
+   const char* fileSep = os::file_separator();
++  const size_t capacity = strlen(Arguments::get_java_home()) + 2 * strlen(fileSep) + sizeof("libmodules");
++  os::PathBuffer path(capacity);
++  char* modules_path = path.data();
+ 
+   // Initialize jimage library entry points
+   load_jimage_library();
+ 
+-  jio_snprintf(modules_path, JVM_MAXPATHLEN, "%s%slib%smodules", Arguments::get_java_home(), fileSep, fileSep);
++  jio_snprintf(modules_path, capacity, "%s%slib%smodules", Arguments::get_java_home(), fileSep, fileSep);
+   JImage_file =(*JImageOpen)(modules_path, &error);
+   if (JImage_file == nullptr) {
+--- a/src/hotspot/share/classfile/verifier.cpp
++++ b/src/hotspot/share/classfile/verifier.cpp
+@@ -92,7 +92,8 @@
+     lib_handle = os::get_default_process_handle();
+   } else {
+-    char buffer[JVM_MAXPATHLEN];
++    os::PathBuffer library_path(os::library_path_capacity(Arguments::get_dll_dir(), "verify"));
++    char* buffer = library_path.data();
+     char ebuf[1024];
+-    if (!os::dll_locate_lib(buffer, sizeof(buffer), Arguments::get_dll_dir(), "verify"))
++    if (!os::dll_locate_lib(buffer, library_path.capacity(), Arguments::get_dll_dir(), "verify"))
+       return nullptr; // Caller will throw VerifyError
+ 
+--- a/src/hotspot/share/utilities/zipLibrary.cpp
++++ b/src/hotspot/share/utilities/zipLibrary.cpp
+@@ -93,5 +93,6 @@
+ static void load_zip_library(bool vm_exit_on_failure) {
+   assert(!is_loaded(), "should not load zip library twice");
+-  char path[JVM_MAXPATHLEN];
++  os::PathBuffer library_path(os::library_path_capacity(Arguments::get_dll_dir(), "zip"));
++  char* path = library_path.data();
+ 
+   if (is_vm_statically_linked()) {
+@@ -99,5 +100,5 @@
+   } else {
+     // Load the libzip shared library and lookup the needed functions.
+-    if (os::dll_locate_lib(&path[0], sizeof path, Arguments::get_dll_dir(), "zip")) {
++    if (os::dll_locate_lib(path, library_path.capacity(), Arguments::get_dll_dir(), "zip")) {
+       char ebuf[1024];
+       _zip_handle = os::dll_load(&path[0], &ebuf[0], sizeof ebuf);
+--- a/src/hotspot/cpu/x86/stubGenerator_x86_64.cpp
++++ b/src/hotspot/cpu/x86/stubGenerator_x86_64.cpp
+@@ -4327,6 +4327,7 @@
+     void *libsimdsort = nullptr;
+     char ebuf_[1024];
+-    char dll_name_simd_sort[JVM_MAXPATHLEN];
+-    if (os::dll_locate_lib(dll_name_simd_sort, sizeof(dll_name_simd_sort), Arguments::get_dll_dir(), "simdsort")) {
++    os::PathBuffer library_path(os::library_path_capacity(Arguments::get_dll_dir(), "simdsort"));
++    char* dll_name_simd_sort = library_path.data();
++    if (os::dll_locate_lib(dll_name_simd_sort, library_path.capacity(), Arguments::get_dll_dir(), "simdsort")) {
+       libsimdsort = os::dll_load(dll_name_simd_sort, ebuf_, sizeof ebuf_);
+     }
+--- a/src/hotspot/share/prims/jvmtiAgent.cpp
++++ b/src/hotspot/share/prims/jvmtiAgent.cpp
+@@ -237,5 +237,4 @@
+ static const char* missing_module_error_msg = "\nModule java.instrument may be missing from runtime image.";
+ static char ebuf[1024];
+-static char buffer[JVM_MAXPATHLEN];
+ 
+ static void vm_exit(const JvmtiAgent* agent, const char* sub_msg1, const char* sub_msg2) {
+@@ -289,10 +288,12 @@
+   assert(!agent->is_absolute_path(), "invariant");
+   const char* const name = agent->name();
++  os::PathBuffer path(os::library_path_capacity(Arguments::get_dll_dir(), name));
++  char* buffer = path.data();
+   void* library = nullptr;
+   // Try to load the agent from the standard dll directory
+-  if (os::dll_locate_lib(&buffer[0], sizeof buffer, Arguments::get_dll_dir(), name)) {
++  if (os::dll_locate_lib(buffer, path.capacity(), Arguments::get_dll_dir(), name)) {
+     library = os::dll_load(&buffer[0], &ebuf[0], sizeof ebuf);
+   }
+-  if (library == nullptr && os::dll_build_name(&buffer[0], sizeof buffer, name)) {
++  if (library == nullptr && os::dll_build_name(buffer, path.capacity(), name)) {
+     // Try the library path directory.
+     library = os::dll_load(&buffer[0], &ebuf[0], sizeof ebuf);
+--- a/src/hotspot/share/cds/cdsConfig.cpp
++++ b/src/hotspot/share/cds/cdsConfig.cpp
+@@ -111,6 +111,7 @@
+   assert(_cds_ergo_initialize_started, "sanity");
+   if (_default_archive_path == nullptr) {
+-    char jvm_path[JVM_MAXPATHLEN];
+-    os::jvm_path(jvm_path, sizeof(jvm_path));
++    os::PathBuffer path(os::jvm_path_capacity());
++    char* jvm_path = path.data();
++    os::jvm_path(jvm_path, checked_cast<jint>(path.capacity()));
+     char *end = strrchr(jvm_path, *os::file_separator());
+     if (end != nullptr) *end = '\0';
+--- a/src/hotspot/share/compiler/disassembler.cpp
++++ b/src/hotspot/share/compiler/disassembler.cpp
+@@ -782,6 +782,7 @@
+   // Compute fully qualified library name.
+   char ebuf[1024];
+-  char buf[JVM_MAXPATHLEN];
+-  os::jvm_path(buf, sizeof(buf));
++  os::PathBuffer path(os::jvm_path_capacity(sizeof(JNI_LIB_NAME("hsdis-" HOTSPOT_LIB_ARCH))));
++  char* buf = path.data();
++  os::jvm_path(buf, checked_cast<jint>(path.capacity()));
+   int jvm_offset = -1;
+   int lib_offset = -1;
+@@ -815,8 +816,8 @@
+   if (jvm_offset >= 0) {
+     // 1. <home>/lib/<vm>/libhsdis-<arch>.so
+-    _library = dll_load(buf, sizeof buf, jvm_offset, ebuf, sizeof ebuf, st);
++    _library = dll_load(buf, path.capacity(), jvm_offset, ebuf, sizeof ebuf, st);
+     if (_library == nullptr && lib_offset >= 0) {
+       // 2. <home>/lib/<vm>/hsdis-<arch>.so
+-      _library = dll_load(buf, sizeof buf, lib_offset, ebuf, sizeof ebuf, st);
++      _library = dll_load(buf, path.capacity(), lib_offset, ebuf, sizeof ebuf, st);
+     }
+     if (_library == nullptr && lib_offset > 0) {
+@@ -826,10 +827,10 @@
+       if (p != nullptr) {
+         lib_offset = p - buf + 1;
+-        _library = dll_load(buf, sizeof buf, lib_offset, ebuf, sizeof ebuf, st);
++        _library = dll_load(buf, path.capacity(), lib_offset, ebuf, sizeof ebuf, st);
+       }
+     }
+   }
+   if (_library == nullptr) {
+-    _library = dll_load(buf, sizeof buf, 0, ebuf, sizeof ebuf, st);
++    _library = dll_load(buf, path.capacity(), 0, ebuf, sizeof ebuf, st);
+   }
+ 
+--- a/src/hotspot/share/runtime/threads.cpp
++++ b/src/hotspot/share/runtime/threads.cpp
+@@ -714,6 +714,6 @@
+ 
+   if (!FLAG_IS_DEFAULT(CreateCoredumpOnCrash) && CreateCoredumpOnCrash) {
+-    char buffer[2*JVM_MAXPATHLEN];
+-    os::check_core_dump_prerequisites(buffer, sizeof(buffer), true);
++    os::PathBuffer buffer(2 * os::jvm_path_capacity());
++    os::check_core_dump_prerequisites(buffer.data(), buffer.capacity(), true);
+   }
+ 
+--- a/src/hotspot/share/cds/classListParser.cpp
++++ b/src/hotspot/share/cds/classListParser.cpp
+@@ -73,6 +73,5 @@
+                 parse_lambda_forms_invokers_only() ? " (lambda form invokers only)" : "");
+   if (!_file_input.is_open()) {
+-    char reason[JVM_MAXPATHLEN];
+-    os::lasterror(reason, JVM_MAXPATHLEN);
++    const char* reason = os::strerror(os::get_last_error());
+     vm_exit_during_initialization(err_msg("Loading %s %s failed",
+                                           FLAG_IS_DEFAULT(AOTConfiguration) ?
+--- a/src/hotspot/share/cds/metaspaceShared.cpp
++++ b/src/hotspot/share/cds/metaspaceShared.cpp
+@@ -892,8 +892,9 @@
+ 
+ void MetaspaceShared::preload_classes(TRAPS) {
+-  char default_classlist[JVM_MAXPATHLEN];
++  os::PathBuffer path(strlen(Arguments::get_java_home()) + sizeof("/lib/classlist"));
++  char* default_classlist = path.data();
+   const char* classlist_path;
+ 
+-  get_default_classlist(default_classlist, JVM_MAXPATHLEN);
++  get_default_classlist(default_classlist, path.capacity());
+   if (SharedClassListFile == nullptr) {
+     classlist_path = default_classlist;
+@@ -963,6 +964,7 @@
+   if (CDSConfig::is_dumping_preimage_static_archive()) {
+     log_info(aot)("Reading lambda form invokers from JDK default classlist ...");
+-    char default_classlist[JVM_MAXPATHLEN];
+-    get_default_classlist(default_classlist, JVM_MAXPATHLEN);
++    os::PathBuffer path(strlen(Arguments::get_java_home()) + sizeof("/lib/classlist"));
++    char* default_classlist = path.data();
++    get_default_classlist(default_classlist, path.capacity());
+     JVMFileInfo statbuf;
+     if (os::stat(default_classlist, &statbuf) == 0) {
+--- a/src/hotspot/share/runtime/arguments.cpp
++++ b/src/hotspot/share/runtime/arguments.cpp
+@@ -2892,7 +2892,9 @@
+ jint Arguments::finalize_vm_init_args() {
+   // check if the default lib/endorsed directory exists; if so, error
+-  char path[JVM_MAXPATHLEN];
+   const char* fileSep = os::file_separator();
+-  jio_snprintf(path, JVM_MAXPATHLEN, "%s%slib%sendorsed", Arguments::get_java_home(), fileSep, fileSep);
++  const size_t capacity = strlen(Arguments::get_java_home()) + 2 * strlen(fileSep) + sizeof("libendorsed");
++  os::PathBuffer buffer(capacity);
++  char* path = buffer.data();
++  jio_snprintf(path, capacity, "%s%slib%sendorsed", Arguments::get_java_home(), fileSep, fileSep);
+ 
+   DIR* dir = os::opendir(path);
+@@ -2905,5 +2907,5 @@
+   }
+ 
+-  jio_snprintf(path, JVM_MAXPATHLEN, "%s%slib%sext", Arguments::get_java_home(), fileSep, fileSep);
++  jio_snprintf(path, capacity, "%s%slib%sext", Arguments::get_java_home(), fileSep, fileSep);
+   dir = os::opendir(path);
+   if (dir != nullptr) {
+--- a/src/hotspot/share/utilities/ostream.cpp
++++ b/src/hotspot/share/utilities/ostream.cpp
+@@ -510,8 +510,10 @@
+   }
+ 
++#ifndef AETHER
+   // File name is too long.
+   if (buffer_length > JVM_MAXPATHLEN) {
+     return nullptr;
+   }
++#endif
+ 
+   // Create big enough buffer.
+--- a/src/hotspot/share/prims/jniCheck.cpp
++++ b/src/hotspot/share/prims/jniCheck.cpp
+@@ -500,15 +500,18 @@
+       name[0] == JVM_SIGNATURE_CLASS &&            // 'L'
+       name[len-1] == JVM_SIGNATURE_ENDCLASS ) {    // ';'
+-    char msg[JVM_MAXPATHLEN];
+-    jio_snprintf(msg, JVM_MAXPATHLEN, "%s%s%s",
+-                 warn_bad_class_descriptor1, name, warn_bad_class_descriptor2);
+-    ReportJNIWarning(thr, msg);
++    stringStream message;
++    message.print_raw(warn_bad_class_descriptor1);
++    message.print_raw(name);
++    message.print_raw(warn_bad_class_descriptor2);
++    ReportJNIWarning(thr, message.base());
+   }
+ 
+   // Verify that the class name given is a valid utf8 string
+   if (!UTF8::is_legal_utf8((const unsigned char*)name, strlen(name), false)) {
+-    char msg[JVM_MAXPATHLEN];
+-    jio_snprintf(msg, JVM_MAXPATHLEN, "%s%s%s", fatal_non_utf8_class_name1, name, fatal_non_utf8_class_name2);
+-    ReportJNIFatalError(thr, msg);
++    stringStream message;
++    message.print_raw(fatal_non_utf8_class_name1);
++    message.print_raw(name);
++    message.print_raw(fatal_non_utf8_class_name2);
++    ReportJNIFatalError(thr, message.base());
+   }
+ }

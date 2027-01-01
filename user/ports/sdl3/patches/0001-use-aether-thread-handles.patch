@@ -1,0 +1,24 @@
+--- a/src/thread/SDL_thread_c.h
++++ b/src/thread/SDL_thread_c.h
+@@ -26,6 +26,8 @@
+ // Need the definitions of SYS_ThreadHandle
+ #ifdef SDL_THREADS_DISABLED
+ #include "generic/SDL_systhread_c.h"
++#elif defined(SDL_THREAD_AETHER)
++typedef struct sdl_worker *SYS_ThreadHandle;
+ #elif defined(SDL_THREAD_PTHREAD)
+ #include "pthread/SDL_systhread_c.h"
+ #elif defined(SDL_THREAD_WINDOWS)
+--- a/src/thread/SDL_thread.c
++++ b/src/thread/SDL_thread.c
+@@ -501,8 +501,9 @@
+     // Grab dibs if the state is alive+joinable.
++    SDL_Thread detached = { .handle = thread->handle };
+     if (SDL_CompareAndSwapAtomicInt(&thread->state, SDL_THREAD_ALIVE, SDL_THREAD_DETACHED)) {
+         // The thread may vanish at any time, it's no longer valid
+         SDL_SetObjectValid(thread, SDL_OBJECT_TYPE_THREAD, false);
+-        SDL_SYS_DetachThread(thread);
++        SDL_SYS_DetachThread(&detached);
+     } else {
+         // all other states are pretty final, see where we landed.
+         SDL_ThreadState thread_state = SDL_GetThreadState(thread);

@@ -1,0 +1,484 @@
+--- a/include/jemalloc/internal/jemalloc_internal_decls.h
++++ b/include/jemalloc/internal/jemalloc_internal_decls.h
+@@ -2,59 +2,14 @@
+ #define JEMALLOC_INTERNAL_DECLS_H
+ 
+ #include <math.h>
+-#ifdef _WIN32
+-#  include <windows.h>
+-#  include "msvc_compat/windows_extra.h"
+-#  include "msvc_compat/strings.h"
+-#  ifdef _WIN64
+-#    if LG_VADDR <= 32
+-#      error Generate the headers using x64 vcargs
+-#    endif
+-#  else
+-#    if LG_VADDR > 32
+-#      undef LG_VADDR
+-#      define LG_VADDR 32
+-#    endif
+-#  endif
+-#else
+-#  include <sys/param.h>
+-#  include <sys/mman.h>
+-#  if !defined(__pnacl__) && !defined(__native_client__)
+-#    include <sys/syscall.h>
+-#    if !defined(SYS_write) && defined(__NR_write)
+-#      define SYS_write __NR_write
+-#    endif
+-#    if defined(SYS_open) && defined(__aarch64__)
+-       /* Android headers may define SYS_open to __NR_open even though
+-        * __NR_open may not exist on AArch64 (superseded by __NR_openat). */
+-#      undef SYS_open
+-#    endif
+-#    include <sys/uio.h>
+-#  endif
+-#  include <pthread.h>
+-#  if defined(__FreeBSD__) || defined(__DragonFly__)
+-#  include <pthread_np.h>
+-#  include <sched.h>
+-#  if defined(__FreeBSD__)
+-#    define cpu_set_t cpuset_t
+-#  endif
+-#  endif
+-#  include <signal.h>
+-#  ifdef JEMALLOC_OS_UNFAIR_LOCK
+-#    include <os/lock.h>
+-#  endif
+-#  ifdef JEMALLOC_GLIBC_MALLOC_HOOK
+-#    include <sched.h>
+-#  endif
+-#  include <errno.h>
+-#  include <sys/time.h>
+-#  include <time.h>
+-#  ifdef JEMALLOC_HAVE_MACH_ABSOLUTE_TIME
+-#    include <mach/mach_time.h>
+-#  endif
+-#endif
+-#include <sys/types.h>
+-
++#include <aether-c.h>
++#include <aether/info.h>
++#include <aether/lock.h>
++#include <aether/syscall.h>
++#include <errno.h>
++#include <time.h>
++typedef ptrdiff_t ssize_t;
++int __cxa_thread_atexit(void (*function)(void *), void *argument, void *module);
+ #include <limits.h>
+ #ifndef SIZE_T_MAX
+ #  define SIZE_T_MAX	SIZE_MAX
+@@ -74,28 +29,6 @@
+ #include <string.h>
+ #include <strings.h>
+ #include <ctype.h>
+-#ifdef _MSC_VER
+-#  include <io.h>
+-typedef intptr_t ssize_t;
+-#  define PATH_MAX 1024
+-#  define STDERR_FILENO 2
+-#  define __func__ __FUNCTION__
+-#  ifdef JEMALLOC_HAS_RESTRICT
+-#    define restrict __restrict
+-#  endif
+-/* Disable warnings about deprecated system functions. */
+-#  pragma warning(disable: 4996)
+-#if _MSC_VER < 1800
+-static int
+-isblank(int c) {
+-	return (c == '\t' || c == ' ');
+-}
+-#endif
+-#else
+-#  include <unistd.h>
+-#endif
+-#include <fcntl.h>
+-
+ /*
+  * The Win32 midl compiler has #define small char; we don't use midl, but
+  * "small" is a nice identifier to have available when talking about size
+--- a/include/jemalloc/internal/mutex.h
++++ b/include/jemalloc/internal/mutex.h
+@@ -40,10 +40,10 @@
+ #elif (defined(JEMALLOC_OS_UNFAIR_LOCK))
+ 			os_unfair_lock		lock;
+ #elif (defined(JEMALLOC_MUTEX_INIT_CB))
+-			pthread_mutex_t		lock;
++			struct ulock		lock;
+ 			malloc_mutex_t		*postponed_next;
+ #else
+-			pthread_mutex_t		lock;
++			struct ulock		lock;
+ #endif
+ 			/*
+ 			 * Hint flag to avoid exclusive cache line contention
+@@ -84,9 +84,9 @@
+ #    define MALLOC_MUTEX_UNLOCK(m)  os_unfair_lock_unlock(&(m)->lock)
+ #    define MALLOC_MUTEX_TRYLOCK(m) (!os_unfair_lock_trylock(&(m)->lock))
+ #else
+-#    define MALLOC_MUTEX_LOCK(m)    pthread_mutex_lock(&(m)->lock)
+-#    define MALLOC_MUTEX_UNLOCK(m)  pthread_mutex_unlock(&(m)->lock)
+-#    define MALLOC_MUTEX_TRYLOCK(m) (pthread_mutex_trylock(&(m)->lock) != 0)
++#    define MALLOC_MUTEX_LOCK(m)    ulock_lock(&(m)->lock)
++#    define MALLOC_MUTEX_UNLOCK(m)  ulock_unlock(&(m)->lock)
++#    define MALLOC_MUTEX_TRYLOCK(m) (!ulock_try(&(m)->lock))
+ #endif
+ 
+ #define LOCK_PROF_DATA_INITIALIZER					\
+@@ -108,11 +108,11 @@
+ #elif (defined(JEMALLOC_MUTEX_INIT_CB))
+ #  if (defined(JEMALLOC_DEBUG))
+ #     define MALLOC_MUTEX_INITIALIZER					\
+-      {{{LOCK_PROF_DATA_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, NULL, ATOMIC_INIT(false)}},	\
++      {{{LOCK_PROF_DATA_INITIALIZER, ULOCK_INITIALIZER, NULL, ATOMIC_INIT(false)}},	\
+            WITNESS_INITIALIZER("mutex", WITNESS_RANK_OMIT), 0}
+ #  else
+ #     define MALLOC_MUTEX_INITIALIZER					\
+-      {{{LOCK_PROF_DATA_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, NULL, ATOMIC_INIT(false)}},	\
++      {{{LOCK_PROF_DATA_INITIALIZER, ULOCK_INITIALIZER, NULL, ATOMIC_INIT(false)}},	\
+            WITNESS_INITIALIZER("mutex", WITNESS_RANK_OMIT)}
+ #  endif
+ 
+@@ -120,11 +120,11 @@
+ #    define MALLOC_MUTEX_TYPE PTHREAD_MUTEX_DEFAULT
+ #  if defined(JEMALLOC_DEBUG)
+ #    define MALLOC_MUTEX_INITIALIZER					\
+-     {{{LOCK_PROF_DATA_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, ATOMIC_INIT(false)}}, \
++     {{{LOCK_PROF_DATA_INITIALIZER, ULOCK_INITIALIZER, ATOMIC_INIT(false)}}, \
+            WITNESS_INITIALIZER("mutex", WITNESS_RANK_OMIT), 0}
+ #  else
+ #    define MALLOC_MUTEX_INITIALIZER                          \
+-     {{{LOCK_PROF_DATA_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, ATOMIC_INIT(false)}},	\
++     {{{LOCK_PROF_DATA_INITIALIZER, ULOCK_INITIALIZER, ATOMIC_INIT(false)}},	\
+       WITNESS_INITIALIZER("mutex", WITNESS_RANK_OMIT)}
+ #  endif
+ #endif
+--- a/src/mutex.c
++++ b/src/mutex.c
+@@ -162,17 +162,7 @@
+ 		}
+ 	}
+ #else
+-	pthread_mutexattr_t attr;
+-
+-	if (pthread_mutexattr_init(&attr) != 0) {
+-		return true;
+-	}
+-	pthread_mutexattr_settype(&attr, MALLOC_MUTEX_TYPE);
+-	if (pthread_mutex_init(&mutex->lock, &attr) != 0) {
+-		pthread_mutexattr_destroy(&attr);
+-		return true;
+-	}
+-	pthread_mutexattr_destroy(&attr);
++	ulock_init(&mutex->lock);
+ #endif
+ 	if (config_debug) {
+ 		mutex->lock_order = lock_order;
+--- a/include/jemalloc/internal/tsd_tls.h
++++ b/include/jemalloc/internal/tsd_tls.h
+@@ -6,15 +6,12 @@
+ #define JEMALLOC_TSD_TYPE_ATTR(type) __thread type JEMALLOC_TLS_MODEL
+ 
+ extern JEMALLOC_TSD_TYPE_ATTR(tsd_t) tsd_tls;
+-extern pthread_key_t tsd_tsd;
++extern __thread bool cleanup_registered;
+ extern bool tsd_booted;
+ 
+ /* Initialization/cleanup. */
+ JEMALLOC_ALWAYS_INLINE bool
+ tsd_boot0(void) {
+-	if (pthread_key_create(&tsd_tsd, &tsd_cleanup) != 0) {
+-		return true;
+-	}
+ 	tsd_booted = true;
+ 	return false;
+ }
+@@ -51,10 +48,9 @@
+ 	if (likely(&tsd_tls != val)) {
+ 		tsd_tls = (*val);
+ 	}
+-	if (pthread_setspecific(tsd_tsd, (void *)(&tsd_tls)) != 0) {
+-		malloc_write("<jemalloc>: Error setting tsd.\n");
+-		if (opt_abort) {
+-			abort();
+-		}
+-	}
++	if (!cleanup_registered) {
++        if (__cxa_thread_atexit(tsd_cleanup, &tsd_tls, NULL) != 0)
++            abort();
++        cleanup_registered = true;
++    }
+ }
+--- a/src/tsd.c
++++ b/src/tsd.c
+@@ -19,7 +19,7 @@
+ bool tsd_booted = false;
+ #elif (defined(JEMALLOC_TLS))
+ JEMALLOC_TSD_TYPE_ATTR(tsd_t) tsd_tls = TSD_INITIALIZER;
+-pthread_key_t tsd_tsd;
++__thread bool cleanup_registered;
+ bool tsd_booted = false;
+ #elif (defined(_WIN32))
+ DWORD tsd_tsd;
+--- a/include/jemalloc/internal/malloc_io.h
++++ b/include/jemalloc/internal/malloc_io.h
+@@ -79,7 +79,7 @@
+ 	 */
+ 	long result = syscall(SYS_write, fd, buf, count);
+ #else
+-	ssize_t result = (ssize_t)write(fd, buf,
++	ssize_t result = (ssize_t)aether_c_write(fd, buf,
+ #ifdef _WIN32
+ 	    (unsigned int)
+ #endif
+@@ -93,7 +93,7 @@
+ #if defined(JEMALLOC_USE_SYSCALL) && defined(SYS_read)
+ 	long result = syscall(SYS_read, fd, buf, count);
+ #else
+-	ssize_t result = read(fd, buf,
++	ssize_t result = aether_c_read(fd, buf,
+ #ifdef _WIN32
+ 	    (unsigned int)
+ #endif
+--- a/src/malloc_io.c
++++ b/src/malloc_io.c
+@@ -68,7 +68,7 @@
+ /* malloc_message() setup. */
+ void
+ wrtmessage(void *cbopaque, const char *s) {
+-	malloc_write_fd(STDERR_FILENO, s, strlen(s));
++	malloc_write_fd(2, s, strlen(s));
+ }
+ 
+ JEMALLOC_EXPORT void	(*je_malloc_message)(void *, const char *s);
+@@ -104,7 +104,7 @@
+ 	}
+ 	return 0;
+ #else
+-	return strerror_r(err, buf, buflen);
++	return snprintf(buf, buflen, "%s", strerror(err)) < 0;
+ #endif
+ }
+ 
+--- a/src/jemalloc.c
++++ b/src/jemalloc.c
+@@ -198,9 +198,9 @@
+ #ifdef JEMALLOC_THREADED_INIT
+ /* Used to let the initializing thread recursively allocate. */
+ #  define NO_INITIALIZER	((unsigned long)0)
+-#  define INITIALIZER		pthread_self()
+-#  define IS_INITIALIZER	(malloc_initializer == pthread_self())
+-static pthread_t		malloc_initializer = NO_INITIALIZER;
++#  define INITIALIZER		aether_thread_pointer(AETHER_THREAD_READ_TLS, 0)
++#  define IS_INITIALIZER	(malloc_initializer == aether_thread_pointer(AETHER_THREAD_READ_TLS, 0))
++static int64_t		malloc_initializer = NO_INITIALIZER;
+ #else
+ #  define NO_INITIALIZER	false
+ #  define INITIALIZER		true
+@@ -715,78 +715,15 @@
+ 
+ static unsigned
+ malloc_ncpus(void) {
+-	long result;
+-
+-#ifdef _WIN32
+-	SYSTEM_INFO si;
+-	GetSystemInfo(&si);
+-	result = si.dwNumberOfProcessors;
+-#elif defined(CPU_COUNT)
+-	/*
+-	 * glibc >= 2.6 has the CPU_COUNT macro.
+-	 *
+-	 * glibc's sysconf() uses isspace().  glibc allocates for the first time
+-	 * *before* setting up the isspace tables.  Therefore we need a
+-	 * different method to get the number of CPUs.
+-	 *
+-	 * The getaffinity approach is also preferred when only a subset of CPUs
+-	 * is available, to avoid using more arenas than necessary.
+-	 */
+-	{
+-#  if defined(__FreeBSD__) || defined(__DragonFly__)
+-		cpuset_t set;
+-#  else
+-		cpu_set_t set;
+-#  endif
+-#  if defined(JEMALLOC_HAVE_SCHED_SETAFFINITY)
+-		sched_getaffinity(0, sizeof(set), &set);
+-#  else
+-		pthread_getaffinity_np(pthread_self(), sizeof(set), &set);
+-#  endif
+-		result = CPU_COUNT(&set);
+-	}
+-#else
+-	result = sysconf(_SC_NPROCESSORS_ONLN);
+-#endif
+-	return ((result == -1) ? 1 : (unsigned)result);
+-}
+-
+-/*
+- * Ensure that number of CPUs is determistinc, i.e. it is the same based on:
+- * - sched_getaffinity()
+- * - _SC_NPROCESSORS_ONLN
+- * - _SC_NPROCESSORS_CONF
+- * Since otherwise tricky things is possible with percpu arenas in use.
+- */
++    struct aether_kernel_info info;
++    if (aether_get_kernel_info(AETHER_INFO_BASIC, 0, &info, sizeof(info)) != sizeof(info))
++        return 1;
++    return info.online_cpu_count;
++}
++
+ static bool
+-malloc_cpu_count_is_deterministic()
+-{
+-#ifdef _WIN32
+-	return true;
+-#else
+-	long cpu_onln = sysconf(_SC_NPROCESSORS_ONLN);
+-	long cpu_conf = sysconf(_SC_NPROCESSORS_CONF);
+-	if (cpu_onln != cpu_conf) {
+-		return false;
+-	}
+-#  if defined(CPU_COUNT)
+-#    if defined(__FreeBSD__) || defined(__DragonFly__)
+-	cpuset_t set;
+-#    else
+-	cpu_set_t set;
+-#    endif /* __FreeBSD__ */
+-#    if defined(JEMALLOC_HAVE_SCHED_SETAFFINITY)
+-	sched_getaffinity(0, sizeof(set), &set);
+-#    else /* !JEMALLOC_HAVE_SCHED_SETAFFINITY */
+-	pthread_getaffinity_np(pthread_self(), sizeof(set), &set);
+-#    endif /* JEMALLOC_HAVE_SCHED_SETAFFINITY */
+-	long cpu_affinity = CPU_COUNT(&set);
+-	if (cpu_affinity != cpu_conf) {
+-		return false;
+-	}
+-#  endif /* CPU_COUNT */
+-	return true;
+-#endif
++malloc_cpu_count_is_deterministic(void) {
++    return false;
+ }
+ 
+ static void
+@@ -977,7 +914,7 @@
+ #define MALLOC_CONF_NSOURCES 5
+ 
+ static const char *
+-obtain_malloc_conf(unsigned which_source, char buf[PATH_MAX + 1]) {
++obtain_malloc_conf(unsigned which_source) {
+ 	if (config_debug) {
+ 		static unsigned read_source = 0;
+ 		/*
+@@ -1003,36 +940,8 @@
+ 		}
+ 		break;
+ 	case 2: {
+-		ssize_t linklen = 0;
+-#ifndef _WIN32
+-		int saved_errno = errno;
+-		const char *linkname =
+-#  ifdef JEMALLOC_PREFIX
+-		    "/etc/"JEMALLOC_PREFIX"malloc.conf"
+-#  else
+-		    "/etc/malloc.conf"
+-#  endif
+-		    ;
+-
+-		/*
+-		 * Try to use the contents of the "/etc/malloc.conf" symbolic
+-		 * link's name.
+-		 */
+-#ifndef JEMALLOC_READLINKAT
+-		linklen = readlink(linkname, buf, PATH_MAX);
+-#else
+-		linklen = readlinkat(AT_FDCWD, linkname, buf, PATH_MAX);
+-#endif
+-		if (linklen == -1) {
+-			/* No configuration specified. */
+-			linklen = 0;
+-			/* Restore errno. */
+-			set_errno(saved_errno);
+-		}
+-#endif
+-		buf[linklen] = '\0';
+-		ret = buf;
+-		break;
++        ret = NULL;
++        break;
+ 	} case 3: {
+ 		const char *envname =
+ #ifdef JEMALLOC_PREFIX
+@@ -1064,8 +973,7 @@
+ 
+ static void
+ malloc_conf_init_helper(sc_data_t *sc_data, unsigned bin_shard_sizes[SC_NBINS],
+-    bool initial_call, const char *opts_cache[MALLOC_CONF_NSOURCES],
+-    char buf[PATH_MAX + 1]) {
++    bool initial_call, const char *opts_cache[MALLOC_CONF_NSOURCES]) {
+ 	static const char *opts_explain[MALLOC_CONF_NSOURCES] = {
+ 		"string specified via --with-malloc-conf",
+ 		"string pointed to by the global variable malloc_conf",
+@@ -1082,7 +990,7 @@
+ 	for (i = 0; i < MALLOC_CONF_NSOURCES; i++) {
+ 		/* Get runtime configuration. */
+ 		if (initial_call) {
+-			opts_cache[i] = obtain_malloc_conf(i, buf);
++			opts_cache[i] = obtain_malloc_conf(i);
+ 		}
+ 		opts = opts_cache[i];
+ 		if (!initial_call && opt_confirm_conf) {
+@@ -1744,12 +1652,11 @@
+ malloc_conf_init(sc_data_t *sc_data, unsigned bin_shard_sizes[SC_NBINS]) {
+ 	const char *opts_cache[MALLOC_CONF_NSOURCES] = {NULL, NULL, NULL, NULL,
+ 		NULL};
+-	char buf[PATH_MAX + 1];
++
+ 
+ 	/* The first call only set the confirm_conf option and opts_cache */
+-	malloc_conf_init_helper(NULL, NULL, true, opts_cache, buf);
+-	malloc_conf_init_helper(sc_data, bin_shard_sizes, false, opts_cache,
+-	    NULL);
++	malloc_conf_init_helper(NULL, NULL, true, opts_cache);
++	malloc_conf_init_helper(sc_data, bin_shard_sizes, false, opts_cache);
+ 	if (malloc_conf_init_check_deps()) {
+ 		/* check_deps does warning msg only; abort below if needed. */
+ 		if (opt_abort_conf) {
+--- a/src/nstime.c
++++ b/src/nstime.c
+@@ -196,10 +196,7 @@
+ #  define NSTIME_MONOTONIC true
+ static void
+ nstime_get(nstime_t *time) {
+-	struct timespec ts;
+-
+-	clock_gettime(CLOCK_MONOTONIC, &ts);
+-	nstime_init2(time, ts.tv_sec, ts.tv_nsec);
++	nstime_init(time, aether_clock(AETHER_CLOCK_MONOTONIC));
+ }
+ #elif defined(JEMALLOC_HAVE_MACH_ABSOLUTE_TIME)
+ #  define NSTIME_MONOTONIC true
+@@ -237,10 +234,7 @@
+ static void
+ nstime_get_realtime(nstime_t *time) {
+ #if defined(JEMALLOC_HAVE_CLOCK_REALTIME) && !defined(_WIN32)
+-	struct timespec ts;
+-
+-	clock_gettime(CLOCK_REALTIME, &ts);
+-	nstime_init2(time, ts.tv_sec, ts.tv_nsec);
++	nstime_init(time, aether_clock(AETHER_CLOCK_REALTIME));
+ #else
+ 	unreachable();
+ #endif
+--- a/include/jemalloc/internal/spin.h
++++ b/include/jemalloc/internal/spin.h
+@@ -30,7 +30,7 @@
+ #ifdef _WIN32
+ 		SwitchToThread();
+ #else
+-		sched_yield();
++		aether_yield();
+ #endif
+ 	}
+ }

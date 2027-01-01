@@ -1,0 +1,20 @@
+--- a/modules/lwjgl/openal/src/main/java/org/lwjgl/openal/ALC.java
++++ b/modules/lwjgl/openal/src/main/java/org/lwjgl/openal/ALC.java
+@@ -59,6 +59,7 @@
+     public static void create() {
+         String libName;
+         switch (Platform.get()) {
++            case AETHER:
+             case FREEBSD:
+             case LINUX:
+             case MACOSX:
+--- a/modules/lwjgl/vulkan/src/main/java/org/lwjgl/vulkan/VK.java
++++ b/modules/lwjgl/vulkan/src/main/java/org/lwjgl/vulkan/VK.java
+@@ -66,6 +66,7 @@
+     public static void create() {
+         SharedLibrary VK;
+         switch (Platform.get()) {
++            case AETHER:
+             case FREEBSD:
+             case LINUX:
+                 VK = Library.loadNative(VK.class, "org.lwjgl.vulkan", Configuration.VULKAN_LIBRARY_NAME, "libvulkan.so.1");

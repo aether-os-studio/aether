@@ -1,0 +1,75 @@
+--- a/make/modules/java.desktop/lib/ClientLibraries.gmk
++++ b/make/modules/java.desktop/lib/ClientLibraries.gmk
+@@ -402,7 +402,7 @@
+     LIBS_aether := -l:libaether-c.so.1 -l:libnative.so.1 -l:libm.so.1, \
+     LINK_TYPE := C++, \
+     EXCLUDE_FILES := $(LIBFONTMANAGER_EXCLUDE_FILES) \
+-        AccelGlyphCache.c, \
++        $(if $(filter aether,$(OPENJDK_TARGET_OS)),,AccelGlyphCache.c), \
+     CFLAGS := $(LIBFONTMANAGER_CFLAGS), \
+     CXXFLAGS := $(LIBFONTMANAGER_CFLAGS), \
+     CXXFLAGS_gcc := -fno-rtti -fno-exceptions, \
+@@ -416,7 +416,7 @@
+     DISABLED_WARNINGS_clang := $(HARFBUZZ_DISABLED_WARNINGS_clang), \
+     DISABLED_WARNINGS_microsoft := $(HARFBUZZ_DISABLED_WARNINGS_microsoft), \
+     LDFLAGS := $(LDFLAGS_CXX_JDK), \
+-    LDFLAGS_FILTER_OUT := -Wl$(COMMA)-z$(COMMA)defs, \
++    LDFLAGS_FILTER_OUT := $(if $(filter aether,$(OPENJDK_TARGET_OS)),,-Wl$(COMMA)-z$(COMMA)defs), \
+     LDFLAGS_aix := -Wl$(COMMA)-berok, \
+     JDK_LIBS := libawt java.base:libjava $(LIBFONTMANAGER_JDK_LIBS), \
+     JDK_LIBS_macosx := libawt_lwawt, \
+--- a/make/modules/java.desktop/Lib.gmk
++++ b/make/modules/java.desktop/Lib.gmk
+@@ -42,13 +42,18 @@
+   # Build libjsound
+   ##############################################################################
+ 
++  LIBJSOUND_USE_PLATFORM_AUDIO := TRUE
++  ifeq ($(call isTargetOs, aether), true)
++    LIBJSOUND_USE_PLATFORM_AUDIO := FALSE
++  endif
++
+   LIBJSOUND_CFLAGS := \
+       $(ALSA_CFLAGS) \
+       -DX_PLATFORM=X_$(OPENJDK_TARGET_OS_UPPERCASE) \
+-      -DUSE_PORTS=TRUE \
+-      -DUSE_DAUDIO=TRUE \
+-      -DUSE_PLATFORM_MIDI_OUT=TRUE \
+-      -DUSE_PLATFORM_MIDI_IN=TRUE \
++      -DUSE_PORTS=$(LIBJSOUND_USE_PLATFORM_AUDIO) \
++      -DUSE_DAUDIO=$(LIBJSOUND_USE_PLATFORM_AUDIO) \
++      -DUSE_PLATFORM_MIDI_OUT=$(LIBJSOUND_USE_PLATFORM_AUDIO) \
++      -DUSE_PLATFORM_MIDI_IN=$(LIBJSOUND_USE_PLATFORM_AUDIO) \
+       #
+ 
+   LIBJSOUND_LINK_TYPE := C
+--- a/src/jdk.jdwp.agent/share/native/libjdwp/log_messages.c
++++ b/src/jdk.jdwp.agent/share/native/libjdwp/log_messages.c
+@@ -177,7 +177,9 @@
+             open_count++;
+             log_file = fopen(logging_filename, "w");
+             if ( log_file!=NULL ) {
++#ifndef __aether__
+                 (void)setvbuf(log_file, NULL, _IOLBF, BUFSIZ);
++#endif
+             } else {
+                 logging = 0;
+             }
+--- a/make/common/JdkNativeCompilation.gmk
++++ b/make/common/JdkNativeCompilation.gmk
+@@ -406,6 +406,15 @@
+       $$(call ProcessSrcDir, $$(dir)))
+   $1_EXTRA_HEADER_FLAGS := $$(addprefix -I, $$($1_PROCESSED_EXTRA_HEADER_DIRS))
+ 
++  ifeq ($(call isTargetOs, aether), true)
++    ifeq ($$($1_TYPE), LIBRARY)
++      $1_LDFLAGS += -Wl$(COMMA)-z$(COMMA)defs
++      $1_LIBS += -Wl$(COMMA)--push-state$(COMMA)--as-needed \
++          -l:libaether-c.so.1 -l:libm.so.1 -l:libdevice.so.1 \
++          -l:libnative.so.1 -l:libsys.so.1 -Wl$(COMMA)--pop-state
++    endif
++  endif
++
+   ifneq ($$($1_DEFAULT_CFLAGS), false)
+     ifeq ($$($1_TYPE), EXECUTABLE)
+       # Set the default flags first to be able to override

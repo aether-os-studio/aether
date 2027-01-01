@@ -1,0 +1,31 @@
+--- a/src/video/SDL_video.c
++++ b/src/video/SDL_video.c
+@@ -86,7 +86,12 @@
+ 
+ // Available video drivers
++extern VideoBootStrap AetherWayland_bootstrap;
++
+ static VideoBootStrap *bootstrap[] = {
+ #ifdef SDL_VIDEO_DRIVER_PRIVATE
++#ifdef SDL_AETHER_WAYLAND
++    &AetherWayland_bootstrap,
++#endif
+     &PRIVATE_bootstrap,
+ #endif
+ #ifdef SDL_VIDEO_DRIVER_COCOA
+--- a/src/stdlib/SDL_getenv.c
++++ b/src/stdlib/SDL_getenv.c
+@@ -21,3 +21,4 @@
+ #include "SDL_internal.h"
++#include <aether/boot.h>
+ 
+ #include "SDL_getenv_c.h"
+@@ -131,5 +132,6 @@
+-        char **strings = environ;
++        const struct aether_bootstrap *boot = aether_entry_bootstrap();
++        char **strings = (char **)(uintptr_t)boot->envp;
+         if (strings) {
+-            for (int i = 0; strings[i]; ++i) {
++            for (uint32_t i = 0; i < boot->environment_count; ++i) {
+                 char *variable = SDL_strdup(strings[i]);
+                 if (!variable) {

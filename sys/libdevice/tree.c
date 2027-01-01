@@ -6,7 +6,7 @@
 int tree_connect(struct device_session *tree, aether_handle_t bus,
                  const char *name, uint64_t required) {
     return device_connect(tree, bus, name, TREE_PROTOCOL, required,
-                          TREE_MUTATE | TREE_WRITEBACK);
+                          TREE_MUTATE | TREE_WRITEBACK | TREE_ADVISORY_LOCKS);
 }
 
 static int ensure(struct device_session *s, uint32_t key, size_t length,
@@ -179,6 +179,32 @@ int tree_commit(struct device_session *tree, uint64_t id, uint64_t offset,
     if (!(tree->features & TREE_WRITEBACK) || !length)
         return AETHER_OK;
     struct device_rpc rpc = {.method = TREE_COMMIT,
+                             .arg = {id, offset, length}};
+    return device_control(tree, &rpc);
+}
+
+int tree_flush(struct device_session *tree) {
+    if (!tree->channel)
+        return AETHER_NOT_FOUND;
+    if (!(tree->features & TREE_WRITEBACK))
+        return AETHER_OK;
+    return device_control(tree, &(struct device_rpc){.method = TREE_FLUSH});
+}
+
+int tree_lock(struct device_session *tree, uint64_t id, uint64_t offset,
+              uint64_t length, bool shared) {
+    if (!(tree->features & TREE_ADVISORY_LOCKS))
+        return AETHER_NOT_SUPPORTED;
+    struct device_rpc rpc = {.method = TREE_LOCK,
+                             .arg = {id, offset, length, shared}};
+    return device_control(tree, &rpc);
+}
+
+int tree_unlock(struct device_session *tree, uint64_t id, uint64_t offset,
+                uint64_t length) {
+    if (!(tree->features & TREE_ADVISORY_LOCKS))
+        return AETHER_NOT_SUPPORTED;
+    struct device_rpc rpc = {.method = TREE_UNLOCK,
                              .arg = {id, offset, length}};
     return device_control(tree, &rpc);
 }

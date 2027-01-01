@@ -149,6 +149,7 @@ struct drmdrv {
     uint32_t pending_flip;
     uint32_t pending_crtc;
     uint64_t pending_user_data;
+    struct aether_display_progress *progress;
 };
 
 /* --- Opening -------------------------------------------------------------- */
@@ -265,6 +266,8 @@ int drmdrv_transfer(struct drmdrv *drm,
                     const struct aether_display_transfer *settings);
 
 /* Run a stream of rendering commands in the renderer's context. */
+int drmdrv_wait_sequence(struct drmdrv *drm, uint64_t sequence,
+                         uint64_t timeout);
 int drmdrv_submit(struct drmdrv *drm,
                   const struct aether_display_submit *settings);
 

@@ -1,0 +1,34 @@
+config JAVA tree /usr/lib/jdk @sysroot/usr/lib/jdk
+config JAVA link /bin/java ../usr/lib/jdk/bin/java
+config JAVA link /bin/javac ../usr/lib/jdk/bin/javac
+config JAVA link /bin/jar ../usr/lib/jdk/bin/jar
+config JAVA file /lib/libaether-c.so.1 @sysroot/usr/lib/jdk-sdk/lib/libaether-c.so.1
+config JAVA&&!PORTS file /lib/libm.so.1 @sysroot/usr/lib/jdk-sdk/lib/libm.so.1
+config JAVA file /lib/libjli.so @sysroot/usr/lib/jdk/lib/libjli.so
+config JAVA file /lib/libjvm.so @sysroot/usr/lib/jdk/lib/server/libjvm.so
+config JAVA file /lib/libjava.so @sysroot/usr/lib/jdk/lib/libjava.so
+config JAVA file /lib/libnet.so @sysroot/usr/lib/jdk/lib/libnet.so
+config JAVA file /lib/libawt.so @sysroot/usr/lib/jdk/lib/libawt.so
+config JAVA file /lib/libfreetype.so @sysroot/usr/lib/jdk/lib/libfreetype.so
+config JAVA tree /usr/share/licenses/jdk-sdk @sysroot/usr/lib/jdk-sdk/share/licenses
+config LWJGL tree /usr/share/java @sysroot/usr/share/java
+config LWJGL file /lib/liblwjgl.so @sysroot/usr/lib/liblwjgl.so
+config LWJGL file /lib/liblwjgl_opengl.so @sysroot/usr/lib/liblwjgl_opengl.so
+config LWJGL file /lib/liblwjgl_stb.so @sysroot/usr/lib/liblwjgl_stb.so
+config LWJGL file /lib/liblwjgl_freetype.so @sysroot/usr/lib/liblwjgl_freetype.so
+config LWJGL tree /usr/share/licenses/lwjgl @sysroot/usr/share/licenses/lwjgl
+config LWJGL tree /usr/share/licenses/libffi @sysroot/usr/share/licenses/libffi
+config LWJGL&&PIPEWIRE file /lib/libopenal.so @sysroot/usr/lib/libopenal.so
+config LWJGL&&PIPEWIRE tree /usr/share/licenses/openal @sysroot/usr/share/licenses/openal
+config SDL3 file /lib/libSDL3.so @sysroot/usr/lib/libSDL3.so 0755
+config SDL3 tree /usr/share/licenses/sdl3 @sysroot/usr/share/licenses/sdl3
+config LWJGL file /lib/libjemalloc.so @sysroot/usr/lib/libjemalloc.so 0755
+config LWJGL tree /usr/share/licenses/jemalloc @sysroot/usr/share/licenses/jemalloc
+config LWJGL&&VULKAN file /lib/libshaderc.so @sysroot/usr/lib/libshaderc.so 0755
+config LWJGL&&VULKAN tree /usr/share/licenses/shaderc @sysroot/usr/share/licenses/shaderc
+config LWJGL&&VULKAN file /lib/libspirv-cross.so @sysroot/usr/lib/libspirv-cross.so 0755
+config LWJGL&&VULKAN tree /usr/share/licenses/spirv-cross @sysroot/usr/share/licenses/spirv-cross
+config LWJGL&&VULKAN file /lib/liblwjgl_vma.so @sysroot/usr/lib/liblwjgl_vma.so 0755
+config LWJGL&&VULKAN tree /usr/share/licenses/lwjgl-vma @sysroot/usr/share/licenses/lwjgl-vma
+config JNA file /lib/libjnidispatch.so @sysroot/usr/lib/libjnidispatch.so 0755
+config JNA tree /usr/share/licenses/jna @sysroot/usr/share/licenses/jna

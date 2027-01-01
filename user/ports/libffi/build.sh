@@ -29,8 +29,10 @@ sources "$src/src/prep_cif.c" "$src/src/types.c"
 for file in $arch_sources; do
     sources "$src/src/$cpu/$file"
 done
+if [ "$AETHER_ARCH" = x86_64 ]; then
+    sources "$recipe/closures-aether.c"
+fi
 pool_drain
-# Wayland needs the call ABI only. No runtime generation of executable code.
 rm -f "$out/lib/libffi-call.a"
 "$AETHER_AR" rcs "$out/lib/libffi-call.a" $objects
 cp ffi.h ffitarget.h "$out/include/"

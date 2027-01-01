@@ -1,0 +1,15 @@
+--- a/make/modules/java.base/Copy.gmk
++++ b/make/modules/java.base/Copy.gmk
+@@ -134,8 +134,10 @@
+ 
+ ################################################################################
+ 
+-NET_PROPERTIES_SRCS := $(TOPDIR)/src/java.base/share/conf/net.properties \
+-	$(TOPDIR)/src/java.base/$(OPENJDK_TARGET_OS_TYPE)/conf/net.properties
++NET_PROPERTIES_SRCS := $(TOPDIR)/src/java.base/share/conf/net.properties
++ifneq ($(call isTargetOs, aether), true)
++  NET_PROPERTIES_SRCS += $(TOPDIR)/src/java.base/$(OPENJDK_TARGET_OS_TYPE)/conf/net.properties
++endif
+ 
+ NET_PROPERTIES_DST  := $(CONF_DST_DIR)/net.properties
+ 

@@ -1,0 +1,32 @@
+--- a/make/modules/java.base/Lib.gmk
++++ b/make/modules/java.base/Lib.gmk
+@@ -41,6 +41,13 @@
+ ################################################################################
+ 
++ifeq ($(call isTargetOs, aether), true)
++  LIBNET_EXCLUDE_FILES := net_util.c
++  LIBNIO_EXCLUDE_FILES := NativeSocketAddress.c
++endif
++
+ $(eval $(call SetupJdkLibrary, BUILD_LIBNET, \
+     NAME := net, \
++    EXCLUDE_FILES := $(LIBNET_EXCLUDE_FILES), \
++    LIBS_aether := -l:libaether-c.so.1 -l:libsys.so.1, \
+     OPTIMIZATION := LOW, \
+     DISABLED_WARNINGS_gcc_net_util_md.c := format-nonliteral unused-variable, \
+@@ -74,4 +81,5 @@
+ $(eval $(call SetupJdkLibrary, BUILD_LIBNIO, \
+     NAME := nio, \
++    EXCLUDE_FILES := $(LIBNIO_EXCLUDE_FILES), \
+     OPTIMIZATION := HIGH, \
+     EXTRA_HEADER_DIRS := \
+--- a/src/java.base/share/classes/sun/nio/ch/NativeSocketAddress.java
++++ b/src/java.base/share/classes/sun/nio/ch/NativeSocketAddress.java
+@@ -130,5 +130,6 @@
+             putAddress(AF_INET6, isa.getAddress());
+             putPort(AF_INET6, isa.getPort());
+-            UNSAFE.putInt(address + OFFSET_SIN6_FLOWINFO, 0);
++            if (OFFSET_SIN6_FLOWINFO >= 0)
++                UNSAFE.putInt(address + OFFSET_SIN6_FLOWINFO, 0);
+             return SIZEOF_SOCKADDR6;
+         }

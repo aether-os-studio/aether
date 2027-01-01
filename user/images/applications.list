@@ -1,4 +1,11 @@
+include java.list
+
 # Freestanding commands.
+config NGINX file /bin/nginx @sysroot/bin/nginx
+config APACHEBENCH file /bin/ab @sysroot/bin/ab
+config APACHEBENCH tree /usr/share/licenses/apachebench @sysroot/usr/share/licenses/apachebench 0644
+config SQLITE file /bin/sqlite3 @sysroot/bin/sqlite3
+
 config PORTS file /lib/libport.so.1 @sysroot/usr/lib/libport.so.1 0755
 config DASH file /bin/dash @sysroot/bin/dash
 config DASH link /bin/sh dash

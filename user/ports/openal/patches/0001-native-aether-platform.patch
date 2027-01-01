@@ -1,0 +1,332 @@
+--- a/Alc/bformatdec.h
++++ b/Alc/bformatdec.h
+@@ -24,9 +24,9 @@
+ /* NOTE: These are scale factors as applied to Ambisonics content. Decoder
+  * coefficients should be divided by these values to get proper N3D scalings.
+  */
+-const ALfloat N3D2N3DScale[MAX_AMBI_COEFFS];
+-const ALfloat SN3D2N3DScale[MAX_AMBI_COEFFS];
+-const ALfloat FuMa2N3DScale[MAX_AMBI_COEFFS];
++extern const ALfloat N3D2N3DScale[MAX_AMBI_COEFFS];
++extern const ALfloat SN3D2N3DScale[MAX_AMBI_COEFFS];
++extern const ALfloat FuMa2N3DScale[MAX_AMBI_COEFFS];
+ 
+ 
+ struct AmbDecConf;
+--- a/Alc/helpers.c
++++ b/Alc/helpers.c
+@@ -99,7 +99,10 @@
+ #include <ieeefp.h>
+ #endif
+ 
+-#ifndef _WIN32
++#if defined(__aether__)
++#include <aether-c.h>
++#include <aether/exec.h>
++#elif !defined(_WIN32)
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <sys/mman.h>
+@@ -680,84 +683,9 @@
+ 
+ void GetProcBinary(al_string *path, al_string *fname)
+ {
+-    char *pathname = NULL;
+-    size_t pathlen;
+-
+-#ifdef __FreeBSD__
+-    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
+-    if(sysctl(mib, 4, NULL, &pathlen, NULL, 0) == -1)
+-        WARN("Failed to sysctl kern.proc.pathname: %s\n", strerror(errno));
+-    else
+-    {
+-        pathname = malloc(pathlen + 1);
+-        sysctl(mib, 4, (void*)pathname, &pathlen, NULL, 0);
+-        pathname[pathlen] = 0;
+-    }
+-#endif
+-#ifdef HAVE_PROC_PIDPATH
+-    if(!pathname)
+-    {
+-        const pid_t pid = getpid();
+-        char procpath[PROC_PIDPATHINFO_MAXSIZE];
+-        int ret;
+-
+-        ret = proc_pidpath(pid, procpath, sizeof(procpath));
+-        if(ret < 1)
+-        {
+-            WARN("proc_pidpath(%d, ...) failed: %s\n", pid, strerror(errno));
+-            free(pathname);
+-            pathname = NULL;
+-        }
+-        else
+-        {
+-            pathlen = strlen(procpath);
+-            pathname = strdup(procpath);
+-        }
+-    }
+-#endif
+-    if(!pathname)
+-    {
+-        const char *selfname;
+-        ssize_t len;
+-
+-        pathlen = 256;
+-        pathname = malloc(pathlen);
+-
+-        selfname = "/proc/self/exe";
+-        len = readlink(selfname, pathname, pathlen);
+-        if(len == -1 && errno == ENOENT)
+-        {
+-            selfname = "/proc/self/file";
+-            len = readlink(selfname, pathname, pathlen);
+-        }
+-        if(len == -1 && errno == ENOENT)
+-        {
+-            selfname = "/proc/curproc/exe";
+-            len = readlink(selfname, pathname, pathlen);
+-        }
+-        if(len == -1 && errno == ENOENT)
+-        {
+-            selfname = "/proc/curproc/file";
+-            len = readlink(selfname, pathname, pathlen);
+-        }
+-
+-        while(len > 0 && (size_t)len == pathlen)
+-        {
+-            free(pathname);
+-            pathlen <<= 1;
+-            pathname = malloc(pathlen);
+-            len = readlink(selfname, pathname, pathlen);
+-        }
+-        if(len <= 0)
+-        {
+-            free(pathname);
+-            WARN("Failed to readlink %s: %s\n", selfname, strerror(errno));
+-            return;
+-        }
+-
+-        pathname[len] = 0;
+-    }
+-
++    const char *exe = aether_executable_path();
++    char *pathname = exe ? aether_c_canonical_path(exe, 0) : NULL;
++    if(!pathname) return;
+     char *sep = strrchr(pathname, '/');
+     if(sep)
+     {
+@@ -826,36 +754,36 @@
+ static void DirectorySearch(const char *path, const char *ext, vector_al_string *results)
+ {
+     size_t extlen = strlen(ext);
+-    DIR *dir;
++    struct aether_c_directory *dir;
+ 
+     TRACE("Searching %s for *%s\n", path, ext);
+-    dir = opendir(path);
++    dir = aether_c_directory_open(path);
+     if(dir != NULL)
+     {
+         size_t base = VECTOR_SIZE(*results);
+-        struct dirent *dirent;
+-        while((dirent=readdir(dir)) != NULL)
++        const char *entry;
++        while((entry=aether_c_directory_read(dir)) != NULL)
+         {
+             al_string str;
+             size_t len;
+-            if(strcmp(dirent->d_name, ".") == 0 || strcmp(dirent->d_name, "..") == 0)
++            if(strcmp(entry, ".") == 0 || strcmp(entry, "..") == 0)
+                 continue;
+ 
+-            len = strlen(dirent->d_name);
++            len = strlen(entry);
+             if(!(len > extlen))
+                 continue;
+-            if(strcasecmp(dirent->d_name+len-extlen, ext) != 0)
++            if(strcasecmp(entry+len-extlen, ext) != 0)
+                 continue;
+ 
+             AL_STRING_INIT(str);
+             alstr_copy_cstr(&str, path);
+             if(VECTOR_BACK(str) != '/')
+                 alstr_append_char(&str, '/');
+-            alstr_append_cstr(&str, dirent->d_name);
++            alstr_append_cstr(&str, entry);
+             TRACE("Got result %s\n", alstr_get_cstr(str));
+             VECTOR_PUSH_BACK(*results, str);
+         }
+-        closedir(dir);
++        aether_c_directory_close(dir);
+ 
+         if(VECTOR_SIZE(*results) > base)
+             qsort(VECTOR_BEGIN(*results)+base, VECTOR_SIZE(*results)-base,
+@@ -883,17 +811,7 @@
+             DirectorySearch(str, ext, &results);
+         else
+         {
+-            size_t cwdlen = 256;
+-            char *cwdbuf = malloc(cwdlen);
+-            while(!getcwd(cwdbuf, cwdlen))
+-            {
+-                free(cwdbuf);
+-                cwdbuf = NULL;
+-                if(errno != ERANGE)
+-                    break;
+-                cwdlen <<= 1;
+-                cwdbuf = malloc(cwdlen);
+-            }
++            char *cwdbuf = aether_c_absolute_path(".");
+             if(!cwdbuf)
+                 DirectorySearch(".", ext, &results);
+             else
+@@ -963,41 +881,26 @@
+ struct FileMapping MapFileToMem(const char *fname)
+ {
+     struct FileMapping ret = { -1, NULL, 0 };
+-    struct stat sbuf;
+-    void *ptr;
+-    int fd;
+-
+-    fd = open(fname, O_RDONLY, 0);
+-    if(fd == -1)
+-    {
+-        ERR("Failed to open %s: (%d) %s\n", fname, errno, strerror(errno));
+-        return ret;
+-    }
+-    if(fstat(fd, &sbuf) == -1)
+-    {
+-        ERR("Failed to stat %s: (%d) %s\n", fname, errno, strerror(errno));
+-        close(fd);
+-        return ret;
+-    }
+-
+-    ptr = mmap(NULL, sbuf.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+-    if(ptr == MAP_FAILED)
+-    {
+-        ERR("Failed to map %s: (%d) %s\n", fname, errno, strerror(errno));
+-        close(fd);
+-        return ret;
+-    }
+-
+-    ret.fd = fd;
+-    ret.ptr = ptr;
+-    ret.len = sbuf.st_size;
++    FILE *file = fopen(fname, "rb");
++    if(!file) return ret;
++    int64_t length = aether_c_file_size(aether_c_index(file));
++    if(length > 0 && (uint64_t)length <= SIZE_MAX)
++    {
++        void *bytes = malloc((size_t)length);
++        if(bytes && fread(bytes, 1, (size_t)length, file) == (size_t)length)
++        {
++            ret.ptr = bytes;
++            ret.len = (size_t)length;
++        }
++        else free(bytes);
++    }
++    fclose(file);
+     return ret;
+ }
+ 
+ void UnmapFileMem(const struct FileMapping *mapping)
+ {
+-    munmap(mapping->ptr, mapping->len);
+-    close(mapping->fd);
++    free(mapping->ptr);
+ }
+ 
+ #endif
+--- a/common/almalloc.c
++++ b/common/almalloc.c
+@@ -11,7 +11,7 @@
+ #ifdef HAVE_WINDOWS_H
+ #include <windows.h>
+ #else
+-#include <unistd.h>
++#include <aether/syscall.h>
+ #endif
+ 
+ 
+@@ -75,7 +75,7 @@
+ 
+ size_t al_get_page_size(void)
+ {
+-    static size_t psize = 0;
++    static size_t psize = AETHER_PAGE_SIZE;
+     if(UNLIKELY(!psize))
+     {
+ #ifdef HAVE_SYSCONF
+--- a/common/threads.h
++++ b/common/threads.h
+@@ -37,7 +37,9 @@
+ #define AL_TIME_UTC 1
+ 
+ 
+-#ifdef _WIN32
++#ifdef __aether__
++#include "al_threads_aether.h"
++#elif defined(_WIN32)
+ #define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
+ 
+--- a/Alc/backends/base.h
++++ b/Alc/backends/base.h
+@@ -150,7 +150,7 @@
+ ALCbackendFactory *ALCwinmmBackendFactory_getFactory(void);
+ ALCbackendFactory *ALCportBackendFactory_getFactory(void);
+ ALCbackendFactory *ALCopenslBackendFactory_getFactory(void);
+-ALCbackendFactory *ALCnullBackendFactory_getFactory(void);
++ALCbackendFactory *ALCaetherBackendFactory_getFactory(void);
+ ALCbackendFactory *ALCwaveBackendFactory_getFactory(void);
+ ALCbackendFactory *ALCsdl2BackendFactory_getFactory(void);
+ ALCbackendFactory *ALCloopbackFactory_getFactory(void);
+--- a/Alc/ALc.c
++++ b/Alc/ALc.c
+@@ -25,7 +25,7 @@
+ #include <math.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+-#include <memory.h>
++#include <string.h>
+ #include <ctype.h>
+ #include <signal.h>
+ 
+@@ -106,7 +106,7 @@
+     { "sdl2", ALCsdl2BackendFactory_getFactory },
+ #endif
+ 
+-    { "null", ALCnullBackendFactory_getFactory },
++    { "pipewire", ALCaetherBackendFactory_getFactory },
+ #ifdef HAVE_WAVE
+     { "wave", ALCwaveBackendFactory_getFactory },
+ #endif
+@@ -1624,7 +1624,7 @@
+         if(IsDebuggerPresent())
+             DebugBreak();
+ #elif defined(SIGTRAP)
+-        raise(SIGTRAP);
++        __builtin_trap();
+ #endif
+     }
+ 
+--- a/OpenAL32/alError.c
++++ b/OpenAL32/alError.c
+@@ -67,7 +67,7 @@
+         if(IsDebuggerPresent())
+             DebugBreak();
+ #elif defined(SIGTRAP)
+-        raise(SIGTRAP);
++        __builtin_trap();
+ #endif
+     }
+ 
+@@ -100,7 +100,7 @@
+             if(IsDebuggerPresent())
+                 DebugBreak();
+ #elif defined(SIGTRAP)
+-            raise(SIGTRAP);
++            __builtin_trap();
+ #endif
+         }
+         return deferror;

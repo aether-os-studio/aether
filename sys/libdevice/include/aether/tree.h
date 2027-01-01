@@ -6,6 +6,7 @@
 #define TREE_PROTOCOL UINT32_C(0x54520001)
 #define TREE_MUTATE UINT64_C(1)
 #define TREE_WRITEBACK UINT64_C(2)
+#define TREE_ADVISORY_LOCKS UINT64_C(4)
 #define TREE_NAMES 1U
 #define TREE_ENTRIES 2U
 #define TREE_DIRECTORY 0040000U
@@ -24,7 +25,10 @@ enum tree_method {
     TREE_MOVE,
     TREE_SET_MODE,
     TREE_SNAPSHOT,
-    TREE_COMMIT
+    TREE_COMMIT,
+    TREE_FLUSH,
+    TREE_LOCK,
+    TREE_UNLOCK
 };
 
 struct tree_info {
@@ -62,4 +66,9 @@ struct aether_image_source tree_images_open(struct tree_images *images,
                                             struct device_session *tree);
 int tree_commit(struct device_session *tree, uint64_t id, uint64_t offset,
                 size_t length);
+int tree_flush(struct device_session *tree);
+int tree_lock(struct device_session *tree, uint64_t id, uint64_t offset,
+              uint64_t length, bool shared);
+int tree_unlock(struct device_session *tree, uint64_t id, uint64_t offset,
+                uint64_t length);
 #endif

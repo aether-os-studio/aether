@@ -1,9 +1,11 @@
 basename
 cat
 console-tools/clear
+dd
 dirname
 echo
 false
+findutils/grep
 head
 ls
 mkdir

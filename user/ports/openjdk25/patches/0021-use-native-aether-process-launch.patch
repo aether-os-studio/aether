@@ -1,0 +1,115 @@
+--- a/make/modules/java.base/gensrc/GensrcMisc.gmk
++++ b/make/modules/java.base/gensrc/GensrcMisc.gmk
+@@ -126,5 +126,5 @@
+   AETHER_PLATFORM_CLASSES := \
+       java/io/DefaultFileSystem.java java/io/UnixFileSystem.java \
+-      java/lang/ProcessEnvironment.java java/lang/Terminator.java \
++      java/lang/ProcessEnvironment.java java/lang/ProcessImpl.java java/lang/Terminator.java \
+       java/net/DefaultInterface.java \
+       jdk/internal/loader/FileURLMapper.java \
+--- a/src/java.base/unix/classes/java/lang/ProcessImpl.java
++++ b/src/java.base/unix/classes/java/lang/ProcessImpl.java
+@@ -62,5 +62,5 @@
+ 
+     // Linux platforms support a normal (non-forcible) kill signal.
+-    static final boolean SUPPORTS_NORMAL_TERMINATION = true;
++    static final boolean SUPPORTS_NORMAL_TERMINATION = !OperatingSystem.isAether();
+ 
+     // Cache for JNU Charset. The encoding name is guaranteed
+@@ -68,5 +68,5 @@
+     static final Charset JNU_CHARSET = Charset.forName(StaticProperty.jnuEncoding());
+ 
+-    private final int pid;
++    private final long pid;
+     private final ProcessHandleImpl processHandle;
+     private int exitcode;
+@@ -84,5 +84,6 @@
+         FORK,
+         POSIX_SPAWN,
+-        VFORK
++        VFORK,
++        AETHER
+     }
+ 
+@@ -93,4 +94,9 @@
+     private static LaunchMechanism launchMechanism() {
+         String s = System.getProperty("jdk.lang.Process.launchMechanism");
++        if (OperatingSystem.isAether()) {
++            if (s == null || s.equalsIgnoreCase("aether"))
++                return LaunchMechanism.AETHER;
++            throw new Error(s + " is not a supported process launch mechanism on Aether");
++        }
+         if (s == null) {
+             return LaunchMechanism.POSIX_SPAWN;
+@@ -113,9 +119,11 @@
+                                           """);
+                     }
+-                    return lm;
++                    if (lm != LaunchMechanism.AETHER)
++                        return lm;
++                    break;
+                 }
+                 case AIX:
+                 case MACOS:
+-                    if (lm != LaunchMechanism.VFORK) {
++                    if (lm != LaunchMechanism.VFORK && lm != LaunchMechanism.AETHER) {
+                         return lm; // All but VFORK are valid
+                     }
+@@ -130,5 +138,6 @@
+ 
+     private static final LaunchMechanism launchMechanism = launchMechanism();
+-    private static final byte[] helperpath = toCString(StaticProperty.javaHome() + "/lib/jspawnhelper");
++    private static final byte[] helperpath = OperatingSystem.isAether()
++            ? null : toCString(StaticProperty.javaHome() + "/lib/jspawnhelper");
+ 
+     private static byte[] toCString(String s) {
+@@ -160,5 +169,5 @@
+         for (int i = 0; i < args.length; i++) {
+             args[i] = cmdarray[i+1].getBytes(JNU_CHARSET);
+-            size += args[i].length;
++            size = Math.addExact(size, args[i].length);
+         }
+         byte[] argBlock = new byte[size];
+@@ -289,4 +298,9 @@
+         throws IOException;
+ 
++    private native long spawnAether(byte[] prog, byte[] argBlock, int argc,
++                                     byte[] envBlock, int envc, byte[] dir,
++                                     int[] fds, boolean redirectErrorStream)
++        throws IOException;
++
+     private ProcessImpl(final byte[] prog,
+                 final byte[] argBlock, final int argc,
+@@ -298,12 +312,12 @@
+             throws IOException {
+ 
+-        pid = forkAndExec(launchMechanism.ordinal() + 1,
+-                          helperpath,
+-                          prog,
+-                          argBlock, argc,
+-                          envBlock, envc,
+-                          dir,
+-                          fds,
+-                          redirectErrorStream);
++        if (launchMechanism == LaunchMechanism.AETHER) {
++            pid = spawnAether(prog, argBlock, argc, envBlock, envc, dir, fds,
++                              redirectErrorStream);
++        } else {
++            pid = forkAndExec(launchMechanism.ordinal() + 1, helperpath,
++                              prog, argBlock, argc, envBlock, envc, dir, fds,
++                              redirectErrorStream);
++        }
+         processHandle = ProcessHandleImpl.getInternal(pid);
+ 
+@@ -328,4 +342,5 @@
+             case LINUX:
+             case MACOS:
++            case AETHER:
+                 stdin = (fds[0] == -1) ?
+                         ProcessBuilder.NullOutputStream.INSTANCE :
+@@ -460,4 +475,5 @@
+             case LINUX:
+             case MACOS:
++            case AETHER:
+             case AIX:
+                 // There is a risk that pid will be recycled, causing us to

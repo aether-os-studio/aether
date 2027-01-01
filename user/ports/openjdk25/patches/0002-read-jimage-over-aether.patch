@@ -1,0 +1,252 @@
+--- a/src/java.base/share/native/libjimage/osSupport.hpp
++++ b/src/java.base/share/native/libjimage/osSupport.hpp
+@@ -32,10 +32,18 @@
+ #ifndef LIBJIMAGE_OSSUPPORT_HPP
+ #define LIBJIMAGE_OSSUPPORT_HPP
+ 
++#include "jni.h"
++
++#if defined(__aether__)
++#include <aether/lock.h>
++using ImageFileHandle = intptr_t;
++#else
++using ImageFileHandle = jint;
+ #ifdef WIN32
+ #include <Windows.h>
+ #else
+ #include <pthread.h>
++#endif
+ #endif
+ 
+ class osSupport {
+@@ -44,28 +52,28 @@
+      * Open a regular file read-only.
+      * Return the file descriptor.
+      */
+-    static jint openReadOnly(const char *path);
++    static ImageFileHandle openReadOnly(const char *path);
+ 
+     /**
+      * Close a file descriptor.
+      */
+-    static jint close(jint fd);
++    static jint close(ImageFileHandle fd);
+ 
+     /**
+      * Return the size of a regular file.
+      */
+-    static jlong size(const char *path);
++    static jlong size(const char *path, ImageFileHandle fd);
+ 
+     /**
+      * Read nBytes at offset into a buffer.
+      */
+-    static jlong read(jint fd, char *buf, jlong nBytes, jlong offset);
++    static jlong read(ImageFileHandle fd, char *buf, jlong nBytes, jlong offset);
+ 
+     /**
+      * Map nBytes at offset into memory and return the address.
+      * The system chooses the address.
+      */
+-    static void* map_memory(jint fd, const char *filename, size_t file_offset, size_t bytes);
++    static void* map_memory(ImageFileHandle fd, const char *filename, size_t file_offset, size_t bytes);
+ 
+     /**
+      * Unmap nBytes of memory at address.
+@@ -86,7 +94,9 @@
+     //~SimpleCriticalSection(); // Cretes a dependency on Solaris on a C++ exit registration
+ 
+ private:
+-#ifdef WIN32
++#if defined(__aether__)
++    ulock mutex;
++#elif defined(WIN32)
+     CRITICAL_SECTION critical_section;
+ #else
+     pthread_mutex_t mutex;
+--- a/src/java.base/share/native/libjimage/imageFile.hpp
++++ b/src/java.base/share/native/libjimage/imageFile.hpp
+@@ -36,6 +36,7 @@
+ 
+ #include "endian.hpp"
+ #include "inttypes.hpp"
++#include "osSupport.hpp"
+ 
+ // Image files are an alternate file format for storing classes and resources. The
+ // goal is to supply file access which is faster and smaller than the jar format.
+@@ -418,7 +419,7 @@
+ 
+     char* _name;         // Name of image
+     s4 _use;             // Use count
+-    int _fd;             // File descriptor
++    ImageFileHandle _fd; // Platform file handle
+     Endian* _endian;     // Endian handler
+     u8 _file_size;       // File size in bytes
+     ImageHeader _header; // Image header
+--- a/src/java.base/share/native/libjimage/imageFile.cpp
++++ b/src/java.base/share/native/libjimage/imageFile.cpp
+@@ -343,7 +343,7 @@
+ ImageFileReader::ImageFileReader(const char* name, bool big_endian) :
+     _module_data(NULL) {
+     // Copy the image file name.
+-     int len = (int) strlen(name) + 1;
++    size_t len = strlen(name) + 1;
+     _name = new char[len];
+     assert(_name != NULL  && "allocation failed");
+     strncpy(_name, name, len);
+@@ -376,11 +376,15 @@
+         return false;
+     }
+     // Retrieve the file size.
+-    _file_size = osSupport::size(_name);
++    jlong size = osSupport::size(_name, _fd);
++    if (size < (jlong)sizeof(ImageHeader)) {
++        close();
++        return false;
++    }
++    _file_size = (u8)size;
+     // Read image file header and verify it has a valid header.
+     size_t header_size = sizeof(ImageHeader);
+-    if (_file_size < header_size ||
+-        !read_at((u1*)&_header, header_size, 0) ||
++    if (!read_at((u1*)&_header, header_size, 0) ||
+         _header.magic(_endian) != IMAGE_MAGIC ||
+         _header.major_version(_endian) != MAJOR_VERSION ||
+         _header.minor_version(_endian) != MINOR_VERSION) {
+@@ -395,7 +399,10 @@
+     }
+     // Memory map image (minimally the index.)
+     _index_data = (u1*)osSupport::map_memory(_fd, _name, 0, (size_t)map_size());
+-    assert(_index_data && "image file not memory mapped");
++    if (_index_data == NULL) {
++        close();
++        return false;
++    }
+     // Retrieve length of index perfect hash table.
+     u4 length = table_length();
+     // Compute offset of the perfect hash table redirect table.
+--- a/src/java.base/share/native/libjimage/imageDecompressor.cpp
++++ b/src/java.base/share/native/libjimage/imageDecompressor.cpp
+@@ -35,7 +35,7 @@
+ #include "endian.hpp"
+ #ifdef WIN32
+ #include <windows.h>
+-#else
++#elif !defined(__aether__)
+ #include <dlfcn.h>
+ #endif
+ 
+@@ -64,6 +64,8 @@
+     }
+ #ifdef WIN32
+     return (void*) GetProcAddress(static_cast<HMODULE>(addr), name);
++#elif defined(__aether__)
++    return JVM_FindLibraryEntry(addr, name);
+ #else
+     return dlsym(addr, name);
+ #endif
+--- a/src/java.base/unix/native/libjimage/osSupport_unix.cpp
++++ b/src/java.base/unix/native/libjimage/osSupport_unix.cpp
+@@ -51,7 +51,7 @@
+ /**
+  * Return the size of a regular file.
+  */
+-jlong osSupport::size(const char *path) {
++jlong osSupport::size(const char *path, ImageFileHandle fd) {
+     struct stat statbuf;
+     if (stat(path, &statbuf) < 0 ||
+             (statbuf.st_mode & S_IFREG) != S_IFREG) {
+--- a/src/java.base/windows/native/libjimage/osSupport_windows.cpp
++++ b/src/java.base/windows/native/libjimage/osSupport_windows.cpp
+@@ -52,7 +52,7 @@
+ /**
+  * Return the size of a regular file.
+  */
+-jlong osSupport::size(const char *path) {
++jlong osSupport::size(const char *path, ImageFileHandle fd) {
+     struct stat statbuf;
+     if (stat(path, &statbuf) < 0 ||
+             (statbuf.st_mode & S_IFREG) != S_IFREG) {
+--- a/src/hotspot/share/include/jvm.h
++++ b/src/hotspot/share/include/jvm.h
+@@ -26,7 +26,9 @@
+ #ifndef _JAVASOFT_JVM_H_
+ #define _JAVASOFT_JVM_H_
+ 
++#ifndef __aether__
+ #include <sys/stat.h>
++#endif
+ 
+ #include "jni.h"
+ #include "jvm_constants.h"
+--- a/src/java.base/share/native/libjimage/jimage.cpp
++++ b/src/java.base/share/native/libjimage/jimage.cpp
+@@ -29,6 +29,8 @@
+  * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+  */
+ 
++#include <stdint.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #include "jimage.hpp"
+@@ -121,21 +123,17 @@
+ JIMAGE_FindResource(JImageFile* image,
+         const char* module_name, const char* version, const char* name,
+         jlong* size) {
+-    // Concatenate to get full path
+-    char fullpath[IMAGE_MAX_PATH];
+     size_t moduleNameLen = strlen(module_name);
+     size_t nameLen = strlen(name);
+-    size_t index;
+-
+-    // TBD:   assert(moduleNameLen > 0 && "module name must be non-empty");
+-    assert(nameLen > 0 && "name must non-empty");
+-
+-    // If the concatenated string is too long for the buffer, return not found
+-    if (1 + moduleNameLen + 1 + nameLen + 1 > IMAGE_MAX_PATH) {
+-        return 0L;
++    if (nameLen > SIZE_MAX - 3 || moduleNameLen > SIZE_MAX - 3 - nameLen) {
++        return JIMAGE_NOT_FOUND;
+     }
+-
+-    index = 0;
++    char* fullpath = static_cast<char*>(malloc(moduleNameLen + nameLen + 3));
++    if (fullpath == NULL) {
++        return JIMAGE_NOT_FOUND;
++    }
++
++    size_t index = 0;
+     fullpath[index++] = '/';
+     memcpy(&fullpath[index], module_name, moduleNameLen);
+     index += moduleNameLen;
+@@ -146,6 +144,7 @@
+ 
+     JImageLocationRef loc =
+             (JImageLocationRef) ((ImageFileReader*) image)->find_location_index(fullpath, (u8*) size);
++    free(fullpath);
+     return loc;
+ }
+ 
+--- a/make/modules/java.base/lib/CoreLibraries.gmk
++++ b/make/modules/java.base/lib/CoreLibraries.gmk
+@@ -121,6 +121,7 @@
+     LDFLAGS := $(LDFLAGS_CXX_JDK), \
+     JDK_LIBS := libjvm, \
+     LIBS_unix := $(LIBDL), \
++    LIBS_aether := -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1, \
+ ))
+ 
+ TARGETS += $(BUILD_LIBJIMAGE)
+--- a/src/hotspot/share/include/jvm_io.h
++++ b/src/hotspot/share/include/jvm_io.h
+@@ -26,7 +26,9 @@
+ #ifndef _JVM_IO_H_
+ #define _JVM_IO_H_
+ 
++#ifndef __aether__
+ #include <sys/stat.h>
++#endif
+ 
+ #include "jni.h"
+ #include "jvm_md.h"

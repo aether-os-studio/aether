@@ -445,6 +445,80 @@
     "ipc"
   ],
   "checks": {
+    "java": {
+      "mode": "smoke",
+      "architectures": [
+        "x86_64"
+      ],
+      "timeout": "120",
+      "expect": "Aether Java 25 smoke test passed",
+      "image_spec": {
+        "manifest": "user/images/java.list",
+        "files": [
+          "@native",
+          "file /drivers/ramfs.elf @sysroot/drivers/ramfs.elf",
+          "config PORTS file /lib/libm.so.1 @sysroot/usr/lib/libm.so.1",
+          "dir /tmp 1777",
+          "config BUSYBOX file /lib/libport.so.1 @sysroot/usr/lib/libport.so.1 0755",
+          "config BUSYBOX file /bin/busybox @sysroot/bin/busybox 0755",
+          "config BUSYBOX tree /bin @sysroot/usr/share/busybox/bin",
+          "file /tests/JavaProbe.java @repo/tests/user/JavaProbe.java 0644",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "java"
+      }
+    },
+    "lwjgl": {
+      "mode": "smoke",
+      "architectures": [
+        "x86_64"
+      ],
+      "timeout": "120",
+      "expect": "Aether LWJGL smoke test passed",
+      "image_spec": {
+        "manifest": "user/images/java.list",
+        "files": [
+          "@native",
+          "file /drivers/ramfs.elf @sysroot/drivers/ramfs.elf",
+          "config PORTS file /lib/libm.so.1 @sysroot/usr/lib/libm.so.1",
+          "config VULKAN file /lib/libport.so.1 @sysroot/usr/lib/libport.so.1",
+          "dir /tmp 1777",
+          "file /tests/LwjglProbe.java @repo/tests/user/LwjglProbe.java 0644",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "lwjgl"
+      }
+    },
+    "native-link": {
+      "mode": "smoke",
+      "expect": "native loader: startup symbols, dependency constructors and unload passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/ramfs.elf @sysroot/drivers/ramfs.elf",
+          "file /tests/native-link.elf @build/tests/native-link.elf",
+          "file /lib/liblink-guest.so.1 @build/tests/liblink-guest.so.1 0755",
+          "file /lib/liblink-dependency.so.1 @build/tests/liblink-dependency.so.1 0755",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "native-link"
+      }
+    },
+    "jit-memory": {
+      "mode": "smoke",
+      "architectures": [
+        "x86_64"
+      ],
+      "expect": "jit-memory: executable pages, guard faults and thread waits passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /tests/jit-memory.elf @build/tests/jit-memory.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "jit-memory"
+      }
+    },
     "user-boot": {
       "mode": "smoke",
       "expect": "init: initramfs mounted; native services started",
@@ -501,6 +575,66 @@
           "file /tests/fswrite.elf @build/tests/fswrite.elf"
         ],
         "boot": "fs-write"
+      },
+      "disk_spec": {
+        "filesystem": "ext2",
+        "payload": false,
+        "size": "32M"
+      }
+    },
+    "apachebench": {
+      "mode": "smoke",
+      "expect": "apachebench: keep-alive and connection churn passed",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --forbid 'init: exited /bin/ab' --marker 'Requests per second:' --marker 'apachebench: keep-alive and connection churn passed'",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/netserver.elf @sysroot/drivers/netserver.elf",
+          "file /bin/nginx @sysroot/bin/nginx",
+          "file /bin/ab @sysroot/bin/ab",
+          "file /tests/apachebench-done.elf @build/tests/apachebench-done.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf"
+        ],
+        "boot": "apachebench"
+      }
+    },
+    "sqlite-pressure": {
+      "mode": "smoke",
+      "timeout": "120",
+      "disk_required": true,
+      "expect": "sqlite: pressure benchmark passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /drivers/ext2.elf @sysroot/drivers/ext2.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/sqlite-pressure.elf @build/tests/sqlite-pressure.elf"
+        ],
+        "boot": "sqlite-pressure"
+      },
+      "disk_spec": {
+        "filesystem": "ext2",
+        "payload": false,
+        "size": "48M"
+      }
+    },
+    "sqlite-native": {
+      "mode": "smoke",
+      "disk_required": true,
+      "expect": "sqlite: reopened ext2 database and verified integrity",
+      "verify": "tests/run.py verify markers --log $(BUILD)/$(CHECK).log --marker 'sqlite: rollback and lock contention passed' --marker 'sqlite: reopened ext2 database and verified integrity'",
+      "artifact": "$(BUILD)/$(CHECK).log",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /drivers/blockserver.elf @sysroot/drivers/blockserver.elf",
+          "file /drivers/ext2.elf @sysroot/drivers/ext2.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/sqlite-native.elf @build/tests/sqlite-native.elf"
+        ],
+        "boot": "sqlite-native"
       },
       "disk_spec": {
         "filesystem": "ext2",
@@ -934,6 +1068,81 @@
       },
       "qmp_actions": "tests/fixtures/usb-rndis.json"
     },
+    "sdl3": {
+      "mode": "smoke",
+      "architectures": [
+        "x86_64"
+      ],
+      "timeout": "120",
+      "expect": "SDL3 frame presented",
+      "sound": "-audiodev wav,id=snd0,path=$(BUILD)/sdl3.wav -device virtio-sound-pci,audiodev=snd0",
+      "verify": "tests/run.py verify sdl3 --recording $(BUILD)/$(CHECK).wav",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_sdl3_screendump)",
+      "image_spec": {
+        "manifest": "user/images/java.list",
+        "files": [
+          "@native",
+          "file /drivers/display.elf @sysroot/drivers/display.elf",
+          "file /drivers/ramfs.elf @sysroot/drivers/ramfs.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /lib/libport.so.1 @sysroot/usr/lib/libport.so.1",
+          "file /lib/libm.so.1 @sysroot/usr/lib/libm.so.1",
+          "@sdl3"
+        ],
+        "boot": "sdl3"
+      }
+    },
+    "sdl3-wayland": {
+      "mode": "smoke",
+      "architectures": [
+        "x86_64"
+      ],
+      "timeout": "120",
+      "expect": "SDL3 frame presented",
+      "sound": "-audiodev wav,id=snd0,path=$(BUILD)/sdl3-wayland.wav -device virtio-sound-pci,audiodev=snd0",
+      "verify": "tests/run.py verify sdl3 --recording $(BUILD)/$(CHECK).wav",
+      "screendump": "$(BUILD)/$(CHECK).ppm",
+      "artifact": "$(check_sdl3-wayland_screendump)",
+      "image_spec": {
+        "manifest": "user/images/java.list",
+        "files": [
+          "@native",
+          "@wayland",
+          "@weston",
+          "@sdl3"
+        ],
+        "boot": "sdl3-wayland"
+      }
+    },
+    "openal": {
+      "mode": "smoke",
+      "architectures": [
+        "x86_64"
+      ],
+      "timeout": "120",
+      "expect": "PASS LWJGL OpenAL PipeWire",
+      "sound": "-audiodev wav,id=snd0,path=$(BUILD)/openal.wav -device virtio-sound-pci,audiodev=snd0",
+      "verify": "tests/run.py verify pcm",
+      "artifact": "$(BUILD)/openal.wav",
+      "image_spec": {
+        "manifest": "user/images/java.list",
+        "files": [
+          "@native",
+          "file /drivers/virtio-sound.elf @sysroot/drivers/virtio-sound.elf",
+          "file /drivers/ramfs.elf @sysroot/drivers/ramfs.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /lib/libport.so.1 @sysroot/usr/lib/libport.so.1",
+          "file /lib/libm.so.1 @sysroot/usr/lib/libm.so.1",
+          "file /lib/libpipewire-0.3.so.0 @sysroot/usr/lib/libpipewire-0.3.so.0",
+          "tree /usr/share/pipewire @sysroot/usr/share/pipewire",
+          "file /bin/pipewire @sysroot/usr/bin/pipewire",
+          "dir /tmp 1777",
+          "file /tests/AudioProbe.java @repo/tests/user/AudioProbe.java 0644"
+        ],
+        "boot": "openal"
+      }
+    },
     "pipewire": {
       "mode": "smoke",
       "expect": "pipewire: native playback and capture passed",
@@ -1010,6 +1219,39 @@
           "file /tests/snapshot.elf @build/tests/snapshot.elf"
         ],
         "boot": "snapshot"
+      }
+    },
+    "native-output": {
+      "mode": "smoke",
+      "expect": "native output: PTY, pipe and file redirection passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /lib/libport.so.1 @sysroot/usr/lib/libport.so.1",
+          "file /drivers/ramfs.elf @sysroot/drivers/ramfs.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/native-output.elf @build/tests/native-output.elf",
+          "file /bin/ab @sysroot/bin/ab",
+          "file /bin/sqlite3 @sysroot/bin/sqlite3"
+        ],
+        "boot": "native-output"
+      }
+    },
+    "busybox-streams": {
+      "mode": "smoke",
+      "expect": "busybox streams: dd and grep passed",
+      "image_spec": {
+        "files": [
+          "@native",
+          "file /lib/libport.so.1 @sysroot/usr/lib/libport.so.1",
+          "file /drivers/ramfs.elf @sysroot/drivers/ramfs.elf",
+          "file /etc/aether/boot.conf @generated/boot.conf",
+          "file /tests/busybox-streams.elf @build/tests/busybox-streams.elf",
+          "file /bin/bash @sysroot/bin/bash",
+          "file /bin/busybox @sysroot/bin/busybox",
+          "tree /bin @sysroot/usr/share/busybox/bin"
+        ],
+        "boot": "busybox-streams"
       }
     },
     "port": {
@@ -1251,6 +1493,25 @@
   },
   "profiles": {
     "files": {
+      "sdl3": [
+        "config WAYLAND file /lib/libwayland-client.so.0 @sysroot/usr/lib/libwayland-client.so.0",
+        "config WAYLAND file /lib/libwayland-cursor.so.0 @sysroot/usr/lib/libwayland-cursor.so.0",
+        "config WESTON file /lib/libpixman-1.so.0 @sysroot/usr/lib/libpixman-1.so.0",
+        "config WESTON file /lib/libz.so.1 @sysroot/usr/lib/libz.so.1 0755",
+        "config WESTON file /lib/libpng16.so.16 @sysroot/usr/lib/libpng16.so.16 0755",
+        "config WESTON file /lib/libfreetype.so.6 @sysroot/usr/lib/libfreetype.so.6 0755",
+        "config WESTON file /lib/libexpat.so.1 @sysroot/usr/lib/libexpat.so.1 0755",
+        "config WESTON file /lib/libfontconfig.so.1 @sysroot/usr/lib/libfontconfig.so.1 0755",
+        "config WESTON file /lib/libxcb.so.1 @sysroot/usr/lib/libxcb.so.1 0755",
+        "config WESTON file /lib/libcairo.so.2 @sysroot/usr/lib/libcairo.so.2 0755",
+        "config WAYLAND file /lib/libwayland-egl.so.1 @sysroot/usr/lib/libwayland-egl.so.1",
+        "file /drivers/virtio-sound.elf @sysroot/drivers/virtio-sound.elf",
+        "file /lib/libpipewire-0.3.so.0 @sysroot/usr/lib/libpipewire-0.3.so.0",
+        "tree /usr/share/pipewire @sysroot/usr/share/pipewire",
+        "file /bin/pipewire @sysroot/usr/bin/pipewire",
+        "dir /tmp 1777",
+        "file /tests/SDLProbe.java @repo/tests/user/SDLProbe.java 0644"
+      ],
       "weston": [
         "@vulkan",
         "file /drivers/display.elf @sysroot/drivers/display.elf",
@@ -1316,6 +1577,14 @@
       ]
     },
     "boot": {
+      "sdl3-audio": [
+        "bind sound/0 match=virtio:25 auto /drivers/virtio-sound.elf",
+        "await sound/0",
+        "program /bin/pipewire",
+        "await session/audio/pipewire",
+        "program /bin/javac -cp /usr/share/java/lwjgl.jar:/usr/share/java/lwjgl-sdl.jar -d /tmp /tests/SDLProbe.java",
+        "wait /bin/javac"
+      ],
       "weston-platform": [
         "@native",
         "bind fs/root match=virtual archive auto /drivers/ramfs.elf",
@@ -1335,6 +1604,32 @@
     }
   },
   "boots": {
+    "java": [
+      "@native",
+      "bind fs/root match=virtual archive auto /drivers/ramfs.elf",
+      "await fs/root",
+      "program /bin/javac -d /tmp /tests/JavaProbe.java",
+      "wait /bin/javac",
+      "program /bin/java -XX:+PrintCompilation -Xbatch -cp /tmp JavaProbe"
+    ],
+    "lwjgl": [
+      "@native",
+      "bind fs/root match=virtual archive auto /drivers/ramfs.elf",
+      "await fs/root",
+      "program /bin/javac -cp /usr/share/java/lwjgl.jar:/usr/share/java/lwjgl-stb.jar:/usr/share/java/lwjgl-jemalloc.jar:/usr/share/java/lwjgl-freetype.jar:/usr/share/java/lwjgl-opengl.jar:/usr/share/java/lwjgl-egl.jar:/usr/share/java/lwjgl-shaderc.jar:/usr/share/java/lwjgl-spvc.jar -d /tmp /tests/LwjglProbe.java",
+      "wait /bin/javac",
+      "program /bin/java --enable-native-access=ALL-UNNAMED -cp /tmp:/usr/share/java/lwjgl.jar:/usr/share/java/lwjgl-stb.jar:/usr/share/java/lwjgl-jemalloc.jar:/usr/share/java/lwjgl-freetype.jar:/usr/share/java/lwjgl-opengl.jar:/usr/share/java/lwjgl-egl.jar:/usr/share/java/lwjgl-shaderc.jar:/usr/share/java/lwjgl-spvc.jar LwjglProbe"
+    ],
+    "native-link": [
+      "@native",
+      "bind fs/root match=virtual archive auto /drivers/ramfs.elf",
+      "await fs/root",
+      "program /tests/native-link.elf"
+    ],
+    "jit-memory": [
+      "@native",
+      "program /tests/jit-memory.elf"
+    ],
     "block": [
       "@native",
       "bind block/* match=virtio:2 on=usb/device/* /drivers/blockserver.elf",
@@ -1344,6 +1639,33 @@
     "lcompat": [
       "@native",
       "bind test/pci match=pci:v00001B36d00000005* auto /tests/lcompat-lifetime.elf"
+    ],
+    "apachebench": [
+      "@native",
+      "bind net/0 match=virtual match=virtio:1 admin /drivers/netserver.elf",
+      "program /bin/nginx 8080",
+      "await session/nginx/8080",
+      "program /bin/ab -n 10000 -c 32 -k http://127.0.0.1:8080/healthz",
+      "wait /bin/ab",
+      "program /bin/ab -n 2000 -c 32 http://127.0.0.1:8080/healthz",
+      "wait /bin/ab",
+      "service /tests/apachebench-done.elf"
+    ],
+    "sqlite-pressure": [
+      "@native",
+      "bind block/* match=virtio:2 /drivers/blockserver.elf",
+      "bind fs/* per=block/id/* per=block/volatile/* need=block/0 /drivers/ext2.elf",
+      "await fs/0",
+      "program /tests/sqlite-pressure.elf"
+    ],
+    "sqlite-native": [
+      "@native",
+      "bind block/* match=virtio:2 /drivers/blockserver.elf",
+      "bind fs/* per=block/id/* per=block/volatile/* need=block/0 /drivers/ext2.elf",
+      "await fs/0",
+      "program /tests/sqlite-native.elf",
+      "wait /tests/sqlite-native.elf",
+      "program /tests/sqlite-native.elf verify"
     ],
     "fs-write": [
       "@native",
@@ -1492,6 +1814,36 @@
       "await net/0",
       "bind test/usb per=usb/device/* filter=usb:v0627p0001* admin archive auto /tests/lcompat-usb-driver.elf"
     ],
+    "sdl3": [
+      "@native",
+      "bind fs/root match=virtual archive auto /drivers/ramfs.elf",
+      "bind display/0 match=virtio:16 auto /drivers/display.elf",
+      "await fs/root",
+      "await display/0",
+      "@sdl3-audio",
+      "program /bin/java --enable-native-access=ALL-UNNAMED -cp /tmp:/usr/share/java/lwjgl.jar:/usr/share/java/lwjgl-sdl.jar SDLProbe aether"
+    ],
+    "sdl3-wayland": [
+      "@weston-platform",
+      "env WAYLAND_DISPLAY=wayland-0",
+      "program /bin/weston --renderer=pixman",
+      "await session/wayland/wayland-0",
+      "@sdl3-audio",
+      "program /bin/java --enable-native-access=ALL-UNNAMED -cp /tmp:/usr/share/java/lwjgl.jar:/usr/share/java/lwjgl-sdl.jar SDLProbe wayland"
+    ],
+    "openal": [
+      "@native",
+      "bind fs/root match=virtual archive auto /drivers/ramfs.elf",
+      "bind sound/0 match=virtio:25 auto /drivers/virtio-sound.elf",
+      "await fs/root",
+      "await sound/0",
+      "program /bin/pipewire",
+      "await session/pipewire/pipewire-0",
+      "await session/audio/pipewire",
+      "program /bin/javac -cp /usr/share/java/lwjgl.jar:/usr/share/java/lwjgl-openal.jar -d /tmp /tests/AudioProbe.java",
+      "wait /bin/javac",
+      "program /bin/java --enable-native-access=ALL-UNNAMED -cp /tmp:/usr/share/java/lwjgl.jar:/usr/share/java/lwjgl-openal.jar AudioProbe"
+    ],
     "pipewire": [
       "@native",
       "bind fs/root match=virtual archive auto /drivers/ramfs.elf",
@@ -1538,6 +1890,18 @@
       "@native",
       "bind fs/root match=virtual archive /drivers/ramfs.elf",
       "service /tests/ramfs.elf"
+    ],
+    "native-output": [
+      "@native",
+      "bind fs/root match=virtual archive auto /drivers/ramfs.elf",
+      "await fs/root",
+      "program /tests/native-output.elf"
+    ],
+    "busybox-streams": [
+      "@native",
+      "bind fs/root match=virtual archive auto /drivers/ramfs.elf",
+      "await fs/root",
+      "program /tests/busybox-streams.elf"
     ],
     "port": [
       "@native",
@@ -1592,6 +1956,47 @@
     ]
   },
   "programs": {
+    "native-link": {
+      "profile": "native-dynamic",
+      "sources": [
+        "tests/user/native-link.c"
+      ],
+      "generate": [
+        {
+          "tool": "sh",
+          "args": [
+            "tests/user/build-link-fixtures.sh",
+            "{arch}",
+            "{output}",
+            "{sysroot}"
+          ]
+        }
+      ],
+      "ldflags": [
+        "--export-dynamic"
+      ],
+      "libraries": [
+        "device",
+        "sys"
+      ]
+    },
+    "jit-memory": {
+      "profile": "native",
+      "architectures": [
+        "x86_64"
+      ],
+      "sources": [
+        "tests/user/jit-memory.cpp",
+        "user/ports/openjdk25/src/hotspot/os/aether/aetherParkPermit.cpp",
+        "user/ports/openjdk25/src/hotspot/os/aether/aetherVirtualMemory.cpp"
+      ],
+      "cflags": [
+        "-Iuser/ports/openjdk25/src/hotspot/os/aether"
+      ],
+      "libraries": [
+        "sys"
+      ]
+    },
     "rtw88-runtime": {
       "profile": "native",
       "sources": [
@@ -1869,6 +2274,48 @@
         "sys"
       ]
     },
+    "apachebench-done": {
+      "profile": "native",
+      "config": "APACHEBENCH",
+      "sources": [
+        "tests/user/apachebench-done.c"
+      ],
+      "libraries": [
+        "sys"
+      ]
+    },
+    "sqlite-pressure": {
+      "profile": "native",
+      "config": "SQLITE",
+      "sources": [
+        "tests/user/sqlite-pressure.c"
+      ],
+      "cflags": [
+        "-I{sysroot}/usr/include"
+      ],
+      "libraries": [
+        "sqlite3",
+        "device",
+        "sys",
+        "builtins"
+      ]
+    },
+    "sqlite-native": {
+      "profile": "native",
+      "config": "SQLITE",
+      "sources": [
+        "tests/user/sqlite-native.c"
+      ],
+      "cflags": [
+        "-I{sysroot}/usr/include"
+      ],
+      "libraries": [
+        "sqlite3",
+        "device",
+        "sys",
+        "builtins"
+      ]
+    },
     "netwait": {
       "profile": "native",
       "sources": [
@@ -1958,6 +2405,32 @@
         "tests/user/ramfs.c"
       ],
       "libraries": [
+        "device",
+        "native",
+        "sys"
+      ]
+    },
+    "native-output": {
+      "profile": "port",
+      "config": "PORTS",
+      "sources": [
+        "tests/user/native-output.c"
+      ],
+      "libraries": [
+        "port",
+        "device",
+        "native",
+        "sys"
+      ]
+    },
+    "busybox-streams": {
+      "profile": "port",
+      "config": "BUSYBOX",
+      "sources": [
+        "tests/user/busybox-streams.c"
+      ],
+      "libraries": [
+        "port",
         "device",
         "native",
         "sys"

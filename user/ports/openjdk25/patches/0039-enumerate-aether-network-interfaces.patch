@@ -1,0 +1,217 @@
+--- a/src/java.base/share/classes/java/net/NetworkInterface.java
++++ b/src/java.base/share/classes/java/net/NetworkInterface.java
+@@ -24,6 +24,8 @@
+  */
+ 
+ package java.net;
++
++import jdk.internal.util.OperatingSystem;
+ 
+ import java.util.Arrays;
+ import java.util.Enumeration;
+@@ -87,12 +89,16 @@
+     private NetworkInterface[] childs;
+     private NetworkInterface parent = null;
+     private boolean virtual = false;
++    private static final boolean AETHER = OperatingSystem.isAether();
+     private static final NetworkInterface defaultInterface;
++    private int aetherFlags;
++    private int aetherMtu;
++    private byte[] aetherMac;
+ 
+     static {
+         jdk.internal.loader.BootLoader.loadLibrary("net");
+ 
+-        init();
++        if (!AETHER) init();
+         defaultInterface = DefaultInterface.getDefault();
+     }
+ 
+@@ -255,6 +261,12 @@
+     public static NetworkInterface getByName(String name) throws SocketException {
+         if (name == null)
+             throw new NullPointerException();
++        if (AETHER) {
++            for (var iface : getAllAether()) {
++                if (name.equals(iface.name)) return iface;
++            }
++            return null;
++        }
+         return getByName0(name);
+     }
+ 
+@@ -278,6 +290,12 @@
+     public static NetworkInterface getByIndex(int index) throws SocketException {
+         if (index < 0)
+             throw new IllegalArgumentException("Interface index can't be negative");
++        if (AETHER) {
++            for (var iface : getAllAether()) {
++                if (iface.index == index) return iface;
++            }
++            return null;
++        }
+         return getByIndex0(index);
+     }
+ 
+@@ -328,6 +346,16 @@
+             throw new IllegalArgumentException(
+                 formatMsg("invalid address type%s",
+                           filterNonSocketInfo(addr.toString()).prefixWith(": ")));
++        }
++        if (AETHER) {
++            for (var iface : getAllAether()) {
++                for (var candidate : iface.addrs) {
++                    if (addr.equals(candidate) && (!(addr instanceof Inet6Address ipv6)
++                            || ipv6.getScopeId() == 0 || ipv6.getScopeId() == iface.index))
++                        return iface;
++                }
++            }
++            return null;
+         }
+         return getByInetAddress0(addr);
+     }
+@@ -355,7 +383,7 @@
+      */
+     public static Enumeration<NetworkInterface> getNetworkInterfaces()
+         throws SocketException {
+-        NetworkInterface[] netifs = getAll();
++        NetworkInterface[] netifs = AETHER ? getAllAether() : getAll();
+         if (netifs != null && netifs.length > 0) {
+             return enumerationFromArray(netifs);
+         } else {
+@@ -390,7 +418,7 @@
+      */
+     public static Stream<NetworkInterface> networkInterfaces()
+         throws SocketException {
+-        NetworkInterface[] netifs = getAll();
++        NetworkInterface[] netifs = AETHER ? getAllAether() : getAll();
+         if (netifs != null && netifs.length > 0) {
+             return streamFromArray(netifs);
+         }  else {
+@@ -412,7 +440,7 @@
+      */
+     /* package-private */ static boolean isBoundInetAddress(InetAddress addr)
+         throws SocketException {
+-        return boundInetAddress0(addr);
++        return AETHER ? getByInetAddress(addr) != null : boundInetAddress0(addr);
+     }
+ 
+     private static <T> Enumeration<T> enumerationFromArray(T[] a) {
+@@ -443,6 +471,49 @@
+                 false);
+     }
+ 
++    private static native NetworkInterface[] getAllAether() throws SocketException;
++
++    private static NetworkInterface newAetherInterface(String name, int index, int flags, int mtu,
++                                                      byte[] mac, byte[] ipv4, byte[] netmask,
++                                                      byte[] ipv6) throws UnknownHostException {
++        var addresses = new java.util.ArrayList<InetAddress>();
++        var bindings = new java.util.ArrayList<InterfaceAddress>();
++        if (ipv4 != null) {
++            var address = InetAddress.getByAddress(ipv4);
++            addresses.add(address);
++            int prefixLength = 0;
++            byte[] broadcast = ipv4.clone();
++            for (int i = 0; i < netmask.length; i++) {
++                prefixLength += Integer.bitCount(Byte.toUnsignedInt(netmask[i]));
++                broadcast[i] |= (byte) ~netmask[i];
++            }
++            var broadcastAddress = (flags & 32) != 0
++                    ? (Inet4Address) InetAddress.getByAddress(broadcast) : null;
++            bindings.add(new InterfaceAddress(address, broadcastAddress, (short)prefixLength));
++        }
++        if (ipv6 != null) {
++            var address = Inet6Address.getByAddress(null, ipv6,
++                    (ipv6[0] == (byte)0xfe && (ipv6[1] & 0xc0) == 0x80) ? index : 0);
++            addresses.add(address);
++            bindings.add(new InterfaceAddress(address, null, (short)(address.isLoopbackAddress() ? 128 : 64)));
++        }
++        var iface = new NetworkInterface(name, index, addresses.toArray(InetAddress[]::new));
++        iface.displayName = name;
++        iface.bindings = bindings.toArray(InterfaceAddress[]::new);
++        iface.childs = new NetworkInterface[0];
++        iface.aetherFlags = flags;
++        iface.aetherMtu = mtu;
++        iface.aetherMac = mac;
++        return iface;
++    }
++
++    private NetworkInterface currentAetherInterface() throws SocketException {
++        var current = getByIndex(index);
++        if (current == null || !name.equals(current.name))
++            throw new SocketException("Network interface no longer exists: " + name);
++        return current;
++    }
++
+     private static native NetworkInterface[] getAll()
+         throws SocketException;
+ 
+@@ -467,7 +538,7 @@
+      */
+ 
+     public boolean isUp() throws SocketException {
+-        return isUp0(name, index);
++        return AETHER ? (currentAetherInterface().aetherFlags & 3) == 3 : isUp0(name, index);
+     }
+ 
+     /**
+@@ -479,7 +550,7 @@
+      */
+ 
+     public boolean isLoopback() throws SocketException {
+-        return isLoopback0(name, index);
++        return AETHER ? (currentAetherInterface().aetherFlags & 8) != 0 : isLoopback0(name, index);
+     }
+ 
+     /**
+@@ -494,7 +565,7 @@
+      */
+ 
+     public boolean isPointToPoint() throws SocketException {
+-        return isP2P0(name, index);
++        return !AETHER && isP2P0(name, index);
+     }
+ 
+     /**
+@@ -506,7 +577,7 @@
+      */
+ 
+     public boolean supportsMulticast() throws SocketException {
+-        return supportsMulticast0(name, index);
++        return AETHER ? (currentAetherInterface().aetherFlags & 16) != 0 : supportsMulticast0(name, index);
+     }
+ 
+     /**
+@@ -520,6 +591,7 @@
+      * @since 1.6
+      */
+     public byte[] getHardwareAddress() throws SocketException {
++        if (AETHER) return currentAetherInterface().aetherMac;
+         if (isLoopback0(name, index)) {
+             return null;
+         }
+@@ -539,7 +611,7 @@
+      * @since 1.6
+      */
+     public int getMTU() throws SocketException {
+-        return getMTU0(name, index);
++        return AETHER ? currentAetherInterface().aetherMtu : getMTU0(name, index);
+     }
+ 
+     /**
+--- a/src/java.base/share/classes/java/net/InterfaceAddress.java
++++ b/src/java.base/share/classes/java/net/InterfaceAddress.java
+@@ -45,6 +45,12 @@
+      * This constructor is called via JNI in NetworkInterface.c
+      */
+     private InterfaceAddress() {
++    }
++
++    InterfaceAddress(InetAddress address, Inet4Address broadcast, short maskLength) {
++        this.address = address;
++        this.broadcast = broadcast;
++        this.maskLength = maskLength;
+     }
+ 
+     /**

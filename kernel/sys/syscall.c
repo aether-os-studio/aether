@@ -623,6 +623,26 @@ static int wait_many(const uint64_t arguments[6], bool programs) {
     return result;
 }
 
+static int wait_thread(const uint64_t arguments[6]) {
+    if (arguments[2] || arguments[3] || arguments[4] || arguments[5])
+        return AETHER_INVALID;
+    struct resource *resource;
+    int status =
+        lookup(arguments[0], AETHER_THREAD, AETHER_RIGHT_INSPECT, &resource);
+    if (status != AETHER_OK)
+        return status;
+    struct thread *thread = (struct thread *)resource;
+    if (thread == thread_current()) {
+        status = AETHER_INVALID;
+    } else {
+        const struct wait_target target = {.resource = resource,
+                                           .source = &thread->exited};
+        status = wait_current(&target, 1, arguments[1]);
+    }
+    resource_put(resource);
+    return status;
+}
+
 int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
     if (is_ipc_syscall(number))
         scheduler_note_ipc();
@@ -725,6 +745,8 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
     case AETHER_SYS_WAIT_PROGRAMS:
     case AETHER_SYS_WAIT_SOURCES:
         return wait_many(arguments, number == AETHER_SYS_WAIT_PROGRAMS);
+    case AETHER_SYS_WAIT_THREAD:
+        return wait_thread(arguments);
     case AETHER_SYS_QUEUE_WATCH:
     case AETHER_SYS_QUEUE_UNWATCH: {
         if (arguments[3] != 0 || arguments[4] != 0 || arguments[5] != 0 ||

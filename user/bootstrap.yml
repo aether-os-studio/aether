@@ -19,3 +19,5 @@ imports:
   - file: bootstrap.d/30-ports.yml
   - file: bootstrap.d/40-commands.yml
   - file: bootstrap.d/50-media.yml
+  - file: bootstrap.d/60-native-ports.yml
+  - file: bootstrap.d/70-java.yml

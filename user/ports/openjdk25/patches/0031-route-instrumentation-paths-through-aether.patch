@@ -1,0 +1,108 @@
+--- a/make/modules/java.instrument/Lib.gmk
++++ b/make/modules/java.instrument/Lib.gmk
+@@ -37,4 +37,6 @@
+     OPTIMIZATION := LOW, \
+     CFLAGS := $(ICONV_CFLAGS), \
++    EXTRA_HEADER_DIRS := java.base:libjava, \
++    LIBS_aether := -l:libaether-c.so.1, \
+     CFLAGS_windows := -Dstrcasecmp=stricmp, \
+     CFLAGS_debug := -DJPLIS_LOGGING, \
+--- a/src/jdk.management/share/native/libmanagement_ext/management_ext.c
++++ b/src/jdk.management/share/native/libmanagement_ext/management_ext.c
+@@ -24,4 +24,5 @@
+  */
+ 
++#include <errno.h>
+ #include <stdio.h>
+ #include <jni.h>
+--- a/src/java.instrument/share/native/libinstrument/JPLISAgent.c
++++ b/src/java.instrument/share/native/libinstrument/JPLISAgent.c
+@@ -40,4 +40,7 @@
+ 
+ #include    "EncodingSupport.h"
++#ifdef __aether__
++#include    "jni_util.h"
++#endif
+ #include    "FileSystemSupport.h"    /* For MAXPATHLEN & uintptr_t */
+ 
+@@ -1475,4 +1478,17 @@
+ {
+     jvmtiEnv *  jvmtienv    = jvmti(agent);
++#ifdef __aether__
++    const char* path = JNU_GetStringPlatformChars(jnienv, jarFile, NULL);
++    if (path != NULL) {
++        jvmtiError error = isBootLoader
++            ? (*jvmtienv)->AddToBootstrapClassLoaderSearch(jvmtienv, path)
++            : (*jvmtienv)->AddToSystemClassLoaderSearch(jvmtienv, path);
++        JNU_ReleaseStringPlatformChars(jnienv, jarFile, path);
++        check_phase_ret(error);
++        if (error != JVMTI_ERROR_NONE) {
++            createAndThrowThrowableFromJVMTIErrorCode(jnienv, error);
++        }
++    }
++#else
+     jboolean    errorOutstanding;
+     jvmtiError  jvmtierror;
+@@ -1521,4 +1537,5 @@
+     }
+ 
++#endif
+     mapThrownThrowableIfNecessary(jnienv, mapAllCheckedToInternalErrorMapper);
+ }
+--- a/src/java.instrument/share/native/libinstrument/InvocationAdapter.c
++++ b/src/java.instrument/share/native/libinstrument/InvocationAdapter.c
+@@ -42,4 +42,9 @@
+ #include    "EncodingSupport.h"
+ #include    "FileSystemSupport.h"
++#ifdef __aether__
++#include <aether-c.h>
++char *strdup(const char *);
++int strcasecmp(const char *, const char *);
++#endif
+ #include    "JarFacade.h"
+ #include    "PathCharsValidator.h"
+@@ -845,5 +850,9 @@
+                      const char* jarfile,
+                      const char* pathList ) {
++#ifdef __aether__
++    char *canonicalPath = NULL;
++#else
+     char canonicalPath[MAXPATHLEN];
++#endif
+     char *parent = NULL;
+     int haveBasePath = 0;
+@@ -901,6 +910,7 @@
+ 
+         /*
+-         * Convert to the platform encoding
+-         */
++         * Convert to the platform encoding.
++         */
++#ifndef __aether__
+         {
+             char platform[MAXPATHLEN];
+@@ -914,4 +924,5 @@
+             jplis_assert(path != (char*)NULL);
+         }
++#endif
+ 
+         /*
+@@ -943,5 +954,10 @@
+ 
+             if (!haveBasePath) {
++#ifdef __aether__
++                canonicalPath = aether_c_canonical_path(jarfile, 0);
++                if (canonicalPath == NULL) {
++#else
+                 if (JDK_Canonicalize((char*)jarfile, canonicalPath, sizeof(canonicalPath)) != 0) {
++#endif
+                     fprintf(stderr, "WARNING: unable to canonicalize %s\n", jarfile);
+                     free(path);
+@@ -981,4 +997,7 @@
+         free(parent);
+     }
++#ifdef __aether__
++    free(canonicalPath);
++#endif
+     free(paths);
+ }

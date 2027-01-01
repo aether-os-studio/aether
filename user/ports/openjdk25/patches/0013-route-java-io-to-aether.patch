@@ -1,0 +1,70 @@
+--- a/src/java.base/share/native/libjava/FileInputStream.c
++++ b/src/java.base/share/native/libjava/FileInputStream.c
+@@ -24,5 +24,7 @@
+  */
+ 
++#ifndef __aether__
+ #include <fcntl.h>
++#endif
+ #include <limits.h>
+ 
+--- a/src/java.base/share/native/libjava/FileOutputStream.c
++++ b/src/java.base/share/native/libjava/FileOutputStream.c
+@@ -32,5 +32,7 @@
+ #include "java_io_FileOutputStream.h"
+ 
++#ifndef __aether__
+ #include <fcntl.h>
++#endif
+ 
+ /*******************************************************************/
+--- a/src/java.base/share/native/libjava/RandomAccessFile.c
++++ b/src/java.base/share/native/libjava/RandomAccessFile.c
+@@ -33,5 +33,7 @@
+ #include "java_io_RandomAccessFile.h"
+ 
++#ifndef __aether__
+ #include <fcntl.h>
++#endif
+ 
+ /*
+--- a/src/java.base/share/native/libjava/io_util.h
++++ b/src/java.base/share/native/libjava/io_util.h
+@@ -31,5 +31,7 @@
+ extern jfieldID IO_append_fdID;
+ 
+-#ifdef _ALLBSD_SOURCE
++#ifdef __aether__
++#include "io_util_md.h"
++#elif defined(_ALLBSD_SOURCE)
+ #include <fcntl.h>
+ #ifndef O_SYNC
+--- a/src/java.base/share/native/libjava/NativeLibraries.c
++++ b/src/java.base/share/native/libjava/NativeLibraries.c
+@@ -74,8 +74,8 @@
+ 
+     // sym + '_' + cname + '\0'
+-    if ((len = strlen(sym) + (cname != NULL ? (strlen(cname) + 1) : 0) + 1) >
+-        FILENAME_MAX) {
++    size_t suffixLen = cname == NULL ? 0 : strlen(cname);
++    if (suffixLen > SIZE_MAX - strlen(sym) - 2)
+         goto done;
+-    }
++    len = strlen(sym) + suffixLen + (cname != NULL ? 2 : 1);
+     jniFunctionName = malloc(len);
+     if (jniFunctionName == NULL) {
+--- a/make/modules/java.base/lib/CoreLibraries.gmk
++++ b/make/modules/java.base/lib/CoreLibraries.gmk
+@@ -63,4 +63,5 @@
+     DISABLED_WARNINGS_clang_TimeZone_md.c := unused-variable, \
+     JDK_LIBS := libjvm, \
++    LIBS_aether := -l:libaether-c.so.1 -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1, \
+     LIBS_linux := $(LIBDL), \
+     LIBS_aix := $(LIBDL) $(LIBM), \
+@@ -122,5 +123,5 @@
+     JDK_LIBS := libjvm, \
+     LIBS_unix := $(LIBDL), \
+-    LIBS_aether := -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1, \
++    LIBS_aether := -l:libaether-c.so.1 -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1, \
+ ))
+ 

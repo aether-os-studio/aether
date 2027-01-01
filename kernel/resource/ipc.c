@@ -577,6 +577,8 @@ static int publish(struct queue *queue, struct resource *resource,
             .flags = resource == NULL ? 0
                      : resource->type == AETHER_MEMORY
                          ? AETHER_COMPLETION_MEMORY
+                     : resource->type == AETHER_FUTEX_GUARD
+                         ? AETHER_COMPLETION_GUARD
                          : AETHER_COMPLETION_CHANNEL};
         if (message->control_length != 0)
             memcpy(completion->control, message->control,
@@ -782,7 +784,8 @@ int channel_send(struct channel *channel, struct handle_space *handles,
             return result;
         bool supported = resource->type == AETHER_MEMORY ||
                          resource->type == AETHER_CHANNEL ||
-                         resource->type == AETHER_THREAD;
+                         resource->type == AETHER_THREAD ||
+                         resource->type == AETHER_FUTEX_GUARD;
         bool valid =
             resource->type == AETHER_MEMORY
                 ? message->length != 0 &&

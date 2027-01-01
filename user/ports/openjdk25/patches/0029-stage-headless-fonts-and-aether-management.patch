@@ -1,0 +1,37 @@
+--- a/make/modules/java.desktop/Gensrc.gmk
++++ b/make/modules/java.desktop/Gensrc.gmk
+@@ -32,7 +32,16 @@
+       SRC := $(TOPDIR)/src/java.desktop/unix/classes, \
+       DEST := $(SUPPORT_OUTPUTDIR)/gensrc/java.desktop, \
+-      FILES := sun/awt/FcFontManager.java sun/font/FcFontConfiguration.java, \
++      FILES := sun/awt/FcFontManager.java sun/font/FcFontConfiguration.java \
++          sun/font/FontConfigManager.java, \
+   ))
+   TARGETS += $(COPY_AETHER_DESKTOP)
++
++  # The file-based font pipeline does not expose native bitmap strikes.
++  $(eval $(call SetupCopyFiles, COPY_AETHER_BITMAP_FONT_FALLBACK, \
++      SRC := $(TOPDIR)/src/java.desktop/windows/classes, \
++      DEST := $(SUPPORT_OUTPUTDIR)/gensrc/java.desktop, \
++      FILES := sun/font/NativeFont.java sun/font/NativeStrike.java, \
++  ))
++  TARGETS += $(COPY_AETHER_BITMAP_FONT_FALLBACK)
+ endif
+ 
+--- a/make/modules/java.desktop/Java.gmk
++++ b/make/modules/java.desktop/Java.gmk
+@@ -110,5 +110,5 @@
+ endif
+ 
+-ifeq ($(call isTargetOs, windows), true)
++ifeq ($(call isTargetOs, windows aether), true)
+   EXCLUDES += com/sun/java/swing/plaf/gtk
+ endif
+--- a/make/modules/jdk.management/Lib.gmk
++++ b/make/modules/jdk.management/Lib.gmk
+@@ -47,4 +47,5 @@
+     CFLAGS := $(LIBMANAGEMENT_EXT_CFLAGS), \
+     JDK_LIBS := java.base:libjava java.base:libjvm, \
++    LIBS_aether := -l:libsys.so.1, \
+     LIBS_aix := -lperfstat, \
+     LIBS_windows := advapi32.lib psapi.lib, \

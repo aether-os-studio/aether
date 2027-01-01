@@ -1,0 +1,95 @@
+--- a/src/java.base/share/native/libjava/jni_util.c
++++ b/src/java.base/share/native/libjava/jni_util.c
+@@ -816,6 +816,66 @@
+     CHECK_NULL(String_value_ID);
+ }
+ 
++#ifdef __aether__
++/* Aether's loader may place libjava in a separate native library group.
++ * Such a group has no shared C globals and still uses the native UTF-8 ABI. */
++static jstring newAetherString(JNIEnv *env, const char *input) {
++    size_t length = strlen(input);
++    if (length > INT_MAX) {
++        JNU_ThrowOutOfMemoryError(env, "platform string");
++        return NULL;
++    }
++    if ((*env)->PushLocalFrame(env, 4) != JNI_OK)
++        return NULL;
++    jstring result = NULL;
++    jbyteArray bytes = (*env)->NewByteArray(env, (jsize)length);
++    if (bytes != NULL) {
++        (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)length, (const jbyte *)input);
++        if (!(*env)->ExceptionCheck(env)) {
++            jstring encoding = (*env)->NewStringUTF(env, "UTF-8");
++            if (encoding != NULL)
++                result = JNU_NewObjectByName(env, "java/lang/String",
++                    "([BLjava/lang/String;)V", bytes, encoding);
++        }
++    }
++    return (*env)->PopLocalFrame(env, result);
++}
++
++static const char *getAetherString(JNIEnv *env, jstring input, jboolean strict) {
++    if (input == NULL) {
++        JNU_ThrowNullPointerException(env, NULL);
++        return NULL;
++    }
++    if ((*env)->PushLocalFrame(env, 4) != JNI_OK)
++        return NULL;
++    char *result = NULL;
++    jstring encoding = (*env)->NewStringUTF(env, "UTF-8");
++    if (encoding != NULL) {
++        jvalue output = JNU_CallMethodByName(env, NULL, input, "getBytes",
++            "(Ljava/lang/String;)[B", encoding);
++        if (!(*env)->ExceptionCheck(env) && output.l != NULL) {
++            jsize length = (*env)->GetArrayLength(env, output.l);
++            result = MALLOC_MIN4(length);
++            if (result != NULL) {
++                (*env)->GetByteArrayRegion(env, output.l, 0, length, (jbyte *)result);
++                result[length] = '\0';
++                if (!(*env)->ExceptionCheck(env) && strict &&
++                    memchr(result, 0, (size_t)length) != NULL)
++                    JNU_ThrowIllegalArgumentException(env, "NUL character not allowed in platform string");
++            } else {
++                JNU_ThrowOutOfMemoryError(env, "platform string");
++            }
++        }
++    }
++    (*env)->PopLocalFrame(env, NULL);
++    if ((*env)->ExceptionCheck(env)) {
++        free(result);
++        return NULL;
++    }
++    return result;
++}
++#endif
++
+ JNIEXPORT jstring JNICALL
+ JNU_NewStringPlatform(JNIEnv *env, const char *str)
+ {
+@@ -828,8 +888,12 @@
+     if (fastEncoding == FAST_CP1252)
+         return newStringCp1252(env, str);
+     if (fastEncoding == NO_ENCODING_YET) {
++#ifdef __aether__
++        return newAetherString(env, str);
++#else
+         JNU_ThrowInternalError(env, "platform encoding not initialized");
+         return NULL;
++#endif
+     }
+     return newStringJava(env, str);
+ }
+@@ -973,8 +1037,12 @@
+     if (fastEncoding == FAST_CP1252)
+         return getStringCp1252Chars(env, jstr, strict);
+     if (fastEncoding == NO_ENCODING_YET) {
++#ifdef __aether__
++        return getAetherString(env, jstr, strict);
++#else
+         JNU_ThrowInternalError(env, "platform encoding not initialized");
+         return 0;
++#endif
+     } else
+         return getStringBytes(env, jstr, strict);
+ }

@@ -107,6 +107,9 @@ struct net_client {
     aether_handle_t reply;
     aether_handle_t session;
     struct net_response *response_head, *response_tail;
+    aether_handle_t window;
+    uintptr_t window_mapping;
+    size_t window_size;
     void *transfer_bytes;
     size_t transfer_size;
     unsigned pending_multicast;

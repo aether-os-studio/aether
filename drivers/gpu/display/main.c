@@ -6,6 +6,7 @@
 #include <aether/ddi.h>
 #include "device.h"
 #include <aether/hashmap.h>
+#include <aether/ring.h>
 #include <aether/umalloc.h>
 #include <aether/ambus.h>
 #include <aether/boot.h>
@@ -79,6 +80,8 @@ struct command_stream {
     struct aether_display_submit pending, next;
     aether_handle_t memory;
     uint64_t queued, submitted, completed;
+    struct aether_display_progress *progress;
+    aether_handle_t progress_memory;
     int error;
 };
 
@@ -615,6 +618,16 @@ static bool stream_busy(const struct command_stream *stream) {
                                 aether_queue_pending(stream->port.mapping))));
 }
 
+static void publish_progress(struct command_stream *stream) {
+    if (!stream->progress)
+        return;
+    atomic_store_explicit(&stream->progress->error, stream->error,
+                          memory_order_release);
+    atomic_store_explicit(&stream->progress->completed, stream->completed,
+                          memory_order_release);
+    aether_ring_notify(&stream->progress->changed);
+}
+
 static void stream_done(void *opaque, int result) {
     struct command_stream *stream = opaque;
     stream->completed = stream->submitted;
@@ -623,6 +636,7 @@ static void stream_done(void *opaque, int result) {
         stream->submitted = stream->completed = stream->queued;
         stream->pending.length = 0;
     }
+    publish_progress(stream);
 }
 
 static void dispatch_stream(struct connection *connection) {
@@ -646,7 +660,8 @@ static bool contiguous(const struct command_stream *stream,
                        const struct aether_display_submit *next) {
     const struct aether_display_submit *pending = &stream->pending;
     return !pending->length ||
-           (pending->buffer == next->buffer &&
+           (!(pending->flags & AETHER_DISPLAY_SUBMIT_FENCE) &&
+            pending->buffer == next->buffer &&
             pending->timeline == next->timeline &&
             (uint64_t)pending->offset + pending->length == next->offset &&
             next->length <=
@@ -661,8 +676,10 @@ static int append_stream(struct connection *connection,
         return stream->error;
     struct buffer_reference *ref =
         uhashmap_get(&connection->buffers, settings->output);
-    if (!ref || ref->buffer->producer != connection)
+    if (settings->output && (!ref || ref->buffer->producer != connection))
         return AETHER_NOT_FOUND;
+    if (!settings->output && !(settings->flags & AETHER_DISPLAY_SUBMIT_FENCE))
+        return AETHER_INVALID;
     if (stream->queued == UINT64_MAX)
         return AETHER_LIMIT;
     if (stream->pending.length) {
@@ -670,9 +687,11 @@ static int append_stream(struct connection *connection,
     } else {
         stream->memory = buffer->memory;
         stream->pending = *settings;
-        stream->pending.flags = 0;
     }
-    ref->buffer->last_write = ++stream->queued;
+    stream->pending.flags = settings->flags & AETHER_DISPLAY_SUBMIT_FENCE;
+    ++stream->queued;
+    if (settings->output)
+        ref->buffer->last_write = stream->queued;
     return AETHER_OK;
 }
 
@@ -684,8 +703,8 @@ static int submit_stream(struct connection *connection,
         return AETHER_NOT_FOUND;
     if (context == 0)
         return AETHER_NOT_SUPPORTED;
-    if ((settings->flags && settings->flags != AETHER_DISPLAY_SUBMIT_FENCE &&
-         settings->flags != AETHER_DISPLAY_SUBMIT_APPEND) ||
+    if ((settings->flags &
+         ~(AETHER_DISPLAY_SUBMIT_FENCE | AETHER_DISPLAY_SUBMIT_APPEND)) ||
         (!settings->length &&
          !(settings->flags & AETHER_DISPLAY_SUBMIT_FENCE)) ||
         (settings->length & 3U) != 0 || (settings->offset & 3U) != 0)
@@ -695,7 +714,7 @@ static int submit_stream(struct connection *connection,
         return AETHER_INVALID;
     if (settings->length > display.device.info.max_stream_bytes)
         return AETHER_LIMIT;
-    if (settings->flags == AETHER_DISPLAY_SUBMIT_APPEND)
+    if (settings->flags & AETHER_DISPLAY_SUBMIT_APPEND)
         return append_stream(connection, buffer, settings);
     if (connection->stream.error)
         return connection->stream.error;
@@ -736,7 +755,8 @@ static int receive_range(struct command_stream *stream) {
         entry.control_length != sizeof(stream->next))
         return AETHER_INVALID;
     memcpy(&stream->next, entry.control, sizeof(stream->next));
-    if (stream->next.flags != AETHER_DISPLAY_SUBMIT_APPEND ||
+    if ((stream->next.flags & ~AETHER_DISPLAY_SUBMIT_FENCE) !=
+            AETHER_DISPLAY_SUBMIT_APPEND ||
         !stream->next.length)
         return AETHER_INVALID;
     return AETHER_OK;
@@ -772,8 +792,10 @@ static void collect_stream(struct connection *connection) {
         }
         stream->next.length = 0;
     }
-    if (stream->error)
+    if (stream->error) {
         stream->pending.length = 0;
+        publish_progress(stream);
+    }
 }
 
 static int set_scanout(struct buffer *buffer);
@@ -1129,6 +1151,13 @@ static void close_connection(struct connection *connection) {
     if (connection->response.capability &&
         connection->operation == AETHER_DISPLAY_IDENTITY)
         aether_destroy_handle(connection->response.capability);
+    if (connection->stream.progress) {
+        connection->stream.error = AETHER_CLOSED;
+        publish_progress(&connection->stream);
+        aether_unmap(0, (uintptr_t)connection->stream.progress,
+                     AETHER_PAGE_SIZE);
+        aether_destroy_handle(connection->stream.progress_memory);
+    }
     device_port_close(&connection->stream.port);
     device_port_close(&connection->requests);
     if (connection->reply != 0)
@@ -1328,6 +1357,36 @@ static void serve(struct connection *connection,
             return;
         }
         struct device_port *port = &connection->stream.port;
+        if (control.arguments[0] == AETHER_DISPLAY_STREAM_PROGRESS) {
+            struct command_stream *stream = &connection->stream;
+            if (!port->queue || stream->progress) {
+                answer(connection, AETHER_INVALID, NULL);
+                return;
+            }
+            int64_t memory = aether_memory_create_shared(
+                AETHER_PAGE_SIZE, AETHER_PROT_READ | AETHER_PROT_WRITE);
+            if (memory < 0) {
+                answer(connection, (int)memory, NULL);
+                return;
+            }
+            int64_t address =
+                aether_map_any(0, (aether_handle_t)memory, 0, AETHER_PAGE_SIZE,
+                               AETHER_PROT_READ | AETHER_PROT_WRITE);
+            if (address < 0) {
+                aether_destroy_handle((aether_handle_t)memory);
+                answer(connection, (int)address, NULL);
+                return;
+            }
+            stream->progress_memory = (aether_handle_t)memory;
+            stream->progress = (void *)(uintptr_t)address;
+            publish_progress(stream);
+            connection->response.capability = stream->progress_memory;
+            connection->response.length = AETHER_PAGE_SIZE;
+            connection->response.rights =
+                AETHER_RIGHT_MAP | AETHER_RIGHT_READ | AETHER_RIGHT_WRITE;
+            answer(connection, AETHER_OK, NULL);
+            return;
+        }
         int result = port->queue ? AETHER_BUSY : device_port_open(port);
         if (!result) {
             connection->response.capability = port->channel;
@@ -1354,7 +1413,7 @@ static void serve(struct connection *connection,
             answer(connection, connection->stream.error, NULL);
             return;
         }
-        if (settings.flags == AETHER_DISPLAY_SUBMIT_APPEND) {
+        if (settings.flags & AETHER_DISPLAY_SUBMIT_APPEND) {
             answer(connection, AETHER_INVALID, NULL);
             return;
         }

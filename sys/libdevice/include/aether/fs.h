@@ -6,6 +6,7 @@
 #define AETHER_FS_PROTOCOL UINT32_C(0x46530008)
 #define AETHER_FS_NAME_MAX 255U
 #define AETHER_FS_MUTATE UINT64_C(1)
+#define AETHER_FS_LOCKS UINT64_C(2)
 #define AETHER_FS_DATA 1U
 #define AETHER_FS_ROOT UINT64_C(2)
 
@@ -24,7 +25,21 @@ enum aether_fs_operation {
     AETHER_FS_CHOWN,
     AETHER_FS_RENAME,
     AETHER_FS_UTIMENS,
-    AETHER_FS_FLUSH
+    AETHER_FS_FLUSH,
+    /* Control arguments: inode, client token, level. Tokens are scoped to
+     * the device peer. SET to UNLOCKED releases the token. A busy upgrade
+     * returns the level actually held in arg[2]. QUERY takes the inode and
+     * returns the highest held level in arg[0]. */
+    AETHER_FS_LOCK_SET,
+    AETHER_FS_LOCK_QUERY
+};
+
+enum aether_fs_lock_level {
+    AETHER_FS_UNLOCKED,
+    AETHER_FS_SHARED,
+    AETHER_FS_RESERVED,
+    AETHER_FS_PENDING,
+    AETHER_FS_EXCLUSIVE
 };
 
 struct aether_fs_times {

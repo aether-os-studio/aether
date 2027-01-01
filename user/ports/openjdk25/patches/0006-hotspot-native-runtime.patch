@@ -1,0 +1,103 @@
+--- a/src/hotspot/share/utilities/permitForbiddenFunctions.hpp
++++ b/src/hotspot/share/utilities/permitForbiddenFunctions.hpp
+@@ -31,5 +31,5 @@
+ #ifdef _WINDOWS
+ #include "permitForbiddenFunctions_windows.hpp"
+-#else
++#elif !defined(AETHER)
+ #include "permitForbiddenFunctions_posix.hpp"
+ #endif
+@@ -54,5 +54,11 @@
+ 
+ [[noreturn]] inline void exit(int status) { ::exit(status); }
+-[[noreturn]] inline void _exit(int status) { ::_exit(status); }
++[[noreturn]] inline void _exit(int status) {
++#ifdef AETHER
++  ::_Exit(status);
++#else
++  ::_exit(status);
++#endif
++}
+ 
+ ATTRIBUTE_PRINTF(3, 0)
+--- a/src/hotspot/share/runtime/handshake.cpp
++++ b/src/hotspot/share/runtime/handshake.cpp
+@@ -23,4 +23,6 @@
+  */
+ 
++#include <signal.h>
++
+ #include "classfile/javaClasses.hpp"
+ #include "classfile/vmSymbols.hpp"
+--- a/src/hotspot/share/runtime/safepoint.cpp
++++ b/src/hotspot/share/runtime/safepoint.cpp
+@@ -23,4 +23,6 @@
+  */
+ 
++#include <signal.h>
++
+ #include "code/codeCache.hpp"
+ #include "code/nmethod.hpp"
+--- a/src/hotspot/share/nmt/memReporter.cpp
++++ b/src/hotspot/share/nmt/memReporter.cpp
+@@ -43,7 +43,7 @@
+ // Diff two counters, express them as signed, with range checks
+ static ssize_t counter_diff(size_t c1, size_t c2) {
+-  assert(c1 <= SSIZE_MAX, "counter out of range: %zu.", c1);
+-  assert(c2 <= SSIZE_MAX, "counter out of range: %zu.", c2);
+-  if (c1 > SSIZE_MAX || c2 > SSIZE_MAX) {
++  assert(c1 <= std::numeric_limits<ssize_t>::max(), "counter out of range: %zu.", c1);
++  assert(c2 <= std::numeric_limits<ssize_t>::max(), "counter out of range: %zu.", c2);
++  if (c1 > std::numeric_limits<ssize_t>::max() || c2 > std::numeric_limits<ssize_t>::max()) {
+     return 0;
+   }
+--- a/src/hotspot/share/ci/ciEnv.cpp
++++ b/src/hotspot/share/ci/ciEnv.cpp
+@@ -1665,5 +1665,5 @@
+       } else {
+         tty->print_cr("# Can't open file to dump replay data.");
+-        close(fd);
++        os::close_file(fd);
+       }
+     }
+@@ -1690,5 +1690,5 @@
+       } else {
+         tty->print_cr("# Can't open file to dump inline data.");
+-        close(fd);
++        os::close_file(fd);
+       }
+     }
+--- a/src/hotspot/share/utilities/vmError.cpp
++++ b/src/hotspot/share/utilities/vmError.cpp
+@@ -1884,5 +1884,5 @@
+           out.print_raw("#\n# Can't open file to dump replay data. Error: ");
+           out.print_raw_cr(os::strerror(e));
+-          close(fd);
++          os::close_file(fd);
+         }
+       }
+--- a/src/hotspot/share/utilities/ostream.cpp
++++ b/src/hotspot/share/utilities/ostream.cpp
+@@ -644,5 +644,5 @@
+   if (_fd != -1) {
+     // Make an unused local variable to avoid warning from gcc compiler.
+-    ssize_t count = ::write(_fd, s, (int)len);
++    os::write(_fd, s, len);
+     update_position(s, len);
+   }
+--- a/src/hotspot/share/runtime/os.cpp
++++ b/src/hotspot/share/runtime/os.cpp
+@@ -185,4 +185,6 @@
+ #if (defined(_ALLBSD_SOURCE) || defined(_GNU_SOURCE)) && !defined(AIX)
+     UTC_to_local = -(time_struct.tm_gmtoff);
++#elif defined(AETHER)
++    UTC_to_local = -(time_struct.__tm_gmtoff);
+ #elif defined(_WINDOWS)
+     long zone;
+@@ -956,5 +958,5 @@
+     const int idx = LITTLE_ENDIAN_ONLY(i) BIG_ENDIAN_ONLY(sizeof(u.v) - unitsize + i);
+     const uint8_t c = u.c[idx];
+-    ascii_form.put(isprint(c) && isascii(c) ? c : '.');
++    ascii_form.put(c <= 0x7f && isprint(c) ? c : '.');
+   }
+ }

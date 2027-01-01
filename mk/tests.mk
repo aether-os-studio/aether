@@ -147,7 +147,7 @@ $(addprefix check-,$(CHECKS)): check-%:
 
 $(CHECK_IMAGE): tests/suite.json tests/suite.py $(wildcard tests/fixtures/*) $(wildcard user/images/*.list) check-programs $(USER_SITE)
 	$(PYTHON) tests/run.py image $(CHECK) --arch $(ARCH) --output $(CHECKS_DIR)/$(CHECK)
-	$(PYTHON) user/tools/mkimage.py initramfs --arch $(ARCH) --output $@ --manifest $(CHECK_MANIFEST) --sysroot $(USER_SYSROOT) --build-root $(abspath $(BUILD))
+	$(PYTHON) user/tools/mkimage.py initramfs --arch $(ARCH) --output $@ --manifest $(CHECK_MANIFEST) --config $(USER_CONFIG) --sysroot $(USER_SYSROOT) --build-root $(abspath $(BUILD))
 
 _check: $(if $(filter 1,$(TEST_NO_BUILD)),,$(KERNEL_IMAGE) $(ARCH_ALL) $(ARCH_BOOT_DEPS) $(CHECK_IMAGE_FILE) $(if $(CHECK_NEEDS_DISK),_check-disk))
 	$(if $(ARCH_CHECK_BOOT_IMAGE),@mkdir -p $(dir $(CHECK_IMAGE_COPY)) && cp $(ARCH_CHECK_BOOT_IMAGE) $(CHECK_IMAGE_COPY),@true)

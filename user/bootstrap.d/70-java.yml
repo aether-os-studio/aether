@@ -1,0 +1,166 @@
+packages:
+  - name: aether-openjdk25
+    labels: [x86_64-only, config-JAVA]
+    architecture: "@OPTION:arch@"
+    from_source: openjdk25
+    sources_required: ["musl", "libcxx"]
+    pkgs_required: ["aether-libdevice", "compiler-rt"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_MUSL: "@SOURCE_ROOT@/sources/musl-1.2.6/musl"
+          AETHER_LIBCXX: "@SOURCE_ROOT@/sources/libcxx-21.1.8.src/libcxx"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-java.sh", "openjdk25"]
+  - name: aether-lwjgl
+    labels: [x86_64-only, config-LWJGL]
+    architecture: "@OPTION:arch@"
+    from_source: lwjgl
+    sources_required: ["libffi", "jspecify", "freetype"]
+    pkgs_required: ["aether-openjdk25"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_FREETYPE: "@SOURCE_ROOT@/sources/freetype-2.15.0/freetype"
+          AETHER_LIBFFI: "@SOURCE_ROOT@/sources/libffi-3.8.3/libffi"
+          AETHER_JSPECIFY: "@SOURCE_ROOT@/sources/jspecify-1.0.0/jspecify/jspecify.jar"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-java.sh", "lwjgl"]
+  - name: aether-openal
+    labels: [x86_64-only, config-LWJGL, config-PIPEWIRE]
+    architecture: "@OPTION:arch@"
+    from_source: openal-soft
+    pkgs_required: ["aether-openjdk25", "pipewire"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-java-media.sh", "openal"]
+  - name: aether-sdl3
+    labels: [x86_64-only, config-SDL3, no-config-WAYLAND]
+    architecture: "@OPTION:arch@"
+    from_source: sdl3
+    pkgs_required: ["aether-openjdk25", "aether-libdriver"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-java-media.sh", "sdl3"]
+  - name: aether-sdl3-wayland
+    labels: [x86_64-only, config-SDL3, config-WAYLAND, no-config-WESTON]
+    architecture: "@OPTION:arch@"
+    from_source: sdl3
+    pkgs_required: ["aether-openjdk25", "aether-libdriver", "wayland"]
+    build:
+      - containerless: true
+        environ:
+          SDL_WAYLAND: "1"
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-java-media.sh", "sdl3"]
+  - name: aether-sdl3-weston
+    labels: [x86_64-only, config-SDL3, config-WAYLAND, config-WESTON]
+    architecture: "@OPTION:arch@"
+    from_source: sdl3
+    pkgs_required: ["aether-openjdk25", "aether-libdriver", "wayland", "weston-clients"]
+    build:
+      - containerless: true
+        environ:
+          SDL_WAYLAND: "1"
+          SDL_WESTON: "1"
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-java-media.sh", "sdl3"]
+  - name: aether-jemalloc
+    labels: [x86_64-only, config-LWJGL]
+    architecture: "@OPTION:arch@"
+    from_source: jemalloc
+    pkgs_required: ["aether-openjdk25"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-java-media.sh", "jemalloc"]
+  - name: aether-shaderc
+    labels: [x86_64-only, config-LWJGL, config-VULKAN]
+    architecture: "@OPTION:arch@"
+    from_source: shaderc
+    sources_required: ["shaderc-glslang", "shaderc-headers", "shaderc-tools"]
+    pkgs_required: ["libcxx"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          GLSLANG: "@SOURCE_ROOT@/sources/shaderc-glslang-f0bd0257c308/shaderc-glslang"
+          SPIRV_HEADERS: "@SOURCE_ROOT@/sources/shaderc-headers-04f10f650d51/shaderc-headers"
+          SPIRV_TOOLS: "@SOURCE_ROOT@/sources/shaderc-tools-fbe4f3ad913c/shaderc-tools"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "shaderc"]
+  - name: aether-spirv-cross
+    labels: [x86_64-only, config-LWJGL, config-VULKAN]
+    architecture: "@OPTION:arch@"
+    from_source: spirv-cross
+    pkgs_required: ["libcxx"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "spirv-cross"]
+  - name: aether-lwjgl-vma
+    labels: [x86_64-only, config-LWJGL, config-VULKAN]
+    architecture: "@OPTION:arch@"
+    from_source: lwjgl
+    pkgs_required: ["libcxx", "aether-openjdk25", "vulkan-headers"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "lwjgl-vma"]
+  - name: aether-jna
+    labels: [x86_64-only, config-JNA]
+    architecture: "@OPTION:arch@"
+    from_source: jna
+    sources_required: ["libffi"]
+    pkgs_required: ["aether-openjdk25"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBFFI: "@SOURCE_ROOT@/sources/libffi-3.8.3/libffi"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-java.sh", "jna"]

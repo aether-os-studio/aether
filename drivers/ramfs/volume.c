@@ -130,6 +130,8 @@ bool volume_writable(void) {
     return (fs.device.features & AETHER_FS_MUTATE) != 0;
 }
 
+int volume_flush(void) { return request(AETHER_FS_FLUSH, 0, 0, 0, 0, NULL); }
+
 int volume_child(struct node *dir, const char *name, struct node **out) {
     struct aether_fs_stat stat;
     int status = metadata(AETHER_FS_LOOKUP, dir->inode, name, 0, &stat);

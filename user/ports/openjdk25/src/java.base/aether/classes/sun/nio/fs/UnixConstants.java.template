@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-2.0-only WITH Classpath-exception-2.0
+@@END_COPYRIGHT@@
+
+#include <errno.h>
+
+@@START_HERE@@
+package sun.nio.fs;
+
+class UnixConstants {
+    private UnixConstants() {}
+
+    // Flags between the Java file channel factory and the Aether JNI backend.
+    static final int O_RDONLY = 0;
+    static final int O_WRONLY = 1;
+    static final int O_RDWR = 2;
+    static final int O_CREAT = 4;
+    static final int O_TRUNC = 8;
+    static final int O_EXCL = 16;
+    static final int O_APPEND = 32;
+    static final int O_NOFOLLOW = 64;
+    static final int O_SYNC = 128;
+    static final int O_DSYNC = O_SYNC;
+    static final int O_DIRECT = 0;
+
+    static final int S_IAMB = 0777;
+    static final int S_IRUSR = 0400;
+    static final int S_IWUSR = 0200;
+    static final int S_IXUSR = 0100;
+    static final int S_IRGRP = 0040;
+    static final int S_IWGRP = 0020;
+    static final int S_IXGRP = 0010;
+    static final int S_IROTH = 0004;
+    static final int S_IWOTH = 0002;
+    static final int S_IXOTH = 0001;
+
+    static final int S_IFMT = 0170000;
+    static final int S_IFREG = 0100000;
+    static final int S_IFDIR = 0040000;
+    static final int S_IFLNK = 0120000;
+    static final int S_IFCHR = 0020000;
+    static final int S_IFBLK = 0060000;
+    static final int S_IFIFO = 0010000;
+    static final int R_OK = 4;
+    static final int W_OK = 2;
+    static final int X_OK = 1;
+    static final int F_OK = 0;
+
+    static final int PREFIX_ENOENT = ENOENT;
+    static final int PREFIX_ENXIO = ENXIO;
+    static final int PREFIX_EACCES = EACCES;
+    static final int PREFIX_EEXIST = EEXIST;
+    static final int PREFIX_ENOTDIR = ENOTDIR;
+    static final int PREFIX_EINVAL = EINVAL;
+    static final int PREFIX_EXDEV = EXDEV;
+    static final int PREFIX_EISDIR = EISDIR;
+    static final int PREFIX_ENOTEMPTY = ENOTEMPTY;
+    static final int PREFIX_ENOSPC = ENOSPC;
+    static final int PREFIX_EAGAIN = EAGAIN;
+    static final int PREFIX_EWOULDBLOCK = EWOULDBLOCK;
+    static final int PREFIX_ENOSYS = ENOSYS;
+    static final int PREFIX_ELOOP = ELOOP;
+    static final int PREFIX_EROFS = EROFS;
+    static final int PREFIX_ENODATA = ENODATA;
+    static final int PREFIX_ERANGE = ERANGE;
+    static final int PREFIX_EMFILE = EMFILE;
+
+    static final int XATTR_NOT_FOUND = ENODATA;
+    static final int AT_FDCWD = 0;
+    static final int AT_SYMLINK_NOFOLLOW = 1;
+    static final int AT_REMOVEDIR = 2;
+}

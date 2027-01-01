@@ -1,0 +1,46 @@
+--- a/src/java.base/share/classes/jdk/internal/util/OperatingSystem.java
++++ b/src/java.base/share/classes/jdk/internal/util/OperatingSystem.java
+@@ -60,4 +60,5 @@
+  *          case MACOS->49152;
+  *          case WINDOWS->49152;
++ *          case AETHER->49152;
+  *      };
+  * }
+@@ -82,4 +83,6 @@
+      */
+     AIX,
++    /** The Aether microkernel operating system. */
++    AETHER,
+     ;
+ 
+@@ -119,4 +122,12 @@
+     }
+ 
++    /**
++     * {@return {@code true} if built for the Aether operating system}
++     */
++    @ForceInline
++    public static boolean isAether() {
++        return PlatformProps.TARGET_OS_IS_AETHER;
++    }
++
+     /**
+      * {@return the current operating system}
+--- a/src/java.base/share/classes/jdk/internal/util/PlatformProps.java.template
++++ b/src/java.base/share/classes/jdk/internal/util/PlatformProps.java.template
+@@ -41,4 +41,6 @@
+     static final boolean TARGET_OS_IS_AIX     = "@@OPENJDK_TARGET_OS@@" == "aix";
+ 
++    static final boolean TARGET_OS_IS_AETHER  = "@@OPENJDK_TARGET_OS@@" == "aether";
++
+     // The Architecture value for the current architecture
+     static final String CURRENT_ARCH_STRING = "@@OPENJDK_TARGET_CPU@@";
+--- a/make/modules/java.base/gensrc/GensrcMisc.gmk
++++ b/make/modules/java.base/gensrc/GensrcMisc.gmk
+@@ -130,5 +130,5 @@
+ ################################################################################
+ 
+-ifeq ($(call isTargetOs, windows), false)
++ifeq ($(call isTargetOs, windows aether), false)
+ 
+   GENSRC_UC_FILE := $(SUPPORT_OUTPUTDIR)/gensrc/java.base/sun/nio/fs/UnixConstants.java

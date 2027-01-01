@@ -1,0 +1,499 @@
+--- a/src/java.base/share/native/libjli/jli_util.h
++++ b/src/java.base/share/native/libjli/jli_util.h
+@@ -95,4 +95,15 @@
+ JLI_CmdToArgs(char *cmdline);
+ #define JLI_Lseek                       _lseeki64
++#elif defined(__aether__)
++#include <aether-c.h>
++int strcasecmp(const char*, const char*);
++int strncasecmp(const char*, const char*, size_t);
++char *strdup(const char*);
++#define JLI_StrCaseCmp strcasecmp
++#define JLI_StrNCaseCmp strncasecmp
++#define JLI_Open(name, flags) aether_c_open(name, flags, 0)
++#define JLI_Lseek aether_c_seek
++#define JLI_Read aether_c_read
++#define JLI_Close aether_c_close
+ #else  /* NIXES */
+ #include <unistd.h>
+@@ -104,4 +115,9 @@
+ #endif /* _WIN32 */
+ 
++#ifndef __aether__
++#define JLI_Read read
++#define JLI_Close close
++#endif
++
+ /*
+  * Make launcher spit debug output.
+--- a/src/java.base/share/native/libjli/args.c
++++ b/src/java.base/share/native/libjli/args.c
+@@ -27,5 +27,7 @@
+ #include <stdio.h>
+ #include <assert.h>
++#ifndef __aether__
+ #include <sys/stat.h>
++#endif
+ #include <ctype.h>
+ 
+@@ -365,8 +367,16 @@
+ static JLI_List expandArgFile(const char *arg) {
+     JLI_List rv;
++#ifndef __aether__
+     struct stat st;
++#endif
+     FILE *fptr = fopen(arg, "r");
+ 
+     /* arg file cannot be opened */
++#ifdef __aether__
++    if (fptr == NULL) {
++        JLI_ReportMessage(CFG_ERROR6, arg);
++        exit(1);
++    }
++#else
+     if (fptr == NULL || fstat(fileno(fptr), &st) != 0) {
+         JLI_ReportMessage(CFG_ERROR6, arg);
+@@ -379,4 +389,6 @@
+     }
+ 
++#endif
++
+     rv = readArgFile(fptr);
+ 
+--- a/src/java.base/share/native/libjli/parse_manifest.c
++++ b/src/java.base/share/native/libjli/parse_manifest.c
+@@ -25,6 +25,11 @@
+ 
+ #include <sys/types.h>
++#ifdef __aether__
++#include <aether-c.h>
++#define O_RDONLY AETHER_FILE_READ_ONLY
++#else
+ #include <sys/stat.h>
+ #include <fcntl.h>
++#endif
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -67,5 +72,5 @@
+     if ((in = malloc(entry->csize + 1)) == NULL)
+         return (NULL);
+-    if ((size_t)(read(fd, in, (unsigned int)entry->csize)) != entry->csize) {
++    if ((size_t)(JLI_Read(fd, in, (unsigned int)entry->csize)) != entry->csize) {
+         free(in);
+         return (NULL);
+@@ -138,5 +143,5 @@
+     return (pos >= 0
+             && JLI_Lseek(fd, pos, SEEK_SET) == pos
+-            && read(fd, buf, count) == (jlong) count);
++            && JLI_Read(fd, buf, count) == (jlong) count);
+ }
+ 
+@@ -251,5 +256,5 @@
+     if ((pos = JLI_Lseek(fd, -ENDHDR, SEEK_END)) < (jlong)0)
+         return (-1);
+-    if (read(fd, eb, ENDHDR) < 0)
++    if (JLI_Read(fd, eb, ENDHDR) < 0)
+         return (-1);
+     if (ENDSIG_AT(eb)) {
+@@ -276,5 +281,5 @@
+      * less than END_MAXLEN.
+      */
+-    if ((bytes = read(fd, buffer, (unsigned int)len)) < 0) {
++    if ((bytes = JLI_Read(fd, buffer, (unsigned int)len)) < 0) {
+         free(buffer);
+         return (-1);
+@@ -371,5 +376,5 @@
+     }
+ 
+-    if ((bytes = read(fd, bp, MINREAD)) < 0) {
++    if ((bytes = JLI_Read(fd, bp, MINREAD)) < 0) {
+         free(buffer);
+         return (-1);
+@@ -393,5 +398,5 @@
+         if (bytes < CENHDR) {
+             p = memmove(bp, p, bytes);
+-            if ((res = read(fd, bp + bytes, MINREAD)) <= 0) {
++            if ((res = JLI_Read(fd, bp + bytes, MINREAD)) <= 0) {
+                 free(buffer);
+                 return (-1);
+@@ -405,5 +410,5 @@
+             read_size = entry_size - bytes + SIGSIZ;
+             read_size = (read_size < MINREAD) ? MINREAD : read_size;
+-            if ((res = read(fd, bp + bytes,  read_size)) <= 0) {
++            if ((res = JLI_Read(fd, bp + bytes,  read_size)) <= 0) {
+                 free(buffer);
+                 return (-1);
+@@ -423,5 +428,5 @@
+                 return (-1);
+             }
+-            if (read(fd, locbuf, LOCHDR) < 0) {
++            if (JLI_Read(fd, locbuf, LOCHDR) < 0) {
+                 free(buffer);
+                 return (-1);
+@@ -597,10 +602,10 @@
+     info->splashscreen_image_file_name = NULL;
+     if ((rc = find_file(fd, &entry, manifest_name)) != 0) {
+-        close(fd);
++        JLI_Close(fd);
+         return (-2);
+     }
+     manifest = inflate_file(fd, &entry, NULL);
+     if (manifest == NULL) {
+-        close(fd);
++        JLI_Close(fd);
+         return (-2);
+     }
+@@ -611,5 +616,5 @@
+         }
+     }
+-    close(fd);
++    JLI_Close(fd);
+     if (rc == 0)
+         return (0);
+@@ -641,5 +646,5 @@
+         data = inflate_file(fd, &entry, size);
+     }
+-    close(fd);
++    JLI_Close(fd);
+     return (data);
+ }
+@@ -688,5 +693,5 @@
+ 
+     if ((rc = find_file(fd, &entry, manifest_name)) != 0) {
+-        close(fd);
++        JLI_Close(fd);
+         return (-2);
+     }
+@@ -694,5 +699,5 @@
+     mp = inflate_file(fd, &entry, NULL);
+     if (mp == NULL) {
+-        close(fd);
++        JLI_Close(fd);
+         return (-2);
+     }
+@@ -703,5 +708,5 @@
+     }
+     free(mp);
+-    close(fd);
++    JLI_Close(fd);
+     return (rc == 0) ? 0 : -2;
+ }
+--- a/src/java.base/share/native/libjli/java.c
++++ b/src/java.base/share/native/libjli/java.c
+@@ -242,7 +242,9 @@
+     InvocationFunctions ifn;
+     jlong start = 0, end = 0;
++#ifndef __aether__
+     char jvmpath[MAXPATHLEN];
+     char jdkroot[MAXPATHLEN];
+     char jvmcfg[MAXPATHLEN];
++#endif
+ 
+     _fVersion = fullversion;
+@@ -271,8 +273,12 @@
+     }
+ 
++#ifdef __aether__
++    char *jvmpath = JLI_AetherVMPath(&argc, &argv);
++#else
+     CreateExecutionEnvironment(&argc, &argv,
+                                jdkroot, sizeof(jdkroot),
+                                jvmpath, sizeof(jvmpath),
+                                jvmcfg, sizeof(jvmcfg));
++#endif
+ 
+     ifn.CreateJavaVM = 0;
+@@ -283,5 +289,9 @@
+     }
+ 
+-    if (!LoadJavaVM(jvmpath, &ifn)) {
++    jboolean loaded = LoadJavaVM(jvmpath, &ifn);
++#ifdef __aether__
++    JLI_MemFree(jvmpath);
++#endif
++    if (!loaded) {
+         return(6);
+     }
+@@ -765,6 +775,11 @@
+  */
+ static jboolean IsSourceFile(const char *arg) {
++#ifdef __aether__
++    struct aether_c_file_info entry;
++    return JLI_HasSuffix(arg, ".java") && aether_c_stat(arg, &entry) == 0;
++#else
+     struct stat st;
+     return (JLI_HasSuffix(arg, ".java") && stat(arg, &st) == 0);
++#endif
+ }
+ 
+@@ -1424,4 +1439,5 @@
+ static void
+ SetupSplashScreenEnvVars(const char *splash_file_path, char *jar_path) {
++#ifndef __aether__
+     // Command line specified "-splash:" takes priority over manifest one.
+     if (splash_file_path) {
+@@ -1474,4 +1490,5 @@
+     putenv(splash_jar_entry);
+     JLI_FreeManifest(); // cleanup the manifest structure
++#endif
+ }
+ 
+@@ -1739,5 +1756,7 @@
+ {
+     char *envcp, *appcp, *apphome;
++#ifndef __aether__
+     char home[MAXPATHLEN]; /* application home */
++#endif
+     char separator[] = { PATH_SEPARATOR, '\0' };
+     int size, i;
+@@ -1757,5 +1776,10 @@
+     }
+ 
++#ifdef __aether__
++    char *home = JLI_AetherApplicationHome();
++    if (!home) {
++#else
+     if (!GetApplicationHome(home, sizeof(home))) {
++#endif
+         JLI_ReportErrorMessage(CFG_ERROR5);
+         return JNI_FALSE;
+@@ -1784,4 +1808,7 @@
+         AddOption(appcp, NULL);
+     }
++#ifdef __aether__
++    JLI_MemFree(home);
++#endif
+     return JNI_TRUE;
+ }
+@@ -2060,5 +2087,10 @@
+ {
+     FILE *jvmCfg;
++#ifdef __aether__
++    char *line = NULL;
++    size_t line_size = 0;
++#else
+     char line[MAXPATHLEN+20];
++#endif
+     int cnt = 0;
+     int lineno = 0;
+@@ -2081,5 +2113,9 @@
+       }
+     }
++#ifdef __aether__
++    while (aether_c_getline(&line, &line_size, jvmCfg) >= 0) {
++#else
+     while (fgets(line, sizeof(line), jvmCfg) != NULL) {
++#endif
+         vmType = VM_UNKNOWN;
+         lineno++;
+@@ -2092,5 +2128,5 @@
+             GrowKnownVMs(cnt);
+         }
+-        line[JLI_StrLen(line)-1] = '\0'; /* remove trailing newline */
++        line[JLI_StrCSpn(line, "\r\n")] = '\0';
+         tmpPtr = line + JLI_StrCSpn(line, whiteSpace);
+         if (*tmpPtr == 0) {
+@@ -2150,4 +2186,7 @@
+         }
+     }
++#ifdef __aether__
++    JLI_MemFree(line);
++#endif
+     fclose(jvmCfg);
+     knownVMsCount = cnt;
+@@ -2274,7 +2313,9 @@
+      * clean up the environment.
+      */
++#ifndef __aether__
+     (void)UnsetEnv(MAIN_CLASS_ENV_ENTRY);
+     (void)UnsetEnv(SPLASH_FILE_ENV_ENTRY);
+     (void)UnsetEnv(SPLASH_JAR_ENV_ENTRY);
++#endif
+ 
+     JLI_MemFree(splash_jar_entry);
+--- a/src/java.base/share/native/libjli/wildcard.c
++++ b/src/java.base/share/native/libjli/wildcard.c
+@@ -96,7 +96,39 @@
+ #ifdef _WIN32
+ #include <windows.h>
++#elif defined(__aether__)
++struct WildcardIterator_ {
++    struct aether_c_directory *directory;
++};
++
++static WildcardIterator WildcardIterator_for(const char *wildcard) {
++    size_t length = strlen(wildcard);
++    char *name = JLI_StringDup(length < 2 ? "." : wildcard);
++    if (length >= 2)
++        name[length - 1] = '\0';
++    struct aether_c_directory *directory = aether_c_directory_open(name);
++    JLI_MemFree(name);
++    if (!directory)
++        return NULL;
++    WildcardIterator iterator = NEW_(WildcardIterator);
++    iterator->directory = directory;
++    return iterator;
++}
++
++static char *WildcardIterator_next(WildcardIterator iterator) {
++    return (char *)aether_c_directory_read(iterator->directory);
++}
++
++static void WildcardIterator_close(WildcardIterator iterator) {
++    if (iterator) {
++        aether_c_directory_close(iterator->directory);
++        JLI_MemFree(iterator);
++    }
++}
++
+ #else /* Unix */
+ #include <unistd.h>
++#ifndef __aether__
+ #include <dirent.h>
++#endif
+ #endif /* Unix */
+ 
+@@ -107,6 +139,11 @@
+     return _access(filename, 0) == 0;
+ #else
++#ifdef __aether__
++    struct aether_c_file_info info;
++    return aether_c_stat(filename, &info) == 0;
++#else
+     return access(filename, F_OK) == 0;
+ #endif
++#endif
+ }
+ 
+--- a/src/java.base/share/native/libjli/wildcard.c
++++ b/src/java.base/share/native/libjli/wildcard.c
+@@ -90,5 +90,7 @@
+ #include <stdlib.h>
+ #include <string.h>
++#ifndef __aether__
+ #include <sys/types.h>
++#endif
+ #include "java.h"       /* Strictly for PATH_SEPARATOR/FILE_SEPARATOR */
+ #include "jli_util.h"
+@@ -96,39 +98,7 @@
+ #ifdef _WIN32
+ #include <windows.h>
+-#elif defined(__aether__)
+-struct WildcardIterator_ {
+-    struct aether_c_directory *directory;
+-};
+-
+-static WildcardIterator WildcardIterator_for(const char *wildcard) {
+-    size_t length = strlen(wildcard);
+-    char *name = JLI_StringDup(length < 2 ? "." : wildcard);
+-    if (length >= 2)
+-        name[length - 1] = '\0';
+-    struct aether_c_directory *directory = aether_c_directory_open(name);
+-    JLI_MemFree(name);
+-    if (!directory)
+-        return NULL;
+-    WildcardIterator iterator = NEW_(WildcardIterator);
+-    iterator->directory = directory;
+-    return iterator;
+-}
+-
+-static char *WildcardIterator_next(WildcardIterator iterator) {
+-    return (char *)aether_c_directory_read(iterator->directory);
+-}
+-
+-static void WildcardIterator_close(WildcardIterator iterator) {
+-    if (iterator) {
+-        aether_c_directory_close(iterator->directory);
+-        JLI_MemFree(iterator);
+-    }
+-}
+-
+-#else /* Unix */
++#elif !defined(__aether__)
+ #include <unistd.h>
+-#ifndef __aether__
+ #include <dirent.h>
+-#endif
+ #endif /* Unix */
+ 
+@@ -204,4 +174,34 @@
+     }
+ }
++
++#elif defined(__aether__)
++struct WildcardIterator_ {
++    struct aether_c_directory *directory;
++};
++
++static WildcardIterator WildcardIterator_for(const char *wildcard) {
++    size_t length = strlen(wildcard);
++    char *name = JLI_StringDup(length < 2 ? "." : wildcard);
++    if (length >= 2)
++        name[length - 1] = '\0';
++    struct aether_c_directory *directory = aether_c_directory_open(name);
++    JLI_MemFree(name);
++    if (!directory)
++        return NULL;
++    WildcardIterator iterator = NEW_(WildcardIterator);
++    iterator->directory = directory;
++    return iterator;
++}
++
++static char *WildcardIterator_next(WildcardIterator iterator) {
++    return (char *)aether_c_directory_read(iterator->directory);
++}
++
++static void WildcardIterator_close(WildcardIterator iterator) {
++    if (iterator) {
++        aether_c_directory_close(iterator->directory);
++        JLI_MemFree(iterator);
++    }
++}
+ 
+ #else /* Unix */
+--- a/src/java.base/share/native/libjli/manifest_info.h
++++ b/src/java.base/share/native/libjli/manifest_info.h
+@@ -27,5 +27,5 @@
+ #define _MANIFEST_INFO_H
+ 
+-#include <sys/types.h>
++#include <stddef.h>
+ #include "jni.h"
+ 
+--- a/make/modules/java.base/lib/CoreLibraries.gmk
++++ b/make/modules/java.base/lib/CoreLibraries.gmk
+@@ -185,4 +185,8 @@
+ endif
+ 
++ifeq ($(call isTargetOs, aether), true)
++  LIBJLI_CFLAGS += -DAETHER_JVM_VARIANT='"$(JVM_VARIANT_MAIN)"'
++endif
++
+ $(eval $(call SetupJdkLibrary, BUILD_LIBJLI, \
+     NAME := jli, \
+@@ -198,4 +202,6 @@
+     DISABLED_WARNINGS_clang_java_md_macosx.m := unused-variable, \
+     LIBS_unix := $(LIBZ_LIBS), \
++    JDK_LIBS_aether := libjvm, \
++    LIBS_aether := -l:libaether-c.so.1 -l:libsys.so.1, \
+     LIBS_linux := $(LIBDL) $(LIBPTHREAD), \
+     LIBS_macosx := \
+--- a/make/common/modules/LauncherCommon.gmk
++++ b/make/common/modules/LauncherCommon.gmk
+@@ -157,4 +157,7 @@
+       DISABLED_WARNINGS_clang := unused-function, \
+       LDFLAGS := $$($1_LDFLAGS), \
++      LDFLAGS_aether := -Wl$(COMMA)-pie$(COMMA)--no-dynamic-linker$(COMMA)-z$(COMMA)now$(COMMA)-z$(COMMA)relro, \
++      LIBS_aether := $(AETHER_SDK_LIBDIR)/start.o $(AETHER_SDK_LIBDIR)/entry.o \
++          -l:libaether-c.so.1 -l:libsys.so.1, \
+       LDFLAGS_linux := $$(call SET_EXECUTABLE_ORIGIN,/../lib), \
+       LDFLAGS_macosx := $$(call SET_EXECUTABLE_ORIGIN,/../lib), \
+--- a/src/java.base/share/native/libjli/parse_manifest.c
++++ b/src/java.base/share/native/libjli/parse_manifest.c
+@@ -24,5 +24,5 @@
+  */
+ 
+-#include <sys/types.h>
++#include <stddef.h>
+ #ifdef __aether__
+ #include <aether-c.h>

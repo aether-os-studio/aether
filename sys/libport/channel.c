@@ -1,12 +1,13 @@
 #include "port.h"
 #include <aether/ambus.h>
+#include <aether/packet.h>
 #include <poll.h>
 #include <port-ipc.h>
 #include <unistd.h>
 
 struct stream_cap {
     struct stream_cap *next;
-    aether_handle_t memory;
+    aether_handle_t memory, guard;
     uint64_t flags;
     size_t length;
 };
@@ -15,7 +16,7 @@ struct stream_cap {
  * has its own mapped queue and a single producer on the opposite side. */
 struct port_channel {
     struct device_port port;
-    aether_handle_t remote;
+    aether_handle_t remote, incoming_guard, sent_guard;
     uint64_t peer, sent, received, probe, retry;
     char *name;
     struct {
@@ -27,13 +28,6 @@ struct port_channel {
     } stream;
     bool closed;
 };
-
-#define CONNECT_COOKIE UINT64_C(0x4145544849504301)
-#define READ_ONLY (UINT64_C(1) << 63)
-#define EVENT_FLAG (UINT64_C(1) << 62)
-#define STREAM_DATA (UINT64_C(1) << 61)
-#define IMAGE_FLAG (UINT64_C(1) << 60)
-#define SERIAL_MASK (IMAGE_FLAG - 1)
 
 static uint64_t now(void) {
     return (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
@@ -69,12 +63,14 @@ void port_destroy_channel(struct port_channel *c) {
                 c->remote, &(struct aether_message){.cookie = c->sent});
         drop(c->remote);
     }
+    drop(c->incoming_guard);
     device_lanes_close(&c->stream.input);
     device_lanes_close(&c->stream.output);
     while (c->stream.head) {
         struct stream_cap *cap = c->stream.head;
         c->stream.head = cap->next;
         drop(cap->memory);
+        drop(cap->guard);
         free(cap);
     }
     device_port_close(&c->port);
@@ -94,8 +90,8 @@ static int receive_reply(struct device_port *port,
     uint64_t deadline = now() + DEVICE_TIMEOUT_NS;
     for (;;) {
         int status = aether_queue_receive_ordered(port->queue, port->mapping,
-                                                  CONNECT_COOKIE, UINT64_MAX,
-                                                  msg, handle);
+                                                  AETHER_PACKET_CONNECT,
+                                                  UINT64_MAX, msg, handle);
         if (status != AETHER_BUSY)
             return status;
         status = aether_queue_wait(port->queue, port->mapping, deadline);
@@ -126,7 +122,7 @@ int port_listen(const char *relative) {
     if (!c)
         return -1;
     int status = ambus_register(aether_entry_bootstrap()->endpoint,
-                                c->port.channel, name, CONNECT_COOKIE);
+                                c->port.channel, name, AETHER_PACKET_CONNECT);
     if (!status) {
         struct aether_completion msg;
         aether_handle_t handle = 0;
@@ -152,12 +148,12 @@ int port_listen(const char *relative) {
 static int introduce(aether_handle_t destination, aether_handle_t channel) {
     return aether_channel_send(
         destination, &(struct aether_message){.capability = channel,
-                                              .cookie = CONNECT_COOKIE,
+                                              .cookie = AETHER_PACKET_CONNECT,
                                               .rights = AETHER_RIGHT_WRITE});
 }
 
 static bool valid_peer(const struct aether_completion *message) {
-    return message->cookie == CONNECT_COOKIE &&
+    return message->cookie == AETHER_PACKET_CONNECT &&
            message->flags == AETHER_COMPLETION_CHANNEL &&
            message->control_length == 0 && message->sender_program;
 }
@@ -279,7 +275,8 @@ static int send_message(struct port_channel *c, struct aether_message *msg) {
         c->retry = now() + UINT64_C(1000000);
     if (status)
         return port_status(status);
-    c->sent = (c->sent + 1) & SERIAL_MASK;
+    c->sent_guard = 0;
+    c->sent = (c->sent + 1) & AETHER_PACKET_SERIAL_MASK;
     c->retry = 0;
     return 0;
 }
@@ -295,52 +292,84 @@ ssize_t port_send(int fd, const void *data, size_t size, int memory) {
         memcpy(msg.control, data, size);
     if (memory >= 0) {
         struct device_cap cap;
-        bool event;
-        if (port_export(memory, &cap, &event))
+        aether_handle_t guard;
+        if (port_export(memory, &cap, &msg.cookie, &guard))
             return -1;
-        if (event)
-            msg.cookie |= EVENT_FLAG;
-        else if (cap.rights & AETHER_RIGHT_INSPECT)
-            msg.cookie |= IMAGE_FLAG;
+        /* A pipe's guard carries EOF across dup, forwarding and process
+         * exit. Send it first and resume at the memory packet on EAGAIN. */
+        if (guard && guard != c->sent_guard) {
+            struct aether_message prefix = {.capability = guard,
+                                            .cookie = AETHER_PACKET_PIPE,
+                                            .rights = AETHER_RIGHT_TRANSFER |
+                                                      AETHER_RIGHT_DUPLICATE};
+            if (send_message(c, &prefix))
+                return -1;
+            c->sent_guard = guard;
+        }
         msg.capability = cap.handle;
         msg.rights = cap.rights;
         msg.length = cap.length;
-        if (!(cap.rights & AETHER_RIGHT_WRITE))
-            msg.cookie |= READ_ONLY;
     }
-    return send_message(c, &msg) ? -1 : (ssize_t)size;
+    if (send_message(c, &msg))
+        return -1;
+    return (ssize_t)size;
 }
 
 static int receive_message(struct port_channel *c,
                            struct aether_completion *msg,
-                           aether_handle_t *memory) {
-    int status = aether_queue_receive_ordered(
-        c->port.queue, c->port.mapping, c->received, SERIAL_MASK, msg, memory);
-    if (status == AETHER_BUSY && c->closed)
-        return 0;
-    if (status)
-        return port_status(status);
-    if (msg->sender_program != c->peer || msg->offset ||
-        msg->length > SIZE_MAX ||
-        (msg->flags && msg->flags != AETHER_COMPLETION_MEMORY) ||
-        (msg->cookie & SERIAL_MASK) != c->received) {
-        drop(*memory);
-        return port_error(EPROTO);
+                           aether_handle_t *memory, aether_handle_t *guard) {
+    for (;;) {
+        int status = aether_queue_receive_ordered(
+            c->port.queue, c->port.mapping, c->received,
+            AETHER_PACKET_SERIAL_MASK, msg, memory);
+        if (status == AETHER_BUSY && c->closed)
+            return 0;
+        if (status)
+            return port_status(status);
+        if (msg->sender_program != c->peer || msg->offset ||
+            msg->length > SIZE_MAX ||
+            (msg->flags && msg->flags != AETHER_COMPLETION_MEMORY &&
+             msg->flags != AETHER_COMPLETION_GUARD) ||
+            (msg->cookie & AETHER_PACKET_SERIAL_MASK) != c->received) {
+            drop(*memory);
+            return port_error(EPROTO);
+        }
+        c->received = (c->received + 1) & AETHER_PACKET_SERIAL_MASK;
+        if (msg->flags == AETHER_COMPLETION_GUARD) {
+            if ((msg->cookie & ~AETHER_PACKET_SERIAL_MASK) !=
+                    AETHER_PACKET_PIPE ||
+                msg->control_length) {
+                drop(*memory);
+                return port_error(EPROTO);
+            }
+            drop(c->incoming_guard);
+            c->incoming_guard = *memory;
+            continue;
+        }
+        *guard = c->incoming_guard;
+        c->incoming_guard = 0;
+        if (!*memory || !(msg->cookie & AETHER_PACKET_PIPE)) {
+            drop(*guard);
+            *guard = 0;
+        }
+        if (!*memory && !msg->control_length) {
+            c->closed = true;
+            return 0;
+        }
+        return 1;
     }
-    c->received = (c->received + 1) & SERIAL_MASK;
-    if (!*memory && !msg->control_length) {
-        c->closed = true;
-        return 0;
-    }
-    return 1;
 }
 
-static int import_cap(aether_handle_t memory, size_t length, uint64_t flags) {
-    if (flags & EVENT_FLAG)
+static int import_cap(aether_handle_t memory, size_t length, uint64_t flags,
+                      aether_handle_t guard) {
+    if (flags & AETHER_PACKET_PIPE)
+        return port_pipe_import(memory, length, guard, flags);
+    if (flags & AETHER_PACKET_EVENT)
         return port_event_import(memory, length);
-    enum port_memory_type type = flags & IMAGE_FLAG  ? PORT_MEMORY_IMAGE
-                                 : flags & READ_ONLY ? PORT_MEMORY_READ_ONLY
-                                                     : PORT_MEMORY_WRITABLE;
+    enum port_memory_type type = flags & AETHER_PACKET_IMAGE ? PORT_MEMORY_IMAGE
+                                 : flags & AETHER_PACKET_READ_ONLY
+                                     ? PORT_MEMORY_READ_ONLY
+                                     : PORT_MEMORY_WRITABLE;
     return port_memory_import(memory, length, type);
 }
 
@@ -349,14 +378,14 @@ int port_receive(int fd, struct port_packet *packet) {
     if (!c || !c->remote)
         return port_error(EBADF);
     struct aether_completion msg;
-    aether_handle_t memory;
-    int result = receive_message(c, &msg, &memory);
+    aether_handle_t memory, guard;
+    int result = receive_message(c, &msg, &memory, &guard);
     if (result <= 0)
         return result;
     packet->fd = -1;
     packet->size = msg.control_length;
     if (memory) {
-        packet->fd = import_cap(memory, (size_t)msg.length, msg.cookie);
+        packet->fd = import_cap(memory, (size_t)msg.length, msg.cookie, guard);
         if (packet->fd < 0)
             return -1;
     }
@@ -374,7 +403,7 @@ int port_stream_take_fd(int fd) {
     c->stream.head = cap->next;
     if (!cap->next)
         c->stream.tail = NULL;
-    int result = import_cap(cap->memory, cap->length, cap->flags);
+    int result = import_cap(cap->memory, cap->length, cap->flags, cap->guard);
     free(cap);
     return result;
 }
@@ -384,20 +413,23 @@ int port_stream_take_fd(int fd) {
  * only after draining every earlier packet, including partial reads. */
 static int stream_next(struct port_channel *c) {
     struct aether_completion msg;
-    aether_handle_t memory;
-    int result = receive_message(c, &msg, &memory);
+    aether_handle_t memory, guard;
+    int result = receive_message(c, &msg, &memory, &guard);
     if (result <= 0)
         return result;
 
-    uint64_t flags = msg.cookie & ~SERIAL_MASK;
-    if (memory && !msg.control_length && !(flags & STREAM_DATA)) {
+    uint64_t flags = msg.cookie & ~AETHER_PACKET_SERIAL_MASK;
+    if (memory && !msg.control_length && !(flags & AETHER_PACKET_STREAM)) {
         struct stream_cap *cap = malloc(sizeof(*cap));
         if (!cap) {
+            drop(guard);
             drop(memory);
             return port_error(ENOMEM);
         }
-        *cap = (struct stream_cap){
-            .memory = memory, .flags = flags, .length = (size_t)msg.length};
+        *cap = (struct stream_cap){.memory = memory,
+                                   .guard = guard,
+                                   .flags = flags,
+                                   .length = (size_t)msg.length};
         if (c->stream.tail)
             c->stream.tail->next = cap;
         else
@@ -410,7 +442,9 @@ static int stream_next(struct port_channel *c) {
         c->stream.mapped = false;
     } else {
         uint64_t length;
-        if (flags != STREAM_DATA || msg.control_length != sizeof(length)) {
+        drop(guard);
+        if (flags != AETHER_PACKET_STREAM ||
+            msg.control_length != sizeof(length)) {
             drop(memory);
             return port_error(EPROTO);
         }
@@ -556,7 +590,7 @@ ssize_t port_stream_writev(int fd, const struct iovec *iov, int count) {
         }
     }
     uint64_t length = total;
-    msg.cookie = STREAM_DATA;
+    msg.cookie = AETHER_PACKET_STREAM;
     msg.control_length = sizeof(length);
     memcpy(msg.control, &length, sizeof(length));
     if (send_message(c, &msg))

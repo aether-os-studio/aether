@@ -10,7 +10,8 @@ PYTHON ?= python3
 SMP ?= 4
 KVM ?= 1
 # Sv32's direct map covers a gigabyte, so an RV32 guest takes less.
-MEMORY ?= $(if $(filter riscv32,$(ARCH)),512M,2G)
+# A graphical Java workload needs room for native buffers alongside the heap.
+MEMORY ?= $(if $(filter riscv32,$(ARCH)),512M,$(if $(and $(filter 1,$(WITH_USER)),$(filter no-config-LWJGL,$(USER_CONFIG_LABELS))),4G,2G))
 QEMU_NETWORK ?= user
 QEMU_NET ?= -netdev user,id=net0 -device virtio-net-pci,netdev=net0
 QEMU_SOUND ?= $(if $(check_$(CHECK)_sound),$(check_$(CHECK)_sound),-audiodev sdl,id=snd0 -device virtio-sound-pci,audiodev=snd0)

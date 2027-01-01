@@ -1,0 +1,20 @@
+--- a/spirv_glsl.cpp
++++ b/spirv_glsl.cpp
+@@ -32,7 +32,7 @@
+ #include <utility>
+ #include <array>
+ 
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__aether__)
+ #include <langinfo.h>
+ #endif
+ #include <locale.h>
+@@ -221,7 +221,7 @@
+ 	const struct lconv *conv = localeconv();
+ 	if (conv && conv->decimal_point)
+ 		current_locale_radix_character = *conv->decimal_point;
+-#elif defined(__ANDROID__) && __ANDROID_API__ < 26
++#elif defined(__aether__) || (defined(__ANDROID__) && __ANDROID_API__ < 26)
+ 	// nl_langinfo is not supported on this platform, fall back to the worse alternative.
+ 	const struct lconv *conv = localeconv();
+ 	if (conv && conv->decimal_point)

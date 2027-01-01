@@ -33,15 +33,17 @@ for opt in $AETHER_BARE_CFLAGS; do
     abi_flags="$abi_flags '$opt',"
 done
 
+# Meson's link probes also pass c_args or cpp_args. Re-select the dynamic
+# linker toolchain after the bare target flags and search only the Aether SDK.
 cat > cross.ini <<CROSS
 [constants]
-toolchain = ['--target=$AETHER_TRIPLE', '--sysroot=$AETHER_SYSROOT', '-fuse-ld=lld', '-nostdlib', '-Qunused-arguments']
+toolchain = ['--target=$AETHER_TRIPLE', '--sysroot=$AETHER_SYSROOT', '--gcc-toolchain=$AETHER_SYSROOT', '-fuse-ld=lld', '-nostdlib', '-Qunused-arguments']
 compile = ['--target=$AETHER_BARE_TRIPLE', $abi_flags '-ffreestanding', '-fPIC', '-nostdinc', '-fno-stack-protector', '-fno-strict-aliasing', '-ffunction-sections', '-fdata-sections', '-femulated-tls', '-D_GNU_SOURCE=1', '-D__aether__=1']
 headers = ['-I$inc', '-I$resource/include']
-link = ${entry_flags:-[]} + ['-Wl,--hash-style=sysv,-z,now,-z,relro,-z,max-page-size=4096,--build-id=none', '-L$lib', '-l:libport.so.1', '-l:libnative.so.1', '-l:libsys.so.1', '-l:libm.so.1', '-lregex', '-lbuiltins']
+link = ['--target=$AETHER_TRIPLE', '-Wl,--no-dynamic-linker,--hash-style=sysv,-z,now,-z,relro,-z,max-page-size=4096,--build-id=none'] + ${entry_flags:-[]} + ['-L$lib', '-l:libport.so.1', '-l:libnative.so.1', '-l:libsys.so.1', '-l:libm.so.1', '-lregex', '-lbuiltins']
 [binaries]
-c = ['$AETHER_CC'] + toolchain
-cpp = ['$AETHER_CXX'] + toolchain
+c = ['sh', '$tools_dir/meson-compiler.sh', '$AETHER_CC'] + toolchain
+cpp = ['sh', '$tools_dir/meson-compiler.sh', '$AETHER_CXX'] + toolchain
 ar = '$AETHER_AR'
 strip = '$AETHER_STRIP'
 pkg-config = 'pkg-config'

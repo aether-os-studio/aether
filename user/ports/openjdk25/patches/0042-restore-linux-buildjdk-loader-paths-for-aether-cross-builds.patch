@@ -1,0 +1,17 @@
+--- a/make/autoconf/buildjdk-spec.gmk.template
++++ b/make/autoconf/buildjdk-spec.gmk.template
+@@ -62,6 +62,14 @@
+ OPENJDK_TARGET_CPU_ENDIAN := @OPENJDK_BUILD_CPU_ENDIAN@
+ OPENJDK_TARGET_CPU_LEGACY := @OPENJDK_BUILD_CPU_LEGACY@
+ OPENJDK_TARGET_LIBC := @OPENJDK_BUILD_LIBC@
++# Restore host ELF loader settings after inheriting the Aether target spec.
++ifeq ($(OPENJDK_TARGET_OS)-@OPENJDK_BUILD_OS@, aether-linux)
++  SET_EXECUTABLE_ORIGIN = -Wl,-rpath,\$$ORIGIN$(1) -Wl,--disable-new-dtags
++  SET_SHARED_LIBRARY_ORIGIN = -Wl,-z,origin $(SET_EXECUTABLE_ORIGIN)
++  SHARED_LIBRARY_FLAGS := -shared
++  OPENJDK_MODULE_TARGET_PLATFORM := linux-@OPENJDK_BUILD_CPU_LEGACY@
++endif
++
+ OPENJDK_TARGET_OS := @OPENJDK_BUILD_OS@
+ OPENJDK_TARGET_OS_TYPE := @OPENJDK_BUILD_OS_TYPE@
+ OPENJDK_TARGET_OS_UPPERCASE := $(shell $(ECHO) $(OPENJDK_TARGET_OS) | $(TR) 'a-z' 'A-Z')

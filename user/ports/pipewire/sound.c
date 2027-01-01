@@ -9,7 +9,12 @@
 #include <spa/pod/dynamic.h>
 #include <unistd.h>
 
+struct pcm_service *pcm_service_open(struct pw_context *, struct pw_core *,
+                                     uint32_t, uint32_t, uint32_t, uint32_t);
+void pcm_service_close(struct pcm_service *);
+
 struct backend {
+    struct pcm_service *pcm;
     struct pw_context *context;
     struct pw_loop *loop;
     struct pw_core *core;
@@ -421,6 +426,7 @@ static void destroy(void *data) {
         pw_loop_destroy_source(b->loop, b->routes);
     if (b->watch)
         pw_loop_destroy_source(b->loop, b->watch);
+    pcm_service_close(b->pcm);
     ambus_monitor_close(&b->cards);
     if (b->core)
         pw_core_disconnect(b->core);
@@ -481,6 +487,10 @@ int init_aether_sound(struct pw_impl_module *module, const char *args) {
         goto fail;
     }
     refresh(b, fd, SPA_IO_IN);
+    b->pcm = pcm_service_open(b->context, b->core, b->rate, b->channels,
+                              b->frames, b->periods);
+    if (!b->pcm)
+        pw_log_warn("Could not publish native PCM service");
     return 0;
 fail:
     destroy(b);

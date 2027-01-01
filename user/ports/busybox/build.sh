@@ -6,12 +6,13 @@ for unit in $(cat "$recipe/applets"); do
     case "$unit" in */*) ;; *) unit=coreutils/$unit ;; esac
     compile_object "${unit##*/}.o" -I. -I"$recipe" -c "$src/$unit.c"
 done
-for unit in appletlib ask_confirmation bb_cat copyfd concat_path_file concat_subpath_file full_write \
+for unit in appletlib ask_confirmation bb_cat copyfd concat_path_file concat_subpath_file compare_string_array full_write \
             get_last_path_component getopt32 last_char_is llist make_directory mode_string parse_mode \
-            process_escape_sequence remove_file safe_write single_argv warn_ignoring_args; do
+            process_escape_sequence recursive_action remove_file safe_write single_argv warn_ignoring_args xregcomp; do
     compile_object "$unit.o" -I. -I"$recipe" -c "$src/libbb/$unit.c"
 done
 compile_object adapter.o -I. -I"$recipe" -c "$recipe/adapter.c"
+objects="$objects $lib/libregex.a"
 link
 
 # The image tool merges this symlink farm into /bin.

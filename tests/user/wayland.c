@@ -46,6 +46,13 @@ static void attach(struct wl_client *client, struct wl_resource *surface,
     pending = buffer;
 }
 
+static void damage(struct wl_client *client, struct wl_resource *surface,
+                   int32_t x, int32_t y, int32_t width, int32_t height) {
+    (void)client;
+    (void)surface;
+    CHECK(!x && !y && width == 1 && height == 1);
+}
+
 static void commit(struct wl_client *client, struct wl_resource *surface) {
     (void)client;
     (void)surface;
@@ -64,8 +71,10 @@ static void commit(struct wl_client *client, struct wl_resource *surface) {
 static void create_surface(struct wl_client *client,
                            struct wl_resource *compositor, uint32_t id) {
     (void)compositor;
-    static const struct wl_surface_interface impl = {
-        .destroy = destroy, .attach = attach, .commit = commit};
+    static const struct wl_surface_interface impl = {.destroy = destroy,
+                                                     .attach = attach,
+                                                     .damage = damage,
+                                                     .commit = commit};
     struct wl_resource *surface =
         wl_resource_create(client, &wl_surface_interface, 1, id);
     CHECK(surface);
@@ -174,6 +183,10 @@ static void run(void) {
             wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, WL_SHM_FORMAT_ARGB8888);
         CHECK(buffer && wl_buffer_add_listener(buffer, &buffers, pixel) == 0);
         wl_shm_pool_destroy(pool);
+        /* Follow a batch of 24-byte damage requests with a 20-byte attach.
+         * Vary the alignment across ring wraps and descriptor transfers. */
+        for (unsigned j = 0; j < WL_MAX_MESSAGE_SIZE / 24 + i; ++j)
+            wl_surface_damage(surface, 0, 0, 1, 1);
         wl_surface_attach(surface, buffer, 0, 0);
         wl_surface_commit(surface);
     }

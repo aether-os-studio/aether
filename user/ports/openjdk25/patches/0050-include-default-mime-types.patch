@@ -1,0 +1,10 @@
+--- a/make/modules/java.base/gensrc/GensrcMisc.gmk
++++ b/make/modules/java.base/gensrc/GensrcMisc.gmk
+@@ -138,6 +138,7 @@
+       jdk/internal/loader/ClassLoaderHelper.java \
+       jdk/internal/misc/OSEnvironment.java \
+       jdk/internal/platform/SystemMetrics.java \
++      sun/net/www/content-types.properties \
+       sun/net/www/protocol/file/Handler.java sun/nio/ch/FileKey.java \
+       sun/nio/ch/UnixFileDispatcherImpl.java \
+       $(patsubst $(TOPDIR)/src/java.base/unix/classes/%,%, \

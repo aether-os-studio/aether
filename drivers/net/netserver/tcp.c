@@ -618,8 +618,8 @@ static int pair_connect(struct net_service *service, struct net_socket *socket,
 }
 
 static int pair_send(struct net_service *service, struct net_socket *socket,
-                     struct aether_net_control *control, aether_handle_t memory,
-                     uint64_t offset) {
+                     struct aether_net_control *control, const void *bytes,
+                     aether_handle_t memory, uint64_t offset) {
     struct net_socket *peer = socket->pair;
     if (peer->shut_read) /* Read-shut peers discard, as a stack would. */
         return AETHER_OK;
@@ -634,11 +634,15 @@ static int pair_send(struct net_service *service, struct net_socket *socket,
         if (received == NULL)
             return AETHER_NO_MEMORY;
         *received = (struct net_packet){.length = amount};
-        int result =
-            aether_memory_read(memory, offset, received->payload, amount);
-        if (result != AETHER_OK) {
-            ufree(received);
-            return result;
+        if (bytes) {
+            memcpy(received->payload, bytes, amount);
+        } else {
+            int result =
+                aether_memory_read(memory, offset, received->payload, amount);
+            if (result != AETHER_OK) {
+                ufree(received);
+                return result;
+            }
         }
         if (peer->received_tail != NULL)
             peer->received_tail->next = received;
@@ -839,6 +843,14 @@ int net_socket_request(struct net_service *service, struct net_socket *socket,
                              : (socket->tcp != NULL
                                     ? tcp_bind(socket->tcp, &ip, port)
                                     : ERR_CONN));
+    case AETHER_NET_DISCONNECT:
+        if (socket->udp == NULL)
+            return AETHER_NOT_SUPPORTED;
+        udp_disconnect(socket->udp);
+        socket->connected = false;
+        socket->error = 0;
+        net_socket_changed(service, socket);
+        return AETHER_OK;
     case AETHER_NET_CONNECT:
         if (socket->error != 0)
             return socket->error;
@@ -944,7 +956,8 @@ int net_socket_request(struct net_service *service, struct net_socket *socket,
             pbuf_free(packet);
         } else {
             if (socket->pair != NULL)
-                return pair_send(service, socket, control, memory, offset);
+                return pair_send(service, socket, control, bytes, memory,
+                                 offset);
             if (socket->error != 0)
                 return socket->error;
             if (!socket->connected || socket->tcp == NULL)

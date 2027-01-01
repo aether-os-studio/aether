@@ -1,6 +1,8 @@
 #include "port.h"
 #include "pty-internal.h"
 #include <aether/lock.h>
+#include <aether/output.h>
+#include <aether/packet.h>
 #include <aether/ring.h>
 #include <aether/tty.h>
 #include <dirent.h>
@@ -18,6 +20,8 @@
 #include <sys/param.h>
 #include <sys/stat.h>
 
+#define PIPE_CAPACITY (64 * 1024)
+
 /* A descriptor is local to a port. Only the position or pipe cursors need
  * to follow duplicates across a process boundary. */
 enum kind {
@@ -34,16 +38,9 @@ enum kind {
     QUEUE,
     EVENT,
     TIMER,
-    WATCH
+    WATCH,
+    ZERO
 };
-struct state {
-    struct ulock lock;
-    uint64_t offset;
-    _Atomic uint32_t read_closed, write_closed, changed;
-    size_t head, used;
-    unsigned char bytes[];
-};
-
 struct record {
     int fd, flags;
     enum kind kind;
@@ -88,7 +85,7 @@ struct slot {
     int signal;
     struct sigaction previous;
     struct record r;
-    struct state *shared;
+    struct aether_stream_state *shared;
     aether_handle_t queue;
     const struct aether_queue_header *mapping;
     struct port_channel *channel;
@@ -106,8 +103,10 @@ static void remove_edge(struct edge *e) {
     free(e);
 }
 
+#define PORT_STARTUP UINT64_C(0x504f5254494f3031)
 struct startup {
-    size_t count, path_length, children;
+    struct aether_stdio_startup io;
+    size_t count, children;
     struct port_signals signals;
     uint64_t reaped_ns;
     pid_t parent, group;
@@ -260,10 +259,10 @@ static bool is_pipe(const struct slot *s) {
     return s->r.kind == PIPE_SOURCE || s->r.kind == PIPE_SINK;
 }
 
-static struct port_pty *terminal_pair(struct slot *s) {
+static struct aether_pty *terminal_pair(struct slot *s) {
     if (!s || (s->r.kind != PTY_MASTER && s->r.kind != PTY_SLAVE))
         return NULL;
-    return (struct port_pty *)s->shared;
+    return (struct aether_pty *)s->shared;
 }
 
 static void release(struct slot *s) {
@@ -351,7 +350,7 @@ static int install(struct record record) {
             return port_status((int)address);
         }
         s->shared = (void *)(uintptr_t)address;
-        struct port_pty *pty = terminal_pair(s);
+        struct aether_pty *pty = terminal_pair(s);
         if ((is_pipe(s) || pty) && !s->r.guard) {
             _Atomic uint32_t *word;
             if (pty)
@@ -421,18 +420,48 @@ int port_memory_create(size_t size) {
                               PORT_MEMORY_WRITABLE);
 }
 
-int port_export(int fd, struct device_cap *cap, bool *event) {
+int port_pipe_import(aether_handle_t memory, size_t length,
+                     aether_handle_t guard, uint64_t flags) {
+    if (!guard || length <= sizeof(struct aether_stream_state)) {
+        if (guard)
+            aether_destroy_handle(guard);
+        aether_destroy_handle(memory);
+        return port_error(EPROTO);
+    }
+    bool source = flags & AETHER_PACKET_READ_ONLY;
+    return install((struct record){
+        .kind = source ? PIPE_SOURCE : PIPE_SINK,
+        .state = memory,
+        .guard = guard,
+        .mapped = length,
+        .flags = O_CLOEXEC | (source ? O_RDONLY : O_WRONLY) |
+                 ((flags & AETHER_PACKET_PIPE_NONBLOCK) ? O_NONBLOCK : 0)});
+}
+
+int port_export(int fd, struct device_cap *cap, uint64_t *flags,
+                aether_handle_t *guard) {
     struct slot *s = lookup(fd);
-    if (!s || (!is_memory(s) && s->r.kind != EVENT))
+    if (!s || (!is_memory(s) && !is_pipe(s) && s->r.kind != EVENT))
         return port_error(EBADF);
-    *event = s->r.kind == EVENT;
-    *cap = (struct device_cap){.handle = *event ? s->r.state : s->r.data,
+    *guard = s->r.guard;
+    *flags = s->r.kind == EVENT   ? AETHER_PACKET_EVENT
+             : s->r.kind == IMAGE ? AETHER_PACKET_IMAGE
+                                  : 0;
+    *cap = (struct device_cap){.handle = is_memory(s) ? s->r.data : s->r.state,
                                .length = s->r.mapped,
                                .rights = AETHER_RIGHT_TRANSFER |
                                          AETHER_RIGHT_DUPLICATE |
                                          AETHER_RIGHT_MAP | AETHER_RIGHT_READ};
-    if (s->r.flags & O_ACCMODE)
+    if (is_pipe(s)) {
+        /* Both ends update the shared cursors, even the read end. */
+        *flags = AETHER_PACKET_PIPE;
+        if (s->r.flags & O_NONBLOCK)
+            *flags |= AETHER_PACKET_PIPE_NONBLOCK;
+    }
+    if (is_pipe(s) || (s->r.flags & O_ACCMODE))
         cap->rights |= AETHER_RIGHT_WRITE;
+    if (!(s->r.flags & O_ACCMODE))
+        *flags |= AETHER_PACKET_READ_ONLY;
     if (s->r.kind == IMAGE)
         cap->rights |= AETHER_RIGHT_INSPECT;
     return 0;
@@ -691,10 +720,10 @@ int isatty(int fd) {
 char *ttyname(int fd) { return isatty(fd) ? "/dev/tty" : NULL; }
 
 int tcgetattr(int fd, struct termios *attrs) {
-    struct port_pty *pty = terminal_pair(lookup(fd));
+    struct aether_pty *pty = terminal_pair(lookup(fd));
     if (pty) {
         ulock_lock(&pty->lock);
-        *attrs = pty->attrs;
+        memcpy(attrs, &pty->mode, sizeof(*attrs));
         ulock_unlock(&pty->lock);
         return 0;
     }
@@ -726,7 +755,7 @@ int tcsetattr(int fd, int action, const struct termios *attrs) {
     if (!(attrs->c_lflag & ICANON) &&
         (attrs->c_cc[VMIN] != 1 || attrs->c_cc[VTIME]))
         return port_error(ENOTSUP);
-    struct port_pty *pty = terminal_pair(lookup(fd));
+    struct aether_pty *pty = terminal_pair(lookup(fd));
     if (pty)
         return port_pty_configure(pty, action, attrs);
     if (connect_console())
@@ -758,7 +787,7 @@ int tcsetattr(int fd, int action, const struct termios *attrs) {
 int tcflow(int fd, int action) {
     if (action != TCOON && action != TCOOFF)
         return port_error(EINVAL);
-    struct port_pty *pty = terminal_pair(lookup(fd));
+    struct aether_pty *pty = terminal_pair(lookup(fd));
     if (!pty)
         return port_error(isatty(fd) ? ENOTSUP : ENOTTY);
     ulock_lock(&pty->lock);
@@ -775,16 +804,16 @@ int ioctl(int fd, unsigned long request, ...) {
     va_start(ap, request);
     struct winsize *size = va_arg(ap, struct winsize *);
     va_end(ap);
-    struct port_pty *pty = terminal_pair(lookup(fd));
+    struct aether_pty *pty = terminal_pair(lookup(fd));
     if (pty) {
         ulock_lock(&pty->lock);
         bool resized =
             request == TIOCSWINSZ && memcmp(&pty->size, size, sizeof(*size));
         if (resized) {
-            pty->size = *size;
+            memcpy(pty->size, size, sizeof(*size));
             pty->resized = true;
         } else if (request == TIOCGWINSZ) {
-            *size = pty->size;
+            memcpy(size, pty->size, sizeof(*size));
         }
         ulock_unlock(&pty->lock);
         if (resized)
@@ -801,6 +830,40 @@ int ioctl(int fd, unsigned long request, ...) {
         *size = (struct winsize){.ws_col = (unsigned short)rpc.arg[1],
                                  .ws_row = (unsigned short)rpc.arg[2]};
     return port_status(status);
+}
+
+static struct aether_output_binding stream_binding(const struct record *r) {
+    if ((r->flags & O_ACCMODE) == (r->fd ? O_RDONLY : O_WRONLY))
+        return (struct aether_output_binding){0};
+    struct aether_output_binding binding = {
+        .flags = ((r->flags & O_NONBLOCK) ? AETHER_OUTPUT_NONBLOCK : 0) |
+                 ((r->flags & O_APPEND) ? AETHER_OUTPUT_APPEND : 0),
+        .state = r->state,
+        .data = r->data,
+        .length = r->mapped,
+        .inode = r->id};
+    switch (r->kind) {
+    case TERMINAL:
+        binding.kind = AETHER_OUTPUT_CONSOLE;
+        break;
+    case PTY_SLAVE:
+        binding.kind = AETHER_OUTPUT_PTY;
+        break;
+    case PIPE_SOURCE:
+    case PIPE_SINK:
+        binding.kind = AETHER_OUTPUT_PIPE;
+        break;
+    case REGULAR:
+        binding.kind = AETHER_OUTPUT_FILE;
+        break;
+    case DISCARD:
+    case ZERO:
+        binding.kind = AETHER_OUTPUT_DISCARD;
+        break;
+    default:
+        return (struct aether_output_binding){0};
+    }
+    return binding;
 }
 
 /* Only transferable handles cross exec. No pointers or process-local IPC
@@ -824,8 +887,11 @@ int64_t port_inherit(aether_handle_t target, void *context) {
     struct startup *args = calloc(1, bytes);
     if (!args)
         return AETHER_NO_MEMORY;
-    *args = (struct startup){.count = count,
-                             .path_length = path,
+    *args = (struct startup){.io.output.version = AETHER_OUTPUT_STARTUP,
+                             .io.version = AETHER_STDIO_STARTUP,
+                             .io.extension = PORT_STARTUP,
+                             .count = count,
+                             .io.path_length = path,
                              .parent = port_parent,
                              .group = port_group,
                              .children = children,
@@ -837,10 +903,19 @@ int64_t port_inherit(aether_handle_t target, void *context) {
     for (struct slot *s = slots; s; s = s->next) {
         if (s->r.flags & O_CLOEXEC)
             continue;
-        args->descriptors[i] = s->r;
-        result = copy_handles(&args->descriptors[i++], target);
+        struct record *record = &args->descriptors[i++];
+        *record = s->r;
+        result = copy_handles(record, target);
         if (result)
             goto done;
+        if (record->fd >= 0 && record->fd <= STDERR_FILENO) {
+            args->io.guards[record->fd] = record->guard;
+            if (record->fd == STDIN_FILENO)
+                args->io.input = stream_binding(record);
+            else
+                args->io.output.streams[record->fd - 1] =
+                    stream_binding(record);
+        }
     }
     aether_handle_t *anchors = (void *)(args->descriptors + count);
     result = port_save_children(target, anchors);
@@ -860,6 +935,50 @@ done:
     return result;
 }
 
+static int install_streams(const struct aether_stdio_startup *io) {
+    for (int fd = 0; fd <= STDERR_FILENO; ++fd) {
+        const struct aether_output_binding *binding =
+            fd ? &io->output.streams[fd - 1] : &io->input;
+        struct record record = {.fd = fd,
+                                .flags = fd ? O_WRONLY : O_RDONLY,
+                                .id = binding->inode,
+                                .state = binding->state,
+                                .data = binding->data,
+                                .mapped = binding->length,
+                                .guard = io->guards[fd]};
+        if (binding->flags & AETHER_OUTPUT_APPEND)
+            record.flags |= O_APPEND;
+        if (binding->flags & AETHER_OUTPUT_NONBLOCK)
+            record.flags |= O_NONBLOCK;
+        switch (binding->kind) {
+        case AETHER_OUTPUT_CLOSED:
+            continue;
+        case AETHER_OUTPUT_CONSOLE:
+            record.kind = TERMINAL;
+            break;
+        case AETHER_OUTPUT_DISCARD:
+            record.kind = DISCARD;
+            break;
+        case AETHER_OUTPUT_PTY:
+            record.kind = PTY_SLAVE;
+            break;
+        case AETHER_OUTPUT_PIPE:
+            record.kind = fd ? PIPE_SINK : PIPE_SOURCE;
+            break;
+        case AETHER_OUTPUT_FILE:
+            record.kind = REGULAR;
+            break;
+        default:
+            return -1;
+        }
+        if ((record.state &&
+             record.mapped < sizeof(struct aether_stream_state)) ||
+            install(record) != fd)
+            return -1;
+    }
+    return 0;
+}
+
 int port_io_init(const struct aether_bootstrap *boot) {
     if (!boot->startup) {
         cwd = strdup("/");
@@ -873,8 +992,18 @@ int port_io_init(const struct aether_bootstrap *boot) {
         return 0;
     }
     struct startup header;
-    if (aether_memory_read(boot->startup, 0, &header, sizeof(header)) ||
-        !header.path_length ||
+    if (aether_memory_read(boot->startup, 0, &header.io, sizeof(header.io)) ||
+        header.io.output.version != AETHER_OUTPUT_STARTUP ||
+        header.io.version != AETHER_STDIO_STARTUP || !header.io.path_length)
+        return -1;
+    size_t offset = sizeof(header.io);
+    if (!header.io.extension) {
+        if (install_streams(&header.io))
+            return -1;
+        goto directory;
+    }
+    if (header.io.extension != PORT_STARTUP ||
+        aether_memory_read(boot->startup, 0, &header, sizeof(header)) ||
         header.count > (SIZE_MAX - sizeof(header)) / sizeof(struct record))
         return -1;
     port_parent = header.parent;
@@ -882,13 +1011,14 @@ int port_io_init(const struct aether_bootstrap *boot) {
     port_reaped_ns = header.reaped_ns;
     port_signal_restore(&header.signals);
     creation_mask = header.mask;
-    size_t offset = sizeof(header);
+    offset = sizeof(header);
     for (size_t i = 0; i < header.count; ++i) {
         struct record record;
         if (aether_memory_read(boot->startup, offset, &record,
                                sizeof(record)) ||
             record.fd < 0 ||
-            (record.state && record.mapped < sizeof(struct state)) ||
+            (record.state &&
+             record.mapped < sizeof(struct aether_stream_state)) ||
             install(record) != record.fd)
             return -1;
         offset += sizeof(record);
@@ -897,10 +1027,11 @@ int port_io_init(const struct aether_bootstrap *boot) {
         port_restore_children(boot->startup, offset, header.children))
         return -1;
     offset += header.children * sizeof(aether_handle_t);
-    cwd = malloc(header.path_length);
+directory:
+    cwd = malloc(header.io.path_length);
     if (!cwd ||
-        aether_memory_read(boot->startup, offset, cwd, header.path_length) ||
-        cwd[header.path_length - 1])
+        aether_memory_read(boot->startup, offset, cwd, header.io.path_length) ||
+        cwd[header.io.path_length - 1])
         return -1;
     (void)aether_destroy_handle(boot->startup);
     return 0;
@@ -936,15 +1067,15 @@ static int open_pair(int *ends, int flags, size_t length, enum kind reader,
 int pipe2(int *ends, int flags) {
     if (flags & ~(O_CLOEXEC | O_NONBLOCK))
         return port_error(EINVAL);
-    return open_pair(ends, flags, AETHER_PAGE_SIZE + PIPE_BUF, PIPE_SOURCE,
+    return open_pair(ends, flags, AETHER_PAGE_SIZE + PIPE_CAPACITY, PIPE_SOURCE,
                      PIPE_SINK, false);
 }
 
 int openpty(int *master, int *slave, char *name, const struct termios *attrs,
             const struct winsize *size) {
     int ends[2];
-    size_t length =
-        page_length(sizeof(struct port_pty) + 2 * sizeof(uint16_t) * PIPE_BUF);
+    size_t length = page_length(sizeof(struct aether_pty) +
+                                2 * sizeof(uint16_t) * PIPE_BUF);
     if (open_pair(ends, 0, length, PTY_MASTER, PTY_SLAVE, true))
         return -1;
     port_pty_init(terminal_pair(lookup(ends[0])), attrs, size);
@@ -956,54 +1087,18 @@ int openpty(int *master, int *slave, char *name, const struct termios *attrs,
 }
 
 static ssize_t pipe_transfer(struct slot *s, void *buffer, size_t length) {
-    struct state *p = s->shared;
-    const size_t capacity = s->r.mapped - sizeof(*p);
-    bool producing = s->r.kind == PIPE_SINK;
     for (;;) {
-        uint32_t seen = atomic_load(&p->changed);
-        ulock_lock(&p->lock);
-        size_t available = producing ? capacity - p->used : p->used;
-        if (producing && atomic_load(&p->read_closed)) {
-            ulock_unlock(&p->lock);
+        struct aether_futex_wait words[2];
+        int64_t result =
+            aether_pipe_transfer(s->shared, s->r.mapped, buffer, length,
+                                 s->r.kind == PIPE_SINK, words);
+        if (result == AETHER_CLOSED) {
             raise(SIGPIPE);
             return port_error(EPIPE);
         }
-        if (available &&
-            (!producing || length > PIPE_BUF || length <= available)) {
-            size_t at = producing ? (p->head + p->used) % capacity : p->head;
-            size_t count = length < available ? length : available;
-            size_t part = count < capacity - at ? count : capacity - at;
-            uint8_t *tail = (uint8_t *)buffer + part;
-            if (producing) {
-                memcpy(p->bytes + at, buffer, part);
-                memcpy(p->bytes, tail, count - part);
-                p->used += count;
-            } else {
-                memcpy(buffer, p->bytes + at, part);
-                memcpy(tail, p->bytes, count - part);
-                p->head = (at + count) % capacity;
-                p->used -= count;
-            }
-            ulock_unlock(&p->lock);
-            aether_ring_notify(&p->changed);
-            return (ssize_t)count;
-        }
-        bool eof = !producing && atomic_load(&p->write_closed);
-        ulock_unlock(&p->lock);
-        if (eof)
-            return 0;
-        if (s->r.flags & O_NONBLOCK)
-            return port_error(EAGAIN);
-        /* The guard is held by the opposite endpoint's descriptors.
-         * Closing the final handle, including on a fault or exec, wakes us. */
-        uint32_t expected = aether_ring_arm(&p->changed);
-        if ((seen | AETHER_RING_WAITERS) != expected)
-            continue;
-        struct aether_futex_wait wake[] = {
-            {.address = (uintptr_t)&p->changed, .expected = expected},
-            {.address =
-                 (uintptr_t)(producing ? &p->read_closed : &p->write_closed)}};
-        int status = aether_futex_wait_many(wake, sizeof(wake) / sizeof(*wake),
+        if (result != AETHER_BUSY || (s->r.flags & O_NONBLOCK))
+            return result < 0 ? port_status((int)result) : (ssize_t)result;
+        int status = aether_futex_wait_many(words, 2,
                                             port_deadline(AETHER_WAIT_FOREVER));
         if (port_timer_check())
             return -1;
@@ -1462,7 +1557,7 @@ static int wait_ready(struct wait_item *items, nfds_t count, uint64_t deadline,
                              s->r.mapped, fd, &words[n]);
                 n += 2;
             } else if (is_pipe(s)) {
-                struct state *p = s->shared;
+                struct aether_stream_state *p = s->shared;
                 words[n++] = (struct aether_futex_wait){
                     .address = (uintptr_t)&p->changed,
                     .expected = aether_ring_arm(&p->changed)};
@@ -1696,6 +1791,14 @@ mode_t umask(mode_t mask) {
 
 int open(const char *path, int flags, ...) {
     struct record r = {.flags = flags};
+    if (!strcmp(path, "/dev/zero")) {
+        if (flags & O_DIRECTORY)
+            return port_error(ENOTDIR);
+        if ((flags & O_CREAT) && (flags & O_EXCL))
+            return port_error(EEXIST);
+        r.kind = ZERO;
+        return install(r);
+    }
     if (!strcmp(path, "/dev/tty") || !strcmp(path, "/dev/null")) {
         r.kind = !strcmp(path, "/dev/tty") ? TERMINAL : DISCARD;
         if (r.kind == TERMINAL) {
@@ -1765,61 +1868,14 @@ int open(const char *path, int flags, ...) {
 
 static ssize_t transfer(struct slot *s, void *buffer, size_t bytes,
                         bool writing) {
-    struct state *state = s->shared;
+    struct aether_stream_state *state = s->shared;
     ulock_lock(&state->lock);
-    struct tree_info info;
-    int status = tree_describe(port_tree(), s->r.id, &info);
-    if (status)
-        goto error;
-    uint64_t at =
-        writing && (s->r.flags & O_APPEND) ? info.size : state->offset;
-    if (!writing && at >= info.size) {
-        ulock_unlock(&state->lock);
-        return 0;
-    }
-    if (!writing && bytes > info.size - at)
-        bytes = (size_t)(info.size - at);
-    if (at > SIZE_MAX - AETHER_PAGE_SIZE ||
-        bytes > SIZE_MAX - at - AETHER_PAGE_SIZE) {
-        status = AETHER_LIMIT;
-        goto error;
-    }
-    size_t end = (size_t)at + bytes;
-    if (writing && end > info.size) {
-        status = tree_resize(&tree, s->r.id, end);
-        if (status)
-            goto error;
-        info.size = end;
-    }
-    if (s->length < end) {
-        size_t length = ((size_t)info.size + AETHER_PAGE_SIZE - 1) &
-                        ~(size_t)(AETHER_PAGE_SIZE - 1);
-        int64_t view = aether_map_any(
-            0, s->r.data, 0, length,
-            AETHER_PROT_READ |
-                ((s->r.flags & O_ACCMODE) ? AETHER_PROT_WRITE : 0U));
-        if (view < 0) {
-            status = (int)view;
-            goto error;
-        }
-        if (s->view)
-            (void)aether_unmap(0, (uintptr_t)s->view, s->length);
-        s->view = (void *)(uintptr_t)view;
-        s->length = length;
-    }
-    if (writing) {
-        memcpy((uint8_t *)s->view + at, buffer, bytes);
-        status = tree_commit(&tree, s->r.id, at, bytes);
-        if (status)
-            goto error;
-    } else
-        memcpy(buffer, (const uint8_t *)s->view + at, bytes);
-    state->offset = end;
+    int64_t count = aether_tree_transfer(
+        port_tree(), s->r.id, s->r.data, &state->offset, &s->view, &s->length,
+        buffer, bytes, writing, (s->r.flags & O_APPEND) != 0,
+        (s->r.flags & O_ACCMODE) != O_RDONLY);
     ulock_unlock(&state->lock);
-    return (ssize_t)bytes;
-error:
-    ulock_unlock(&state->lock);
-    return port_status(status);
+    return count < 0 ? port_status((int)count) : (ssize_t)count;
 }
 
 ssize_t pread(int fd, void *buffer, size_t bytes, off_t offset) {
@@ -1858,6 +1914,11 @@ ssize_t read(int fd, void *buffer, size_t bytes) {
         return terminal_input(buffer, bytes, s->r.flags);
     case DISCARD:
         return 0;
+    case ZERO:
+        if (bytes > SSIZE_MAX)
+            bytes = SSIZE_MAX;
+        memset(buffer, 0, bytes);
+        return (ssize_t)bytes;
     case EVENT:
         return counter_transfer(s, buffer, bytes, false);
     case TIMER:
@@ -1886,6 +1947,7 @@ ssize_t write(int fd, const void *buffer, size_t bytes) {
     case TERMINAL:
         return terminal_output(buffer, bytes);
     case DISCARD:
+    case ZERO:
         return (ssize_t)bytes;
     case EVENT:
         return counter_transfer(s, (void *)buffer, bytes, true);
@@ -1902,10 +1964,12 @@ off_t lseek(int fd, off_t offset, int whence) {
     struct slot *s = lookup(fd);
     if (!s)
         return -1;
-    if (s->r.kind != REGULAR)
-        return port_error(ESPIPE);
     if (whence != SEEK_END && whence != SEEK_CUR && whence != SEEK_SET)
         return port_error(EINVAL);
+    if (s->r.kind == ZERO || s->r.kind == DISCARD)
+        return 0;
+    if (s->r.kind != REGULAR)
+        return port_error(ESPIPE);
     struct tree_info info;
     if (whence == SEEK_END &&
         port_status(tree_describe(port_tree(), s->r.id, &info)))
@@ -1940,6 +2004,18 @@ int ftruncate(int fd, off_t size) {
     return port_status(tree_resize(port_tree(), s->r.id, (uint64_t)size));
 }
 
+int fsync(int fd) {
+    struct slot *s = lookup(fd);
+    if (!s)
+        return -1;
+    if (s->r.kind != REGULAR)
+        return port_error(EINVAL);
+    ulock_lock(&s->shared->lock);
+    int status = tree_flush(port_tree());
+    ulock_unlock(&s->shared->lock);
+    return port_status(status);
+}
+
 static void describe(struct stat *st, const struct tree_info *info) {
     *st = (struct stat){.st_ino = info->id,
                         .st_mode = info->mode,
@@ -1951,7 +2027,8 @@ static void describe(struct stat *st, const struct tree_info *info) {
 }
 
 static int path_info(const char *path, bool follow, struct stat *st) {
-    if (!strcmp(path, "/dev/null") || !strcmp(path, "/dev/tty")) {
+    if (!strcmp(path, "/dev/null") || !strcmp(path, "/dev/zero") ||
+        !strcmp(path, "/dev/tty")) {
         *st = (struct stat){.st_mode = S_IFCHR | 0666, .st_nlink = 1};
         return 0;
     }

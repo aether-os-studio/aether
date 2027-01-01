@@ -1,0 +1,79 @@
+--- a/make/autoconf/flags-cflags.m4
++++ b/make/autoconf/flags-cflags.m4
+@@ -422,4 +422,5 @@
+   FLAGS_CPU_LEGACY_LIB=$OPENJDK_TARGET_CPU_LEGACY_LIB
+ 
++  FLAGS_SETUP_PLATFORM_DEFINES
+   FLAGS_SETUP_CFLAGS_CPU_DEP([TARGET])
+ 
+@@ -444,4 +445,5 @@
+   FLAGS_CPU_LEGACY_LIB=$OPENJDK_BUILD_CPU_LEGACY_LIB
+ 
++  FLAGS_SETUP_PLATFORM_DEFINES
+   FLAGS_SETUP_CFLAGS_CPU_DEP([BUILD], [OPENJDK_BUILD_], [BUILD_])
+ 
+@@ -454,27 +456,31 @@
+ ################################################################################
+ # platform independent
++AC_DEFUN([FLAGS_SETUP_PLATFORM_DEFINES],
++[
++  CFLAGS_OS_DEF_JVM=
++  CFLAGS_OS_DEF_JDK=
++  if test "x$FLAGS_OS" = xlinux; then
++    CFLAGS_OS_DEF_JVM="-DLINUX -D_FILE_OFFSET_BITS=64"
++    CFLAGS_OS_DEF_JDK="-D_GNU_SOURCE -D_REENTRANT -D_FILE_OFFSET_BITS=64"
++  elif test "x$FLAGS_OS" = xaether; then
++    CFLAGS_OS_DEF_JVM="-DAETHER -D__aether__"
++    CFLAGS_OS_DEF_JDK="-D__aether__"
++  elif test "x$FLAGS_OS" = xmacosx; then
++    CFLAGS_OS_DEF_JVM="-D_ALLBSD_SOURCE -D_DARWIN_C_SOURCE -D_XOPEN_SOURCE"
++    CFLAGS_OS_DEF_JDK="-D_ALLBSD_SOURCE -D_DARWIN_UNLIMITED_SELECT"
++  elif test "x$FLAGS_OS" = xaix; then
++    CFLAGS_OS_DEF_JVM="-DAIX -D_LARGE_FILES"
++    CFLAGS_OS_DEF_JDK="-D_LARGE_FILES"
++  elif test "x$FLAGS_OS" = xbsd; then
++    CFLAGS_OS_DEF_JDK="-D_ALLBSD_SOURCE"
++  elif test "x$FLAGS_OS" = xwindows; then
++    CFLAGS_OS_DEF_JVM="-D_WINDOWS -DWIN32 -D_JNI_IMPLEMENTATION_"
++  fi
++
++  CFLAGS_OS_DEF_JDK="$CFLAGS_OS_DEF_JDK -D$(echo "$FLAGS_OS" | tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"
++])
++
+ AC_DEFUN([FLAGS_SETUP_CFLAGS_HELPER],
+ [
+-  #### OS DEFINES, these should be independent on toolchain
+-  if test "x$OPENJDK_TARGET_OS" = xlinux; then
+-    CFLAGS_OS_DEF_JVM="-DLINUX -D_FILE_OFFSET_BITS=64"
+-    CFLAGS_OS_DEF_JDK="-D_GNU_SOURCE -D_REENTRANT -D_FILE_OFFSET_BITS=64"
+-  elif test "x$OPENJDK_TARGET_OS" = xaether; then
+-    CFLAGS_OS_DEF_JVM="-DAETHER -D__aether__"
+-    CFLAGS_OS_DEF_JDK="-D__aether__"
+-  elif test "x$OPENJDK_TARGET_OS" = xmacosx; then
+-    CFLAGS_OS_DEF_JVM="-D_ALLBSD_SOURCE -D_DARWIN_C_SOURCE -D_XOPEN_SOURCE"
+-    CFLAGS_OS_DEF_JDK="-D_ALLBSD_SOURCE -D_DARWIN_UNLIMITED_SELECT"
+-  elif test "x$OPENJDK_TARGET_OS" = xaix; then
+-    CFLAGS_OS_DEF_JVM="-DAIX -D_LARGE_FILES"
+-    CFLAGS_OS_DEF_JDK="-D_LARGE_FILES"
+-  elif test "x$OPENJDK_TARGET_OS" = xbsd; then
+-    CFLAGS_OS_DEF_JDK="-D_ALLBSD_SOURCE"
+-  elif test "x$OPENJDK_TARGET_OS" = xwindows; then
+-    CFLAGS_OS_DEF_JVM="-D_WINDOWS -DWIN32 -D_JNI_IMPLEMENTATION_"
+-  fi
+-
+-  CFLAGS_OS_DEF_JDK="$CFLAGS_OS_DEF_JDK -D$OPENJDK_TARGET_OS_UPPERCASE"
+-
+   #### GLOBAL DEFINES
+   # Set some common defines. These works for all compilers, but assume
+--- a/make/autoconf/buildjdk-spec.gmk.template
++++ b/make/autoconf/buildjdk-spec.gmk.template
+@@ -63,5 +63,8 @@
+ OPENJDK_TARGET_CPU_LEGACY := @OPENJDK_BUILD_CPU_LEGACY@
+ OPENJDK_TARGET_LIBC := @OPENJDK_BUILD_LIBC@
+-OPENJDK_TARGET_OS_INCLUDE_SUBDIR := @OPENJDK_BUILD_OS_INCLUDE_SUBDIR@
++OPENJDK_TARGET_OS := @OPENJDK_BUILD_OS@
++OPENJDK_TARGET_OS_TYPE := @OPENJDK_BUILD_OS_TYPE@
++OPENJDK_TARGET_OS_UPPERCASE := $(shell $(ECHO) $(OPENJDK_TARGET_OS) | $(TR) 'a-z' 'A-Z')
++OPENJDK_TARGET_OS_INCLUDE_SUBDIR := $(OPENJDK_TARGET_OS)
+ 
+ HOTSPOT_TARGET_OS := @HOTSPOT_BUILD_OS@

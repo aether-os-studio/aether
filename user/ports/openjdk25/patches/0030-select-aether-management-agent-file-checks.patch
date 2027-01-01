@@ -1,0 +1,15 @@
+--- a/make/modules/jdk.management.agent/Lib.gmk
++++ b/make/modules/jdk.management.agent/Lib.gmk
+@@ -32,4 +32,6 @@
+ ################################################################################
+ 
++ifeq ($(call isTargetOs, aether), false)
++
+ $(eval $(call SetupJdkLibrary, BUILD_LIBMANAGEMENT_AGENT, \
+     NAME := management_agent, \
+@@ -41,3 +43,5 @@
+ TARGETS += $(BUILD_LIBMANAGEMENT_AGENT)
+ 
++endif
++
+ ################################################################################

@@ -191,10 +191,27 @@ def input_paths(package, arch):
     elif script == "build-libport.sh":
         paths.extend((ROOT / "tools/toolchain.sh", REPO_ROOT / "sys/libport",
                       REPO_ROOT / "sys/libsys/arch" / arch / "start.S"))
+    elif script == "build-java-media.sh":
+        paths.extend((ROOT / "tools/toolchain.sh", ROOT / "ports" / args[1],
+                      ROOT / "ports/native-media", ROOT / "ports/pipewire/pcm.h"))
+    elif script == "build-java.sh":
+        paths.extend((ROOT / "tools/toolchain.sh", ROOT / "ports" / args[1]))
+        if args[1] == "openjdk25":
+            paths.extend((ROOT / "ports/musl/math.sh", ROOT / "ports/native-net",
+                          REPO_ROOT / "sys/libport/scan.h",
+                          REPO_ROOT / "sys/libsys/arch" / arch / "start.S"))
+        elif args[1] in ("lwjgl", "jna"):
+            paths.append(ROOT / "ports/libffi")
+    elif script == "build-native-port.sh":
+        paths.extend((ROOT / "tools/toolchain.sh", ROOT / "ports" / args[1],
+                      REPO_ROOT / "sys/libsys/arch" / arch / "start.S"))
+        if args[1] in ("nginx", "apachebench"):
+            paths.append(ROOT / "ports/native-net")
     elif script in ("build-port.sh", "build-media.sh"):
         paths.extend((ROOT / "tools/toolchain.sh", ROOT / "ports" / args[1]))
         if args[1] in ("mesa", "mesa-venus", "mesa-demos"):
-            paths.append(ROOT / "tools/meson-media.sh")
+            paths.extend((ROOT / "tools/meson-media.sh",
+                          ROOT / "tools/meson-compiler.sh"))
         if args[1] == "mesa-venus":
             paths.append(ROOT / "ports/mesa/native.patch")
     elif script == "build-lcompat-runtime.sh":

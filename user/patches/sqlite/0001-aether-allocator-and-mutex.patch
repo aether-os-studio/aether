@@ -1,0 +1,31 @@
+--- a/sqlite3.c
++++ b/sqlite3.c
+@@ -28596,9 +28596,15 @@
+ ** Use standard C library malloc and free on non-Apple systems.
+ ** Also used by Apple systems if SQLITE_WITHOUT_ZONEMALLOC is defined.
+ */
++#ifdef __aether__
++#define SQLITE_MALLOC(x)             umalloc(x)
++#define SQLITE_FREE(x)               ufree(x)
++#define SQLITE_REALLOC(x,y)          urealloc((x),(y))
++#else
+ #define SQLITE_MALLOC(x)             malloc(x)
+ #define SQLITE_FREE(x)               free(x)
+ #define SQLITE_REALLOC(x,y)          realloc((x),(y))
++#endif
+
+ /*
+ ** The malloc.h header file is needed for malloc_usable_size() function
+@@ -31227,7 +31233,12 @@
+ */
+ #ifdef SQLITE_MUTEX_NOOP
+ SQLITE_PRIVATE sqlite3_mutex_methods const *sqlite3DefaultMutex(void){
++#ifdef __aether__
++  extern const sqlite3_mutex_methods *sqlite3AetherMutex(void);
++  return sqlite3AetherMutex();
++#else
+   return sqlite3NoopMutex();
++#endif
+ }
+ #endif /* defined(SQLITE_MUTEX_NOOP) */
+ #endif /* !defined(SQLITE_MUTEX_OMIT) */

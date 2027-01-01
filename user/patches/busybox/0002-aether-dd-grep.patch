@@ -1,0 +1,163 @@
+--- a/coreutils/dd.c
++++ b/coreutils/dd.c
+@@ -309,0 +310 @@
++#ifndef __aether__
+@@ -312,0 +314 @@
++#endif
+@@ -490,0 +493,7 @@
++	off_t skip_block = (G.flags & FLAG_SKIP_BYTES) ? 1 : ibs;
++	off_t seek_block = (G.flags & FLAG_SEEK_BYTES) ? 1 : obs;
++	if (skip > INT64_MAX / skip_block || seek > INT64_MAX / seek_block)
++		bb_simple_error_msg_and_die("skip or seek offset is too large");
++	off_t skip_offset = skip * skip_block;
++	off_t seek_offset = seek * seek_block;
++
+@@ -541,2 +550 @@
+-			size_t blocksz = (G.flags & FLAG_SEEK_BYTES) ? 1 : obs;
+-			if (ftruncate(ofd, seek * blocksz) < 0) {
++			if (ftruncate(ofd, seek_offset) < 0) {
+@@ -557,2 +565 @@
+-		size_t blocksz = (G.flags & FLAG_SKIP_BYTES) ? 1 : ibs;
+-		if (lseek(ifd, skip * blocksz, SEEK_CUR) < 0) {
++		if (lseek(ifd, skip_offset, SEEK_CUR) < 0) {
+@@ -560 +567 @@
+-				ssize_t n = dd_read(ibuf, blocksz);
++				ssize_t n = dd_read(ibuf, skip_block);
+@@ -569,2 +576 @@
+-		size_t blocksz = (G.flags & FLAG_SEEK_BYTES) ? 1 : obs;
+-		if (lseek(ofd, seek * blocksz, SEEK_CUR) < 0)
++		if (lseek(ofd, seek_offset, SEEK_CUR) < 0)
+@@ -653,0 +660,6 @@
++#if ENABLE_FEATURE_DD_IBS_OBS
++	if (ocount != 0) {
++		if (write_and_stats(obuf, ocount, obs, outfile))
++			goto out_status;
++	}
++#endif
+@@ -659,6 +670,0 @@
+-#if ENABLE_FEATURE_DD_IBS_OBS
+-	if (ocount != 0) {
+-		if (write_and_stats(obuf, ocount, obs, outfile))
+-			goto out_status;
+-	}
+-#endif
+--- a/findutils/grep.c
++++ b/findutils/grep.c
+@@ -307,3 +306,0 @@
+-#if !ENABLE_EXTRA_COMPAT
+-	char *line;
+-#else
+@@ -312 +309,2 @@
+-	size_t line_alloc_len;
++	size_t line_alloc_len = 0;
++#if ENABLE_EXTRA_COMPAT
+@@ -324,7 +322,17 @@
+-	while (
+-#if !ENABLE_EXTRA_COMPAT
+-		(line = xmalloc_fgetline(file)) != NULL
+-#else
+-		(line_len = bb_getline(&line, &line_alloc_len, file)) >= 0
+-#endif
+-	) {
++	while (!(option_mask32 & OPT_m) || max_matches != 0) {
++#if !ENABLE_EXTRA_COMPAT
++		line_len = getline(&line, &line_alloc_len, file);
++		if (line_len < 0) {
++			if (!feof(file) && !ferror(file))
++				bb_simple_perror_msg_and_die("read line");
++			break;
++		}
++		if (line_len && line[line_len - 1] == '\n')
++			line[--line_len] = '\0';
++#else
++		line_len = bb_getline(&line, &line_alloc_len, file);
++		if (line_len < 0) {
++			line = NULL; /* bb_getline freed it */
++			break;
++		}
++#endif
+@@ -374,0 +383 @@
++#if ENABLE_EXTRA_COMPAT
+@@ -377,3 +385,0 @@
+-#if !ENABLE_EXTRA_COMPAT
+-					xregcomp(&gl->compiled_regex, gl->pattern, reflags);
+-#else
+@@ -384 +389,0 @@
+-#endif
+@@ -385,0 +391 @@
++#endif
+@@ -573 +578,0 @@
+-				/* avoid free(line) - we took the line */
+@@ -574,0 +580 @@
++				line_alloc_len = 0;
+@@ -579,3 +584,0 @@
+-#if !ENABLE_EXTRA_COMPAT
+-		free(line);
+-#endif
+@@ -589,0 +593,7 @@
++	free(line);
++	if (ferror(file)) {
++		if (!SUPPRESS_ERR_MSGS)
++			bb_simple_perror_msg(cur_file);
++		open_errors = 1;
++		return 0;
++	}
+@@ -645,0 +656,2 @@
++		if (ferror(fp))
++			bb_simple_perror_msg_and_die(ffile);
+@@ -671,0 +684 @@
++			open_errors = 1;
+@@ -694 +707 @@
+-	recursive_action(dir, 0
++	if (!recursive_action(dir, 0
+@@ -695,0 +709 @@
++		| (SUPPRESS_ERR_MSGS ? ACTION_QUIET : 0)
+@@ -703 +717,2 @@
+-	);
++	))
++		open_errors = 1;
+@@ -818,0 +834,12 @@
++
++#if !ENABLE_EXTRA_COMPAT
++	if (!FGREP_FLAG) {
++		for (llist_t *p = pattern_head; p; p = p->link) {
++			grep_list_data_t *gl = (grep_list_data_t *)p->data;
++			xregcomp(&gl->compiled_regex, gl->pattern, reflags);
++			gl->flg_mem_allocated_compiled |= COMPILED;
++		}
++	}
++#endif
++	if (!isatty(STDOUT_FILENO))
++		setvbuf(stdout, NULL, _IOFBF, 64 * 1024);
+@@ -877,0 +905,4 @@
++	if (fflush(stdout) || ferror(stdout)) {
++		bb_simple_perror_msg("standard output");
++		return 2;
++	}
+--- a/libbb/recursive_action.c
++++ b/libbb/recursive_action.c
+@@ -67 +67,8 @@
+-static int recursive_action1(recursive_state_t *state, const char *fileName)
++struct ancestor {
++	const struct ancestor *parent;
++	dev_t device;
++	ino_t inode;
++};
++
++static int recursive_action1(recursive_state_t *state, const char *fileName,
++		const struct ancestor *parent)
+@@ -116,0 +124,8 @@
++	struct ancestor current = { parent, statbuf.st_dev, statbuf.st_ino };
++	for (; parent; parent = parent->parent) {
++		if (parent->device == current.device && parent->inode == current.inode) {
++			errno = ELOOP;
++			goto done_nak_warn;
++		}
++	}
++
+@@ -135 +150 @@
+-		s = recursive_action1(state, nextFile);
++		s = recursive_action1(state, nextFile, &current);
+@@ -180 +195 @@
+-	return recursive_action1(&state, fileName);
++	return recursive_action1(&state, fileName, NULL);

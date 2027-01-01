@@ -1,0 +1,14 @@
+--- a/make/modules/java.desktop/lib/AwtLibraries.gmk
++++ b/make/modules/java.desktop/lib/AwtLibraries.gmk
+@@ -64,7 +64,10 @@
+ endif
+ 
+ ifeq ($(call isTargetOs, linux macosx aix aether), true)
+-  LIBAWT_EXCLUDE_FILES += awt_Font.c CUPSfuncs.c fontpath.c X11Color.c
++  LIBAWT_EXCLUDE_FILES += CUPSfuncs.c fontpath.c X11Color.c
++endif
++ifeq ($(call isTargetOs, linux macosx aix), true)
++  LIBAWT_EXCLUDE_FILES += awt_Font.c
+ endif
+ 
+ ifeq ($(call isTargetOs, macosx), true)

@@ -49,5 +49,8 @@ int port_install_channel(struct port_channel *channel,
 void port_destroy_channel(struct port_channel *channel);
 short port_channel_ready(struct port_channel *channel, short events,
                          uint64_t *deadline);
-int port_export(int fd, struct device_cap *cap, bool *event);
+int port_export(int fd, struct device_cap *cap, uint64_t *flags,
+                aether_handle_t *guard);
+int port_pipe_import(aether_handle_t memory, size_t length,
+                     aether_handle_t guard, uint64_t flags);
 int port_event_import(aether_handle_t memory, size_t length);
