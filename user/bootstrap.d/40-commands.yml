@@ -35,7 +35,7 @@ packages:
     architecture: "@OPTION:arch@"
     from_source: busybox
     sources_required: ["musl"]
-    pkgs_required: ["aether-libport", "aether-libm", "aether-libdriver"]
+    pkgs_required: ["aether-libport", "aether-libm", "aether-libdriver", "aether-libauth"]
     build:
       - containerless: true
         environ:
@@ -60,3 +60,36 @@ packages:
           AETHER_BUILD: "@THIS_BUILD_DIR@"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-port.sh", "bash"]
+  - name: aether-binutils
+    labels: [config-GNU_TOOLCHAIN, x86_64-only]
+    architecture: "@OPTION:arch@"
+    from_source: binutils
+    pkgs_required: ["aether-libport", "aether-libm"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-gnu.sh", "binutils"]
+  - name: aether-gcc
+    labels: [config-GNU_TOOLCHAIN, x86_64-only]
+    architecture: "@OPTION:arch@"
+    from_source: gcc
+    sources_required: ["binutils", "gmp", "mpfr", "mpc"]
+    pkgs_required: ["aether-binutils", "libcxx", "aether-libdriver"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          GNU_BINUTILS: "@SOURCE_ROOT@/sources/binutils-2.45/binutils"
+          GNU_GMP: "@SOURCE_ROOT@/sources/gmp-6.3.0/gmp"
+          GNU_MPFR: "@SOURCE_ROOT@/sources/mpfr-4.2.2/mpfr"
+          GNU_MPC: "@SOURCE_ROOT@/sources/mpc-1.3.1/mpc"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-gnu.sh", "gcc"]

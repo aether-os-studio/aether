@@ -1,0 +1,808 @@
+--- /dev/null
++++ b/gio/gfile-aether-private.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#pragma once
++
++#include <aether/boot.h>
++#include <aether/tree.h>
++#include <errno.h>
++
++#include "gioerror.h"
++
++static inline int
++aether_file_errno (int status)
++{
++  switch (status)
++    {
++    case AETHER_INVALID: return EINVAL;
++    case AETHER_NO_MEMORY: return ENOMEM;
++    case AETHER_DENIED: return EACCES;
++    case AETHER_WRONG_TYPE: return ENOTDIR;
++    case AETHER_NOT_FOUND: return ENOENT;
++    case AETHER_EXISTS: return EEXIST;
++    case AETHER_BUSY: return EBUSY;
++    case AETHER_CYCLE: return ELOOP;
++    case AETHER_NOT_SUPPORTED: return ENOTSUP;
++    case AETHER_NO_SPACE: return ENOSPC;
++    case AETHER_TIMED_OUT: return ETIMEDOUT;
++    default: return EIO;
++    }
++}
++
++static inline int
++aether_file_connect (struct device_session *tree)
++{
++  const struct aether_bootstrap *boot = aether_entry_bootstrap ();
++  return tree_connect (tree, boot->endpoint, "fs/root", 0);
++}
+--- a/gio/glocalfile.c
++++ b/gio/glocalfile.c
+@@ -23,6 +23,5 @@
+ #include "config.h"
+ #ifdef __aether__
+-#include <aether/boot.h>
+-#include <aether/tree.h>
++#include "gfile-aether-private.h"
+ #endif
+
+@@ -32,5 +31,5 @@
+ #include <errno.h>
+ #include <fcntl.h>
+-#if G_OS_UNIX
++#ifdef G_OS_UNIX
+ #include <dirent.h>
+ #include <unistd.h>
+@@ -968,6 +967,6 @@
+     return NULL;
+
+-  const struct aether_bootstrap *boot = aether_entry_bootstrap ();
+-  int status = tree_connect (&tree, boot->endpoint, "fs/root", 0);
++  bool writable = true;
++  int status = aether_file_connect (&tree);
+   if (status == AETHER_OK)
+     {
+@@ -975,15 +974,12 @@
+       if (status == AETHER_OK)
+         status = tree_query_space (&tree, node.id, &space);
++      if (status == AETHER_OK)
++        status = tree_query_volume (&tree, node.id, NULL, &writable);
+       device_disconnect (&tree);
+     }
+   if (status != AETHER_OK)
+     {
+-      GIOErrorEnum code = G_IO_ERROR_FAILED;
+-      if (status == AETHER_DENIED)
+-        code = G_IO_ERROR_PERMISSION_DENIED;
+-      else if (status == AETHER_NOT_FOUND)
+-        code = G_IO_ERROR_NOT_FOUND;
+-      g_set_error (error, G_IO_ERROR, code, "Cannot query filesystem space for '%s' (%d)",
+-                   local->filename, status);
++      g_set_io_error (error, _("Error getting filesystem information for %s: %s"),
++                      file, aether_file_errno (status));
+       return NULL;
+     }
+@@ -994,4 +990,5 @@
+   g_file_attribute_matcher_unref (matcher);
+   g_file_info_set_attribute_string (info, G_FILE_ATTRIBUTE_FILESYSTEM_TYPE, "aether");
++  g_file_info_set_attribute_boolean (info, G_FILE_ATTRIBUTE_FILESYSTEM_READONLY, !writable);
+   if (space.block_size != 0 && space.blocks <= G_MAXUINT64 / space.block_size &&
+       space.free_blocks <= space.blocks)
+@@ -1335,5 +1332,15 @@
+   GLocalFile *local = G_LOCAL_FILE (file);
+
++#ifdef __aether__
++  struct device_session tree = { 0 };
++  struct tree_info info;
++  if (g_cancellable_is_cancelled (cancellable) || aether_file_connect (&tree) != AETHER_OK)
++    return FALSE;
++  int status = tree_lookup (&tree, local->filename, false, &info);
++  device_disconnect (&tree);
++  return status == AETHER_OK;
++#else
+   return faccessat (0, local->filename, F_OK, AT_EACCESS | AT_SYMLINK_NOFOLLOW) == 0;
++#endif
+ }
+ #endif
+@@ -1625,18 +1632,8 @@
+ {
+   char *resolved, *canonical, *parent, *link2;
+-  char symlink_value[4096];
+-#ifdef G_OS_WIN32
+-#else
+-  gssize res;
+-#endif
+-  
+-#ifdef G_OS_WIN32
+-#else
+-  res = readlink (link, symlink_value, sizeof (symlink_value) - 1);
+-  
+-  if (res == -1)
++  g_autofree char *symlink_value = g_file_read_link (link, NULL);
++
++  if (!symlink_value)
+     return g_strdup (link);
+-  symlink_value[res] = 0;
+-#endif
+   
+   if (g_path_is_absolute (symlink_value))
+@@ -3005,4 +3002,39 @@
+ } MeasureState;
+
++static void
++g_local_file_measure_progress (MeasureState *state)
++{
++  if (state->progress_callback)
++    {
++      /* We could attempt to do some cleverness here in order to avoid
++       * calling clock_gettime() so much, but we're doing stats and opens
++       * all over the place already...
++       */
++      if (state->last_progress_report)
++        {
++          guint64 now;
++
++          now = g_get_monotonic_time ();
++
++          if (state->last_progress_report + 200 * G_TIME_SPAN_MILLISECOND < now)
++            {
++              (* state->progress_callback) (TRUE,
++                                            state->disk_usage, state->num_dirs, state->num_files,
++                                            state->progress_data);
++              state->last_progress_report = now;
++            }
++        }
++      else
++        {
++          /* We must do an initial report to inform that more reports
++           * will be coming.
++           */
++          (* state->progress_callback) (TRUE, 0, 0, 0, state->progress_data);
++          state->last_progress_report = g_get_monotonic_time ();
++        }
++    }
++}
++
++#ifndef __aether__
+ static gboolean
+ g_local_file_measure_size_of_contents (gint           fd,
+@@ -3111,33 +3143,5 @@
+     state->num_files++;
+
+-  if (state->progress_callback)
+-    {
+-      /* We could attempt to do some cleverness here in order to avoid
+-       * calling clock_gettime() so much, but we're doing stats and opens
+-       * all over the place already...
+-       */
+-      if (state->last_progress_report)
+-        {
+-          guint64 now;
+-
+-          now = g_get_monotonic_time ();
+-
+-          if (state->last_progress_report + 200 * G_TIME_SPAN_MILLISECOND < now)
+-            {
+-              (* state->progress_callback) (TRUE,
+-                                            state->disk_usage, state->num_dirs, state->num_files,
+-                                            state->progress_data);
+-              state->last_progress_report = now;
+-            }
+-        }
+-      else
+-        {
+-          /* We must do an initial report to inform that more reports
+-           * will be coming.
+-           */
+-          (* state->progress_callback) (TRUE, 0, 0, 0, state->progress_data);
+-          state->last_progress_report = g_get_monotonic_time ();
+-        }
+-    }
++  g_local_file_measure_progress (state);
+
+   if (S_ISDIR (_g_stat_mode (&buf)))
+@@ -3226,4 +3230,123 @@
+ }
+
++#else
++
++typedef struct
++{
++  GSList path;
++  uint64_t dir;
++  uint64_t cursor;
++} AetherMeasureDir;
++
++static gboolean
++g_local_file_measure_tree (const char   *filename,
++                           MeasureState *state,
++                           GError      **error)
++{
++  struct device_session tree = { 0 };
++  struct tree_info info;
++  GSList root = { (gpointer) filename, NULL };
++  GSList *path = &root;
++  AetherMeasureDir *parent = NULL;
++  char *basename = NULL;
++  uint64_t volume = 0;
++  gboolean done = FALSE;
++  int status;
++
++  if (g_cancellable_set_error_if_cancelled (state->cancellable, error))
++    return FALSE;
++
++  status = aether_file_connect (&tree);
++  if (status != AETHER_OK)
++    return g_local_file_measure_size_error (state->flags, aether_file_errno (status), path, error);
++  status = tree_lookup (&tree, filename, false, &info);
++
++  for (;;)
++    {
++      if (g_cancellable_set_error_if_cancelled (state->cancellable, error))
++        break;
++
++      if (status != AETHER_OK)
++        {
++          if (!g_local_file_measure_size_error (state->flags, aether_file_errno (status), path, error))
++            break;
++        }
++      else
++        {
++          gboolean count = TRUE;
++          if (state->flags & G_FILE_MEASURE_NO_XDEV)
++            {
++              uint64_t id;
++              status = tree_query_volume (&tree, info.id, &id, NULL);
++              if (status != AETHER_OK &&
++                  !g_local_file_measure_size_error (state->flags, aether_file_errno (status), path, error))
++                break;
++              count = status == AETHER_OK && (!parent || volume == id);
++              if (count && !parent)
++                volume = id;
++            }
++          if (count)
++            {
++              unsigned kind = info.mode & TREE_KIND;
++              if (kind == TREE_DIRECTORY)
++                {
++                  AetherMeasureDir *dir = g_new0 (AetherMeasureDir, 1);
++                  dir->path.data = g_strdup (path->data);
++                  dir->path.next = path->next;
++                  dir->dir = info.id;
++                  parent = dir;
++                  state->num_dirs++;
++                }
++              else
++                {
++                  state->num_files++;
++                  if (kind == TREE_REGULAR || kind == TREE_LINK)
++                    {
++                      uint64_t size = info.size;
++                      if (!(state->flags & G_FILE_MEASURE_APPARENT_SIZE) && size <= G_MAXUINT64 - 511)
++                        size = (size + 511) & ~G_GUINT64_CONSTANT (511);
++                      state->disk_usage += size;
++                    }
++                }
++              g_local_file_measure_progress (state);
++            }
++        }
++      g_clear_pointer (&basename, g_free);
++
++      while (parent)
++        {
++          status = tree_child (&tree, parent->dir, &parent->cursor, &basename, &info);
++          if (status == AETHER_OK)
++            break;
++          if (status != AETHER_NOT_FOUND &&
++              !g_local_file_measure_size_error (state->flags, aether_file_errno (status), &parent->path, error))
++            goto out;
++          AetherMeasureDir *previous = (AetherMeasureDir *) parent->path.next;
++          g_free (parent->path.data);
++          g_free (parent);
++          parent = previous;
++        }
++      if (!parent)
++        {
++          done = TRUE;
++          break;
++        }
++      root = (GSList) { basename, &parent->path };
++    }
++
++out:
++  g_free (basename);
++  while (parent)
++    {
++      AetherMeasureDir *previous = (AetherMeasureDir *) parent->path.next;
++      g_free (parent->path.data);
++      g_free (parent);
++      parent = previous;
++    }
++  device_disconnect (&tree);
++  return done;
++}
++#endif
++
+ static gboolean
+ g_local_file_measure_disk_usage (GFile                         *file,
+@@ -3239,7 +3362,4 @@
+   GLocalFile *local_file = G_LOCAL_FILE (file);
+   MeasureState state = { 0, };
+-  gint root_fd = -1;
+-  GSList node;
+-
+   state.flags = flags;
+   state.cancellable = cancellable;
+@@ -3247,4 +3367,10 @@
+   state.progress_data = progress_data;
+
++#ifdef __aether__
++  if (!g_local_file_measure_tree (local_file->filename, &state, error))
++    return FALSE;
++#else
++  gint root_fd = -1;
++  GSList node;
+ #ifdef AT_FDCWD
+   root_fd = AT_FDCWD;
+@@ -3256,4 +3382,5 @@
+   if (!g_local_file_measure_size_of_file (root_fd, &node, &state, error))
+     return FALSE;
++#endif
+
+   if (disk_usage)
+--- a/gio/glocalfileinfo.h
++++ b/gio/glocalfileinfo.h
+@@ -240,5 +240,5 @@
+     }
+
+-#if !defined(G_OS_WIN32) && defined(AT_FDCWD)
++#if !defined(G_OS_WIN32) && !defined(__aether__) && defined(AT_FDCWD)
+   return fstatat (fd, path, stat_buf, flags);
+ #else
+--- a/gio/glocalfileinfo.c
++++ b/gio/glocalfileinfo.c
+@@ -36,5 +36,7 @@
+ #include <errno.h>
+ #ifdef G_OS_UNIX
++#ifndef __aether__
+ #include <grp.h>
++#endif
+ #include <pwd.h>
+ #endif
+@@ -114,6 +116,8 @@
+ static GHashTable *uid_cache = NULL;
+
++#ifndef __aether__
+ G_LOCK_DEFINE_STATIC (gid_cache);
+ static GHashTable *gid_cache = NULL;
++#endif
+
+ #endif  /* !G_OS_WIN32 */
+@@ -1246,4 +1250,5 @@
+
+ /* called with lock held */
++#ifndef __aether__
+ static char *
+ lookup_gid_name (gid_t gid)
+@@ -1282,7 +1287,12 @@
+ }
+
++#endif
++
+ static char *
+ get_groupname_from_gid (gid_t gid)
+ {
++#ifdef __aether__
++  return g_strdup_printf ("%u", (unsigned) gid);
++#else
+   char *res;
+   char *name;
+@@ -1292,5 +1302,7 @@
+   res = g_strdup (name);  
+   G_UNLOCK (gid_cache);
++
+   return res;
++#endif
+ }
+
+--- a/gio/glocalfileoutputstream.c
++++ b/gio/glocalfileoutputstream.c
+@@ -41,4 +41,7 @@
+ #include "glocalfileoutputstream.h"
+ #include "gfileinfo.h"
++#ifdef __aether__
++#include "gfile.h"
++#endif
+ #include "glocalfileinfo.h"
+
+@@ -110,4 +113,5 @@
+ 							   GError            **error);
+ #ifdef G_OS_UNIX
++#ifndef __aether__
+ static gboolean   g_local_file_output_stream_writev       (GOutputStream       *stream,
+ 							   const GOutputVector *vectors,
+@@ -116,4 +120,5 @@
+ 							   GCancellable        *cancellable,
+ 							   GError             **error);
++#endif
+ #endif
+ static gboolean   g_local_file_output_stream_close        (GOutputStream      *stream,
+@@ -167,5 +172,7 @@
+   stream_class->write_fn = g_local_file_output_stream_write;
+ #ifdef G_OS_UNIX
++#ifndef __aether__
+   stream_class->writev_fn = g_local_file_output_stream_writev;
++#endif
+ #endif
+   stream_class->close_fn = g_local_file_output_stream_close;
+@@ -243,4 +250,5 @@
+       G_STRUCT_OFFSET (struct iovec, iov_len) == G_STRUCT_OFFSET (GOutputVector, size))
+
++#ifndef __aether__
+ static gboolean
+ g_local_file_output_stream_writev (GOutputStream        *stream,
+@@ -312,4 +320,5 @@
+ }
+ #endif
++#endif
+
+ void
+@@ -371,5 +380,12 @@
+ 	    goto err_out;
+ 	  
+-#ifdef G_OS_UNIX
++#ifdef __aether__
++          /* Keep the original in place until the replacement is committed. */
++          g_autoptr (GFile) original = g_file_new_for_path (file->priv->original_filename);
++          g_autoptr (GFile) backup = g_file_new_for_path (file->priv->backup_filename);
++          if (!g_file_copy (original, backup, G_FILE_COPY_OVERWRITE | G_FILE_COPY_NOFOLLOW_SYMLINKS,
++                            cancellable, NULL, NULL, error))
++            goto err_out;
++#elif defined (G_OS_UNIX)
+ 	  /* create original -> backup link, the original is then renamed over */
+ 	  if (g_unlink (file->priv->backup_filename) != 0 &&
+--- a/gio/gunixoutputstream.c
++++ b/gio/gunixoutputstream.c
+@@ -91,4 +91,5 @@
+ 						   GCancellable         *cancellable,
+ 						   GError              **error);
++#ifndef __aether__
+ static gboolean g_unix_output_stream_writev       (GOutputStream        *stream,
+ 						   const GOutputVector  *vectors,
+@@ -97,4 +98,5 @@
+ 						   GCancellable         *cancellable,
+ 						   GError              **error);
++#endif
+ static gboolean g_unix_output_stream_close        (GOutputStream        *stream,
+ 						   GCancellable         *cancellable,
+@@ -105,4 +107,5 @@
+ static GSource *g_unix_output_stream_pollable_create_source (GPollableOutputStream *stream,
+ 							     GCancellable         *cancellable);
++#ifndef __aether__
+ static GPollableReturn g_unix_output_stream_pollable_writev_nonblocking (GPollableOutputStream  *stream,
+ 									 const GOutputVector    *vectors,
+@@ -110,4 +113,5 @@
+ 									 gsize                  *bytes_written,
+ 									 GError                **error);
++#endif
+
+ static void
+@@ -121,5 +125,7 @@
+
+   stream_class->write_fn = g_unix_output_stream_write;
++#ifndef __aether__
+   stream_class->writev_fn = g_unix_output_stream_writev;
++#endif
+   stream_class->close_fn = g_unix_output_stream_close;
+
+@@ -157,5 +163,7 @@
+   iface->is_writable = g_unix_output_stream_pollable_is_writable;
+   iface->create_source = g_unix_output_stream_pollable_create_source;
++#ifndef __aether__
+   iface->writev_nonblocking = g_unix_output_stream_pollable_writev_nonblocking;
++#endif
+ }
+
+@@ -389,4 +397,5 @@
+       G_STRUCT_OFFSET (struct iovec, iov_len) == G_STRUCT_OFFSET (GOutputVector, size))
+
++#ifndef __aether__
+ static gboolean
+ g_unix_output_stream_writev (GOutputStream        *stream,
+@@ -491,4 +500,5 @@
+   return res != -1;
+ }
++#endif
+
+ static gboolean
+@@ -569,4 +579,5 @@
+ }
+
++#ifndef __aether__
+ static GPollableReturn
+ g_unix_output_stream_pollable_writev_nonblocking (GPollableOutputStream  *stream,
+@@ -635,2 +646,3 @@
+   return res != -1 ? G_POLLABLE_RETURN_OK : G_POLLABLE_RETURN_FAILED;
+ }
++#endif
+--- a/gio/glocalfileenumerator.c
++++ b/gio/glocalfileenumerator.c
+@@ -32,4 +32,7 @@
+ #include <stdlib.h>
+ #include "glibintl.h"
++#ifdef __aether__
++#include "gfile-aether-private.h"
++#endif
+
+
+@@ -40,5 +43,5 @@
+ #endif
+
+-#ifndef USE_GDIR
++#if !defined (USE_GDIR) && !defined (__aether__)
+
+ #include <sys/types.h>
+@@ -67,5 +70,9 @@
+   GLocalParentFileInfo parent_info;
+   
+-#ifdef USE_GDIR
++#ifdef __aether__
++  struct device_session tree;
++  uint64_t directory;
++  uint64_t cursor;
++#elif defined (USE_GDIR)
+   GDir *dir;
+ #else
+@@ -93,5 +100,5 @@
+ free_entries (GLocalFileEnumerator *local)
+ {
+-#ifndef USE_GDIR
++#if !defined (USE_GDIR) && !defined (__aether__)
+   int i;
+
+@@ -118,4 +125,11 @@
+   g_file_attribute_matcher_unref (local->matcher);
+   g_file_attribute_matcher_unref (local->reduced_matcher);
++#ifdef __aether__
++  if (local->directory)
++    {
++      device_disconnect (&local->tree);
++      local->directory = 0;
++    }
++#else
+   if (local->dir)
+     {
+@@ -127,4 +141,5 @@
+       local->dir = NULL;
+     }
++#endif
+
+   free_entries (local);
+@@ -213,5 +228,36 @@
+   char *filename = g_file_get_path (G_FILE (file));
+
+-#ifdef USE_GDIR
++#ifdef __aether__
++  struct device_session tree = { 0 };
++  struct tree_info info;
++  int status;
++
++  if (g_cancellable_set_error_if_cancelled (cancellable, error))
++    {
++      g_free (filename);
++      return NULL;
++    }
++  status = aether_file_connect (&tree);
++  if (status == AETHER_OK)
++    {
++      status = tree_lookup (&tree, filename, true, &info);
++      if (status == AETHER_OK && (info.mode & TREE_KIND) != TREE_DIRECTORY)
++        status = AETHER_WRONG_TYPE;
++      if (status == AETHER_OK)
++        status = tree_access (&tree, info.id, TREE_READ | TREE_EXECUTE);
++      if (status != AETHER_OK)
++        device_disconnect (&tree);
++    }
++  if (status != AETHER_OK)
++    {
++      int errsv = aether_file_errno (status);
++      gchar *display = g_filename_display_name (filename);
++      g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errsv),
++                   _("Error opening directory '%s': %s"), display, g_strerror (errsv));
++      g_free (display);
++      g_free (filename);
++      return NULL;
++    }
++#elif defined (USE_GDIR)
+   GError *dir_error;
+   GDir *dir;
+@@ -255,5 +301,10 @@
+                         NULL);
+
++#ifdef __aether__
++  local->tree = tree;
++  local->directory = info.id;
++#else
+   local->dir = dir;
++#endif
+   local->filename = filename;
+   local->matcher = g_file_attribute_matcher_new (attributes);
+@@ -268,5 +319,17 @@
+ }
+
+-#ifndef USE_GDIR
++#ifdef __aether__
++static GFileType
++file_type_from_tree_mode (uint32_t mode)
++{
++  switch (mode & TREE_KIND)
++    {
++    case TREE_DIRECTORY: return G_FILE_TYPE_DIRECTORY;
++    case TREE_REGULAR: return G_FILE_TYPE_REGULAR;
++    case TREE_LINK: return G_FILE_TYPE_SYMBOLIC_LINK;
++    default: return G_FILE_TYPE_UNKNOWN;
++    }
++}
++#elif !defined (USE_GDIR)
+ static int
+ sort_by_inode (const void *_a, const void *_b)
+@@ -376,4 +439,9 @@
+   GError *my_error;
+   GFileType file_type;
++#ifdef __aether__
++  g_autofree gchar *native_name = NULL;
++  struct tree_info entry;
++  int status;
++#endif
+
+   if (!local->got_parent_info)
+@@ -388,5 +456,19 @@
+     return NULL;
+
+-#ifdef USE_GDIR
++#ifdef __aether__
++  g_clear_pointer (&native_name, g_free);
++  status = tree_child (&local->tree, local->directory, &local->cursor, &native_name, &entry);
++  if (status == AETHER_NOT_FOUND)
++    return NULL;
++  if (status != AETHER_OK)
++    {
++      int errsv = aether_file_errno (status);
++      g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errsv),
++                   _("Error reading directory '%s': %s"), local->filename, g_strerror (errsv));
++      return NULL;
++    }
++  filename = native_name;
++  file_type = file_type_from_tree_mode (entry.mode);
++#elif defined (USE_GDIR)
+   filename = g_dir_read_name (local->dir);
+   file_type = G_FILE_TYPE_UNKNOWN;
+@@ -451,4 +533,11 @@
+   GLocalFileEnumerator *local = G_LOCAL_FILE_ENUMERATOR (enumerator);
+
++#ifdef __aether__
++  if (local->directory)
++    {
++      device_disconnect (&local->tree);
++      local->directory = 0;
++    }
++#else
+   if (local->dir)
+     {
+@@ -460,4 +549,5 @@
+       local->dir = NULL;
+     }
++#endif
+
+   return TRUE;
+--- a/gio/xdgmime/xdgmimecache.c
++++ b/gio/xdgmime/xdgmimecache.c
+@@ -23,6 +23,4 @@
+ #include <assert.h>
+
+-#include <netinet/in.h> /* for ntohl/ntohs */
+-
+ #ifdef HAVE_MMAP
+ #include <sys/mman.h>
+@@ -74,6 +72,18 @@
+ };
+
+-#define GET_UINT16(cache,offset) (ntohs(*(xdg_uint16_t*)((cache) + (offset))))
+-#define GET_UINT32(cache,offset) (ntohl(*(xdg_uint32_t*)((cache) + (offset))))
++static xdg_uint16_t
++read_be16 (const unsigned char *bytes)
++{
++  return ((xdg_uint16_t) bytes[0] << 8) | bytes[1];
++}
++
++static xdg_uint32_t
++read_be32 (const unsigned char *bytes)
++{
++  return ((xdg_uint32_t) read_be16 (bytes) << 16) | read_be16 (bytes + 2);
++}
++
++#define GET_UINT16(cache,offset) read_be16 ((const unsigned char *) (cache) + (offset))
++#define GET_UINT32(cache,offset) read_be32 ((const unsigned char *) (cache) + (offset))
+
+ // Validates that it is safe to call GET_UINT32() at
+--- a/gio/gnetworking.h.in
++++ b/gio/gnetworking.h.in
+@@ -19,4 +19,24 @@
+  */
+
++#ifdef __aether__
++#ifndef __G_NETWORKING_H__
++#define __G_NETWORKING_H__
++#include <sys/types.h>
++#include <sys/socket.h>
++#include <netdb.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <sys/un.h>
++#include <net/if.h>
++#include <arpa/inet.h>
++#include <resolv.h>
++#include <arpa/nameser.h>
++#include <glib.h>
++#include <gio/gio-visibility.h>
++G_BEGIN_DECLS
++void g_networking_init (void);
++G_END_DECLS
++#endif
++#else
+ #ifndef __G_NETWORKING_H__
+ #define __G_NETWORKING_H__
+@@ -84,2 +104,3 @@
+
+ #endif /* __G_NETWORKING_H__ */
++#endif /* __aether__ */
+--- a/gio/meson.build
++++ b/gio/meson.build
+@@ -435,5 +435,5 @@
+   install_headers(gio_unix_include_headers, subdir : 'gio-unix-2.0/gio')
+
+-  if glib_conf.has('HAVE_NETLINK')
++  if glib_conf.has('HAVE_NETLINK') and host_system != 'aether'
+     unix_sources += files(
+       'gnetworkmonitornetlink.c',
+@@ -634,4 +634,5 @@
+   gio_sources += files('gdbus-aether-stream.c')
+   platform_deps += dependency('dbus-1')
++  platform_deps += declare_dependency(link_args: ['-l:libdevice.so.1'])
+ endif
+ gio_sources += portal_sources
+--- a/meson.build
++++ b/meson.build
+@@ -478,5 +478,5 @@
+ endif
+
+-if (glib_conf.has('HAVE_LINUX_NETLINK_H') or
++if host_system != 'aether' and (glib_conf.has('HAVE_LINUX_NETLINK_H') or
+     (glib_conf.has('HAVE_NETLINK_NETLINK_H') and glib_conf.has('HAVE_NETLINK_NETLINK_ROUTE_H')))
+   glib_conf.set('HAVE_NETLINK', 1)
+@@ -2053,10 +2053,19 @@
+   [ 'MSG_DONTROUTE', 'g_msg_dontroute' ],
+ ]
+-foreach d : inet_defines
+-  val = cc.compute_int(d[0], prefix: inet_includes)
+-  glibconfig_conf.set(d[1], val)
+-endforeach
+-
+-if host_system == 'windows'
++if host_system == 'aether'
++  glibconfig_conf.set('g_af_unix', 1)
++  glibconfig_conf.set('g_af_inet', 2)
++  glibconfig_conf.set('g_af_inet6', 10)
++  glibconfig_conf.set('g_msg_oob', 1)
++  glibconfig_conf.set('g_msg_peek', 2)
++  glibconfig_conf.set('g_msg_dontroute', 4)
++else
++  foreach d : inet_defines
++    val = cc.compute_int(d[0], prefix: inet_includes)
++    glibconfig_conf.set(d[1], val)
++  endforeach
++endif
++
++if host_system == 'windows' or host_system == 'aether'
+   have_ipv6 = true
+ else

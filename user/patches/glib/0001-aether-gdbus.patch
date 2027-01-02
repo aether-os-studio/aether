@@ -1,0 +1,668 @@
+--- a/meson.build
++++ b/meson.build
+@@ -1991,6 +1991,8 @@
+   poll_includes = '''
+       #include<sys/poll.h>
+       #include<sys/types.h>'''
++elif host_system == 'aether'
++  poll_includes = '#include <poll.h>'
+ elif has_winsock2
+   poll_includes = '''
+       #define _WIN32_WINNT @0@
+@@ -2009,9 +2011,14 @@
+   [ 'POLLNVAL', 'g_pollnval', 32 ],
+ ]
+
+-if has_syspoll and has_systypes
++if (has_syspoll and has_systypes) or host_system == 'aether'
+   foreach d : poll_defines
+-    val = cc.compute_int(d[0], prefix: poll_includes)
++    if host_system == 'aether' and d[0] == 'POLLPRI'
++      # Distinct bit for an event this platform does not generate.
++      val = 32
++    else
++      val = cc.compute_int(d[0], prefix: poll_includes)
++    endif
+     glibconfig_conf.set(d[1], val)
+   endforeach
+ elif has_winsock2
+@@ -2285,14 +2292,14 @@
+   use_pcre2_static_flag = false
+ endif
+
+-# Import the gvdb sources as a subproject to avoid having the copylib in-tree
+-subproject('gvdb', default_options: {'tests': false})
+-gvdb_dep = dependency('gvdb')
++if get_option('gio')
++  subproject('gvdb', default_options: {'tests': false})
++  gvdb_dep = dependency('gvdb')
++  libz_dep = dependency('zlib')
++endif
+
+ libm = cc.find_library('m', required : false)
+ libffi_dep = dependency('libffi', version : '>= 3.0.0')
+-
+-libz_dep = dependency('zlib')
+
+ libatomic_test_code = '''
+   int main (int argc, char ** argv) {
+@@ -2724,12 +2731,14 @@
+ subdir('glib')
+ subdir('gobject')
+ subdir('gthread')
+-subdir('gmodule')
+-subdir('gio')
+-subdir('girepository')
+-subdir('fuzzing')
+-if get_option('tests')
+-  subdir('tests')
++if get_option('gio')
++  subdir('gmodule')
++  subdir('gio')
++  subdir('girepository')
++  subdir('fuzzing')
++  if get_option('tests')
++    subdir('tests')
++  endif
+ endif
+
+ # xgettext is optional (on Windows for instance)
+@@ -2770,7 +2779,9 @@
+ rst2html5 = find_program('rst2html5', 'rst2html5.py', required: get_option('documentation'))
+
+ gnome = import('gnome')
+-subdir('docs/reference')
++if get_option('gio')
++  subdir('docs/reference')
++endif
+
+ summary({
+   'host cpu' : host_machine.cpu_family(),
+--- a/meson.options
++++ b/meson.options
+@@ -26,6 +26,8 @@
+        type : 'feature',
+        value : 'auto',
+        description : 'build with selinux support')
++
++option('gio', type : 'boolean', value : true, description : 'Build GIO and dependent libraries')
+
+ option('xattr',
+        type : 'boolean',
+--- a/gio/meson.build
++++ b/gio/meson.build
+@@ -18,7 +18,7 @@
+
+ gnetworking_h_nameser_compat_include = ''
+
+-if host_system not in ['windows', 'android']
++if host_system not in ['windows', 'android', 'aether']
+   # Don't check for C_IN on Android since it does not define it in public
+   # headers, we define it ourselves wherever necessary
+   if not cc.compiles('''#include <sys/types.h>
+@@ -39,7 +39,7 @@
+
+ network_libs = [ ]
+ network_args = [ ]
+-if host_system != 'windows'
++if host_system not in ['windows', 'aether']
+   # res_query()
+   res_query_test = '''#include <resolv.h>
+                       int main (int argc, char ** argv) {
+@@ -630,6 +630,10 @@
+ gio_sources += application_sources
+ gio_sources += settings_sources
+ gio_sources += gdbus_sources
++if host_system == 'aether'
++  gio_sources += files('gdbus-aether-stream.c')
++  platform_deps += dependency('dbus-1')
++endif
+ gio_sources += portal_sources
+ gio_sources += local_sources
+
+--- a/gio/gdbusaddress.c
++++ b/gio/gdbusaddress.c
+@@ -41,6 +41,9 @@
+ #include "glib-private.h"
+ #include "gdbusprivate.h"
+ #include "gstdio.h"
++#ifdef __aether__
++#include "gdbus-aether-stream.h"
++#endif
+
+ #ifdef HAVE_UNISTD_H
+ #include <unistd.h>
+@@ -401,6 +404,17 @@
+         goto out;
+
+       supported = FALSE;
++#ifdef __aether__
++      if (g_str_equal (transport_name, "aether"))
++        {
++          const gchar *name = g_hash_table_lookup (key_value_pairs, "name");
++          supported = name != NULL && name[0] != '\0';
++          if (!supported)
++            g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
++                                 "An Aether D-Bus address requires a nonempty name");
++        }
++      else
++#endif
+       if (g_strcmp0 (transport_name, "unix") == 0)
+         supported = is_valid_unix (a[n], key_value_pairs, error);
+       else if (g_strcmp0 (transport_name, "tcp") == 0)
+@@ -566,6 +580,12 @@
+   connectable = NULL;
+   ret = NULL;
+   nonce_file = NULL;
++
++#ifdef __aether__
++  if (g_str_equal (transport_name, "aether"))
++    return _g_dbus_aether_stream_connect (g_hash_table_lookup (key_value_pairs, "name"),
++                                          cancellable, error);
++#endif
+
+   if (g_strcmp0 (transport_name, "unix") == 0)
+     {
+@@ -1230,6 +1250,9 @@
+ static gchar *
+ get_session_address_platform_specific (GError **error)
+ {
++#ifdef __aether__
++  return g_strdup ("aether:name=bus");
++#else
+   gchar *ret;
+
+   /* Use XDG_RUNTIME_DIR/bus if it exists and is suitable. This is appropriate
+@@ -1256,6 +1279,7 @@
+    * mechanism based on shared memory.
+    */
+   return get_session_address_dbus_launch (error);
++#endif
+ }
+
+ /* ---------------------------------------------------------------------------------------------------- */
+--- a/gio/gdbusauth.c
++++ b/gio/gdbusauth.c
+@@ -42,6 +42,9 @@
+ #include "gnetworking.h"
+ #include "gunixconnection.h"
+ #include "gunixcredentialsmessage.h"
++#ifdef __aether__
++#include "gdbus-aether-stream.h"
++#endif
+
+ #include "glibintl.h"
+
+@@ -596,6 +599,15 @@
+
+   g_data_input_stream_set_newline_type (dis, G_DATA_STREAM_NEWLINE_TYPE_CR_LF);
+
++#ifdef __aether__
++  if (_g_dbus_aether_stream_is_native (auth->priv->stream))
++    {
++      credentials = g_credentials_new ();
++      if (!g_data_output_stream_put_byte (dos, '\0', cancellable, error))
++        goto out;
++    }
++  else
++#endif
+ #ifdef G_OS_UNIX
+   if (G_IS_UNIX_CONNECTION (auth->priv->stream))
+     {
+--- a/gio/gcredentialsprivate.h
++++ b/gio/gcredentialsprivate.h
+@@ -104,7 +104,15 @@
+  */
+ #undef G_CREDENTIALS_HAS_PID
+
+-#ifdef __linux__
++#ifdef __aether__
++#include <aether/syscall.h>
++#define G_CREDENTIALS_SUPPORTED 1
++#define G_CREDENTIALS_USE_AETHER 1
++#define G_CREDENTIALS_NATIVE_TYPE G_CREDENTIALS_TYPE_AETHER
++#define G_CREDENTIALS_NATIVE_SIZE (sizeof (struct aether_program_info))
++#define G_CREDENTIALS_HAS_PID 1
++
++#elif defined(__linux__)
+ #define G_CREDENTIALS_SUPPORTED 1
+ #define G_CREDENTIALS_USE_LINUX_UCRED 1
+ #define G_CREDENTIALS_NATIVE_TYPE G_CREDENTIALS_TYPE_LINUX_UCRED
+--- a/gio/gioenums.h
++++ b/gio/gioenums.h
+@@ -1469,6 +1469,7 @@
+  * @G_CREDENTIALS_TYPE_NETBSD_UNPCBID: The native credentials type is a `struct unpcbid`. Added in 2.42.
+  * @G_CREDENTIALS_TYPE_APPLE_XUCRED: The native credentials type is a `struct xucred`. Added in 2.66.
+  * @G_CREDENTIALS_TYPE_WIN32_PID: The native credentials type is a PID `DWORD`. Added in 2.72.
++ * @G_CREDENTIALS_TYPE_AETHER: The native credentials type is an Aether program record.
+  *
+  * Enumeration describing different kinds of native credential types.
+  *
+@@ -1484,6 +1485,7 @@
+   G_CREDENTIALS_TYPE_NETBSD_UNPCBID,
+   G_CREDENTIALS_TYPE_APPLE_XUCRED,
+   G_CREDENTIALS_TYPE_WIN32_PID,
++  G_CREDENTIALS_TYPE_AETHER,
+ } GCredentialsType;
+
+ /**
+--- a/gio/gcredentials.c
++++ b/gio/gcredentials.c
+@@ -82,7 +82,9 @@
+   /*< private >*/
+   GObject parent_instance;
+
+-#if G_CREDENTIALS_USE_LINUX_UCRED
++#if G_CREDENTIALS_USE_AETHER
++  struct aether_program_info native;
++#elif G_CREDENTIALS_USE_LINUX_UCRED
+   struct ucred native;
+ #elif G_CREDENTIALS_USE_APPLE_XUCRED
+   struct xucred native;
+@@ -148,7 +150,10 @@
+ static void
+ g_credentials_init (GCredentials *credentials)
+ {
+-#if G_CREDENTIALS_USE_LINUX_UCRED
++#if G_CREDENTIALS_USE_AETHER
++  if (aether_program_info (AETHER_CURRENT_THREAD, &credentials->native) != AETHER_OK)
++    credentials->native.identity.uid = AETHER_ID_UNCHANGED;
++#elif G_CREDENTIALS_USE_LINUX_UCRED
+   credentials->native.pid = getpid ();
+   credentials->native.uid = geteuid ();
+   credentials->native.gid = getegid ();
+@@ -233,7 +238,11 @@
+   g_return_val_if_fail (G_IS_CREDENTIALS (credentials), NULL);
+
+   ret = g_string_new ("GCredentials:");
+-#if G_CREDENTIALS_USE_LINUX_UCRED
++#if G_CREDENTIALS_USE_AETHER
++  g_string_append_printf (ret, "aether:program=%" G_GUINT64_FORMAT ",uid=%u,gid=%u",
++                          (guint64) credentials->native.identifier,
++                          credentials->native.identity.uid, credentials->native.identity.gid);
++#elif G_CREDENTIALS_USE_LINUX_UCRED
+   g_string_append (ret, "linux-ucred:");
+   if (credentials->native.pid != (pid_t) -1)
+     g_string_append_printf (ret, "pid=%" G_GINT64_FORMAT ",", (gint64) credentials->native.pid);
+@@ -360,7 +369,10 @@
+   g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+
+   ret = FALSE;
+-#if G_CREDENTIALS_USE_LINUX_UCRED
++#if G_CREDENTIALS_USE_AETHER
++  ret = credentials->native.identity.uid != AETHER_ID_UNCHANGED &&
++        credentials->native.identity.uid == other_credentials->native.identity.uid;
++#elif G_CREDENTIALS_USE_LINUX_UCRED
+   if (linux_ucred_check_valid (&credentials->native, NULL)
+       && credentials->native.uid == other_credentials->native.uid)
+     ret = TRUE;
+@@ -524,7 +536,12 @@
+   g_return_val_if_fail (G_IS_CREDENTIALS (credentials), -1);
+   g_return_val_if_fail (error == NULL || *error == NULL, -1);
+
+-#if G_CREDENTIALS_USE_LINUX_UCRED
++#if G_CREDENTIALS_USE_AETHER
++  ret = credentials->native.identity.uid;
++  if (ret == (uid_t) -1)
++    g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++                         "No UID in Aether credentials");
++#elif G_CREDENTIALS_USE_LINUX_UCRED
+   if (linux_ucred_check_valid (&credentials->native, error))
+     ret = credentials->native.uid;
+   else
+@@ -588,7 +605,16 @@
+   g_return_val_if_fail (G_IS_CREDENTIALS (credentials), -1);
+   g_return_val_if_fail (error == NULL || *error == NULL, -1);
+
+-#if G_CREDENTIALS_USE_LINUX_UCRED
++#if G_CREDENTIALS_USE_AETHER
++  if (credentials->native.identifier > G_MAXINT || !credentials->native.identifier)
++    {
++      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++                           "No representable PID in Aether credentials");
++      ret = -1;
++    }
++  else
++    ret = (pid_t) credentials->native.identifier;
++#elif G_CREDENTIALS_USE_LINUX_UCRED
+   if (linux_ucred_check_valid (&credentials->native, error))
+     ret = credentials->native.pid;
+   else
+--- a/gio/gunixmounts.c
++++ b/gio/gunixmounts.c
+@@ -25,6 +25,11 @@
+ /* Prologue {{{1 */
+
+ #include "config.h"
++#ifdef __aether__
++#include <aether/boot.h>
++#include <aether/tree.h>
++#include <aether/umalloc.h>
++#endif
+
+ #include <sys/types.h>
+ #include <sys/stat.h>
+@@ -1144,6 +1149,59 @@
+   return NULL;
+ }
+
++#elif defined (__aether__)
++
++static char *
++get_mtab_monitor_file (void)
++{
++  /* The mount table is queried through the filesystem service. */
++  return NULL;
++}
++
++static GUnixMountEntry **
++_g_unix_mounts_get_from_file (const char *table_path,
++                              uint64_t *time_read_out,
++                              size_t *n_entries_out)
++{
++  if (time_read_out != NULL)
++    *time_read_out = 0;
++  if (n_entries_out != NULL)
++    *n_entries_out = 0;
++  return NULL;
++}
++
++static GList *
++_g_get_unix_mounts (void)
++{
++  struct device_session tree = {0};
++  GList *entries = NULL;
++  uint64_t cursor = 0;
++  char *path, *source;
++  const struct aether_bootstrap *boot = aether_entry_bootstrap ();
++  if (tree_connect (&tree, boot->endpoint, "fs/root", 0) != AETHER_OK)
++    return NULL;
++
++  int status;
++  while ((status = tree_mount_next (&tree, &cursor, &path, &source)) == AETHER_OK)
++    {
++      GUnixMountEntry *entry = g_new0 (GUnixMountEntry, 1);
++      entry->device_path = g_strdup (source);
++      entry->mount_path = g_strdup (path);
++      entry->root_path = g_strdup ("/");
++      entry->filesystem_type = g_strdup ("aether");
++      entry->is_system_internal = g_str_equal (path, "/");
++      entries = g_list_prepend (entries, entry);
++      ufree (path);
++    }
++  device_disconnect (&tree);
++  if (status != AETHER_NOT_FOUND)
++    {
++      g_list_free_full (entries, (GDestroyNotify) g_unix_mount_entry_free);
++      return NULL;
++    }
++  return g_list_reverse (entries);
++}
++
+ /* Common code {{{2 */
+ #else
+ #error No _g_get_unix_mounts() implementation for system
+@@ -1159,7 +1217,9 @@
+ static char *
+ get_fstab_file (void)
+ {
+-#ifdef HAVE_LIBMOUNT
++#if defined (__aether__)
++  return NULL;
++#elif defined (HAVE_LIBMOUNT)
+   return (char *) mnt_get_fstab_path ();
+ #else
+ #if defined(HAVE_SYS_MNTCTL_H) && defined(HAVE_SYS_VMOUNT_H) && defined(HAVE_SYS_VFS_H)
+@@ -1751,6 +1811,26 @@
+                                     size_t     *n_points_out)
+ {
+   /* Not supported on getfsent() systems. */
++  if (time_read_out != NULL)
++    *time_read_out = 0;
++  if (n_points_out != NULL)
++    *n_points_out = 0;
++  return NULL;
++}
++
++#elif defined (__aether__)
++
++static GList *
++_g_get_unix_mount_points (void)
++{
++  return NULL;
++}
++
++static GUnixMountPoint **
++_g_unix_mount_points_get_from_file (const char *table_path,
++                                    uint64_t *time_read_out,
++                                    size_t *n_points_out)
++{
+   if (time_read_out != NULL)
+     *time_read_out = 0;
+   if (n_points_out != NULL)
+--- a/gio/glocalfile.c
++++ b/gio/glocalfile.c
+@@ -21,6 +21,10 @@
+  */
+
+ #include "config.h"
++#ifdef __aether__
++#include <aether/boot.h>
++#include <aether/tree.h>
++#endif
+
+ #include <sys/types.h>
+ #include <sys/stat.h>
+@@ -955,6 +959,55 @@
+ 				    GCancellable  *cancellable,
+ 				    GError       **error)
+ {
++#ifdef __aether__
++  GLocalFile *local = G_LOCAL_FILE (file);
++  struct device_session tree = {0};
++  struct tree_info node;
++  struct aether_fs_space space;
++  if (g_cancellable_set_error_if_cancelled (cancellable, error))
++    return NULL;
++
++  const struct aether_bootstrap *boot = aether_entry_bootstrap ();
++  int status = tree_connect (&tree, boot->endpoint, "fs/root", 0);
++  if (status == AETHER_OK)
++    {
++      status = tree_lookup (&tree, local->filename, true, &node);
++      if (status == AETHER_OK)
++        status = tree_query_space (&tree, node.id, &space);
++      device_disconnect (&tree);
++    }
++  if (status != AETHER_OK)
++    {
++      GIOErrorEnum code = G_IO_ERROR_FAILED;
++      if (status == AETHER_DENIED)
++        code = G_IO_ERROR_PERMISSION_DENIED;
++      else if (status == AETHER_NOT_FOUND)
++        code = G_IO_ERROR_NOT_FOUND;
++      g_set_error (error, G_IO_ERROR, code, "Cannot query filesystem space for '%s' (%d)",
++                   local->filename, status);
++      return NULL;
++    }
++
++  GFileInfo *info = g_file_info_new ();
++  GFileAttributeMatcher *matcher = g_file_attribute_matcher_new (attributes);
++  g_file_info_set_attribute_mask (info, matcher);
++  g_file_attribute_matcher_unref (matcher);
++  g_file_info_set_attribute_string (info, G_FILE_ATTRIBUTE_FILESYSTEM_TYPE, "aether");
++  if (space.block_size != 0 && space.blocks <= G_MAXUINT64 / space.block_size &&
++      space.free_blocks <= space.blocks)
++    {
++      uint64_t avail = space.free_blocks > space.reserved_blocks
++                       ? space.free_blocks - space.reserved_blocks : 0;
++      g_file_info_set_attribute_uint64 (info, G_FILE_ATTRIBUTE_FILESYSTEM_SIZE,
++                                       space.blocks * space.block_size);
++      g_file_info_set_attribute_uint64 (info, G_FILE_ATTRIBUTE_FILESYSTEM_USED,
++                                       (space.blocks - space.free_blocks) * space.block_size);
++      g_file_info_set_attribute_uint64 (info, G_FILE_ATTRIBUTE_FILESYSTEM_FREE,
++                                       avail * space.block_size);
++    }
++  g_file_info_unset_attribute_mask (info);
++  return info;
++#else
+   GLocalFile *local = G_LOCAL_FILE (file);
+   GFileInfo *info;
+   int statfs_result = 0;
+@@ -1117,6 +1170,7 @@
+   g_file_attribute_matcher_unref (attribute_matcher);
+   
+   return info;
++#endif
+ }
+
+ static GMount *
+--- a/glib/gdate.c
++++ b/glib/gdate.c
+@@ -1398,7 +1398,9 @@
+   gboolean success = TRUE;
+
+ #ifdef HAVE_LOCALTIME_R
++#ifndef __aether__
+   tzset ();
++#endif
+   if (!localtime_r (&timet, out_tm))
+     success = FALSE;
+ #else
+--- a/glib/gtestutils.c
++++ b/glib/gtestutils.c
+@@ -1164,7 +1164,7 @@
+ void
+ g_test_disable_crash_reporting (void)
+ {
+-#ifdef HAVE_SYS_RESOURCE_H
++#if defined(HAVE_SYS_RESOURCE_H) && defined(RLIMIT_CORE)
+   struct rlimit limit = { 0, 0 };
+
+   (void) setrlimit (RLIMIT_CORE, &limit);
+--- a/glib/giounix.c
++++ b/glib/giounix.c
+@@ -40,6 +40,9 @@
+ #include <stdio.h>
+ #include <unistd.h>
+ #include <errno.h>
++#ifdef __aether__
++#include <sys/param.h>
++#endif
+ #include <string.h>
+ #include <fcntl.h>
+ #include <glib/gstdio.h>
+--- a/glib/gstdio.c
++++ b/glib/gstdio.c
+@@ -42,7 +42,9 @@
+ #include <sys/utime.h>
+ #include <stdlib.h> /* for MB_CUR_MAX */
+ #else
++#ifndef __aether__
+ #include <utime.h>
++#endif
+ #include <errno.h>
+ #endif
+
+@@ -1144,7 +1146,7 @@
+   errno = save_errno;
+   return retval;
+ #else
+-  return creat (filename, mode);
++  return open (filename, O_WRONLY | O_CREAT | O_TRUNC, mode);
+ #endif
+ }
+
+@@ -1760,6 +1762,9 @@
+
+   errno = save_errno;
+   return retval;
++#elif defined(__aether__)
++  errno = ENOTSUP;
++  return -1;
+ #else
+   return utime (filename, utb);
+ #endif
+--- a/glib/gstdio.h
++++ b/glib/gstdio.h
+@@ -27,6 +27,10 @@
+ #include <sys/stat.h>
+
+ G_BEGIN_DECLS
++
++#ifdef __aether__
++struct utimbuf;
++#endif
+
+ #if (defined (__MINGW64_VERSION_MAJOR) || defined (_MSC_VER)) && !defined(_WIN64)
+
+@@ -80,7 +84,9 @@
+ #define g_fopen   fopen
+ #define g_freopen freopen
+ #define g_fsync   fsync
++#ifndef __aether__
+ #define g_utime   utime
++#endif
+ #endif
+
+ GLIB_AVAILABLE_IN_ALL
+--- a/glib/gbacktrace.c
++++ b/glib/gbacktrace.c
+@@ -49,6 +49,9 @@
+ #include <errno.h>
+ #include <unistd.h>
+ #include <sys/wait.h>
++#ifdef __aether__
++#include <poll.h>
++#endif
+ #ifdef HAVE_SYS_SELECT_H
+ #include <sys/select.h>
+ #endif /* HAVE_SYS_SELECT_H */
+@@ -383,9 +386,13 @@
+   pid_t pid;
+   int in_fd[2];
+   int out_fd[2];
++#ifdef __aether__
++  struct pollfd ready;
++#else
+   fd_set fdset;
+   fd_set readset;
+   struct timeval tv;
++#endif
+   int sel, idx, state;
+ #ifdef USE_LLDB
+   int line_idx;
+@@ -440,8 +447,12 @@
+       _exit (0);
+     }
+
++#ifdef __aether__
++  ready = (struct pollfd) { .fd = out_fd[0], .events = POLLIN };
++#else
+   FD_ZERO (&fdset);
+   FD_SET (out_fd[0], &fdset);
++#endif
+
+ #ifdef USE_LLDB
+   checked_write (in_fd[1], "bt\n", 3);
+@@ -466,6 +477,12 @@
+
+   while (1)
+     {
++#ifdef __aether__
++      sel = poll (&ready, 1, 1000);
++      if (sel < 0)
++        break;
++      if (sel > 0 && (ready.revents & (POLLIN | POLLHUP)))
++#else
+       readset = fdset;
+       tv.tv_sec = 1;
+       tv.tv_usec = 0;
+@@ -475,6 +492,7 @@
+         break;
+
+       if ((sel > 0) && (FD_ISSET (out_fd[0], &readset)))
++#endif
+         {
+           if (read (out_fd[0], &c, 1))
+             {

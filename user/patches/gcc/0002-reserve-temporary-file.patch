@@ -1,0 +1,11 @@
+--- a/libiberty/choose-temp.c
++++ b/libiberty/choose-temp.c
+@@ -70,0 +71,6 @@
++#ifdef __aether__
++  int fd = mkstemp (temp_filename);
++  if (fd < 0)
++    abort ();
++  close (fd);
++#else
+@@ -72,0 +79 @@
++#endif

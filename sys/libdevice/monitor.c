@@ -3,6 +3,17 @@
 #include <aether/string.h>
 #include <aether/umalloc.h>
 
+int ambus_register_driver(aether_handle_t bus, aether_handle_t endpoint,
+                          uint64_t cookie) {
+    struct aether_program_info info;
+    int status = aether_program_info(AETHER_CURRENT_THREAD, &info);
+    if (status)
+        return status;
+    char name[AMBUS_NAME_SIZE];
+    ambus_driver_name(name, info.identifier);
+    return ambus_register(bus, endpoint, name, cookie);
+}
+
 struct ambus_member {
     struct ambus_member *next;
     char name[AMBUS_NAME_SIZE];

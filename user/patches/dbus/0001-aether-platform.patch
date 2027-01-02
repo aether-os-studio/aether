@@ -1,0 +1,544 @@
+--- a/dbus/dbus-sysdeps-unix.c
++++ b/dbus/dbus-sysdeps-unix.c
+@@ -47,20 +47,34 @@
+ #include <unistd.h>
+ #include <stdio.h>
+ #include <fcntl.h>
++#ifndef DBUS_AETHER
+ #include <sys/socket.h>
++#endif
+ #include <dirent.h>
++#ifndef DBUS_AETHER
+ #include <sys/un.h>
++#endif
+ #include <pwd.h>
+ #include <time.h>
+ #include <locale.h>
+ #include <sys/time.h>
+ #include <sys/stat.h>
+ #include <sys/wait.h>
++#ifndef DBUS_AETHER
+ #include <netinet/in.h>
++#endif
++#ifndef DBUS_AETHER
+ #include <netinet/tcp.h>
++#endif
++#ifndef DBUS_AETHER
+ #include <netdb.h>
++#endif
++#ifndef DBUS_AETHER
+ #include <grp.h>
++#endif
++#ifndef DBUS_AETHER
+ #include <arpa/inet.h>
++#endif
+ 
+ #ifdef HAVE_ERRNO_H
+ #include <errno.h>
+@@ -85,6 +99,9 @@
+ #endif
+ #ifdef HAVE_SYS_RANDOM_H
+ #include <sys/random.h>
++#endif
++#ifdef DBUS_AETHER
++#include <aether/syscall.h>
+ #endif
+ #ifdef HAVE_SYS_SYSCALL_H
+ #include <sys/syscall.h>
+@@ -239,6 +256,7 @@
+ static dbus_bool_t _dbus_set_fd_nonblocking (int             fd,
+                                              DBusError      *error);
+ 
++#ifndef DBUS_AETHER
+ static dbus_bool_t
+ _dbus_open_socket (int              *fd_p,
+                    int               domain,
+@@ -763,6 +781,8 @@
+  * @param count the amount of data to read
+  * @returns the number of bytes read or -1
+  */
++#endif
++
+ int
+ _dbus_read (int               fd,
+             DBusString       *buffer,
+@@ -953,6 +973,7 @@
+  * @param error return location for error code
+  * @returns a valid socket on success or an invalid socket on error
+  */
++#ifndef DBUS_AETHER
+ DBusSocket
+ _dbus_connect_unix_socket (const char     *path,
+                            dbus_bool_t     abstract,
+@@ -2640,6 +2661,8 @@
+  * @param error error return
+  * @returns #FALSE on failure
+  **/
++#endif
++
+ dbus_bool_t
+ _dbus_check_dir_is_private_to_user (DBusString *dir, DBusError *error)
+ {
+@@ -2740,7 +2763,11 @@
+     struct passwd p_str;
+ 
+     /* retrieve maximum needed size for buf */
++#ifdef DBUS_AETHER
++    buflen = 0;
++#else
+     buflen = sysconf (_SC_GETPW_R_SIZE_MAX);
++#endif
+ 
+     /* sysconf actually returns a long, but everything else expects size_t,
+      * so just recast here.
+@@ -3299,6 +3326,7 @@
+  * @param timeout_milliseconds timeout or -1 for infinite
+  * @returns numbers of fds with revents, or <0 on error
+  */
++#ifndef DBUS_AETHER
+ int
+ _dbus_poll (DBusPollFD *fds,
+             int         n_fds,
+@@ -3377,6 +3405,8 @@
+  * @param tv_sec return location for number of seconds
+  * @param tv_usec return location for number of microseconds
+  */
++#endif
++
+ void
+ _dbus_get_monotonic_time (dbus_int64_t *tv_sec,
+                           long *tv_usec)
+@@ -3573,6 +3603,30 @@
+                              int         n_bytes,
+                              DBusError  *error)
+ {
++#ifdef DBUS_AETHER
++  int start = _dbus_string_get_length (str);
++  if (!_dbus_string_lengthen (str, n_bytes))
++    {
++      _DBUS_SET_OOM (error);
++      return FALSE;
++    }
++  char *buf = _dbus_string_get_data_len (str, start, n_bytes);
++  while (n_bytes > 0)
++    {
++      size_t count = MIN (n_bytes, AETHER_INFO_RANDOM_MAX);
++      int64_t result = aether_get_kernel_info (AETHER_INFO_RANDOM, 0, buf, count);
++      if (result <= 0)
++        {
++          _dbus_string_set_length (str, start);
++          dbus_set_error (error, DBUS_ERROR_FAILED,
++                          "Unable to read Aether entropy (%lld)", (long long) result);
++          return FALSE;
++        }
++      buf += result;
++      n_bytes -= result;
++    }
++  return TRUE;
++#else
+   int old_len = _dbus_string_get_length (str);
+   int fd;
+   int result;
+@@ -3630,6 +3684,7 @@
+   _dbus_close (fd, NULL);
+ 
+   return TRUE;
++#endif
+ }
+ 
+ /**
+@@ -3793,12 +3848,15 @@
+  * @param error address of error location.
+  * @returns #TRUE on success.
+  */
++#ifndef DBUS_AETHER
+ dbus_bool_t
+ _dbus_set_socket_nonblocking (DBusSocket      fd,
+                               DBusError      *error)
+ {
+   return _dbus_set_fd_nonblocking (fd.fd, error);
+ }
++
++#endif
+ 
+ static dbus_bool_t
+ _dbus_set_fd_nonblocking (int             fd,
+@@ -3880,6 +3938,7 @@
+  * @param error error return
+  * @returns #FALSE on failure (if error is set)
+  */
++#ifndef DBUS_AETHER
+ dbus_bool_t
+ _dbus_socketpair (DBusSocket *fd1,
+                   DBusSocket *fd2,
+@@ -3955,6 +4014,8 @@
+  * @param args arguments for the format string
+  * @returns length of the given format string and args, or -1 if no memory
+  */
++#endif
++
+ int
+ _dbus_printf_string_upper_bound (const char *format,
+                                  va_list     args)
+@@ -4671,6 +4732,13 @@
+                               DBusString  *address,
+                               DBusError   *error)
+ {
++#ifdef DBUS_AETHER
++  *supported = TRUE;
++  if (_dbus_string_append (address, DBUS_SESSION_BUS_CONNECT_ADDRESS))
++    return TRUE;
++  _DBUS_SET_OOM (error);
++  return FALSE;
++#else
+ #ifdef DBUS_ENABLE_LAUNCHD
+   *supported = TRUE;
+   return _dbus_lookup_session_address_launchd (supported, address, error);
+@@ -4688,6 +4756,7 @@
+    * autolaunch: global default; see init_session_address in
+    * dbus/dbus-bus.c. */
+   return TRUE;
++#endif
+ #endif
+ }
+ 
+@@ -4846,6 +4915,7 @@
+  *  @return TRUE when fd passing over this socket is supported
+  *
+  */
++#ifndef DBUS_AETHER
+ dbus_bool_t
+ _dbus_socket_can_pass_unix_fd (DBusSocket fd)
+ {
+@@ -4875,6 +4945,8 @@
+  * Similar to Solaris fdwalk(3), but without the ability to stop iteration,
+  * and may call func for integers that are not actually valid fds.
+  */
++#endif
++
+ static void
+ act_on_fds_3_and_up (void (*func) (int fd))
+ {
+@@ -5051,6 +5123,7 @@
+  * @param address
+  * @param error return location for error code
+  */
++#ifndef DBUS_AETHER
+ dbus_bool_t
+ _dbus_append_address_from_socket (DBusSocket  fd,
+                                   DBusString *address,
+@@ -5148,6 +5221,8 @@
+   return FALSE;
+ }
+ 
++#endif
++
+ int
+ _dbus_save_socket_errno (void)
+ {
+--- a/dbus/dbus-sysdeps-util-unix.c
++++ b/dbus/dbus-sysdeps-util-unix.c
+@@ -50,10 +50,16 @@
+ #ifdef HAVE_SYS_RESOURCE_H
+ #include <sys/resource.h>
+ #endif
++#ifndef DBUS_AETHER
+ #include <grp.h>
++#endif
++#ifndef DBUS_AETHER
+ #include <sys/socket.h>
++#endif
+ #include <dirent.h>
++#ifndef DBUS_AETHER
+ #include <sys/un.h>
++#endif
+ 
+ #ifdef HAVE_SYS_PRCTL_H
+ #include <sys/prctl.h>
+@@ -88,6 +94,11 @@
+                      DBusError        *error,
+                      dbus_bool_t       keep_umask)
+ {
++#ifdef DBUS_AETHER
++  dbus_set_error_const (error, DBUS_ERROR_NOT_SUPPORTED,
++                        "Run the Aether D-Bus daemon in the foreground");
++  return FALSE;
++#else
+   const char *s;
+   pid_t child_pid;
+   DBusEnsureStandardFdsFlags flags;
+@@ -164,6 +175,7 @@
+     }
+   
+   return TRUE;
++#endif
+ }
+ 
+ 
+@@ -333,6 +345,11 @@
+ _dbus_change_to_daemon_user  (const char    *user,
+                               DBusError     *error)
+ {
++#ifdef DBUS_AETHER
++  dbus_set_error_const (error, DBUS_ERROR_NOT_SUPPORTED,
++                        "Start the Aether D-Bus daemon with the intended identity");
++  return FALSE;
++#else
+   dbus_uid_t uid;
+   dbus_gid_t gid;
+   DBusString u;
+@@ -378,6 +395,7 @@
+     }
+ 
+   return TRUE;
++#endif
+ }
+ #endif /* !HAVE_LIBAUDIT */
+ 
+@@ -740,6 +758,7 @@
+   dbus_free (iter);
+ }
+ 
++#ifndef DBUS_AETHER
+ static dbus_bool_t
+ fill_user_info_from_group (struct group  *g,
+                            DBusGroupInfo *info,
+@@ -760,6 +779,8 @@
+ 
+   return TRUE;
+ }
++
++#endif
+ 
+ static dbus_bool_t
+ fill_group_info (DBusGroupInfo    *info,
+@@ -767,6 +788,11 @@
+                  const DBusString *groupname,
+                  DBusError        *error)
+ {
++#ifdef DBUS_AETHER
++  dbus_set_error_const (error, DBUS_ERROR_NOT_SUPPORTED,
++                        "Named group lookup is unavailable");
++  return FALSE;
++#else
+   const char *group_c_str;
+ 
+   _dbus_assert (groupname != NULL || gid != DBUS_GID_UNSET);
+@@ -869,6 +895,7 @@
+       }
+   }
+ #endif  /* ! HAVE_GETPWNAM_R */
++#endif
+ }
+ 
+ /**
+--- a/dbus/dbus-server.c
++++ b/dbus/dbus-server.c
+@@ -527,9 +527,11 @@
+                                    DBusServer      **server_p,
+                                    DBusError        *error);
+ } listen_funcs[] = {
+-  { _dbus_server_listen_socket }
+-  , { _dbus_server_listen_unix_socket }
+-  , { _dbus_server_listen_platform_specific }
++#ifndef DBUS_AETHER
++  { _dbus_server_listen_socket },
++  { _dbus_server_listen_unix_socket },
++#endif
++  { _dbus_server_listen_platform_specific }
+ #ifdef DBUS_ENABLE_EMBEDDED_TESTS
+   , { _dbus_server_listen_debug_pipe }
+ #endif
+--- a/dbus/dbus-transport.c
++++ b/dbus/dbus-transport.c
+@@ -349,10 +349,12 @@
+                                     DBusTransport   **transport_p,
+                                     DBusError        *error);
+ } open_funcs[] = {
++#ifndef DBUS_AETHER
+   { _dbus_transport_open_socket },
+   { _dbus_transport_open_unix_socket },
+ #ifndef _WIN32
+   { _dbus_transport_open_unixexec },
++#endif
+ #endif
+   { _dbus_transport_open_platform_specific },
+   { _dbus_transport_open_autolaunch }
+@@ -915,7 +917,7 @@
+   if (transport->disconnected)
+     return TRUE;
+ 
+-  if (dbus_watch_get_socket (watch) < 0)
++  if (!_dbus_pollable_is_valid (_dbus_watch_get_pollable (watch)))
+     {
+       _dbus_warn_check_failed ("Tried to handle an invalidated watch; this watch should have been removed");
+       return TRUE;
+--- a/dbus/dbus-sysdeps.c
++++ b/dbus/dbus-sysdeps.c
+@@ -62,7 +62,7 @@
+ 
+ #ifdef DBUS_WIN
+ #include "dbus-sockets-win.h"
+-#else
++#elif !defined(DBUS_AETHER)
+ #include <arpa/inet.h>
+ #include <netinet/in.h>
+ #include <sys/socket.h>
+@@ -758,6 +758,7 @@
+  * @param port Used to return the port number, or NULL to ignore
+  * @returns #FALSE with errno set if the address family was not understood
+  */
++#ifndef DBUS_AETHER
+ dbus_bool_t
+ _dbus_inet_sockaddr_to_string (const void *sockaddr_pointer,
+                                size_t len,
+@@ -872,6 +873,8 @@
+                       _dbus_strerror (saved_errno));
+     }
+ }
++
++#endif
+ 
+ void
+ _dbus_combine_tcp_errors (DBusList **sources,
+--- a/dbus/dbus-server-socket.c
++++ b/dbus/dbus-server-socket.c
+@@ -416,6 +416,7 @@
+  * @param use_nonce whether to use a nonce for low-level authentication (nonce-tcp transport) or not (tcp transport)
+  * @returns the new server, or #NULL on failure.
+  */
++#ifndef DBUS_AETHER
+ DBusServer*
+ _dbus_server_new_for_tcp_socket (const char     *host,
+                                  const char     *bind,
+@@ -882,3 +883,5 @@
+ 
+ 
+ /** @} */
++
++#endif
+--- a/dbus/dbus-transport-socket.c
++++ b/dbus/dbus-transport-socket.c
+@@ -1263,11 +1263,15 @@
+ socket_get_socket_fd (DBusTransport *transport,
+                       DBusSocket    *fd_p)
+ {
++#ifdef DBUS_AETHER
++  return FALSE;
++#else
+   DBusTransportSocket *socket_transport = (DBusTransportSocket*) transport;
+   
+   *fd_p = socket_transport->fd;
+   
+   return TRUE;
++#endif
+ }
+ 
+ static const DBusTransportVTable socket_vtable = {
+@@ -1375,6 +1379,7 @@
+  * @param error location to store reason for failure.
+  * @returns a new transport, or #NULL on failure.
+  */
++#ifndef DBUS_AETHER
+ DBusTransport*
+ _dbus_transport_new_for_tcp_socket (const char     *host,
+                                     const char     *port,
+@@ -1643,3 +1648,5 @@
+ }
+ 
+ /** @} */
++
++#endif
+--- a/tools/dbus-print-message.c
++++ b/tools/dbus-print-message.c
+@@ -24,7 +24,7 @@
+ #include <config.h>
+ #include "dbus-print-message.h"
+ 
+-#ifdef DBUS_UNIX
++#if defined(DBUS_UNIX) && !defined(DBUS_AETHER)
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <sys/socket.h>
+@@ -164,7 +164,7 @@
+     }
+ }
+ 
+-#ifdef DBUS_UNIX
++#if defined(DBUS_UNIX) && !defined(DBUS_AETHER)
+ static void
+ print_fd (int fd, int depth)
+ {
+@@ -504,7 +504,7 @@
+             break;
+           }
+ 
+-#ifdef DBUS_UNIX
++#if defined(DBUS_UNIX) && !defined(DBUS_AETHER)
+         case DBUS_TYPE_UNIX_FD:
+           {
+             int fd;
+--- a/bus/main.c
++++ b/bus/main.c
+@@ -54,7 +54,7 @@
+ #include <dbus/dbus-sysdeps-win.h>
+ #endif
+ 
+-#ifdef DBUS_UNIX
++#if defined(DBUS_UNIX) && !defined(DBUS_AETHER)
+ 
+ /* Despite its name and its unidirectional nature, this is actually
+  * a socket pair. */
+@@ -268,7 +268,7 @@
+     }
+ }
+ 
+-#ifdef DBUS_UNIX
++#if defined(DBUS_UNIX) && !defined(DBUS_AETHER)
+ static dbus_bool_t
+ handle_reload_watch (DBusWatch    *watch,
+ 		     unsigned int  flags,
+@@ -733,7 +733,7 @@
+    * print_pid_pipe
+    */
+ 
+-#ifdef DBUS_UNIX
++#if defined(DBUS_UNIX) && !defined(DBUS_AETHER)
+   setup_reload_pipe (bus_context_get_loop (context));
+ 
+   /* POSIX signals are Unix-specific, and _dbus_set_signal_handler is
+--- a/dbus/dbus-watch.c
++++ b/dbus/dbus-watch.c
+@@ -572,7 +572,9 @@
+    * which it has, and the transport should provide the
+    * appropriate watch type)
+    */
+-#ifdef DBUS_UNIX
++#ifdef DBUS_AETHER
++  return -1;
++#elif defined(DBUS_UNIX)
+   return watch->fd;
+ #else
+   return dbus_watch_get_socket( watch );
+@@ -596,7 +598,9 @@
+ {
+   _dbus_return_val_if_fail (watch != NULL, -1);
+ 
+-#ifdef DBUS_UNIX
++#ifdef DBUS_AETHER
++  return -1;
++#elif defined(DBUS_UNIX)
+   return watch->fd;
+ #else
+   return _dbus_socket_get_int (watch->fd);
+--- a/bus/bus.c
++++ b/bus/bus.c
+@@ -697,7 +697,7 @@
+ static void
+ raise_file_descriptor_limit (BusContext      *context)
+ {
+-#ifdef DBUS_UNIX
++#if defined(DBUS_UNIX) && !defined(DBUS_AETHER)
+   DBusError error = DBUS_ERROR_INIT;
+ 
+   /* we only do this once */

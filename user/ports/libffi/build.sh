@@ -36,4 +36,16 @@ pool_drain
 rm -f "$out/lib/libffi-call.a"
 "$AETHER_AR" rcs "$out/lib/libffi-call.a" $objects
 cp ffi.h ffitarget.h "$out/include/"
+mkdir -p "$out/lib/pkgconfig"
+cat > "$out/lib/pkgconfig/libffi.pc" <<'PC'
+prefix=/usr
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: libffi
+Description: Foreign Function Interface library
+Version: 3.8.3
+Libs: -L${libdir} -lffi-call
+Cflags: -I${includedir}
+PC
 license LICENSE

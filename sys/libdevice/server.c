@@ -73,6 +73,7 @@ static void connect_peer(struct device_server *server, struct device_rpc *rpc,
     } else {
         peer->service = server->context;
         peer->program = c->sender_program;
+        peer->identity = c->sender_identity;
         peer->features = (rpc->arg[1] | rpc->arg[2]) & ops->features;
         peer->tag = ++server->serial;
         peer->reply = reply;

@@ -1,0 +1,15 @@
+--- src/main.cpp
++++ src/main.cpp
+@@ -2,10 +2,12 @@
+ #include "core/application_identity.h"
+ #include "fs/posix_fd.h"
+
++#include <clocale>
+ #include <string_view>
+ #include <vector>
+
+ int main(int argc, char* argv[]) {
++  std::setlocale(LC_ALL, "");
+   setApplicationIdentity({.name = "luciole", .envPrefix = "LUCIOLE"});
+   luciole::raiseFileDescriptorLimit();
+   std::vector<std::string_view> args;

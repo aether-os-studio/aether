@@ -2,6 +2,7 @@
 #define AETHER_IPC_H
 
 #include <aether/types.h>
+#include <aether/thread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -12,6 +13,7 @@
 #define AETHER_COMPLETION_MEMORY 1U
 #define AETHER_COMPLETION_CHANNEL 2U
 #define AETHER_COMPLETION_GUARD 4U
+#define AETHER_COMPLETION_THREAD 8U
 #define AETHER_QUEUE_MAX_WATCHERS 64U
 #define AETHER_QUEUE_MAX_WATCH_GRAPH_EDGES 128U
 #define AETHER_WAIT_FOREVER UINT64_MAX
@@ -57,6 +59,7 @@ struct aether_completion {
     uint64_t tag;
     uint64_t sender_thread;
     uint64_t sender_program;
+    struct aether_identity sender_identity;
 };
 
 struct aether_queue_header {
@@ -74,6 +77,7 @@ struct aether_queue_header {
     uint64_t fast_tag;
     uint64_t fast_sender_thread;
     uint64_t fast_sender_program;
+    struct aether_identity fast_sender_identity;
     _Atomic uint32_t fast_state;
     uint32_t fast_capacity;
     _Atomic uint32_t fast_closed;

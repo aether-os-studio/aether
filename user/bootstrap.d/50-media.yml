@@ -1,4 +1,182 @@
 packages:
+  - name: luciole
+    labels: [config-LUCIOLE]
+    architecture: "@OPTION:arch@"
+    from_source: luciole
+    pkgs_required: ["glib", "wayland", "wayland-protocols", "libxml2", "curl", "xz", "libarchive", "harfbuzz", "pango", "fribidi", "gdk-pixbuf", "tomlplusplus", "nlohmann-json", "acl", "stb", "cairo", "fontconfig", "freetype", "libpng", "libcxx", "mesa"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "luciole"]
+  - name: libxml2
+    labels: [config-LIBXML2]
+    architecture: "@OPTION:arch@"
+    from_source: libxml2
+    pkgs_required: ["zlib", "xz"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "libxml2"]
+  - name: curl
+    labels: [config-CURL]
+    architecture: "@OPTION:arch@"
+    from_source: curl
+    pkgs_required: ["aether-libport", "zlib"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "curl"]
+  - name: xz
+    labels: [config-XZ]
+    architecture: "@OPTION:arch@"
+    from_source: xz
+    pkgs_required: ["aether-libport"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "xz"]
+  - name: libarchive
+    labels: [config-LIBARCHIVE]
+    architecture: "@OPTION:arch@"
+    from_source: libarchive
+    pkgs_required: ["aether-libport", "xz", "zlib"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "libarchive"]
+  - name: harfbuzz
+    labels: [config-LUCIOLE]
+    architecture: "@OPTION:arch@"
+    from_source: harfbuzz
+    pkgs_required: ["freetype", "glib"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "harfbuzz"]
+  - name: pango
+    labels: [config-LUCIOLE]
+    architecture: "@OPTION:arch@"
+    from_source: pango
+    pkgs_required: ["harfbuzz", "cairo", "fontconfig", "glib", "fribidi"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "pango"]
+  - name: fribidi
+    labels: [config-LUCIOLE]
+    architecture: "@OPTION:arch@"
+    from_source: fribidi
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "fribidi"]
+  - name: gdk-pixbuf
+    labels: [config-LUCIOLE]
+    architecture: "@OPTION:arch@"
+    from_source: gdk-pixbuf
+    pkgs_required: ["glib", "libpng"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "gdk-pixbuf"]
+  - name: tomlplusplus
+    labels: [config-LUCIOLE]
+    architecture: "@OPTION:arch@"
+    from_source: tomlplusplus
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "tomlplusplus"]
+  - name: nlohmann-json
+    labels: [config-LUCIOLE]
+    architecture: "@OPTION:arch@"
+    from_source: nlohmann-json
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "nlohmann-json"]
+  - name: acl
+    labels: [config-ACL]
+    architecture: "@OPTION:arch@"
+    from_source: acl
+    pkgs_required: ["aether-libport"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "acl"]
+  - name: stb
+    labels: [config-LUCIOLE]
+    architecture: "@OPTION:arch@"
+    from_source: stb
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "stb"]
   - name: aether-libm
     labels: [config-PORTS]
     architecture: "@OPTION:arch@"
@@ -14,7 +192,7 @@ packages:
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-media.sh", "musl"]
   - name: aether-libffi
-    labels: [config-WAYLAND]
+    labels: [config-LIBFFI]
     architecture: "@OPTION:arch@"
     from_source: libffi
     pkgs_required: ["aether-libport"]
@@ -215,7 +393,7 @@ packages:
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-media.sh", "compiler-rt"]
   - name: zlib
-    labels: [config-WESTON]
+    labels: [config-ZLIB]
     architecture: "@OPTION:arch@"
     from_source: zlib
     pkgs_required: ["aether-libport"]
@@ -257,7 +435,7 @@ packages:
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-media.sh", "freetype"]
   - name: expat
-    labels: [config-WESTON]
+    labels: [config-EXPAT]
     architecture: "@OPTION:arch@"
     from_source: expat
     pkgs_required: ["aether-libm"]
@@ -270,6 +448,48 @@ packages:
           AETHER_BUILD: "@THIS_BUILD_DIR@"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-media.sh", "expat"]
+  - name: dbus
+    labels: [config-DBUS]
+    architecture: "@OPTION:arch@"
+    from_source: dbus
+    pkgs_required: ["aether-libport", "expat"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "dbus"]
+  - name: iconv
+    labels: [config-GLIB]
+    architecture: "@OPTION:arch@"
+    from_source: musl
+    pkgs_required: ["aether-libport"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "iconv"]
+  - name: glib
+    labels: [config-GLIB]
+    architecture: "@OPTION:arch@"
+    from_source: glib
+    pkgs_required: ["aether-libm", "aether-libffi", "iconv", "zlib", "dbus"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          AETHER_SYSROOT: "@SYSROOT_DIR@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-media.sh", "glib"]
   - name: fontconfig
     labels: [config-WESTON]
     architecture: "@OPTION:arch@"
@@ -329,7 +549,7 @@ packages:
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-media.sh", "adwaita-cursors"]
   - name: libcxx
-    labels: [config-WESTON, x86_64-only]
+    labels: [config-LIBCXX, x86_64-only]
     architecture: "@OPTION:arch@"
     from_source: libcxx
     sources_required: ["libcxxabi"]

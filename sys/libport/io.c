@@ -19,6 +19,16 @@
 #include <sys/ioctl.h>
 #include <sys/param.h>
 #include <sys/stat.h>
+#include <sys/select.h>
+#include <sys/vfs.h>
+#include <sys/statvfs.h>
+#include <linux/fs.h>
+#include <linux/magic.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <aether/ambus.h>
+#include <native-net/net.h>
 
 #define PIPE_CAPACITY (64 * 1024)
 
@@ -29,6 +39,7 @@ enum kind {
     DISCARD,
     REGULAR,
     DIRECTORY,
+    PATH,
     PIPE_SOURCE,
     PIPE_SINK,
     PTY_MASTER,
@@ -39,11 +50,14 @@ enum kind {
     EVENT,
     TIMER,
     WATCH,
-    ZERO
+    ZERO,
+    NETWORK
 };
 struct record {
     int fd, flags;
     enum kind kind;
+    int protocol;
+    bool listening;
     uint64_t id;
     aether_handle_t state, data, guard;
     size_t mapped;
@@ -94,6 +108,9 @@ struct slot {
     size_t length;
 };
 
+static struct slot *lookup(int fd);
+static int install(struct record record);
+
 static void remove_edge(struct edge *e) {
     if ((*e->prev = e->next))
         e->next->prev = e->prev;
@@ -118,9 +135,493 @@ static struct slot *slots;
 static struct ulock slots_lock = ULOCK_INITIALIZER;
 static char *cwd;
 static mode_t creation_mask = 0022;
-static struct device_session console, tree;
+static struct device_session console;
+static struct native_net network;
+static struct ulock network_lock = ULOCK_INITIALIZER;
+static int network_status;
+static void port_socket_address_encode(const struct sockaddr *address,
+                                       socklen_t length,
+                                       struct aether_net_address *native);
+static void port_socket_address_decode(const struct aether_net_address *native,
+                                       struct sockaddr *address,
+                                       socklen_t *length);
 static struct device_lane *input, *output;
 static bool terminal_reader;
+
+static void network_event(const struct aether_net_control *event) {
+    (void)event;
+}
+
+static int connect_network(void) {
+    ulock_lock(&network_lock);
+    if (!network.channel && !network_status) {
+        network.event = network_event;
+        network.complete = network_event;
+        network_status =
+            native_net_open(&network, aether_entry_bootstrap()->endpoint,
+                            AETHER_NET_TRANSFER_MAX);
+    }
+    int status = network_status;
+    ulock_unlock(&network_lock);
+    return status ? port_status(status) : 0;
+}
+
+int port_socket_request(int fd, struct aether_net_control *request) {
+    struct slot *slot = lookup(fd);
+    if (!slot || slot->r.kind != NETWORK)
+        return port_error(EBADF);
+    if (connect_network())
+        return -1;
+    ulock_lock(&network_lock);
+    request->socket = slot->r.id;
+    int status = native_net_call(&network, request, 0, 0, 0);
+    ulock_unlock(&network_lock);
+    return status ? port_status(status) : 0;
+}
+
+int port_socket_control(struct aether_net_control *request, void *data,
+                        size_t length, bool output) {
+    if (connect_network())
+        return -1;
+    if (length > network.size)
+        return port_error(EMSGSIZE);
+    ulock_lock(&network_lock);
+    if (!output && length)
+        memcpy(network.bytes, data, length);
+    int status = native_net_call(&network, request, length ? network.memory : 0,
+                                 0, length);
+    if (!status && output && length)
+        memcpy(data, network.bytes, request->length);
+    ulock_unlock(&network_lock);
+    return status ? port_status(status) : 0;
+}
+
+int port_resolve_name(const char *name, int family,
+                      struct aether_net_address **addresses, size_t *count) {
+    if (!name || !addresses || !count ||
+        (family != AF_UNSPEC && family != AF_INET && family != AF_INET6))
+        return port_error(EINVAL);
+    *addresses = NULL;
+    *count = 0;
+    size_t length = strlen(name) + 1;
+    if (length > 256)
+        return port_error(EINVAL);
+    if (connect_network())
+        return -1;
+    if (length > network.size)
+        return port_error(EMSGSIZE);
+    ulock_lock(&network_lock);
+    memcpy(network.bytes, name, length);
+    struct aether_net_control request = {.operation = AETHER_NET_RESOLVE,
+                                         .length = (uint32_t)length,
+                                         .value = (uint32_t)family};
+    int status =
+        native_net_call(&network, &request, network.memory, 0, network.size);
+    if (!status &&
+        (request.length > network.size ||
+         request.length % sizeof(struct aether_net_address) != 0 ||
+         request.value != request.length / sizeof(struct aether_net_address)))
+        status = AETHER_FAULT;
+    if (!status && request.value != 0) {
+        size_t bytes = request.value * sizeof(struct aether_net_address);
+        *addresses = malloc(bytes);
+        if (!*addresses)
+            status = AETHER_NO_MEMORY;
+        else {
+            memcpy(*addresses, network.bytes, bytes);
+            *count = request.value;
+        }
+    }
+    ulock_unlock(&network_lock);
+    if (status) {
+        free(*addresses);
+        *addresses = NULL;
+        return port_status(status);
+    }
+    return 0;
+}
+
+int port_network_interfaces(struct aether_net_interface **interfaces,
+                            size_t *count) {
+    if (!interfaces || !count)
+        return port_error(EINVAL);
+    *interfaces = NULL;
+    *count = 0;
+    if (connect_network())
+        return -1;
+    ulock_lock(&network_lock);
+    struct aether_net_control request = {.operation = AETHER_NET_INTERFACES};
+    int status =
+        native_net_call(&network, &request, network.memory, 0, network.size);
+    if (!status &&
+        (request.length > network.size ||
+         request.length % sizeof(struct aether_net_interface) != 0 ||
+         request.value != request.length / sizeof(struct aether_net_interface)))
+        status = AETHER_FAULT;
+    if (!status && request.value != 0) {
+        size_t bytes = request.value * sizeof(struct aether_net_interface);
+        *interfaces = malloc(bytes);
+        if (!*interfaces)
+            status = AETHER_NO_MEMORY;
+        else {
+            memcpy(*interfaces, network.bytes, bytes);
+            *count = request.value;
+        }
+    }
+    ulock_unlock(&network_lock);
+    if (status) {
+        free(*interfaces);
+        *interfaces = NULL;
+        return port_status(status);
+    }
+    return 0;
+}
+
+int port_dns_query(const unsigned char *query, size_t query_length,
+                   unsigned char *answer, size_t answer_capacity,
+                   size_t *answer_length) {
+    if (!query || !answer || !answer_length || query_length == 0 ||
+        query_length > UINT32_MAX)
+        return port_error(EINVAL);
+    *answer_length = 0;
+    if (connect_network())
+        return -1;
+    if (query_length > network.size)
+        return port_error(EMSGSIZE);
+    ulock_lock(&network_lock);
+    memcpy(network.bytes, query, query_length);
+    struct aether_net_control request = {.operation = AETHER_NET_DNS_QUERY,
+                                         .length = (uint32_t)query_length};
+    int status =
+        native_net_call(&network, &request, network.memory, 0, network.size);
+    if (!status && request.length > network.size)
+        status = AETHER_FAULT;
+    if (!status && request.length > answer_capacity)
+        status = AETHER_NO_SPACE;
+    if (!status) {
+        memcpy(answer, network.bytes, request.length);
+        *answer_length = request.length;
+    }
+    ulock_unlock(&network_lock);
+    return status ? port_status(status) : 0;
+}
+
+int port_socket_adopt(uint64_t socket, int family, int type) {
+    if (!socket)
+        return port_error(EBADF);
+    return install((struct record){.kind = NETWORK,
+                                   .flags = O_RDWR,
+                                   .protocol = type,
+                                   .id = socket,
+                                   .mapped = (size_t)family});
+}
+
+static void port_socket_address_encode(const struct sockaddr *address,
+                                       socklen_t length,
+                                       struct aether_net_address *native) {
+    memset(native, 0, sizeof(*native));
+    native->family = (uint16_t)address->sa_family;
+    if (native->family == AF_INET && length >= sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *in = (const void *)address;
+        native->port = in->sin_port;
+        memcpy(native->bytes, &in->sin_addr, sizeof(in->sin_addr));
+    } else if (native->family == AF_INET6 &&
+               length >= sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *in6 = (const void *)address;
+        native->port = in6->sin6_port;
+        native->scope = in6->sin6_scope_id;
+        memcpy(native->bytes, &in6->sin6_addr, sizeof(in6->sin6_addr));
+    }
+}
+
+static void port_socket_address_decode(const struct aether_net_address *native,
+                                       struct sockaddr *address,
+                                       socklen_t *length) {
+    size_t size = native->family == AF_INET    ? sizeof(struct sockaddr_in)
+                  : native->family == AF_INET6 ? sizeof(struct sockaddr_in6)
+                                               : 0;
+    if (!size)
+        return;
+    socklen_t available = *length;
+    *length = (socklen_t)size;
+    memset(address, 0, available < size ? available : size);
+    if (native->family == AF_INET && available >= size) {
+        struct sockaddr_in *in = (void *)address;
+        in->sin_family = AF_INET;
+        in->sin_port = native->port;
+        memcpy(&in->sin_addr, native->bytes, sizeof(in->sin_addr));
+    } else if (native->family == AF_INET6 && available >= size) {
+        struct sockaddr_in6 *in6 = (void *)address;
+        in6->sin6_family = AF_INET6;
+        in6->sin6_port = native->port;
+        in6->sin6_scope_id = native->scope;
+        memcpy(&in6->sin6_addr, native->bytes, sizeof(in6->sin6_addr));
+    }
+}
+
+static int port_socket_address_request(int fd, uint32_t peer,
+                                       struct sockaddr *address,
+                                       socklen_t *length) {
+    struct aether_net_control request = {.operation = AETHER_NET_ADDRESS,
+                                         .value = peer};
+    int status = port_socket_request(fd, &request);
+    if (!status && address && length)
+        port_socket_address_decode(&request.address, address, length);
+    return status;
+}
+
+int socket(int family, int type, int protocol) {
+    int socket_flags = type & (SOCK_CLOEXEC | SOCK_NONBLOCK);
+    type &= ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if (socket_flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK))
+        return port_error(EINVAL);
+    int fd = port_socket_create(family, type, protocol);
+    if (fd >= 0) {
+        struct slot *slot = lookup(fd);
+        if (slot) {
+            if (socket_flags & SOCK_CLOEXEC)
+                slot->r.flags |= O_CLOEXEC;
+            if (socket_flags & SOCK_NONBLOCK)
+                slot->r.flags |= O_NONBLOCK;
+        }
+    }
+    return fd;
+}
+
+int bind(int fd, const struct sockaddr *address, socklen_t length) {
+    if (!address ||
+        (address->sa_family == AF_INET    ? length < sizeof(struct sockaddr_in)
+         : address->sa_family == AF_INET6 ? length < sizeof(struct sockaddr_in6)
+                                          : true))
+        return port_error(EINVAL);
+    struct aether_net_control request = {.operation = AETHER_NET_BIND};
+    port_socket_address_encode(address, length, &request.address);
+    return port_socket_request(fd, &request);
+}
+
+int connect(int fd, const struct sockaddr *address, socklen_t length) {
+    if (!address ||
+        (address->sa_family == AF_INET    ? length < sizeof(struct sockaddr_in)
+         : address->sa_family == AF_INET6 ? length < sizeof(struct sockaddr_in6)
+                                          : true))
+        return port_error(EINVAL);
+    struct aether_net_control request = {.operation = AETHER_NET_CONNECT};
+    port_socket_address_encode(address, length, &request.address);
+    return port_socket_request(fd, &request);
+}
+
+int listen(int fd, int backlog) {
+    if (backlog < 0)
+        return port_error(EINVAL);
+    int status = port_socket_request(
+        fd, &(struct aether_net_control){.operation = AETHER_NET_LISTEN,
+                                         .value = (uint32_t)backlog});
+    if (!status) {
+        struct slot *slot = lookup(fd);
+        if (slot)
+            slot->r.listening = true;
+    }
+    return status;
+}
+
+int accept4(int fd, struct sockaddr *address, socklen_t *length, int flags) {
+    if (flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK))
+        return port_error(EINVAL);
+    struct aether_net_control request = {.operation = AETHER_NET_ACCEPT};
+    int status = port_socket_request(fd, &request);
+    if (status)
+        return -1;
+    int accepted =
+        port_socket_adopt(request.socket, request.address.family, SOCK_STREAM);
+    if (accepted < 0)
+        return accepted;
+    struct slot *slot = lookup(accepted);
+    if (slot) {
+        if (flags & SOCK_CLOEXEC)
+            slot->r.flags |= O_CLOEXEC;
+        if (flags & SOCK_NONBLOCK)
+            slot->r.flags |= O_NONBLOCK;
+    }
+    if (address && length)
+        port_socket_address_decode(&request.address, address, length);
+    return accepted;
+}
+
+int accept(int fd, struct sockaddr *address, socklen_t *length) {
+    return accept4(fd, address, length, 0);
+}
+
+int getsockname(int fd, struct sockaddr *address, socklen_t *length) {
+    return port_socket_address_request(fd, 0, address, length);
+}
+
+int getpeername(int fd, struct sockaddr *address, socklen_t *length) {
+    return port_socket_address_request(fd, 1, address, length);
+}
+
+int shutdown(int fd, int how) {
+    if (how < SHUT_RD || how > SHUT_RDWR)
+        return port_error(EINVAL);
+    return port_socket_request(
+        fd, &(struct aether_net_control){.operation = AETHER_NET_SHUTDOWN,
+                                         .value = (uint32_t)how});
+}
+
+int setsockopt(int fd, int level, int option, const void *value,
+               socklen_t length) {
+    if (!value || length < sizeof(int))
+        return port_error(EINVAL);
+    if (level != SOL_SOCKET && level != IPPROTO_TCP)
+        return port_error(ENOPROTOOPT);
+    int enabled;
+    memcpy(&enabled, value, sizeof(enabled));
+    if (option != SO_REUSEADDR && option != SO_KEEPALIVE &&
+        !(level == IPPROTO_TCP && option == TCP_NODELAY))
+        return port_error(ENOPROTOOPT);
+    return port_socket_request(
+        fd, &(struct aether_net_control){.operation = AETHER_NET_OPTION,
+                                         .value = (uint32_t)option,
+                                         .flags = enabled != 0});
+}
+
+int getsockopt(int fd, int level, int option, void *value, socklen_t *length) {
+    if (!value || !length || *length < sizeof(int) || level != SOL_SOCKET)
+        return port_error(EINVAL);
+    struct slot *slot = lookup(fd);
+    if (!slot || slot->r.kind != NETWORK)
+        return port_error(EBADF);
+    if (option == SO_TYPE || option == SO_DOMAIN || option == SO_ACCEPTCONN) {
+        int result = option == SO_TYPE     ? slot->r.protocol
+                     : option == SO_DOMAIN ? (int)slot->r.mapped
+                                           : slot->r.listening;
+        memcpy(value, &result, sizeof(result));
+        *length = sizeof(result);
+        return 0;
+    }
+    struct aether_net_control request = {.operation = AETHER_NET_GET_OPTION,
+                                         .value = (uint32_t)option};
+    if (option == SO_ERROR) {
+        request.operation = AETHER_NET_STATUS;
+        request.flags = 1;
+    } else
+        return port_error(ENOPROTOOPT);
+    int status = port_socket_request(fd, &request);
+    if (status)
+        return status;
+    int result = (int)request.flags;
+    memcpy(value, &result, sizeof(result));
+    *length = sizeof(result);
+    return 0;
+}
+
+ssize_t sendto(int fd, const void *buffer, size_t length, int flags,
+               const struct sockaddr *address, socklen_t address_length) {
+    (void)address_length;
+    if (flags & ~(MSG_NOSIGNAL | MSG_DONTWAIT) || address)
+        return port_error(ENOTSUP);
+    return port_socket_transfer(fd, (void *)buffer, length, true, flags);
+}
+
+ssize_t send(int fd, const void *buffer, size_t length, int flags) {
+    return sendto(fd, buffer, length, flags, NULL, 0);
+}
+
+ssize_t recvfrom(int fd, void *buffer, size_t length, int flags,
+                 struct sockaddr *address, socklen_t *address_length) {
+    if (flags & ~(MSG_PEEK | MSG_DONTWAIT))
+        return port_error(ENOTSUP);
+    ssize_t result = port_socket_transfer(fd, buffer, length, false, flags);
+    if (result >= 0 && address && address_length)
+        (void)port_socket_address_request(fd, 1, address, address_length);
+    return result;
+}
+
+ssize_t recv(int fd, void *buffer, size_t length, int flags) {
+    return recvfrom(fd, buffer, length, flags, NULL, NULL);
+}
+
+ssize_t sendmsg(int fd, const struct msghdr *message, int flags) {
+    if (!message || message->msg_name || message->msg_control || flags)
+        return port_error(ENOTSUP);
+    ssize_t total = 0;
+    for (size_t i = 0; i < message->msg_iovlen; ++i) {
+        ssize_t sent = send(fd, message->msg_iov[i].iov_base,
+                            message->msg_iov[i].iov_len, flags);
+        if (sent < 0)
+            return total ? total : sent;
+        total += sent;
+        if ((size_t)sent < message->msg_iov[i].iov_len)
+            break;
+    }
+    return total;
+}
+
+ssize_t recvmsg(int fd, struct msghdr *message, int flags) {
+    if (!message || message->msg_name || message->msg_control || flags)
+        return port_error(ENOTSUP);
+    ssize_t total = 0;
+    for (size_t i = 0; i < message->msg_iovlen; ++i) {
+        ssize_t received = recv(fd, message->msg_iov[i].iov_base,
+                                message->msg_iov[i].iov_len, flags);
+        if (received < 0)
+            return total ? total : received;
+        total += received;
+        if ((size_t)received < message->msg_iov[i].iov_len)
+            break;
+    }
+    return total;
+}
+
+int port_socket_create(int family, int type, int protocol) {
+    if (connect_network())
+        return -1;
+    uint32_t transport;
+    if (type == SOCK_STREAM)
+        transport = AETHER_NET_TCP;
+    else if (type == SOCK_DGRAM)
+        transport = AETHER_NET_UDP;
+    else
+        return port_error(EPROTONOSUPPORT);
+    if ((family != AF_INET && family != AF_INET6) ||
+        (protocol &&
+         protocol != (type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP)))
+        return port_error(EAFNOSUPPORT);
+    struct aether_net_control request = {.operation = AETHER_NET_CREATE,
+                                         .address.family = (uint16_t)family,
+                                         .value = transport};
+    ulock_lock(&network_lock);
+    int status = native_net_call(&network, &request, 0, 0, 0);
+    ulock_unlock(&network_lock);
+    if (status)
+        return port_status(status);
+    return port_socket_adopt(request.socket, family, type);
+}
+
+ssize_t port_socket_transfer(int fd, void *data, size_t length, bool writing,
+                             int flags) {
+    struct slot *slot = lookup(fd);
+    if (!slot || slot->r.kind != NETWORK)
+        return port_error(EBADF);
+    if (connect_network())
+        return -1;
+    size_t capacity = length < network.size ? length : network.size;
+    if (!capacity)
+        return 0;
+    ulock_lock(&network_lock);
+    if (writing)
+        memcpy(network.bytes, data, capacity);
+    struct aether_net_control request = {
+        .operation = writing ? AETHER_NET_SEND : AETHER_NET_RECEIVE,
+        .socket = slot->r.id,
+        .length = (uint32_t)capacity,
+        .flags = !writing && (flags & MSG_PEEK) ? AETHER_NET_PEEK : 0};
+    int status =
+        native_net_call(&network, &request, network.memory, 0, capacity);
+    if (!status && !writing)
+        memcpy(data, network.bytes, request.length);
+    ulock_unlock(&network_lock);
+    return status ? port_status(status) : (ssize_t)request.length;
+}
 
 static int connect_console(void) {
     if (console.channel)
@@ -137,13 +638,6 @@ static int connect_console(void) {
     if (status)
         device_disconnect(&console);
     return port_status(status);
-}
-
-struct device_session *port_tree(void) {
-    if (!tree.channel)
-        port_status(tree_connect(&tree, aether_entry_bootstrap()->endpoint,
-                                 "fs/root", 0));
-    return &tree;
 }
 
 static uint32_t input_mode = TTY_DEFAULT;
@@ -270,6 +764,24 @@ static void release(struct slot *s) {
         return;
     if (s->r.kind == WATCH)
         clear_list(&s->cache);
+    if (s->r.kind == NETWORK && network.channel) {
+        bool last_socket = true;
+        ulock_lock(&slots_lock);
+        for (struct slot *other = slots; other; other = other->next) {
+            if (other->r.kind == NETWORK && other->r.id == s->r.id) {
+                last_socket = false;
+                break;
+            }
+        }
+        ulock_unlock(&slots_lock);
+        if (last_socket) {
+            struct aether_net_control request = {.operation = AETHER_NET_CLOSE,
+                                                 .socket = s->r.id};
+            ulock_lock(&network_lock);
+            (void)native_net_call(&network, &request, 0, 0, 0);
+            ulock_unlock(&network_lock);
+        }
+    }
     if (s->channel)
         port_destroy_channel(s->channel);
     if (s->shared)
@@ -603,7 +1115,7 @@ void port_close_all(void) {
     while (slots)
         close(slots->r.fd);
     device_disconnect(&console);
-    device_disconnect(&tree);
+    port_tree_close();
     free(cwd);
     cwd = NULL;
 }
@@ -611,7 +1123,7 @@ void port_close_all(void) {
 void port_fork_child(void) {
     ulock_init(&slots_lock);
     aether_channel_fork_child();
-    device_abandon(&tree);
+    port_tree_fork_child();
     device_abandon(&console);
     input = output = NULL;
     terminal_reader = false;
@@ -1553,6 +2065,26 @@ static int wait_ready(struct wait_item *items, nfds_t count, uint64_t deadline,
                         wake = t->deadline;
                 }
                 ulock_unlock(&t->lock);
+            } else if (s->r.kind == NETWORK) {
+                struct aether_net_control request = {
+                    .operation = AETHER_NET_STATUS, .socket = s->r.id};
+                ulock_lock(&network_lock);
+                int status = network.channel
+                                 ? native_net_call(&network, &request, 0, 0, 0)
+                                 : AETHER_BAD_HANDLE;
+                ulock_unlock(&network_lock);
+                if (status)
+                    fd->revents |= POLLERR;
+                else {
+                    if (request.flags & AETHER_NET_READABLE)
+                        fd->revents |= fd->events & POLLIN;
+                    if (request.flags & AETHER_NET_WRITABLE)
+                        fd->revents |= fd->events & POLLOUT;
+                    if (request.flags & AETHER_NET_ERROR)
+                        fd->revents |= POLLERR;
+                    if (request.flags & AETHER_NET_HANGUP)
+                        fd->revents |= POLLHUP;
+                }
             } else if (terminal_pair(s)) {
                 port_pty_arm(terminal_pair(s), s->r.kind == PTY_MASTER,
                              s->r.mapped, fd, &words[n]);
@@ -1776,12 +2308,45 @@ char *port_path(const char *path) {
 }
 
 static int resolve(const char *path, bool follow, struct tree_info *info) {
+    if (!path)
+        return port_error(EFAULT);
     char *absolute = port_path(path);
     if (!absolute)
         return -1;
     int status = tree_lookup(port_tree(), absolute, follow, info);
     free(absolute);
     return port_status(status);
+}
+
+static int directory_inode(int fd, uint64_t *inode);
+
+static int resolve_at(int directory, const char *path, bool follow,
+                      struct tree_info *info) {
+    if (!path)
+        return port_error(EFAULT);
+    if (directory == AT_FDCWD || path[0] == '/')
+        return resolve(path, follow, info);
+    uint64_t inode;
+    if (directory_inode(directory, &inode))
+        return -1;
+    return port_status(tree_lookup_at(port_tree(), inode, path, follow, info));
+}
+
+static int directory_inode(int fd, uint64_t *inode) {
+    struct slot *slot = lookup(fd);
+    if (!slot)
+        return port_error(EBADF);
+    if ((slot->r.kind != DIRECTORY && slot->r.kind != PATH) || !slot->r.id)
+        return port_error(ENOTDIR);
+    if (slot->r.kind == PATH) {
+        struct tree_info info;
+        if (port_status(tree_describe(port_tree(), slot->r.id, &info)))
+            return -1;
+        if ((info.mode & TREE_KIND) != TREE_DIRECTORY)
+            return port_error(ENOTDIR);
+    }
+    *inode = slot->r.id;
+    return 0;
 }
 
 mode_t umask(mode_t mask) {
@@ -1791,6 +2356,8 @@ mode_t umask(mode_t mask) {
 }
 
 int open(const char *path, int flags, ...) {
+    if (!path)
+        return port_error(EFAULT);
     struct record r = {.flags = flags};
     if (!strcmp(path, "/dev/zero")) {
         if (flags & O_DIRECTORY)
@@ -1838,6 +2405,12 @@ int open(const char *path, int flags, ...) {
         return port_error(EEXIST);
     bool writing = (flags & O_ACCMODE) != O_RDONLY;
     r.id = info.id;
+    if (flags & O_PATH) {
+        if ((flags & O_DIRECTORY) && (info.mode & TREE_KIND) != TREE_DIRECTORY)
+            return port_error(ENOTDIR);
+        r.kind = (info.mode & TREE_KIND) == TREE_DIRECTORY ? DIRECTORY : PATH;
+        return install(r);
+    }
     if ((info.mode & TREE_KIND) == TREE_DIRECTORY) {
         if (writing)
             return port_error(EISDIR);
@@ -1848,16 +2421,106 @@ int open(const char *path, int flags, ...) {
         return port_error(ENOTDIR);
     if ((info.mode & TREE_KIND) == TREE_LINK)
         return port_error(ELOOP);
+    struct device_session *tree = port_tree();
+    int64_t data = tree_map(tree, r.id, writing);
+    if (data < 0) {
+        if ((flags & O_ACCMODE) != O_WRONLY || data != AETHER_DENIED)
+            return port_status((int)data);
+        int status = tree_access(tree, r.id, TREE_WRITE);
+        if (status)
+            return port_status(status);
+        data = 0;
+    }
     if (writing && (flags & O_TRUNC) &&
-        port_status(tree_resize(&tree, r.id, 0)))
+        port_status(tree_resize(tree, r.id, 0))) {
+        if (data)
+            (void)aether_destroy_handle((aether_handle_t)data);
         return -1;
-    int64_t data = tree_map(&tree, r.id, writing);
-    if (data < 0)
-        return port_status((int)data);
+    }
     int64_t state = aether_memory_create_shared(
         AETHER_PAGE_SIZE, AETHER_PROT_READ | AETHER_PROT_WRITE);
     if (state < 0) {
-        (void)aether_destroy_handle((aether_handle_t)data);
+        if (data)
+            (void)aether_destroy_handle((aether_handle_t)data);
+        return port_status((int)state);
+    }
+    r.kind = REGULAR;
+    r.data = (aether_handle_t)data;
+    r.state = (aether_handle_t)state;
+    r.mapped = AETHER_PAGE_SIZE;
+    return install(r);
+}
+
+int openat(int directory, const char *path, int flags, ...) {
+    if (!path)
+        return port_error(EFAULT);
+    if ((flags & O_PATH) && (flags & O_CREAT))
+        return port_error(EINVAL);
+    if (directory == AT_FDCWD || path[0] == '/') {
+        if (!(flags & O_CREAT))
+            return open(path, flags);
+        va_list ap;
+        va_start(ap, flags);
+        unsigned mode = va_arg(ap, unsigned);
+        va_end(ap);
+        return open(path, flags, mode);
+    }
+    struct tree_info info;
+    if (resolve_at(directory, path, !(flags & O_NOFOLLOW), &info)) {
+        if (errno != ENOENT || !(flags & O_CREAT))
+            return -1;
+        va_list ap;
+        va_start(ap, flags);
+        unsigned mode = va_arg(ap, unsigned);
+        va_end(ap);
+        uint64_t inode;
+        if (directory_inode(directory, &inode))
+            return -1;
+        int status = tree_create_at(
+            port_tree(), inode, path,
+            TREE_REGULAR | (mode & 0777 & ~creation_mask), &info);
+        if (status)
+            return port_status(status);
+    } else if ((flags & O_CREAT) && (flags & O_EXCL))
+        return port_error(EEXIST);
+    struct record r = {.flags = flags, .id = info.id};
+    bool writing = (flags & O_ACCMODE) != O_RDONLY;
+    if (flags & O_PATH) {
+        if ((flags & O_DIRECTORY) && (info.mode & TREE_KIND) != TREE_DIRECTORY)
+            return port_error(ENOTDIR);
+        r.kind = (info.mode & TREE_KIND) == TREE_DIRECTORY ? DIRECTORY : PATH;
+        return install(r);
+    }
+    if ((info.mode & TREE_KIND) == TREE_DIRECTORY) {
+        if (writing)
+            return port_error(EISDIR);
+        r.kind = DIRECTORY;
+        return install(r);
+    }
+    if (flags & O_DIRECTORY)
+        return port_error(ENOTDIR);
+    if ((info.mode & TREE_KIND) == TREE_LINK)
+        return port_error(ELOOP);
+    int64_t data = tree_map(port_tree(), r.id, writing);
+    if (data < 0) {
+        if ((flags & O_ACCMODE) != O_WRONLY || data != AETHER_DENIED)
+            return port_status((int)data);
+        int status = tree_access(port_tree(), r.id, TREE_WRITE);
+        if (status)
+            return port_status(status);
+        data = 0;
+    }
+    if (writing && (flags & O_TRUNC) &&
+        port_status(tree_resize(port_tree(), r.id, 0))) {
+        if (data)
+            (void)aether_destroy_handle((aether_handle_t)data);
+        return -1;
+    }
+    int64_t state = aether_memory_create_shared(
+        AETHER_PAGE_SIZE, AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (state < 0) {
+        if (data)
+            (void)aether_destroy_handle((aether_handle_t)data);
         return port_status((int)state);
     }
     r.kind = REGULAR;
@@ -1898,6 +2561,70 @@ ssize_t pread(int fd, void *buffer, size_t bytes, off_t offset) {
     return status ? port_status(status) : (ssize_t)bytes;
 }
 
+ssize_t pwrite(int fd, const void *buffer, size_t bytes, off_t offset) {
+    struct slot *s = lookup(fd);
+    if (!s || (s->r.flags & O_ACCMODE) == O_RDONLY)
+        return port_error(EBADF);
+    if (s->r.kind != MEMORY && s->r.kind != REGULAR)
+        return port_error(ESPIPE);
+    if (offset < 0)
+        return port_error(EINVAL);
+    int status =
+        aether_memory_write(s->r.data, (uint64_t)offset, buffer, bytes);
+    return status ? port_status(status) : (ssize_t)bytes;
+}
+
+ssize_t copy_file_range(int input, off_t *input_offset, int output,
+                        off_t *output_offset, size_t length,
+                        unsigned int flags) {
+    if (flags)
+        return port_error(EINVAL);
+    off_t in = input_offset ? *input_offset : lseek(input, 0, SEEK_CUR);
+    off_t out = output_offset ? *output_offset : lseek(output, 0, SEEK_CUR);
+    if (in < 0 || out < 0)
+        return -1;
+    size_t chunk = length < 65536 ? length : 65536;
+    unsigned char *buffer = malloc(chunk ? chunk : 1);
+    if (!buffer)
+        return port_error(ENOMEM);
+    size_t copied = 0;
+    while (copied < length) {
+        size_t request = length - copied < chunk ? length - copied : chunk;
+        ssize_t read_count = pread(input, buffer, request, in);
+        if (read_count <= 0)
+            break;
+        ssize_t written = pwrite(output, buffer, (size_t)read_count, out);
+        if (written < 0) {
+            copied = copied ? copied : SIZE_MAX;
+            break;
+        }
+        copied += (size_t)written;
+        in += written;
+        out += written;
+        if (written != read_count)
+            break;
+    }
+    free(buffer);
+    if (copied == SIZE_MAX)
+        return -1;
+    if (input_offset)
+        *input_offset = in;
+    if (output_offset)
+        *output_offset = out;
+    return (ssize_t)copied;
+}
+
+int syncfs(int fd) { return fd < 0 ? port_error(EBADF) : 0; }
+
+int sync_file_range(int fd, off_t offset, off_t length, unsigned int flags) {
+    (void)offset;
+    (void)length;
+    (void)flags;
+    return fd < 0 ? port_error(EBADF) : 0;
+}
+
+int fdatasync(int fd) { return fd < 0 ? port_error(EBADF) : 0; }
+
 ssize_t read(int fd, void *buffer, size_t bytes) {
     struct slot *s = lookup(fd);
     if (!s || (s->r.flags & O_ACCMODE) == O_WRONLY)
@@ -1920,6 +2647,8 @@ ssize_t read(int fd, void *buffer, size_t bytes) {
             bytes = SSIZE_MAX;
         memset(buffer, 0, bytes);
         return (ssize_t)bytes;
+    case NETWORK:
+        return port_socket_transfer(fd, buffer, bytes, false, 0);
     case EVENT:
         return counter_transfer(s, buffer, bytes, false);
     case TIMER:
@@ -1956,6 +2685,8 @@ ssize_t write(int fd, const void *buffer, size_t bytes) {
         return pipe_transfer(s, (void *)buffer, bytes);
     case REGULAR:
         return transfer(s, (void *)buffer, bytes, true);
+    case NETWORK:
+        return port_socket_transfer(fd, (void *)buffer, bytes, true, 0);
     default:
         return port_error(EBADF);
     }
@@ -2005,6 +2736,18 @@ int ftruncate(int fd, off_t size) {
     return port_status(tree_resize(port_tree(), s->r.id, (uint64_t)size));
 }
 
+int truncate(const char *path, off_t length) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0)
+        return -1;
+    int result = ftruncate(fd, length);
+    int saved = errno;
+    if (close(fd) < 0 && !result)
+        return -1;
+    errno = saved;
+    return result;
+}
+
 int fsync(int fd) {
     struct slot *s = lookup(fd);
     if (!s)
@@ -2020,6 +2763,8 @@ int fsync(int fd) {
 static void describe(struct stat *st, const struct tree_info *info) {
     *st = (struct stat){.st_ino = info->id,
                         .st_mode = info->mode,
+                        .st_uid = info->owner.uid,
+                        .st_gid = info->owner.gid,
                         .st_nlink = 1,
                         .st_size = (off_t)info->size,
                         .st_blksize = AETHER_PAGE_SIZE,
@@ -2046,6 +2791,140 @@ int lstat(const char *path, struct stat *st) {
     return path_info(path, false, st);
 }
 
+int fstatat(int directory, const char *path, struct stat *st, int flags) {
+    if (!st)
+        return port_error(EFAULT);
+    if (!path)
+        return port_error(EFAULT);
+    if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH))
+        return port_error(EINVAL);
+    if (!*path && (flags & AT_EMPTY_PATH)) {
+        if (directory == AT_FDCWD)
+            return stat(".", st);
+        return fstat(directory, st);
+    }
+    struct tree_info info;
+    if (resolve_at(directory, path, !(flags & AT_SYMLINK_NOFOLLOW), &info))
+        return -1;
+    describe(st, &info);
+    return 0;
+}
+
+int statx(int directory, const char *path, int flags, unsigned int mask,
+          struct statx *result) {
+    const int allowed = AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH |
+                        AT_STATX_SYNC_TYPE;
+    if (!result || (flags & ~allowed) ||
+        (flags & AT_STATX_SYNC_TYPE) == AT_STATX_SYNC_TYPE)
+        return port_error(EINVAL);
+    struct stat st;
+    if (fstatat(directory, path, &st, flags & ~AT_STATX_SYNC_TYPE))
+        return -1;
+    *result = (struct statx){
+        .stx_mask = STATX_BASIC_STATS,
+        .stx_blksize = (uint32_t)st.st_blksize,
+        .stx_nlink = (uint32_t)st.st_nlink,
+        .stx_uid = (uint32_t)st.st_uid,
+        .stx_gid = (uint32_t)st.st_gid,
+        .stx_mode = (uint16_t)st.st_mode,
+        .stx_ino = (uint64_t)st.st_ino,
+        .stx_size = (uint64_t)st.st_size,
+        .stx_blocks = (uint64_t)st.st_blocks,
+        .stx_atime = {.tv_sec = st.st_atime},
+        .stx_ctime = {.tv_sec = st.st_ctime},
+        .stx_mtime = {.tv_sec = st.st_mtime},
+    };
+    if (st.st_ino && (mask & STATX_MNT_ID)) {
+        uint64_t volume;
+        int status =
+            tree_query_volume(port_tree(), (uint64_t)st.st_ino, &volume, NULL);
+        if (status)
+            return port_status(status);
+        result->stx_mnt_id = volume;
+        result->stx_mask |= STATX_MNT_ID;
+    }
+    return 0;
+}
+
+static int fill_statfs(uint64_t inode, struct statfs *result) {
+    struct aether_fs_space space;
+    int status = tree_query_space(port_tree(), inode, &space);
+    if (status)
+        return port_status(status);
+    *result = (struct statfs){
+        .f_type = AETHER_SUPER_MAGIC,
+        .f_bsize = (long)space.block_size,
+        .f_blocks = (unsigned long)space.blocks,
+        .f_bfree = (unsigned long)space.free_blocks,
+        .f_bavail =
+            (unsigned long)(space.free_blocks > space.reserved_blocks
+                                ? space.free_blocks - space.reserved_blocks
+                                : 0),
+        .f_files = (unsigned long)space.inodes,
+        .f_ffree = (unsigned long)space.free_inodes,
+        .f_namelen = AETHER_FS_NAME_MAX,
+        .f_frsize = (long)space.block_size,
+    };
+    return 0;
+}
+
+int fstatfs(int fd, struct statfs *result) {
+    if (!result)
+        return port_error(EFAULT);
+    struct stat st;
+    if (fstat(fd, &st))
+        return -1;
+    if (!st.st_ino)
+        return port_error(ENOTSUP);
+    return fill_statfs((uint64_t)st.st_ino, result);
+}
+
+int statfs(const char *path, struct statfs *result) {
+    if (!result)
+        return port_error(EFAULT);
+    struct stat st;
+    if (stat(path, &st))
+        return -1;
+    if (!st.st_ino)
+        return port_error(ENOTSUP);
+    return fill_statfs((uint64_t)st.st_ino, result);
+}
+
+static void copy_statvfs(const struct statfs *source,
+                         struct statvfs *destination) {
+    *destination = (struct statvfs){
+        .f_bsize = (unsigned long)source->f_bsize,
+        .f_frsize = (unsigned long)source->f_frsize,
+        .f_blocks = (fsblkcnt_t)source->f_blocks,
+        .f_bfree = (fsblkcnt_t)source->f_bfree,
+        .f_bavail = (fsblkcnt_t)source->f_bavail,
+        .f_files = (fsfilcnt_t)source->f_files,
+        .f_ffree = (fsfilcnt_t)source->f_ffree,
+        .f_favail = (fsfilcnt_t)source->f_ffree,
+        .f_namemax = (unsigned long)source->f_namelen,
+    };
+}
+
+int fstatvfs(int fd, struct statvfs *result) {
+    if (!result)
+        return port_error(EFAULT);
+    struct statfs space;
+    if (fstatfs(fd, &space))
+        return -1;
+    copy_statvfs(&space, result);
+    return 0;
+}
+
+int statvfs(const char *path, struct statvfs *result) {
+    if (!result)
+        return port_error(EFAULT);
+    struct statfs space;
+    if (statfs(path, &space))
+        return -1;
+    copy_statvfs(&space, result);
+    return 0;
+}
+
 int fstat(int fd, struct stat *st) {
     struct slot *s = lookup(fd);
     if (!s)
@@ -2067,23 +2946,38 @@ int fstat(int fd, struct stat *st) {
     return 0;
 }
 int access(const char *path, int mode) {
+    if (mode & ~(R_OK | W_OK | X_OK))
+        return port_error(EINVAL);
     struct stat st;
     if (stat(path, &st))
         return -1;
-    if ((mode & X_OK) && !(st.st_mode & 0111))
-        return port_error(EACCES);
-    if ((mode & W_OK) && S_ISREG(st.st_mode)) {
-        int64_t handle = tree_map(&tree, st.st_ino, true);
-        if (handle < 0)
-            return port_status((int)handle);
-        (void)aether_destroy_handle((aether_handle_t)handle);
-    }
-    return 0;
+    return st.st_ino ? port_status(
+                           tree_access(port_tree(), st.st_ino, (uint32_t)mode))
+                     : ((mode & X_OK) ? port_error(EACCES) : 0);
 }
 int faccessat(int fd, const char *path, int mode, int flags) {
-    (void)flags;
-    return fd == AT_FDCWD || *path == '/' ? access(path, mode)
-                                          : port_error(ENOTSUP);
+    if (!path)
+        return port_error(EFAULT);
+    if (mode & ~(R_OK | W_OK | X_OK))
+        return port_error(EINVAL);
+    if (flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
+        return port_error(EINVAL);
+    struct tree_info info;
+    if (!*path && (flags & AT_EMPTY_PATH)) {
+        struct stat st;
+        if (fd == AT_FDCWD) {
+            if (stat(".", &st))
+                return -1;
+        } else if (fstat(fd, &st))
+            return -1;
+        if (!st.st_ino)
+            return (mode & X_OK) ? port_error(EACCES) : 0;
+        return port_status(
+            tree_access(port_tree(), (uint64_t)st.st_ino, (uint32_t)mode));
+    }
+    if (resolve_at(fd, path, !(flags & AT_SYMLINK_NOFOLLOW), &info))
+        return -1;
+    return port_status(tree_access(port_tree(), info.id, (uint32_t)mode));
 }
 
 int chmod(const char *path, mode_t mode) {
@@ -2102,6 +2996,79 @@ int fchmod(int fd, mode_t mode) {
     return port_status(tree_set_mode(port_tree(), s->r.id, mode & 07777));
 }
 
+int fchmodat(int directory, const char *path, mode_t mode, int flags) {
+    if (!path)
+        return port_error(EFAULT);
+    if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
+        return port_error(EINVAL);
+    struct tree_info info;
+    if (!*path && (flags & AT_EMPTY_PATH)) {
+        struct stat st;
+        if (directory == AT_FDCWD) {
+            if (stat(".", &st))
+                return -1;
+        } else if (fstat(directory, &st))
+            return -1;
+        if (!st.st_ino)
+            return port_error(ENOTSUP);
+        return port_status(
+            tree_set_mode(port_tree(), (uint64_t)st.st_ino, mode & 07777));
+    }
+    if (resolve_at(directory, path, !(flags & AT_SYMLINK_NOFOLLOW), &info))
+        return -1;
+    return port_status(tree_set_mode(port_tree(), info.id, mode & 07777));
+}
+
+static int change_owner(const char *path, bool follow, uid_t uid, gid_t gid) {
+    struct tree_info info;
+    if (resolve(path, follow, &info))
+        return -1;
+    return port_status(tree_set_owner(port_tree(), info.id,
+                                      (struct aether_identity){uid, gid}));
+}
+
+int chown(const char *path, uid_t uid, gid_t gid) {
+    return change_owner(path, true, uid, gid);
+}
+
+int lchown(const char *path, uid_t uid, gid_t gid) {
+    return change_owner(path, false, uid, gid);
+}
+
+int fchown(int fd, uid_t uid, gid_t gid) {
+    struct slot *s = lookup(fd);
+    if (!s)
+        return -1;
+    if (!s->r.id)
+        return port_error(ENOTSUP);
+    return port_status(tree_set_owner(port_tree(), s->r.id,
+                                      (struct aether_identity){uid, gid}));
+}
+
+int fchownat(int directory, const char *path, uid_t uid, gid_t gid, int flags) {
+    if (!path)
+        return port_error(EFAULT);
+    if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
+        return port_error(EINVAL);
+    struct tree_info info;
+    if (!*path && (flags & AT_EMPTY_PATH)) {
+        struct stat st;
+        if (directory == AT_FDCWD) {
+            if (stat(".", &st))
+                return -1;
+        } else if (fstat(directory, &st))
+            return -1;
+        if (!st.st_ino)
+            return port_error(ENOTSUP);
+        return port_status(tree_set_owner(port_tree(), (uint64_t)st.st_ino,
+                                          (struct aether_identity){uid, gid}));
+    }
+    if (resolve_at(directory, path, !(flags & AT_SYMLINK_NOFOLLOW), &info))
+        return -1;
+    return port_status(tree_set_owner(port_tree(), info.id,
+                                      (struct aether_identity){uid, gid}));
+}
+
 int mkdir(const char *path, mode_t mode) {
     char *name = port_path(path);
     if (!name)
@@ -2114,6 +3081,20 @@ int mkdir(const char *path, mode_t mode) {
     return port_status(status);
 }
 
+int mkdirat(int directory, const char *path, mode_t mode) {
+    if (!path)
+        return port_error(EFAULT);
+    if (directory == AT_FDCWD || path[0] == '/')
+        return mkdir(path, mode);
+    uint64_t inode;
+    if (directory_inode(directory, &inode))
+        return -1;
+    struct tree_info info;
+    return port_status(
+        tree_create_at(port_tree(), inode, path,
+                       TREE_DIRECTORY | (mode & 0777 & ~creation_mask), &info));
+}
+
 static int remove_path(const char *path, bool directory) {
     char *name = port_path(path);
     if (!name)
@@ -2124,6 +3105,56 @@ static int remove_path(const char *path, bool directory) {
 }
 int unlink(const char *path) { return remove_path(path, false); }
 int rmdir(const char *path) { return remove_path(path, true); }
+
+int symlinkat(const char *target, int directory, const char *path) {
+    if (!target || !path)
+        return port_error(EFAULT);
+    if (directory == AT_FDCWD || path[0] == '/') {
+        char *name = port_path(path);
+        if (!name)
+            return -1;
+        int status = tree_symlink(port_tree(), target, name);
+        free(name);
+        return port_status(status);
+    }
+    uint64_t inode;
+    if (directory_inode(directory, &inode))
+        return -1;
+    return port_status(tree_symlink_at(port_tree(), inode, target, path));
+}
+
+int symlink(const char *target, const char *path) {
+    return symlinkat(target, AT_FDCWD, path);
+}
+
+int linkat(int old_directory, const char *old, int new_directory,
+           const char *path, int flags) {
+    (void)old_directory;
+    (void)old;
+    (void)new_directory;
+    (void)path;
+    if (flags & ~AT_SYMLINK_FOLLOW)
+        return port_error(EINVAL);
+    return port_error(ENOTSUP);
+}
+
+int link(const char *old, const char *path) {
+    return linkat(AT_FDCWD, old, AT_FDCWD, path, 0);
+}
+
+int unlinkat(int directory, const char *path, int flags) {
+    if (!path)
+        return port_error(EFAULT);
+    if (flags & ~AT_REMOVEDIR)
+        return port_error(EINVAL);
+    if (directory == AT_FDCWD || path[0] == '/')
+        return remove_path(path, (flags & AT_REMOVEDIR) != 0);
+    uint64_t inode;
+    if (directory_inode(directory, &inode))
+        return -1;
+    return port_status(
+        tree_remove_at(port_tree(), inode, path, (flags & AT_REMOVEDIR) != 0));
+}
 int remove(const char *path) {
     struct stat st;
     return lstat(path, &st) ? -1 : remove_path(path, S_ISDIR(st.st_mode));
@@ -2135,25 +3166,112 @@ int rename(const char *old, const char *path) {
     char *name = port_path(path);
     if (!name)
         return -1;
-    int status = tree_move(&tree, info.id, name);
+    int status = tree_move(port_tree(), info.id, name);
     free(name);
     return port_status(status);
 }
 
-ssize_t readlink(const char *path, char *buffer, size_t size) {
+int renameat(int old_directory, const char *old, int new_directory,
+             const char *path) {
+    if (!old || !path)
+        return port_error(EFAULT);
     struct tree_info info;
-    if (resolve(path, false, &info))
+    if (resolve_at(old_directory, old, false, &info))
+        return -1;
+    uint64_t destination = 0;
+    const char *name = path;
+    char *absolute = NULL;
+    if (new_directory == AT_FDCWD || path[0] == '/') {
+        absolute = port_path(path);
+        if (!absolute)
+            return -1;
+        name = absolute;
+    } else if (directory_inode(new_directory, &destination))
+        return -1;
+    int status = tree_move_at(port_tree(), info.id, destination, name);
+    free(absolute);
+    return port_status(status);
+}
+
+int renameat2(int old_directory, const char *old, int new_directory,
+              const char *path, unsigned int flags) {
+    if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
+        return port_error(EINVAL);
+    if (flags & RENAME_EXCHANGE)
+        return port_error(ENOTSUP);
+    if (!old || !path)
+        return port_error(EFAULT);
+    struct tree_info info;
+    if (resolve_at(old_directory, old, false, &info))
+        return -1;
+    uint64_t destination = 0;
+    const char *name = path;
+    char *absolute = NULL;
+    if (new_directory == AT_FDCWD || path[0] == '/') {
+        absolute = port_path(path);
+        if (!absolute)
+            return -1;
+        name = absolute;
+    } else if (directory_inode(new_directory, &destination)) {
+        free(absolute);
+        return -1;
+    }
+    uint32_t native_flags =
+        flags & RENAME_NOREPLACE ? TREE_RENAME_NOREPLACE : 0;
+    int status = tree_move_at_flags(port_tree(), info.id, destination, name,
+                                    native_flags);
+    free(absolute);
+    return port_status(status);
+}
+
+ssize_t readlink(const char *path, char *buffer, size_t size) {
+    return readlinkat(AT_FDCWD, path, buffer, size);
+}
+
+ssize_t readlinkat(int directory, const char *path, char *buffer, size_t size) {
+    if (!path || (!buffer && size))
+        return port_error(EFAULT);
+    struct tree_info info;
+    if (resolve_at(directory, path, false, &info))
         return -1;
     if (!S_ISLNK(info.mode))
         return port_error(EINVAL);
     if (size > info.size)
         size = (size_t)info.size;
-    int64_t handle = tree_map(&tree, info.id, false);
+    int64_t handle = tree_map(port_tree(), info.id, false);
     if (handle < 0)
         return port_status((int)handle);
     int status = aether_memory_read((aether_handle_t)handle, 0, buffer, size);
     (void)aether_destroy_handle((aether_handle_t)handle);
     return status ? port_status(status) : (ssize_t)size;
+}
+
+static long file_path_limit(int name, int saved_errno) {
+    switch (name) {
+    case _PC_NAME_MAX:
+        return AETHER_FS_NAME_MAX;
+    case _PC_PATH_MAX:
+        /* Tree requests grow their path storage as needed. */
+        errno = saved_errno;
+        return -1;
+    default:
+        return port_error(EINVAL);
+    }
+}
+
+long fpathconf(int fd, int name) {
+    int saved_errno = errno;
+    if (!lookup(fd))
+        return port_error(EBADF);
+    return file_path_limit(name, saved_errno);
+}
+
+long pathconf(const char *path, int name) {
+    int saved_errno = errno;
+    struct stat st;
+    if (stat(path, &st))
+        return -1;
+    return file_path_limit(name, saved_errno);
 }
 
 char *getcwd(char *buffer, size_t size) {
@@ -2203,9 +3321,53 @@ int chdir(const char *path) {
     return 0;
 }
 
+int fchdir(int fd) {
+    struct stat info;
+    if (fstat(fd, &info))
+        return -1;
+    if (!S_ISDIR(info.st_mode))
+        return port_error(ENOTDIR);
+    return port_error(ENOTSUP);
+}
+
+int futimens(int fd, const struct timespec times[2]) {
+    (void)fd;
+    (void)times;
+    return port_error(ENOTSUP);
+}
+
+int futimesat(int directory, const char *path, const struct timeval times[2]) {
+    (void)directory;
+    (void)path;
+    (void)times;
+    return port_error(ENOTSUP);
+}
+
+int lutimes(const char *path, const struct timeval times[2]) {
+    (void)path;
+    (void)times;
+    return port_error(ENOTSUP);
+}
+
+char *realpath(const char *path, char *resolved) {
+    struct tree_info info;
+    if (resolve(path, true, &info))
+        return NULL;
+    char *absolute = port_path(path);
+    if (!absolute)
+        return NULL;
+    if (!resolved)
+        return absolute;
+    size_t length = strlen(absolute) + 1;
+    memcpy(resolved, absolute, length);
+    free(absolute);
+    return resolved;
+}
+
 struct port_directory {
     uint64_t id, cursor;
     struct dirent *entry;
+    int fd;
 };
 DIR *opendir(const char *path) {
     struct tree_info info;
@@ -2216,11 +3378,38 @@ DIR *opendir(const char *path) {
         return NULL;
     }
     DIR *dir = calloc(1, sizeof(*dir));
-    if (dir)
+    if (dir) {
         dir->id = info.id;
-    else
+        dir->fd = -1;
+    } else
         errno = ENOMEM;
     return dir;
+}
+
+DIR *fdopendir(int fd) {
+    struct stat info;
+    if (fstat(fd, &info))
+        return NULL;
+    if (!S_ISDIR(info.st_mode)) {
+        errno = ENOTDIR;
+        return NULL;
+    }
+    DIR *dir = calloc(1, sizeof(*dir));
+    if (!dir) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    dir->id = (uint64_t)info.st_ino;
+    dir->fd = fd;
+    return dir;
+}
+
+int dirfd(DIR *dir) {
+    if (!dir)
+        return port_error(EINVAL);
+    if (dir->fd < 0)
+        return port_error(ENOTSUP);
+    return dir->fd;
 }
 
 struct dirent *readdir(DIR *dir) {
@@ -2247,14 +3436,34 @@ struct dirent *readdir(DIR *dir) {
     return entry;
 }
 
+void rewinddir(DIR *dir) { dir->cursor = 0; }
+
+long telldir(DIR *dir) { return dir ? (long)dir->cursor : -1; }
+
+void seekdir(DIR *dir, long position) {
+    if (dir && position >= 0)
+        dir->cursor = (size_t)position;
+}
+
 int closedir(DIR *dir) {
     free(dir->entry);
+    int status = dir->fd >= 0 ? close(dir->fd) : 0;
     free(dir);
-    return 0;
+    return status;
 }
 
 int alphasort(const struct dirent **a, const struct dirent **b) {
     return strcmp((*a)->d_name, (*b)->d_name);
+}
+
+int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
+           struct timeval *timeout) {
+    (void)nfds;
+    (void)readfds;
+    (void)writefds;
+    (void)exceptfds;
+    (void)timeout;
+    return port_error(ENOTSUP);
 }
 
 int scandir(const char *path, struct dirent ***entries,

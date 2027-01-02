@@ -272,8 +272,10 @@ def strip_runtime(root, strip):
             continue
         if path.is_file() and not path.is_symlink():
             with path.open("rb") as stream:
-                is_elf = stream.read(4) == b"\x7fELF"
-            if is_elf:
+                header = stream.read(18)
+            if (len(header) == 18 and header[:4] == b"\x7fELF" and
+                    int.from_bytes(header[16:18], "little" if header[5] == 1 else "big")
+                    in (2, 3)):
                 subprocess.run([strip, "--strip-unneeded", str(path)], check=True)
 
 

@@ -145,6 +145,8 @@ static void connect_device(struct usb_server *server,
         control.offset != 0 || control.value != 0 || control.actual != 0 ||
         control.endpoint != 0 || control.type != 0)
         result = AETHER_INVALID;
+    if (completion->sender_identity.uid)
+        result = AETHER_DENIED;
     struct usb_session *session = NULL;
     if (result == AETHER_OK) {
         /* The host permits one simultaneous transfer per endpoint,

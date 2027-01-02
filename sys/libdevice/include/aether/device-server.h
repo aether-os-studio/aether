@@ -6,6 +6,7 @@
 struct device_peer {
     struct device_peer *next;
     uint64_t tag, program, features;
+    struct aether_identity identity;
     aether_handle_t reply;
     struct device_lane *lanes;
     void *service, *context;

@@ -86,7 +86,7 @@ struct channel {
     atomic_bool closed;
 };
 
-_Static_assert(sizeof(struct aether_completion) == 128, "completion ring ABI");
+_Static_assert(sizeof(struct aether_completion) == 136, "completion ring ABI");
 _Static_assert(sizeof(struct aether_queue_control) == 64, "queue control ABI");
 _Static_assert(sizeof(struct aether_queue_consumer) == 256,
                "queue consumer ABI");
@@ -416,6 +416,7 @@ struct queue *queue_create(uint32_t capacity) {
     mapping->fast_tag = 0;
     mapping->fast_sender_thread = 0;
     mapping->fast_sender_program = 0;
+    mapping->fast_sender_identity = (struct aether_identity){0};
     atomic_init(&mapping->fast_state, 0);
     mapping->fast_capacity = fast_capacity;
     atomic_init(&mapping->fast_closed, 0);
@@ -573,13 +574,15 @@ static int publish(struct queue *queue, struct resource *resource,
             .tag = tag,
             .sender_thread = sender != NULL ? sender->thread : 0,
             .sender_program = sender != NULL ? sender->program : 0,
+            .sender_identity =
+                sender != NULL ? sender->identity : (struct aether_identity){0},
             .control_length = message->control_length,
-            .flags = resource == NULL ? 0
-                     : resource->type == AETHER_MEMORY
-                         ? AETHER_COMPLETION_MEMORY
-                     : resource->type == AETHER_FUTEX_GUARD
-                         ? AETHER_COMPLETION_GUARD
-                         : AETHER_COMPLETION_CHANNEL};
+            .flags =
+                resource == NULL                  ? 0
+                : resource->type == AETHER_MEMORY ? AETHER_COMPLETION_MEMORY
+                : resource->type == AETHER_FUTEX_GUARD ? AETHER_COMPLETION_GUARD
+                : resource->type == AETHER_THREAD ? AETHER_COMPLETION_THREAD
+                                                  : AETHER_COMPLETION_CHANNEL};
         if (message->control_length != 0)
             memcpy(completion->control, message->control,
                    message->control_length);
@@ -708,6 +711,7 @@ int64_t channel_map(struct channel *channel, struct address_space *space,
     header(queue)->fast_tag = channel->tag;
     header(queue)->fast_sender_thread = sender->thread;
     header(queue)->fast_sender_program = sender->program;
+    header(queue)->fast_sender_identity = sender->identity;
     atomic_store_explicit(&queue->producer_cpu, sender->cpu,
                           memory_order_release);
     channel->fast = true;

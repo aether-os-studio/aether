@@ -19,6 +19,7 @@ struct tty_events {
 #define TTY_CRLF 4U
 #define TTY_SIGNALS 8U
 #define TTY_ICRNL 16U
+#define TTY_FOCUS_HIDDEN 1U
 #define TTY_DEFAULT                                                            \
     (TTY_CANONICAL | TTY_ECHO | TTY_CRLF | TTY_SIGNALS | TTY_ICRNL)
 
@@ -35,7 +36,8 @@ enum tty_method {
     TTY_RELEASE,
     /* A foreground command may never read stdin. During its lifetime route
      * interrupts to the waiting session's event window without taking focus. */
-    TTY_WATCH
+    TTY_WATCH,
+    TTY_SET_OWNER
 };
 
 /* Backends speak the same bulk protocol but do no line editing. */

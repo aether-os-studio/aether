@@ -11,7 +11,6 @@ struct route {
 static struct route *routes;
 
 struct subscription {
-    struct binding *binding;
     uint64_t revision;
     aether_handle_t channel;
 };
@@ -22,9 +21,12 @@ void ddi_notify(void) {
     for (struct device_peer *peer = platform.ddi.peers; peer;
          peer = peer->next) {
         struct subscription *sub = peer->context;
-        if (!sub || sub->revision == sub->binding->revision)
+        if (!sub)
             continue;
-        struct aether_message changed = {.cookie = sub->binding->revision};
+        struct instance *instance = bus_owner(peer->program);
+        if (!instance || sub->revision == instance->binding->revision)
+            continue;
+        struct aether_message changed = {.cookie = instance->binding->revision};
         int status = aether_channel_send(sub->channel, &changed);
         if (status != AETHER_BUSY)
             sub->revision = changed.cookie;
@@ -44,7 +46,6 @@ static int subscribe(struct device_peer *peer, struct binding *binding,
         return AETHER_NO_MEMORY;
     }
     *sub = (struct subscription){.channel = (aether_handle_t)copy,
-                                 .binding = binding,
                                  .revision = binding->revision};
     peer->context = sub;
     return AETHER_OK;
@@ -94,6 +95,12 @@ static void revoke(struct device_peer *peer) {
         *at = route->next;
         ufree(route);
     }
+}
+
+void forget_driver(uint64_t program) {
+    for (struct device_peer *peer = platform.ddi.peers; peer; peer = peer->next)
+        if (peer->program == program)
+            peer->closing = true;
 }
 
 static int route_irq(struct device_peer *peer, uint32_t index, uint32_t line,
@@ -209,6 +216,8 @@ static int dispatch(struct device_peer *peer, struct device_rpc *rpc,
         return AETHER_DENIED;
     uint64_t *args = rpc->arg;
     if (rpc->method == DDI_CONSOLE_CLAIM) {
+        if (instance->loaded)
+            return AETHER_DENIED;
         if (!offer->handle || !offer->length)
             return AETHER_INVALID;
         int64_t since =

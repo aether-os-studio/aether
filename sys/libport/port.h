@@ -4,6 +4,7 @@
 #include <aether/tree.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <aether/net.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,12 +21,15 @@ void port_fork_child(void);
 void port_thread_cleanup(void);
 char *port_path(const char *path);
 struct device_session *port_tree(void);
+void port_tree_close(void);
+void port_tree_fork_child(void);
 extern pid_t port_parent, port_pid, port_group;
 extern uint64_t port_reaped_ns;
 struct port_thread_signals {
     sigset_t blocked, pending;
 };
 struct port_thread_signals *port_thread_signals(void);
+aether_handle_t port_thread_handle(void);
 struct port_signals {
     sigset_t ignored, blocked, pending;
     uint64_t timer;
@@ -41,6 +45,20 @@ int port_terminal_wait(const aether_handle_t *anchors, size_t count,
                        uint64_t deadline);
 uint64_t port_deadline(uint64_t deadline);
 int port_timer_check(void);
+int port_socket_create(int family, int type, int protocol);
+int port_socket_request(int fd, struct aether_net_control *request);
+int port_socket_control(struct aether_net_control *request, void *data,
+                        size_t length, bool output);
+int port_socket_adopt(uint64_t socket, int family, int type);
+ssize_t port_socket_transfer(int fd, void *data, size_t length, bool writing,
+                             int flags);
+int port_resolve_name(const char *name, int family,
+                      struct aether_net_address **addresses, size_t *count);
+int port_network_interfaces(struct aether_net_interface **interfaces,
+                            size_t *count);
+int port_dns_query(const unsigned char *query, size_t query_length,
+                   unsigned char *answer, size_t answer_capacity,
+                   size_t *answer_length);
 
 struct port_channel;
 struct port_channel *port_get_channel(int fd);

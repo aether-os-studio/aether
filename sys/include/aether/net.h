@@ -85,7 +85,9 @@ enum aether_net_operation {
      * SEND/RECEIVE requests set AETHER_NET_SHARED and put the offset in value.
      */
     AETHER_NET_ATTACH,
-    AETHER_NET_DISCONNECT
+    AETHER_NET_DISCONNECT,
+    AETHER_NET_RESOLVE,
+    AETHER_NET_DNS_QUERY
 };
 
 #define AETHER_NET_CONTROL_SERVICE "net/control"

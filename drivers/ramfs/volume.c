@@ -11,6 +11,7 @@ struct volume {
     struct fs_session fs;
     uint8_t *window;
     uint32_t capacity;
+    uint64_t id;
     char name[];
 };
 
@@ -89,6 +90,7 @@ static int populate(struct node *node, const struct aether_fs_stat *stat) {
     node->inode = stat->inode;
     node->info.size = stat->size;
     node->info.mode = stat->mode;
+    node->info.owner = (struct aether_identity){stat->uid, stat->gid};
     node->info.modified = stat->mtime;
     if ((stat->mode & TREE_KIND) != TREE_LINK)
         return AETHER_OK;
@@ -144,6 +146,7 @@ int volume_open(struct node *root, aether_handle_t bus, const char *name) {
     if (!status && (stat.mode & TREE_KIND) != TREE_DIRECTORY)
         status = AETHER_WRONG_TYPE;
     if (!status) {
+        v->id = root->info.id;
         root->volume = v;
         status = populate(root, &stat);
     }
@@ -167,6 +170,10 @@ int volume_flush(const struct node *node) {
 
 const char *volume_name(const struct node *node) {
     return node->volume ? node->volume->name : "ramfs";
+}
+
+uint64_t volume_id(const struct node *node) {
+    return node->volume ? node->volume->id : 0;
 }
 
 int volume_space(const struct node *node, struct aether_fs_space *space) {
@@ -248,33 +255,34 @@ int volume_create(struct node *node) {
                       ? AETHER_FS_MKDIR
                       : AETHER_FS_CREATE;
     struct volume *v = node->volume;
-    int status;
+    size_t name = strlen(node->name) + 1;
+    if (name > AETHER_FS_NAME_MAX + 1 || name > v->capacity)
+        return AETHER_LIMIT;
+    memcpy(v->window, node->name, name);
+    size_t bytes = name;
     if (node->target) {
-        size_t name = strlen(node->name) + 1;
         size_t target = strlen(node->target) + 1;
-        if (name > AETHER_FS_NAME_MAX + 1 || name > v->capacity ||
-            target > v->capacity - name)
+        if (target > v->capacity - name)
             return AETHER_LIMIT;
-        memcpy(v->window, node->name, name);
         memcpy(v->window + name, node->target, target);
-        uint32_t done;
-        status =
-            request(v, op, node->parent->inode, 0, node->info.mode,
-                    (uint32_t)(name + target > sizeof(stat) ? name + target
-                                                            : sizeof(stat)),
-                    &done);
-        if (!status && done != sizeof(stat))
-            status = AETHER_INVALID;
-        if (!status) {
-            memcpy(&stat, v->window, sizeof(stat));
-            node->inode = stat.inode;
-            node->info.modified = stat.mtime;
-        }
-        return status;
+        bytes += target;
     }
-    status = metadata(v, op, node->parent->inode, node->name,
-                      node->info.mode & 07777U, &stat);
-    return status ? status : populate(node, &stat);
+    struct fs_command cmd = {
+        .operation = op,
+        .inode = node->parent->inode,
+        .mode =
+            op == AETHER_FS_MKDIR ? node->info.mode & 07777U : node->info.mode,
+        .uid = node->info.owner.uid,
+        .gid = node->info.owner.gid,
+        .length = (uint32_t)(bytes < sizeof(stat) ? sizeof(stat) : bytes)};
+    uint32_t done;
+    int status = fs_control(&v->fs, &cmd, &done);
+    if (status || done != sizeof(stat))
+        return status ? status : AETHER_INVALID;
+    memcpy(&stat, v->window, sizeof(stat));
+    node->inode = stat.inode;
+    node->info.modified = stat.mtime;
+    return AETHER_OK;
 }
 
 int volume_remove(struct node *node) {
@@ -301,4 +309,12 @@ int volume_resize(struct node *node, uint64_t size) {
 int volume_chmod(struct node *node, uint64_t mode) {
     return request(node->volume, AETHER_FS_CHMOD, node->inode, mode, 0, 0,
                    NULL);
+}
+
+int volume_chown(struct node *node, struct aether_identity owner) {
+    struct fs_command cmd = {.operation = AETHER_FS_CHOWN,
+                             .inode = node->inode,
+                             .uid = owner.uid,
+                             .gid = owner.gid};
+    return fs_control(&node->volume->fs, &cmd, NULL);
 }

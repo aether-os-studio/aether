@@ -80,17 +80,17 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
         memcpy(&rpc->arg[4], info->identifier, sizeof(info->identifier));
         return AETHER_OK;
     case BLOCK_FETCH_SECTORS:
-        if (!(peer->features & BLOCK_FETCH))
+        if (peer->identity.uid || !(peer->features & BLOCK_FETCH))
             return AETHER_DENIED;
         op = BLOCK_DEVICE_READ;
         break;
     case BLOCK_COMMIT_SECTORS:
-        if (!(peer->features & BLOCK_COMMIT))
+        if (peer->identity.uid || !(peer->features & BLOCK_COMMIT))
             return AETHER_DENIED;
         op = BLOCK_DEVICE_WRITE;
         break;
     case BLOCK_SYNC:
-        if (!(peer->features & BLOCK_BARRIER))
+        if (peer->identity.uid || !(peer->features & BLOCK_BARRIER))
             return AETHER_DENIED;
         if (sector || offset || length)
             return AETHER_INVALID;

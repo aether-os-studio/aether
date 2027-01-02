@@ -1,0 +1,94 @@
+diff --git src/fs/parallel_tree_walk.cpp src/fs/parallel_tree_walk.cpp
+index 0fea249..1111111 100644
+--- src/fs/parallel_tree_walk.cpp
++++ src/fs/parallel_tree_walk.cpp
+@@ -5,7 +5,7 @@
+ #include <cstddef>
+ #include <dirent.h>
+ #include <fcntl.h>
+-#include <sys/syscall.h>
++#include <memory>
+ #include <system_error>
+ #include <unistd.h>
+ 
+@@ -19,11 +19,6 @@ namespace {
+   constexpr unsigned kMaxPerCoreThreads = 8;
+   // On a cold cache most threads wait for metadata reads; past two per logical CPU, solid-state storage gains little.
+   constexpr unsigned kMaxOverlapThreads = 32;
+-  // Same size glibc's readdir() uses, but reused per depth instead of allocated per folder.
+-  constexpr std::size_t kListingBufferBytes = 32 * 1024;
+-  // With 64-bit file offsets, both supported libcs use the Linux getdents64 record layout.
+-  static_assert(offsetof(dirent, d_reclen) == 16 && offsetof(dirent, d_name) == 19);
+-
+   unsigned walkThreads(luciole::WalkThreads threads) {
+     const auto logical = std::max(std::thread::hardware_concurrency(), 1U);
+     switch (threads) {
+@@ -170,44 +165,36 @@ void luciole::ParallelTreeWalk::listChildren(WalkThread& thread, const FolderTas
+     return;
+   }
+   const auto folder = std::make_shared<const OpenFolder>(std::move(opened), task.baseline, &m_changes);
+-  if (thread.m_buffers.size() <= thread.m_level) {
+-    thread.m_buffers.push_back(std::make_unique<std::byte[]>(kListingBufferBytes));
++  std::unique_ptr<DIR, int (*)(DIR*)> entries(::fdopendir(::dup(folder->get())), ::closedir);
++  if (!entries) {
++    m_visitor.failed(thread, &task, errnoError(errno));
++    return;
+   }
+-  std::byte* buffer = thread.m_buffers[thread.m_level].get();
+-  ++thread.m_level;
+-  const struct LevelGuard {
+-    std::size_t& level;
+-    ~LevelGuard() { --level; }
+-  } guard{thread.m_level};
+   while (!interrupted()) {
+-    // The raw syscall: musl exposes neither glibc's getdents64 wrapper nor dirent64.
+-    const auto filled = ::syscall(SYS_getdents64, folder->get(), buffer, kListingBufferBytes);
+-    if (filled <= 0) {
+-      if (filled < 0) {
++    errno = 0;
++    const struct dirent* item = ::readdir(entries.get());
++    if (!item) {
++      if (errno != 0) {
+         m_visitor.failed(thread, &task, errnoError(errno));
+       }
+       break;
+     }
+-    for (ssize_t offset = 0; offset < filled;) {
+-      const auto* item = reinterpret_cast<const struct dirent*>(buffer + offset);
+-      offset += item->d_reclen;
+-      const std::string_view name(item->d_name);
+-      if (name == "." || name == "..") {
+-        continue;
+-      }
+-      if (stopped()) {
+-        return;
+-      }
+-      struct stat value{};
+-      if (::fstatat(folder->get(), item->d_name, &value, AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT) != 0) {
+-        m_visitor.failed(thread, nullptr, errnoError(errno));
+-        continue;
+-      }
+-      try {
+-        m_visitor.visit(thread, task, folder, name, value);
+-      } catch (const FileErrorException& error) {
+-        m_visitor.failed(thread, nullptr, error.error());
+-      }
++    const std::string_view name(item->d_name);
++    if (name == "." || name == "..") {
++      continue;
++    }
++    if (stopped()) {
++      return;
++    }
++    struct stat value{};
++    if (::fstatat(folder->get(), item->d_name, &value, AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT) != 0) {
++      m_visitor.failed(thread, nullptr, errnoError(errno));
++      continue;
++    }
++    try {
++      m_visitor.visit(thread, task, folder, name, value);
++    } catch (const FileErrorException& error) {
++      m_visitor.failed(thread, nullptr, error.error());
+     }
+   }
+ }

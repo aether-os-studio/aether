@@ -2,6 +2,7 @@
 #define AETHER_PROCESS_H
 
 #include <aether/archive.h>
+#include <aether/thread.h>
 
 struct aether_spawn_options {
     aether_handle_t archive;
@@ -24,10 +25,13 @@ struct aether_spawn_options {
      * a child-local handle for bootstrap.startup, or a negative error. */
     int64_t (*inherit)(aether_handle_t handles, void *context);
     void *context;
+    struct aether_identity identity;
+    uint32_t ddi_rights;
 };
 
 /* Reserved option bit: the new program runs with service wake-up priority. */
 #define AETHER_SPAWN_SERVICE 1U
+#define AETHER_SPAWN_IDENTITY 2U
 
 /* Where a program's bytes come from. */
 struct aether_image_source {

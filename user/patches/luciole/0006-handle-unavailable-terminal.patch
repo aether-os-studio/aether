@@ -1,0 +1,153 @@
+--- src/platform/terminal_command.h
++++ src/platform/terminal_command.h
+@@ -1,7 +1,9 @@
+ #pragma once
+
++#include "fs/file_error.h"
+ #include "fs/gio_ptr.h"
+
++#include <expected>
+ #include <string>
+ #include <vector>
+
+@@ -10,6 +12,10 @@
+
+ namespace luciole {
+   // No shell expansion. Empty settings use TERMINAL, then automatic discovery.
++  using TerminalArguments = std::expected<std::vector<std::string>, FileError>;
++  bool terminalAvailable(const std::string& configured);
++  TerminalArguments
++  tryTerminalArguments(const std::string& configured, bool execute, const std::string& directory = {});
+   std::vector<std::string>
+   terminalArguments(const std::string& configured, bool execute, const std::string& directory = {});
+   GioPtr<GAppInfo>
+--- src/platform/terminal_command.cpp
++++ src/platform/terminal_command.cpp
+@@ -11,18 +11,18 @@
+
+ namespace {
+   using namespace luciole;
+-  std::vector<std::string> parse(const std::string& command) {
++  TerminalArguments parse(const std::string& command) {
+     if (command.size() > 4096 || command.find_first_of("\r\n") != std::string::npos || command.contains('\0')) {
+-      throwFileError(FileErrorKind::InvalidArgument, i18n::tr("launch.terminal.command-too-long"));
++      return std::unexpected(FileError{FileErrorKind::InvalidArgument, i18n::tr("launch.terminal.command-too-long")});
+     }
+     int count = 0;
+     char** values = nullptr;
+     GError* raw = nullptr;
+     if (!g_shell_parse_argv(command.c_str(), &count, &values, &raw)) {
+       const GErrorPtr error(raw);
+-      throwFileError(
++      return std::unexpected(FileError{
+           FileErrorKind::InvalidArgument, i18n::tr("launch.terminal.invalid-command", "error", error->message)
+-      );
++      });
+     }
+     const std::unique_ptr<char*, decltype(&g_strfreev)> args(values, g_strfreev);
+     std::vector<std::string> result(values, values + count);
+@@ -31,13 +31,15 @@
+     }
+     const luciole::GString executable(g_find_program_in_path(result.front().c_str()));
+     if (!executable) {
+-      throwFileError(FileErrorKind::Unavailable, i18n::tr("launch.terminal.named-not-found", "name", result.front()));
++      return std::unexpected(FileError{
++          FileErrorKind::Unavailable, i18n::tr("launch.terminal.named-not-found", "name", result.front())
++      });
+     }
+     result.front() = executable.get();
+     return result;
+   }
+   // An explicit choice that is invalid fails rather than falling back to discovery. TERM is not consulted.
+-  std::vector<std::string> select(const std::string& configured) {
++  TerminalArguments select(const std::string& configured) {
+     if (!configured.empty()) {
+       return parse(configured);
+     }
+@@ -50,10 +52,10 @@
+     );
+     for (const auto* candidate : candidates) {
+       if (const luciole::GString found(g_find_program_in_path(candidate)); found) {
+-        return {found.get()};
+-      }
+-    }
+-    throwFileError(FileErrorKind::Unavailable, i18n::tr("launch.terminal.none-found"));
++        return std::vector<std::string>{found.get()};
++      }
++    }
++    return std::unexpected(FileError{FileErrorKind::Unavailable, i18n::tr("launch.terminal.none-found")});
+   }
+   std::string execArgument(const std::string& value) {
+     std::string result = "\"";
+@@ -106,9 +108,15 @@
+   }
+ } // namespace
+
+-std::vector<std::string>
+-luciole::terminalArguments(const std::string& configured, bool execute, const std::string& directory) {
+-  auto result = select(configured);
++bool luciole::terminalAvailable(const std::string& configured) { return select(configured).has_value(); }
++
++luciole::TerminalArguments
++luciole::tryTerminalArguments(const std::string& configured, bool execute, const std::string& directory) {
++  auto selected = select(configured);
++  if (!selected) {
++    return selected;
++  }
++  auto result = std::move(*selected);
+   const auto name = std::filesystem::path(result.front()).filename().string();
+   std::string separator;
+   if (result.back() == "--" || result.back() == "-x" || (result.back() == "-e" && name != "wezterm")) {
+@@ -171,6 +179,15 @@
+   return result;
+ }
+
++std::vector<std::string>
++luciole::terminalArguments(const std::string& configured, bool execute, const std::string& directory) {
++  auto arguments = tryTerminalArguments(configured, execute, directory);
++  if (!arguments) {
++    throw FileErrorException(std::move(arguments.error()));
++  }
++  return std::move(*arguments);
++}
++
+ luciole::GioPtr<GAppInfo> luciole::terminalApplication(
+     GAppInfo* application, const std::string& configured, const std::string& workingDirectory
+ ) {
+--- src/platform/terminal_launcher.cpp
++++ src/platform/terminal_launcher.cpp
+@@ -23,11 +23,7 @@
+   }
+   m_state->command = std::move(command);
+   m_state->initialized = true;
+-  try {
+-    m_state->available = !terminalArguments(m_state->command, false).empty();
+-  } catch (const FileErrorException&) {
+-    m_state->available = false;
+-  }
++  m_state->available = terminalAvailable(m_state->command);
+ }
+ bool luciole::TerminalLauncher::available() const { return m_state->available; }
+ void luciole::TerminalLauncher::open(const Location& folder, std::function<void(std::string)> completed) {
+@@ -121,16 +117,14 @@
+     }
+     const GioPtr<GSubprocessLauncher> launcher(g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_NONE));
+     g_subprocess_launcher_set_cwd(launcher.get(), path->c_str());
+-    std::vector<std::string> arguments;
+-    try {
+-      arguments = terminalArguments(request.command, false, *path);
+-    } catch (const FileErrorException& failure) {
+-      g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "%s", failure.what());
++    auto arguments = tryTerminalArguments(request.command, false, *path);
++    if (!arguments) {
++      g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "%s", arguments.error().message.c_str());
+       return;
+     }
+     std::vector<const char*> raw;
+-    raw.reserve(arguments.size() + 1);
+-    for (const auto& argument : arguments) {
++    raw.reserve(arguments->size() + 1);
++    for (const auto& argument : *arguments) {
+       raw.push_back(argument.c_str());
+     }
+     raw.push_back(nullptr);

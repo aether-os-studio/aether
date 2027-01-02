@@ -1,0 +1,5 @@
+#pragma once
+
+#define AETHER_SUPER_MAGIC 0xAE71E2
+#define FUSE_SUPER_MAGIC 0x65735546
+#define NFS_SUPER_MAGIC 0x6969

@@ -40,6 +40,8 @@ int *__errno_location(void);
 #define ELOOP 40
 #define EOVERFLOW 75
 #define EILSEQ 84
+#define ENODATA 61
+#define ENOATTR ENODATA
 #define ENOTSUP 95
 #define EWOULDBLOCK EAGAIN
 #define EPROTO 71
@@ -53,6 +55,7 @@ int *__errno_location(void);
 #define ETIMEDOUT 110
 #define ECONNREFUSED 111
 #define ECANCELED 125
+#define EDQUOT 122
 extern char *program_invocation_short_name;
 #define ETIME 62
 #define EDEADLK 35
@@ -61,3 +64,19 @@ extern char *program_invocation_short_name;
 #define ECHRNG 44
 #define ESTALE 116
 #define EBADFD 77
+#define ENOLCK 37
+#define ENOMSG 42
+#define ENOTSOCK 88
+#define EDESTADDRREQ 89
+#define EPROTOTYPE 91
+#define ENOPROTOOPT 92
+#define EPROTONOSUPPORT 93
+#define EAFNOSUPPORT 97
+#define EADDRNOTAVAIL 99
+#define ENETDOWN 100
+#define ENETUNREACH 101
+#define ENETRESET 102
+#define ECONNABORTED 103
+#define EISCONN 106
+#define EHOSTUNREACH 113
+#define EALREADY 114

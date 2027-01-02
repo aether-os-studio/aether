@@ -6,6 +6,21 @@ extern void *memcpy(void *destination, const void *source, size_t length);
 _Static_assert(sizeof(struct ambus_control) == AETHER_IPC_CONTROL_SIZE,
                "ambus control ABI");
 
+void ambus_driver_name(char name[AMBUS_NAME_SIZE], uint64_t program) {
+    const size_t prefix = sizeof(AMBUS_DRIVER_PREFIX) - 1;
+    memcpy(name, AMBUS_DRIVER_PREFIX, prefix);
+    char digits[sizeof("18446744073709551615") - 1];
+    size_t count = 0;
+    do {
+        digits[count++] = (char)('0' + program % 10);
+        program /= 10;
+    } while (program);
+    size_t at = prefix;
+    while (count)
+        name[at++] = digits[--count];
+    name[at] = 0;
+}
+
 static int request(aether_handle_t bus, aether_handle_t endpoint,
                    const char *name, uint64_t cookie, uint32_t operation) {
     struct ambus_control control = {.version = AMBUS_VERSION,
@@ -69,7 +84,7 @@ int ambus_enumerate(aether_handle_t bus, aether_handle_t reply,
     size_t length = 0;
     while (length < sizeof(control.name) && prefix[length] != 0)
         ++length;
-    if (length == 0 || length == sizeof(control.name))
+    if (length == sizeof(control.name))
         return AETHER_INVALID;
     control.prefix_length = (uint32_t)length;
     const char *cursor = after != NULL && after[0] != 0 ? after : prefix;
@@ -103,8 +118,7 @@ int ambus_decode(const struct aether_completion *completion,
         ++length;
     return length < sizeof(control->name) &&
                    (control->operation != AMBUS_ENUMERATE ||
-                    (control->prefix_length != 0 &&
-                     control->prefix_length <= length))
+                    control->prefix_length <= length)
                ? AETHER_OK
                : AETHER_INVALID;
 }

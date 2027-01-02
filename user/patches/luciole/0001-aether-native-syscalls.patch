@@ -1,0 +1,28 @@
+--- src/fs/posix_fd.cpp
++++ src/fs/posix_fd.cpp
+@@ -9,7 +9,6 @@
+ #include <linux/magic.h>
+ #include <sys/resource.h>
+ #include <sys/statfs.h>
+-#include <sys/syscall.h>
+ #include <unistd.h>
+ #include <utility>
+ 
+@@ -102,7 +101,7 @@
+ }
+ 
+ int luciole::renameNoReplace(int fromDir, const char* from, int toDir, const char* to) {
+-  if (::syscall(SYS_renameat2, fromDir, from, toDir, to, RENAME_NOREPLACE) == 0) {
++  if (::renameat2(fromDir, from, toDir, to, RENAME_NOREPLACE) == 0) {
+     return 0;
+   }
+   if (errno != EINVAL && errno != EOPNOTSUPP && errno != ENOSYS) {
+@@ -160,7 +159,7 @@
+ }
+ 
+ int luciole::renameExchange(int fromDir, const char* from, int toDir, const char* to) {
+-  return static_cast<int>(::syscall(SYS_renameat2, fromDir, from, toDir, to, RENAME_EXCHANGE));
++  return ::renameat2(fromDir, from, toDir, to, RENAME_EXCHANGE);
+ }
+ 
+ bool luciole::sameRenamedRevision(const struct stat& before, const struct stat& after, bool exchanged) {

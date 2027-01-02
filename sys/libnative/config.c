@@ -37,6 +37,19 @@ bool uequal(const char *a, const char *b) {
     return *a == *b;
 }
 
+bool udecimal(const char *text, uint64_t *value) {
+    *value = 0;
+    if (!*text)
+        return false;
+    for (; *text; ++text) {
+        if (*text < '0' || *text > '9' ||
+            __builtin_mul_overflow(*value, UINT64_C(10), value) ||
+            __builtin_add_overflow(*value, (uint64_t)(*text - '0'), value))
+            return false;
+    }
+    return true;
+}
+
 bool umatches(const char *pattern, const char *text) {
     const char *star = NULL, *skip = NULL;
     while (*text) {

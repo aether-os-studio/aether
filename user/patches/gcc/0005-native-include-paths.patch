@@ -1,0 +1,7 @@
+--- a/gcc/cppdefault.cc
++++ b/gcc/cppdefault.cc
+@@ -98,0 +99,4 @@
++#ifdef AETHER_GCC_TARGET
++    { "/usr/include/aether/cxx", 0, 1, 1, 1, 0 },
++    { "/usr/include/aether/port", 0, 0, 0, 1, 0 },
++#endif

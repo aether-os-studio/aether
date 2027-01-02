@@ -74,7 +74,8 @@ struct thread *thread_create(struct address_space *space,
                              const struct aether_thread_options *options,
                              int *error) {
     *error = AETHER_INVALID;
-    if ((options->reserved & ~AETHER_THREAD_SERVICE) != 0)
+    if ((options->reserved &
+         ~(AETHER_THREAD_SERVICE | AETHER_THREAD_IDENTITY)) != 0)
         return NULL;
     struct aether_registers registers = {0};
     arch_thread_initialize(&registers, options);
@@ -82,7 +83,9 @@ struct thread *thread_create(struct address_space *space,
         allocate_thread(&registers, options->cpu, options->reserved, error);
     if (thread == NULL)
         return NULL;
-    *error = program_attach(thread, space, handles);
+    *error = program_attach(
+        thread, space, handles,
+        options->reserved & AETHER_THREAD_IDENTITY ? &options->identity : NULL);
     if (*error != AETHER_OK) {
         resource_put(&thread->resource);
         return NULL;
@@ -123,7 +126,7 @@ struct thread *thread_clone(struct thread *source, int *error) {
     if (*error == AETHER_OK)
         *error = handle_space_clone(snapshot.handles, handles, &clone);
     if (*error == AETHER_OK)
-        *error = program_attach(thread, space, handles);
+        *error = program_attach(thread, space, handles, NULL);
     if (*error == AETHER_OK) {
         struct aether_thread_scheduler scheduling;
         *error = scheduler_thread_get_policy(source, &scheduling);

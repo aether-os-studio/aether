@@ -234,7 +234,6 @@ static int parse(struct module *m) {
         case DT_REL:
         case DT_RELR:
         case DT_TEXTREL:
-        case DT_VERSYM:
             return AETHER_NOT_SUPPORTED;
         }
     }

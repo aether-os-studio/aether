@@ -5,4 +5,7 @@ struct winsize {
 };
 #define TIOCGWINSZ 1
 #define TIOCSWINSZ 2
+#define TIOCSCTTY 3
+#define TIOCGPTPEER 4
+#define FIONREAD 0x541B
 int ioctl(int, unsigned long, ...);

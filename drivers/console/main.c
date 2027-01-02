@@ -43,6 +43,8 @@ static int attach(struct device_peer *p, uint32_t key,
     if (direction == DEVICE_WINDOW)
         return AETHER_DENIED;
     uint32_t feature = direction == DEVICE_FROM_DRIVER ? TTY_INPUT : TTY_OUTPUT;
+    if (p->identity.uid)
+        return AETHER_DENIED;
     return key == feature && (p->features & key) ? AETHER_OK : AETHER_DENIED;
 }
 

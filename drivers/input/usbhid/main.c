@@ -437,7 +437,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
     struct device_port *service = &input_server.port;
     struct ddi_discovery discovery;
     struct uwait_set waits = {0};
-    int result = input_start(bootstrap->endpoint, SERVICE_NAME);
+    int result = input_start(bootstrap, SERVICE_NAME);
     if (result == AETHER_OK)
         result = ddi_subscribe(&discovery);
     if (result != AETHER_OK)

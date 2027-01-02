@@ -1,0 +1,19 @@
+--- a/config.sub
++++ b/config.sub
+@@ -2006,0 +2007 @@
++	| aether* \
+--- a/bfd/config.bfd
++++ b/bfd/config.bfd
+@@ -684 +684 @@
+-  x86_64-*-elf* | x86_64-*-rtems* | x86_64-*-fuchsia | x86_64-*-genode*)
++  x86_64-*-aether* | x86_64-*-elf* | x86_64-*-rtems* | x86_64-*-fuchsia | x86_64-*-genode*)
+--- a/gas/configure.tgt
++++ b/gas/configure.tgt
+@@ -231 +231 @@
+-  i386-*-elf*)				fmt=elf ;;
++  i386-*-aether* | i386-*-elf*)				fmt=elf ;;
+--- a/ld/configure.tgt
++++ b/ld/configure.tgt
+@@ -1035 +1035 @@
+-x86_64-*-elf* | x86_64-*-rtems* | x86_64-*-fuchsia* | x86_64-*-genode*)
++x86_64-*-aether* | x86_64-*-elf* | x86_64-*-rtems* | x86_64-*-fuchsia* | x86_64-*-genode*)

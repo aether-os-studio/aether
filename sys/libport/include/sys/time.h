@@ -9,6 +9,7 @@ struct timeval {
     suseconds_t tv_usec;
 };
 int gettimeofday(struct timeval *, void *);
+int utimes(const char *, const struct timeval[2]);
 #ifndef USEC_PER_SEC
 #define USEC_PER_SEC 1000000L
 #endif

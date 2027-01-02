@@ -6,10 +6,11 @@
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
 #define RAND_MAX 2147483647
-void *malloc(size_t) __asm__("umalloc");
-void *calloc(size_t, size_t) __asm__("ucalloc");
-void *realloc(void *, size_t) __asm__("urealloc");
-void free(void *) __asm__("ufree");
+void *malloc(size_t);
+void *calloc(size_t, size_t);
+void *realloc(void *, size_t);
+void free(void *);
+int system(const char *);
 _Noreturn void exit(int);
 _Noreturn void abort(void);
 int atexit(void (*)(void));
@@ -52,6 +53,9 @@ static inline long long llabs(long long n) { return n < 0 ? -n : n; }
 static inline double atof(const char *s) { return strtod(s, NULL); }
 static inline long random(void) { return rand(); }
 static inline void srandom(unsigned seed) { srand(seed); }
+unsigned arc4random(void);
+void arc4random_buf(void *, size_t);
+char *realpath(const char *, char *);
 typedef struct {
     int quot, rem;
 } div_t;

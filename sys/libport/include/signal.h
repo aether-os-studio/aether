@@ -1,5 +1,6 @@
 #pragma once
 #include <sys/types.h>
+#include <time.h>
 typedef uint64_t sigset_t;
 typedef int sig_atomic_t;
 typedef void (*sighandler_t)(int);
@@ -70,3 +71,4 @@ int sigismember(const sigset_t *, int);
 sighandler_t signal(int, sighandler_t);
 int kill(pid_t, int);
 int raise(int);
+int sigtimedwait(const sigset_t *, siginfo_t *, const struct timespec *);

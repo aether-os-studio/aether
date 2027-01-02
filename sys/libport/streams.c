@@ -166,21 +166,24 @@ FILE *tmpfile(void) {
     return stream;
 }
 
-FILE *fopen(const char *path, const char *mode) {
+static int open_stream(const char *path, const char *mode) {
     int flags = strchr(mode, '+') ? O_RDWR : *mode == 'r' ? O_RDONLY : O_WRONLY;
     if (*mode == 'w')
         flags |= O_CREAT | O_TRUNC;
     else if (*mode == 'a')
         flags |= O_CREAT | O_APPEND;
     else if (*mode != 'r') {
-        errno = EINVAL;
-        return NULL;
+        return port_error(EINVAL);
     }
     if (strchr(mode, 'e'))
         flags |= O_CLOEXEC;
     if (strchr(mode, 'x'))
         flags |= O_EXCL;
-    int fd = open(path, flags, 0666);
+    return open(path, flags, 0666);
+}
+
+FILE *fopen(const char *path, const char *mode) {
+    int fd = open_stream(path, mode);
     if (fd < 0)
         return NULL;
     FILE *file = fdopen(fd, mode);
@@ -189,6 +192,29 @@ FILE *fopen(const char *path, const char *mode) {
     return file;
 }
 
+FILE *freopen(const char *path, const char *mode, FILE *file) {
+    if (!path || file->fd < 0) {
+        errno = ENOTSUP;
+        return NULL;
+    }
+    if (file->writing)
+        (void)fflush(file);
+    int original = file->fd;
+    int fd = open_stream(path, mode);
+    if (fd >= 0 && fd != original) {
+        int kept = dup2(fd, original);
+        (void)close(fd);
+        fd = kept;
+        if (fd >= 0 && strchr(mode, 'e'))
+            (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    if (fd < 0)
+        (void)close(original);
+    (void)fpurge(file);
+    clearerr(file);
+    file->fd = fd;
+    return fd >= 0 ? file : NULL;
+}
 int fclose(FILE *file) {
     int result = file->writing ? fflush(file) : 0;
     if (file->ops.close && file->ops.close(file->cookie))
@@ -487,6 +513,18 @@ long ftell(FILE *file) {
         return port_error(EOVERFLOW);
     return (long)pos;
 }
+int fgetpos(FILE *file, fpos_t *position) {
+    off_t offset = ftello(file);
+    if (offset < 0)
+        return -1;
+    *position = offset;
+    return 0;
+}
+
+int fsetpos(FILE *file, const fpos_t *position) {
+    return fseeko(file, *position, SEEK_SET);
+}
+
 void rewind(FILE *file) {
     (void)fseek(file, 0, SEEK_SET);
     clearerr(file);

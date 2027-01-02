@@ -3,8 +3,192 @@
 #include <aether/wireless.h>
 #include <aether/syscall.h>
 #include <aether/string.h>
+#include <lwip/dns.h>
 
 #define NET_WIFI_MULTICAST_LIMIT 64U
+#define NET_RESOLVE_TIMEOUT_NS UINT64_C(5000000000)
+
+struct dns_lookup {
+    bool complete;
+    ip_addr_t address;
+};
+
+static void dns_lookup_complete(const char *name, const ip_addr_t *address,
+                                void *context) {
+    (void)name;
+    struct dns_lookup *lookup = context;
+    if (address)
+        ip_addr_copy(lookup->address, *address);
+    lookup->complete = true;
+}
+
+static int resolve_address(struct net_service *service, const char *name,
+                           uint32_t family, uint64_t deadline,
+                           struct aether_net_address *result) {
+    struct dns_lookup lookup = {0};
+    u8_t address_type =
+        family == 2 ? LWIP_DNS_ADDRTYPE_IPV4 : LWIP_DNS_ADDRTYPE_IPV6;
+    err_t status = dns_gethostbyname_addrtype(
+        name, &lookup.address, dns_lookup_complete, &lookup, address_type);
+    if (status == ERR_INPROGRESS) {
+        while (!lookup.complete) {
+            for (struct net_interface *iface = service->interfaces, *next;
+                 iface != NULL; iface = next) {
+                next = iface->next;
+                net_interface_poll(service, iface);
+            }
+            sys_check_timeouts();
+            netif_poll_all();
+            (void)aether_yield();
+            if ((uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) >= deadline)
+                return AETHER_TIMED_OUT;
+        }
+        status = lookup.address.type == IPADDR_TYPE_V4 ||
+                         lookup.address.type == IPADDR_TYPE_V6
+                     ? ERR_OK
+                     : ERR_VAL;
+    }
+    if (status != ERR_OK)
+        return status == ERR_MEM ? AETHER_NO_MEMORY : AETHER_NOT_FOUND;
+    memset(result, 0, sizeof(*result));
+    if (IP_IS_V4_VAL(lookup.address)) {
+        result->family = 2;
+        memcpy(result->bytes, ip_2_ip4(&lookup.address), sizeof(ip4_addr_t));
+    } else {
+        result->family = 10;
+        memcpy(result->bytes, ip_2_ip6(&lookup.address), sizeof(ip6_addr_t));
+    }
+    return AETHER_OK;
+}
+
+static int resolve_name(struct net_service *service, const char *name,
+                        size_t length, uint32_t family,
+                        struct aether_net_address *results, size_t capacity,
+                        size_t *count) {
+    if (length < 2 || name[length - 1] != '\0' || length > 256 ||
+        strnlen(name, length) != length - 1 || capacity == 0 ||
+        (family != 0 && family != 2 && family != 10))
+        return AETHER_INVALID;
+    char *query = umalloc(length);
+    if (!query)
+        return AETHER_NO_MEMORY;
+    memcpy(query, name, length);
+    uint64_t deadline =
+        (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) + NET_RESOLVE_TIMEOUT_NS;
+    int last_status = AETHER_NOT_FOUND;
+    const uint32_t families[] = {2, 10};
+    for (size_t index = 0; index < sizeof(families) / sizeof(families[0]);
+         ++index) {
+        if (family && family != families[index])
+            continue;
+        if (*count == capacity)
+            break;
+        int status = resolve_address(service, query, families[index], deadline,
+                                     &results[*count]);
+        if (status == AETHER_OK)
+            ++*count;
+        else if (status == AETHER_TIMED_OUT || status == AETHER_NO_MEMORY)
+            last_status = status;
+    }
+    ufree(query);
+    return *count ? AETHER_OK : last_status;
+}
+
+struct dns_packet_wait {
+    const ip_addr_t *server;
+    unsigned char *output;
+    size_t capacity, length;
+    uint16_t identifier;
+    int status;
+    bool complete;
+};
+
+static void dns_packet_received(void *context, struct udp_pcb *pcb,
+                                struct pbuf *packet, const ip_addr_t *source,
+                                u16_t port) {
+    (void)pcb;
+    struct dns_packet_wait *wait = context;
+    if (port != 53 || !ip_addr_eq(source, wait->server) ||
+        packet->tot_len < 12) {
+        pbuf_free(packet);
+        return;
+    }
+    unsigned char identifier[2];
+    if (pbuf_copy_partial(packet, identifier, sizeof(identifier), 0) !=
+            sizeof(identifier) ||
+        ((uint16_t)identifier[0] << 8 | identifier[1]) != wait->identifier) {
+        pbuf_free(packet);
+        return;
+    }
+    wait->length = packet->tot_len;
+    if (wait->length > wait->capacity) {
+        wait->status = AETHER_NO_SPACE;
+    } else if (pbuf_copy_partial(packet, wait->output, (u16_t)wait->length,
+                                 0) != wait->length) {
+        wait->status = AETHER_FAULT;
+    } else {
+        wait->status = AETHER_OK;
+    }
+    wait->complete = true;
+    pbuf_free(packet);
+}
+
+static int dns_query_packet(struct net_service *service, const void *query,
+                            size_t query_length, void *answer,
+                            size_t answer_capacity, size_t *answer_length) {
+    const unsigned char *bytes = query;
+    if (query_length < 12 || query_length > UINT16_MAX || !answer_capacity ||
+        (bytes[2] & 0x80U) != 0 || bytes[4] != 0 || bytes[5] != 1)
+        return AETHER_INVALID;
+    const ip_addr_t *server = dns_getserver(0);
+    if (!server || ip_addr_isany(server))
+        return AETHER_NOT_FOUND;
+    struct udp_pcb *pcb = udp_new_ip_type(IPADDR_TYPE_ANY);
+    if (!pcb)
+        return AETHER_NO_MEMORY;
+    int status = net_error(udp_bind(pcb, IP_ANY_TYPE, 0));
+    struct dns_packet_wait wait = {
+        .server = server,
+        .output = answer,
+        .capacity = answer_capacity,
+        .identifier = (uint16_t)(((const unsigned char *)query)[0] << 8 |
+                                 ((const unsigned char *)query)[1]),
+        .status = AETHER_TIMED_OUT};
+    struct pbuf *packet = NULL;
+    if (status == AETHER_OK) {
+        udp_recv(pcb, dns_packet_received, &wait);
+        packet = pbuf_alloc(PBUF_TRANSPORT, (u16_t)query_length, PBUF_RAM);
+        if (!packet)
+            status = AETHER_NO_MEMORY;
+        else if (pbuf_take(packet, query, (u16_t)query_length) != ERR_OK)
+            status = AETHER_NO_MEMORY;
+        else
+            status = net_error(udp_sendto(pcb, packet, server, 53));
+    }
+    if (packet)
+        pbuf_free(packet);
+    if (status == AETHER_OK) {
+        uint64_t deadline = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) +
+                            NET_RESOLVE_TIMEOUT_NS;
+        while (!wait.complete) {
+            for (struct net_interface *iface = service->interfaces, *next;
+                 iface != NULL; iface = next) {
+                next = iface->next;
+                net_interface_poll(service, iface);
+            }
+            sys_check_timeouts();
+            netif_poll_all();
+            (void)aether_yield();
+            if ((uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC) >= deadline)
+                break;
+        }
+        status = wait.status;
+    }
+    udp_remove(pcb);
+    if (status == AETHER_OK)
+        *answer_length = wait.length;
+    return status;
+}
 
 static int queue_response(struct net_client *client,
                           const struct aether_message *message, bool owned,
@@ -491,6 +675,22 @@ perform:
         }
     } else if (control.operation == AETHER_NET_INTERFACES) {
         control.status = interface_info(service, bytes, capacity, &control);
+    } else if (control.operation == AETHER_NET_RESOLVE) {
+        size_t count = 0;
+        size_t result_capacity = capacity / sizeof(struct aether_net_address);
+        control.status =
+            bytes ? resolve_name(service, bytes, control.length, control.value,
+                                 bytes, result_capacity, &count)
+                  : AETHER_INVALID;
+        control.value = (uint32_t)count;
+        control.length = (uint32_t)(count * sizeof(struct aether_net_address));
+    } else if (control.operation == AETHER_NET_DNS_QUERY) {
+        size_t answer_length = 0;
+        control.status = bytes
+                             ? dns_query_packet(service, bytes, control.length,
+                                                bytes, capacity, &answer_length)
+                             : AETHER_INVALID;
+        control.length = (uint32_t)answer_length;
     } else if (control.operation == AETHER_NET_SET_LINK_UP) {
         struct netif *netif;
         control.status = AETHER_NOT_FOUND;

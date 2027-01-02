@@ -1,5 +1,6 @@
 #pragma once
 #include <time.h>
+#include <linux/stat.h>
 #define S_IFMT 0170000
 #define S_IFREG 0100000
 #define S_IFDIR 0040000
@@ -48,7 +49,12 @@ struct stat {
 int stat(const char *, struct stat *);
 int fstat(int, struct stat *);
 int lstat(const char *, struct stat *);
+int fstatat(int, const char *, struct stat *, int);
+int statx(int, const char *, int, unsigned int, struct statx *);
 int mkdir(const char *, mode_t);
+int mkdirat(int, const char *, mode_t);
 int chmod(const char *, mode_t);
 int fchmod(int, mode_t);
+int fchmodat(int, const char *, mode_t, int);
+int fchownat(int, const char *, uid_t, gid_t, int);
 mode_t umask(mode_t);

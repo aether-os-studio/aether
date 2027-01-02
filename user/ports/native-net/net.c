@@ -92,7 +92,9 @@ int native_net_call(struct native_net *net, struct aether_net_control *control,
         unsigned operation = control->operation;
         bool output = operation == AETHER_NET_RECEIVE ||
                       operation == AETHER_NET_INTERFACES ||
-                      operation == AETHER_NET_TCP_INFO;
+                      operation == AETHER_NET_TCP_INFO ||
+                      operation == AETHER_NET_RESOLVE ||
+                      operation == AETHER_NET_DNS_QUERY;
         msg.rights =
             AETHER_RIGHT_MAP | AETHER_RIGHT_READ |
             ((output || operation == AETHER_NET_ATTACH) ? AETHER_RIGHT_WRITE

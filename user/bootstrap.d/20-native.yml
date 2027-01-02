@@ -77,7 +77,7 @@ packages:
   - name: aether-bus
     architecture: "@OPTION:arch@"
     from_source: drivers
-    pkgs_required: ["aether-libdevice"]
+    pkgs_required: ["aether-libdevice", "aether-libauth"]
     build:
       - containerless: true
         environ:
@@ -86,6 +86,19 @@ packages:
           AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
           DESTDIR: "@THIS_COLLECT_DIR@"
         args: ["@SOURCE_ROOT@/tools/build-native.sh", "bus"]
+  - name: aether-libauth
+    architecture: "@OPTION:arch@"
+    from_source: monocypher
+    pkgs_required: ["aether-libnative"]
+    build:
+      - containerless: true
+        environ:
+          AETHER_ARCH: "@OPTION:arch@"
+          AETHER_BUILD: "@THIS_BUILD_DIR@"
+          AETHER_LIBDIR: "@SYSROOT_DIR@/usr/lib"
+          AETHER_SOURCE: "@THIS_SOURCE_DIR@"
+          DESTDIR: "@THIS_COLLECT_DIR@"
+        args: ["@SOURCE_ROOT@/tools/build-native.sh", "libauth"]
   - name: aether-ramfs
     architecture: "@OPTION:arch@"
     from_source: drivers

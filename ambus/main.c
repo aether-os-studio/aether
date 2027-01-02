@@ -63,6 +63,21 @@ static bool name_begins(const char *name, const char *prefix) {
     return true;
 }
 
+static bool user_route_owner(const char *name, uint32_t uid) {
+    if (!name_begins(name, AMBUS_USER_PREFIX))
+        return true;
+    name += sizeof(AMBUS_USER_PREFIX) - 1;
+    if (*name < '0' || *name > '9' || (*name == '0' && name[1] != '/'))
+        return false;
+    uint64_t owner = 0;
+    do {
+        owner = owner * 10 + (uint64_t)(*name++ - '0');
+        if (owner >= AETHER_ID_UNCHANGED)
+            return false;
+    } while (*name >= '0' && *name <= '9');
+    return *name == '/' && name[1] && owner == uid;
+}
+
 static int name_compare(const char *first, const char *second) {
     while (*first != 0 && *first == *second) {
         ++first;
@@ -296,11 +311,13 @@ static void dispatch(struct response *response,
                      aether_handle_t received, int64_t now) {
     struct ambus_control control;
     bool client = completion->tag == AMBUS_CLIENT_TAG;
-    uint64_t scope = client ? AMBUS_PUBLIC_TAG : completion->tag;
+    bool driver = completion->tag == AMBUS_DRIVER_TAG;
+    uint64_t scope = client || driver ? AMBUS_PUBLIC_TAG : completion->tag;
     if ((scope != AMBUS_PUBLIC_TAG && scope != AMBUS_MANAGEMENT_TAG) ||
         completion->flags != AETHER_COMPLETION_CHANNEL ||
         ambus_decode(completion, &control) != AETHER_OK ||
-        control.status != 0 || control.name[0] == 0) {
+        control.status != 0 ||
+        (control.name[0] == 0 && control.operation != AMBUS_ENUMERATE)) {
         if (received != 0)
             (void)aether_destroy_handle(received);
         return;
@@ -308,7 +325,9 @@ static void dispatch(struct response *response,
     /* Routes are scoped before lookup, including watches and enumeration.
      * Only the public scope participates in device activation. */
     if (scope == AMBUS_PUBLIC_TAG &&
-        name_begins(control.name, AMBUS_SESSION_PREFIX))
+        name_begins(control.name, AMBUS_SESSION_PREFIX) &&
+        (control.operation != AMBUS_ENUMERATE ||
+         control.prefix_length >= sizeof(AMBUS_SESSION_PREFIX) - 1))
         scope = AMBUS_CLIENT_TAG;
     response->recipient = received;
     response->deadline = now + RESPONSE_TIMEOUT;
@@ -323,9 +342,15 @@ static void dispatch(struct response *response,
         record = NULL;
     }
     control.status = AETHER_OK;
-    if (client && scope != AMBUS_CLIENT_TAG &&
-        (control.operation == AMBUS_REGISTER ||
-         control.operation == AMBUS_UNREGISTER)) {
+    bool registration = control.operation == AMBUS_REGISTER ||
+                        control.operation == AMBUS_UNREGISTER;
+    char assigned[AMBUS_NAME_SIZE];
+    if (driver && registration)
+        ambus_driver_name(assigned, completion->sender_program);
+    if (registration &&
+        ((client && scope != AMBUS_CLIENT_TAG) ||
+         (driver && !names_equal(assigned, control.name)) ||
+         !user_route_owner(control.name, completion->sender_identity.uid))) {
         control.status = AETHER_DENIED;
     } else if (control.operation == AMBUS_REGISTER) {
         if (record != NULL) {

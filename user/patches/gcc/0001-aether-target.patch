@@ -1,0 +1,22 @@
+--- a/config.sub
++++ b/config.sub
+@@ -1752 +1752 @@
+-	     | fiwix* )
++	     | fiwix* | aether* )
+--- a/gcc/config.gcc
++++ b/gcc/config.gcc
+@@ -1961,0 +1962,7 @@
++x86_64-*-aether*)
++	tm_file="${tm_file} i386/unix.h i386/att.h elfos.h newlib-stdint.h i386/i386elf.h i386/x86-64.h aether.h"
++	gas=yes
++	gnu_ld=yes
++	default_use_cxa_atexit=yes
++	use_gcc_stdint=provide
++	;;
+--- a/libgcc/config.host
++++ b/libgcc/config.host
+@@ -758,0 +759,4 @@
++x86_64-*-aether*)
++	tmake_file="$tmake_file i386/t-crtstuff t-crtstuff-pic t-libgcc-pic"
++	extra_parts="$extra_parts crtbeginS.o crtendS.o"
++	;;

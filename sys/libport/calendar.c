@@ -64,13 +64,27 @@ double difftime(time_t end, time_t start) {
     return (double)((uint64_t)end - (uint64_t)start);
 }
 
-char *ctime_r(const time_t *t, char *text) {
-    struct tm tm;
-    if (!localtime_r(t, &tm) || !strftime(text, 26, "%a %b %e %T %Y\n", &tm)) {
+char *asctime_r(const struct tm *tm, char *text) {
+    if (!strftime(text, 26, "%a %b %e %T %Y\n", tm)) {
         errno = EOVERFLOW;
         return NULL;
     }
     return text;
+}
+
+char *ctime_r(const time_t *time, char *text) {
+    struct tm tm;
+    return localtime_r(time, &tm) ? asctime_r(&tm, text) : NULL;
+}
+
+char *asctime(const struct tm *tm) {
+    static char text[26];
+    return asctime_r(tm, text);
+}
+
+char *ctime(const time_t *time) {
+    struct tm tm;
+    return localtime_r(time, &tm) ? asctime(&tm) : NULL;
 }
 
 time_t timegm(struct tm *tm) {

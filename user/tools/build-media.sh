@@ -25,7 +25,8 @@ compile() {
                 -std=c++17 -ffreestanding -fPIC -nostdinc -fno-stack-protector \
                 -ffunction-sections -fdata-sections -fno-strict-aliasing -O2 \
                 -fno-exceptions -femulated-tls -D__aether__=1 -DNDEBUG \
-                $flags -I"$cxxbase/c++/v1" -I"$cxxbase/aether/cxx" -I"$inc" \
+                $flags -I"$cxxbase/c++/v1" -I"$cxxbase/aether/cxx" \
+                -I"$inc/aether/port" -I"$inc" \
                 -isystem "$resource/include" "$@"
             return;;
     esac

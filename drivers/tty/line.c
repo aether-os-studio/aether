@@ -97,7 +97,7 @@ int tty_byte(uint8_t byte) {
     if (interrupt) {
         edit->end = 0;
         buffer_consume(in, in->end - in->begin);
-        if (tty.watcher) {
+        if (tty.watcher && !tty.hidden) {
             struct device_lane *lane =
                 device_lane_find(tty.watcher->lanes, TTY_EVENTS);
             if (lane) {
@@ -129,6 +129,8 @@ int tty_byte(uint8_t byte) {
             return status;
         memcpy(in->data + in->end, edit->data, edit->end);
         in->end += edit->end;
+        if (tty.hidden)
+            memset(edit->data, 0, edit->end);
         buffer_consume(edit, edit->end);
     }
     return AETHER_OK;

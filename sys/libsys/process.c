@@ -251,7 +251,9 @@ static int64_t prepare_image(const struct aether_image_source *source,
                              aether_handle_t self) {
     if (source == NULL || source->open == NULL || source->close == NULL ||
         path == NULL || settings == NULL ||
-        (settings->reserved & ~AETHER_SPAWN_SERVICE) != 0 ||
+        (settings->reserved &
+         ~(AETHER_SPAWN_SERVICE | AETHER_SPAWN_IDENTITY)) != 0 ||
+        (self && (settings->reserved & AETHER_SPAWN_IDENTITY)) ||
         (settings->endpoint == 0 && settings->endpoint_rights != 0) ||
         (settings->argument_count != 0 && settings->argv == NULL) ||
         (settings->environment_count != 0 && settings->envp == NULL))
@@ -342,8 +344,9 @@ static int64_t prepare_image(const struct aether_image_source *source,
         bootstrap.management = (uint64_t)result;
     }
     if (settings->ddi) {
-        result = aether_duplicate_handle(settings->ddi, (uint64_t)handles,
-                                         AETHER_RIGHT_WRITE);
+        result = aether_duplicate_handle(
+            settings->ddi, (uint64_t)handles,
+            settings->ddi_rights ? settings->ddi_rights : AETHER_RIGHT_WRITE);
         if (result < 0)
             goto release;
         bootstrap.ddi = (uint64_t)result;
@@ -396,14 +399,16 @@ static int64_t prepare_image(const struct aether_image_source *source,
     bootstrap.argv = layout.argv;
     bootstrap.envp = layout.envp;
     bootstrap.auxv = layout.auxv;
-    struct aether_thread_options options = {.address_space = (uint64_t)space,
-                                            .handle_space = (uint64_t)handles,
-                                            .entry = image.entry,
-                                            .stack = layout.pointer,
-                                            .argument = argument,
-                                            .cpu = AETHER_CPU_ANY,
-                                            .reserved = settings->reserved &
-                                                        AETHER_SPAWN_SERVICE};
+    struct aether_thread_options options = {
+        .address_space = (uint64_t)space,
+        .handle_space = (uint64_t)handles,
+        .entry = image.entry,
+        .stack = layout.pointer,
+        .argument = argument,
+        .cpu = AETHER_CPU_ANY,
+        .reserved =
+            settings->reserved & (AETHER_SPAWN_SERVICE | AETHER_SPAWN_IDENTITY),
+        .identity = settings->identity};
     if (!self)
         thread = aether_thread_create(&options);
     if (!self && thread < 0) {

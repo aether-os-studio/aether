@@ -128,7 +128,9 @@ struct thread *program_thread_at(struct thread *anchor, uint64_t index,
 struct address_space *thread_address_space(const struct thread *thread);
 struct handle_space *thread_handle_space(const struct thread *thread);
 int program_attach(struct thread *thread, struct address_space *space,
-                   struct handle_space *handles);
+                   struct handle_space *handles,
+                   const struct aether_identity *identity);
+struct aether_identity thread_identity(const struct thread *thread);
 /* On success the program takes the caller's references to both spaces. */
 int program_replace(struct address_space *space, struct handle_space *handles,
                     const struct aether_thread_options *options);

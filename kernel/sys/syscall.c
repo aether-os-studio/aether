@@ -699,6 +699,7 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
             const struct ipc_sender sender = {
                 .thread = current->identifier,
                 .program = thread_program_identifier(current),
+                .identity = thread_identity(current),
                 .cpu = (uint32_t)arch_cpu_current()->index};
             result = number == AETHER_SYS_CHANNEL_MAP
                          ? channel_map(channel, thread_address_space(current),
@@ -1090,6 +1091,7 @@ int64_t syscall_dispatch(uint64_t number, const uint64_t arguments[6]) {
             struct thread *current = thread_current();
             const struct ipc_sender sender = {
                 .thread = current->identifier,
+                .identity = thread_identity(current),
                 .program = thread_program_identifier(current)};
             result =
                 channel_send((struct channel *)resource,

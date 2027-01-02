@@ -13,10 +13,15 @@ struct tm {
 #define CLOCK_PROCESS_CPUTIME_ID 2
 #define CLOCK_THREAD_CPUTIME_ID 3
 #define CLOCKS_PER_SEC 1000000
+#define TIME_UTC 1
 time_t time(time_t *);
 double difftime(time_t, time_t);
 char *ctime_r(const time_t *, char *);
+char *ctime(const time_t *);
+char *asctime(const struct tm *);
+char *asctime_r(const struct tm *, char *);
 int clock_gettime(int, struct timespec *);
+int timespec_get(struct timespec *, int);
 int nanosleep(const struct timespec *, struct timespec *);
 struct tm *localtime(const time_t *);
 struct tm *gmtime(const time_t *);
@@ -33,3 +38,5 @@ struct itimerspec {
     struct timespec it_interval, it_value;
 };
 int clock_getres(clockid_t, struct timespec *);
+void tzset(void);
+int _get_timezone(long *);

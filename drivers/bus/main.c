@@ -1,5 +1,6 @@
 #include "bus.h"
 #include <aether/ambus.h>
+#include <aether/bus-control.h>
 #include <aether/format.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
@@ -53,7 +54,7 @@ static int notices(struct device_port *port, uint64_t *registry) {
 }
 
 int aether_main(const struct aether_bootstrap *boot) {
-    if (!boot->devices || !boot->management || !boot->endpoint ||
+    if (!boot->devices || !boot->management || !boot->endpoint || !boot->ddi ||
         boot->version != AETHER_BOOT_VERSION || boot->argument_count != 2)
         return AETHER_INVALID;
     platform.boot = boot;
@@ -67,6 +68,9 @@ int aether_main(const struct aether_bootstrap *boot) {
     if (!status)
         status = device_server_open(&platform.ddi, 0, NULL, &ddi_ops);
     if (!status)
+        status = device_server_open(&platform.control, boot->endpoint,
+                                    BUS_CONTROL_SERVICE, &bus_control_ops);
+    if (!status)
         status = device_port_open(&activation);
     if (!status)
         status = ambus_register(boot->management, activation.channel,
@@ -74,22 +78,29 @@ int aether_main(const struct aether_bootstrap *boot) {
     uint64_t registry = 0, next_reap = 0;
     while (!status) {
         struct device_port *ddi = &platform.ddi.port;
+        struct device_port *control = &platform.control.port;
         struct aether_queue_wait wait[] = {
             {activation.queue, aether_queue_sequence(activation.mapping)},
-            {ddi->queue, aether_queue_sequence(ddi->mapping)}};
+            {ddi->queue, aether_queue_sequence(ddi->mapping)},
+            {control->queue, aether_queue_sequence(control->mapping)}};
         status = notices(&activation, &registry);
         if (!status)
             status = device_server_poll(&platform.ddi);
+        if (!status)
+            status = device_server_poll(&platform.control);
         if (status)
             break;
         uint64_t now = (uint64_t)aether_clock(AETHER_CLOCK_MONOTONIC);
         if (now >= next_reap) {
             reap();
+            reap_loaded();
+            reap_attempts(now);
             next_reap = now + UINT64_C(250000000);
         }
         ddi_notify();
         if (aether_queue_pending(activation.mapping) ||
-            aether_queue_pending(ddi->mapping))
+            aether_queue_pending(ddi->mapping) ||
+            aether_queue_pending(control->mapping))
             continue;
         status =
             aether_wait_queues(wait, sizeof(wait) / sizeof(*wait), next_reap);

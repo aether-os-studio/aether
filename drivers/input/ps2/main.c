@@ -711,7 +711,7 @@ int aether_main(const struct aether_bootstrap *bootstrap) {
         if (mouse_id < 0)
             return mouse_id;
     }
-    result = input_start(bootstrap->endpoint, "input/0");
+    result = input_start(bootstrap, "input/0");
     if (result)
         return result;
     struct device_port interrupts;

@@ -1,0 +1,44 @@
+file /usr/bin/addr2line @sysroot/usr/bin/addr2line
+file /usr/bin/ar @sysroot/usr/bin/ar
+file /usr/bin/as @sysroot/usr/bin/as
+file /usr/bin/c++filt @sysroot/usr/bin/c++filt
+file /usr/bin/elfedit @sysroot/usr/bin/elfedit
+file /usr/bin/gprof @sysroot/usr/bin/gprof
+file /usr/bin/ld @sysroot/usr/bin/ld
+link /usr/bin/ld.bfd ld
+file /usr/bin/nm @sysroot/usr/bin/nm
+file /usr/bin/objcopy @sysroot/usr/bin/objcopy
+file /usr/bin/objdump @sysroot/usr/bin/objdump
+file /usr/bin/ranlib @sysroot/usr/bin/ranlib
+file /usr/bin/readelf @sysroot/usr/bin/readelf
+file /usr/bin/size @sysroot/usr/bin/size
+file /usr/bin/strings @sysroot/usr/bin/strings
+file /usr/bin/strip @sysroot/usr/bin/strip
+file /usr/bin/gcc @sysroot/usr/bin/gcc
+file /usr/bin/g++ @sysroot/usr/bin/g++
+link /usr/bin/cc gcc
+link /usr/bin/c++ g++
+file /usr/bin/cpp @sysroot/usr/bin/cpp
+file /usr/bin/gcc-ar @sysroot/usr/bin/gcc-ar
+file /usr/bin/gcc-nm @sysroot/usr/bin/gcc-nm
+file /usr/bin/gcc-ranlib @sysroot/usr/bin/gcc-ranlib
+file /usr/bin/gcov @sysroot/usr/bin/gcov
+file /usr/bin/gcov-dump @sysroot/usr/bin/gcov-dump
+file /usr/bin/gcov-tool @sysroot/usr/bin/gcov-tool
+tree /usr/libexec/gcc @sysroot/usr/libexec/gcc
+tree /usr/lib/gcc @sysroot/usr/lib/gcc 0644
+tree /usr/include/aether @sysroot/usr/include/aether 0644
+tree /usr/include/c++ @sysroot/usr/include/c++ 0644
+file /usr/include/math.h @sysroot/usr/include/math.h 0644
+file /usr/include/sys/sysmacros.h @sysroot/usr/include/sys/sysmacros.h 0644
+file /usr/lib/port-start.o @sysroot/usr/lib/port-start.o 0644
+file /usr/lib/aether-entry.o @sysroot/usr/lib/aether-entry.o 0644
+file /usr/lib/libstdc++.a @sysroot/usr/lib/libstdc++.a 0644
+file /usr/lib/libsupc++.a @sysroot/usr/lib/libsupc++.a 0644
+file /usr/lib/libstdc++exp.a @sysroot/usr/lib/libstdc++exp.a 0644
+link /usr/lib/libm.so /lib/libm.so.1
+tree /usr/share/licenses/gcc @sysroot/usr/share/licenses/gcc 0644
+tree /usr/share/licenses/binutils @sysroot/usr/share/licenses/binutils 0644
+tree /usr/share/licenses/gmp @sysroot/usr/share/licenses/gmp 0644
+tree /usr/share/licenses/mpfr @sysroot/usr/share/licenses/mpfr 0644
+tree /usr/share/licenses/mpc @sysroot/usr/share/licenses/mpc 0644

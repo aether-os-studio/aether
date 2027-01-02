@@ -1,0 +1,4 @@
+--- a/libiberty/lrealpath.c
++++ b/libiberty/lrealpath.c
+@@ -305,0 +306 @@
++  return strdup (filename);

@@ -1,5 +1,6 @@
 file /drivers/ramfs.elf @sysroot/drivers/ramfs.elf
 file /sbin/bus.elf @sysroot/sbin/bus.elf
+file /usr/share/licenses/monocypher/LICENCE.md @sysroot/usr/share/licenses/monocypher/LICENCE.md 0644
 config IWLWIFI&&ARCH_X86_64 file /etc/drivers.d/iwlwifi.aliases @sysroot/usr/lib/lcompat/iwlwifi/device-aliases.list 0644
 config NVIDIA_OPEN&&ARCH_X86_64 file /etc/drivers.d/nvidia-open.aliases @sysroot/usr/lib/lcompat/nvidia-open/device-aliases.list 0644
 

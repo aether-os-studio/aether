@@ -16,7 +16,7 @@ struct instance *bus_owner(uint64_t program) {
             if (i->program == program)
                 return i;
     }
-    return NULL;
+    return loaded_owner(program);
 }
 
 static int spawn(struct binding *b, struct instance *instance) {

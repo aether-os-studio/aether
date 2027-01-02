@@ -173,6 +173,8 @@ static int attach(struct device_peer *peer, uint32_t key,
 static int command(struct device_peer *peer, struct device_rpc *rpc,
                    const struct device_cap *offer, struct device_cap *result) {
     (void)result;
+    if (peer->identity.uid)
+        return AETHER_DENIED;
     if (offer->handle || rpc->arg[2] > SIZE_MAX || rpc->arg[3] > UINT32_MAX ||
         rpc->arg[4] > UINT32_MAX)
         return AETHER_INVALID;

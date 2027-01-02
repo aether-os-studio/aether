@@ -16,11 +16,13 @@ char *strpbrk(const char *, const char *);
 char *strsep(char **, const char *);
 char *strtok(char *, const char *);
 char *strtok_r(char *, const char *, char **);
+int ffs(int);
 int strcmp(const char *, const char *);
 int strncmp(const char *, const char *, size_t);
 int strcasecmp(const char *, const char *);
 int strncasecmp(const char *, const char *, size_t);
 int strcoll(const char *, const char *);
+size_t strxfrm(char *, const char *, size_t);
 size_t strspn(const char *, const char *);
 size_t strcspn(const char *, const char *);
 void *memchr(const void *, int, size_t);
@@ -28,4 +30,8 @@ void *mempcpy(void *, const void *, size_t);
 char *strerror(int);
 int strerror_r(int, char *, size_t);
 char *strsignal(int);
-static inline int ffs(int value) { return __builtin_ffs(value); }
+static inline void explicit_bzero(void *pointer, size_t length) {
+    volatile unsigned char *bytes = (volatile unsigned char *)pointer;
+    while (length--)
+        *bytes++ = 0;
+}

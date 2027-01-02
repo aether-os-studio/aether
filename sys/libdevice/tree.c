@@ -28,11 +28,32 @@ static void decode(const struct device_rpc *rpc, struct tree_info *info) {
     *info = (struct tree_info){.id = rpc->arg[0],
                                .size = rpc->arg[1],
                                .mode = (uint32_t)rpc->arg[2],
-                               .modified = rpc->arg[3]};
+                               .modified = rpc->arg[3],
+                               .owner = {.uid = (uint32_t)(rpc->arg[2] >> 32),
+                                         .gid = (uint32_t)rpc->arg[4]}};
+}
+
+static int send(struct device_lane *lane, const void *data, size_t length) {
+    for (size_t at = 0; at < length;) {
+        void *span;
+        size_t size;
+        int status = device_span(lane, &span, &size);
+        if (status)
+            return status;
+        if (size > length - at)
+            size = length - at;
+        memcpy(span, (const uint8_t *)data + at, size);
+        status = device_advance(lane, size);
+        if (status)
+            return status;
+        at += size;
+    }
+    return AETHER_OK;
 }
 
 static int path_data(struct device_session *tree, uint32_t method,
                      const char *path, size_t length, uint64_t arg,
+                     uint64_t directory, uint64_t extra,
                      struct tree_info *info) {
     struct device_lane *lane;
     if (!length)
@@ -40,23 +61,14 @@ static int path_data(struct device_session *tree, uint32_t method,
     int status = ensure(tree, TREE_NAMES, length, &lane);
     if (status)
         return status;
-    for (size_t at = 0; at < length;) {
-        void *span;
-        size_t size;
-        status = device_span(lane, &span, &size);
-        if (status)
-            goto reset;
-        if (size > length - at)
-            size = length - at;
-        memcpy(span, path + at, size);
-        status = device_advance(lane, size);
-        if (status)
-            goto reset;
-        at += size;
-    }
-    struct device_rpc rpc = {.method = method, .arg = {length, arg}};
+    status = send(lane, path, length);
+    if (status)
+        goto reset;
+    struct device_rpc rpc = {.method = method,
+                             .arg = {length, arg, directory, extra}};
     status = device_control(tree, &rpc);
-    if (status == AETHER_TIMED_OUT || status == AETHER_BUSY)
+    if (status == AETHER_TIMED_OUT || status == AETHER_BUSY ||
+        status == AETHER_NOT_SUPPORTED)
         goto reset;
     if (!status && info)
         decode(&rpc, info);
@@ -68,11 +80,11 @@ reset:
 
 static int path_call(struct device_session *tree, uint32_t method,
                      const char *path, uint64_t arg, struct tree_info *info) {
-    return path_data(tree, method, path, strlen(path), arg, info);
+    return path_data(tree, method, path, strlen(path), arg, 0, 0, info);
 }
 
 static int path_pair(struct device_session *tree, uint32_t method,
-                     const char *path, const char *extra) {
+                     uint64_t directory, const char *path, const char *extra) {
     size_t first = strlen(path) + 1, second = strlen(extra);
     if (second > SIZE_MAX - first)
         return AETHER_LIMIT;
@@ -81,14 +93,15 @@ static int path_pair(struct device_session *tree, uint32_t method,
         return AETHER_NO_MEMORY;
     memcpy(data, path, first);
     memcpy(data + first, extra, second);
-    int status = path_data(tree, method, data, first + second, 0, NULL);
+    int status =
+        path_data(tree, method, data, first + second, 0, directory, 0, NULL);
     ufree(data);
     return status;
 }
 
 int tree_mount(struct device_session *tree, const char *path,
                const char *source) {
-    return path_pair(tree, TREE_MOUNT, path, source);
+    return path_pair(tree, TREE_MOUNT, 0, path, source);
 }
 
 int tree_unmount(struct device_session *tree, const char *path) {
@@ -97,7 +110,12 @@ int tree_unmount(struct device_session *tree, const char *path) {
 
 int tree_symlink(struct device_session *tree, const char *target,
                  const char *path) {
-    return path_pair(tree, TREE_SYMLINK, path, target);
+    return path_pair(tree, TREE_SYMLINK, 0, path, target);
+}
+
+int tree_symlink_at(struct device_session *tree, uint64_t directory,
+                    const char *target, const char *path) {
+    return path_pair(tree, TREE_SYMLINK_AT, directory, path, target);
 }
 
 static int receive(struct device_lane *lane, void *data, size_t length) {
@@ -170,9 +188,30 @@ int tree_query_space(struct device_session *tree, uint64_t inode,
     return status;
 }
 
+int tree_query_volume(struct device_session *tree, uint64_t inode,
+                      uint64_t *volume, bool *writable) {
+    struct device_rpc rpc = {.method = TREE_VOLUME, .arg = {inode}};
+    int status = device_control(tree, &rpc);
+    if (!status) {
+        if (volume)
+            *volume = rpc.arg[0];
+        if (writable)
+            *writable = rpc.arg[1] != 0;
+    }
+    return status;
+}
+
 int tree_lookup(struct device_session *tree, const char *path, bool follow,
                 struct tree_info *info) {
     return path_call(tree, TREE_LOOKUP, path, follow, info);
+}
+
+int tree_lookup_at(struct device_session *tree, uint64_t directory,
+                   const char *path, bool follow, struct tree_info *info) {
+    if (!directory || *path == '/')
+        return tree_lookup(tree, path, follow, info);
+    return path_data(tree, TREE_LOOKUP_AT, path, strlen(path), follow,
+                     directory, 0, info);
 }
 
 int tree_create(struct device_session *tree, const char *path, uint32_t mode,
@@ -180,12 +219,35 @@ int tree_create(struct device_session *tree, const char *path, uint32_t mode,
     return path_call(tree, TREE_CREATE, path, mode, info);
 }
 
+int tree_create_at(struct device_session *tree, uint64_t directory,
+                   const char *path, uint32_t mode, struct tree_info *info) {
+    return path_data(tree, TREE_CREATE_AT, path, strlen(path), mode, directory,
+                     0, info);
+}
+
 int tree_remove(struct device_session *tree, const char *path, bool directory) {
     return path_call(tree, TREE_REMOVE, path, directory, NULL);
 }
 
+int tree_remove_at(struct device_session *tree, uint64_t directory,
+                   const char *path, bool is_directory) {
+    return path_data(tree, TREE_REMOVE_AT, path, strlen(path), is_directory,
+                     directory, 0, NULL);
+}
+
 int tree_move(struct device_session *tree, uint64_t id, const char *path) {
     return path_call(tree, TREE_MOVE, path, id, NULL);
+}
+
+int tree_move_at(struct device_session *tree, uint64_t id, uint64_t directory,
+                 const char *path) {
+    return tree_move_at_flags(tree, id, directory, path, 0);
+}
+
+int tree_move_at_flags(struct device_session *tree, uint64_t id,
+                       uint64_t directory, const char *path, uint32_t flags) {
+    return path_data(tree, TREE_MOVE_AT, path, strlen(path), id, directory,
+                     flags, NULL);
 }
 
 int tree_resize(struct device_session *tree, uint64_t id, uint64_t length) {
@@ -199,6 +261,38 @@ int tree_set_mode(struct device_session *tree, uint64_t id,
     return device_control(tree, &rpc);
 }
 
+int tree_set_owner(struct device_session *tree, uint64_t id,
+                   struct aether_identity owner) {
+    return device_control(
+        tree, &(struct device_rpc){.method = TREE_SET_OWNER,
+                                   .arg = {id, owner.uid, owner.gid}});
+}
+
+int tree_access(struct device_session *tree, uint64_t id, uint32_t access) {
+    return device_control(
+        tree, &(struct device_rpc){.method = TREE_ACCESS, .arg = {id, access}});
+}
+
+int tree_write(struct device_session *tree, uint64_t id, uint64_t *offset,
+               const void *data, size_t length, bool append) {
+    if (!length)
+        return AETHER_OK;
+    struct device_lane *lane;
+    int status = ensure(tree, TREE_NAMES, length, &lane);
+    if (status)
+        return status;
+    status = send(lane, data, length);
+    struct device_rpc rpc = {.method = TREE_WRITE_DATA,
+                             .arg = {id, *offset, length, append}};
+    if (!status)
+        status = device_control(tree, &rpc);
+    if (status)
+        (void)device_detach(tree, TREE_NAMES);
+    else
+        *offset = rpc.arg[1];
+    return status;
+}
+
 int tree_describe(struct device_session *tree, uint64_t id,
                   struct tree_info *info) {
     struct device_rpc rpc = {.method = TREE_DESCRIBE, .arg = {id}};
@@ -208,9 +302,9 @@ int tree_describe(struct device_session *tree, uint64_t id,
     return status;
 }
 
-int64_t tree_snapshot(struct device_session *tree, uint64_t id,
-                      struct tree_info *info) {
-    struct device_rpc rpc = {.method = TREE_SNAPSHOT, .arg = {id}};
+static int64_t snapshot(struct device_session *tree, uint32_t method,
+                        uint64_t id, struct tree_info *info) {
+    struct device_rpc rpc = {.method = method, .arg = {id}};
     struct device_cap result;
     int status = device_invoke(tree, &rpc, NULL, &result);
     if (status)
@@ -222,6 +316,16 @@ int64_t tree_snapshot(struct device_session *tree, uint64_t id,
     }
     decode(&rpc, info);
     return (int64_t)result.handle;
+}
+
+int64_t tree_snapshot(struct device_session *tree, uint64_t id,
+                      struct tree_info *info) {
+    return snapshot(tree, TREE_SNAPSHOT, id, info);
+}
+
+int64_t tree_executable(struct device_session *tree, uint64_t id,
+                        struct tree_info *info) {
+    return snapshot(tree, TREE_EXECUTABLE, id, info);
 }
 
 int64_t tree_map(struct device_session *tree, uint64_t id, bool writable) {
@@ -252,29 +356,28 @@ int tree_child(struct device_session *tree, uint64_t parent, uint64_t *cursor,
             return status;
         need = (size_t)rpc.arg[4];
     }
-    if (!rpc.arg[4] || rpc.arg[4] > lane->capacity)
+    if (rpc.arg[4] <= sizeof(uint32_t) || rpc.arg[4] > lane->capacity)
         return AETHER_INVALID;
-    size_t bytes = (size_t)rpc.arg[4];
+    uint32_t gid;
+    size_t bytes = (size_t)rpc.arg[4] - sizeof(gid);
     char *entry = umalloc(bytes + 1);
     if (!entry) {
         (void)device_detach(tree, TREE_ENTRIES);
         return AETHER_NO_MEMORY;
     }
-    for (size_t at = 0; at < bytes;) {
-        void *span;
-        size_t size;
-        if (device_span(lane, &span, &size) || size > bytes - at) {
-            ufree(entry);
-            return AETHER_INVALID;
-        }
-        memcpy(entry + at, span, size);
-        (void)device_advance(lane, size);
-        at += size;
+    int status = receive(lane, &gid, sizeof(gid));
+    if (!status)
+        status = receive(lane, entry, bytes);
+    if (status) {
+        ufree(entry);
+        (void)device_detach(tree, TREE_ENTRIES);
+        return status;
     }
     entry[bytes] = 0;
     *name = entry;
     *cursor = rpc.arg[5];
     decode(&rpc, info);
+    info->owner.gid = gid;
     return AETHER_OK;
 }
 

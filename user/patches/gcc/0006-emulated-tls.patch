@@ -1,0 +1,5 @@
+--- a/gcc/config/i386/i386.cc
++++ b/gcc/config/i386/i386.cc
+@@ -26923 +26923 @@
+-#ifdef HAVE_AS_TLS
++#if defined(HAVE_AS_TLS) && !defined(AETHER_GCC_TARGET)

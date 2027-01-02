@@ -6,6 +6,11 @@
 #define AETHER_CPU_ANY UINT32_MAX
 #define AETHER_CURRENT_SPACE AETHER_INVALID_HANDLE
 #define AETHER_CURRENT_THREAD AETHER_INVALID_HANDLE
+#define AETHER_ID_UNCHANGED UINT32_MAX
+
+struct aether_identity {
+    uint32_t uid, gid;
+};
 
 enum aether_thread_state {
     AETHER_THREAD_BLOCKED,
@@ -38,6 +43,7 @@ struct aether_program_info {
     int64_t exit_code;
     uint32_t state;
     uint32_t exit_reason;
+    struct aether_identity identity;
 };
 
 struct aether_program_sample {
@@ -62,10 +68,12 @@ struct aether_thread_options {
     uint32_t cpu;
     uint32_t reserved;
     uint64_t tls;
+    struct aether_identity identity;
 };
 
 /* Reserved option bit: give this thread service wake-up priority. */
 #define AETHER_THREAD_SERVICE 1U
+#define AETHER_THREAD_IDENTITY 2U
 
 /* Scheduling policies and the real-time priority range. */
 #define AETHER_SCHED_OTHER 0U

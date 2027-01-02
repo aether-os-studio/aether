@@ -109,14 +109,18 @@ static int path_command(struct device_peer *peer, struct device_rpc *rpc,
     int status = transfer(lane, path, bytes);
     path[bytes] = 0;
     size_t length = status ? 0 : strlen(path);
-    bool pair = rpc->method == TREE_MOUNT || rpc->method == TREE_SYMLINK;
+    bool pair = rpc->method == TREE_MOUNT || rpc->method == TREE_SYMLINK ||
+                rpc->method == TREE_SYMLINK_AT;
     const char *extra = path + length + (length < bytes);
     if (!status && (pair ? length >= bytes || !length || length + 1 >= bytes ||
                                strlen(extra) != bytes - length - 1
                          : length != bytes))
         status = AETHER_INVALID;
     if (!status && rpc->method != TREE_LOOKUP &&
-        !(peer->features & TREE_MUTATE))
+        rpc->method != TREE_LOOKUP_AT &&
+        (!(peer->features & TREE_MUTATE) ||
+         (peer->identity.uid &&
+          (rpc->method == TREE_MOUNT || rpc->method == TREE_UNMOUNT))))
         status = AETHER_DENIED;
     if (!status) {
         switch (rpc->method) {
@@ -127,14 +131,86 @@ static int path_command(struct device_peer *peer, struct device_rpc *rpc,
             status = unmount_volume(path);
             break;
         case TREE_SYMLINK:
-            status = make_symlink(path, extra);
+            status = make_symlink(path, extra, peer->identity);
+            break;
+        case TREE_SYMLINK_AT:
+            status = make_symlink_at(path, extra, rpc->arg[2], peer->identity);
+            break;
+        case TREE_LOOKUP_AT:
+        case TREE_CREATE_AT:
+        case TREE_REMOVE_AT:
+        case TREE_MOVE_AT:
+            status = change_path_at(rpc->method, path, rpc->arg[1], rpc->arg[2],
+                                    rpc->arg[3], peer->identity, node);
             break;
         default:
-            status = change_path(rpc->method, path, rpc->arg[1], node);
+            status = change_path(rpc->method, path, rpc->arg[1], peer->identity,
+                                 node);
             break;
         }
     }
     ufree(path);
+    return status;
+}
+
+static bool permitted(struct device_peer *peer, struct node *node,
+                      uint32_t access) {
+    return tree_permitted(&node->info, peer->identity, access) &&
+           (!(access & TREE_WRITE) ||
+            ((peer->features & TREE_MUTATE) && volume_writable(node) &&
+             (!node->source ||
+              (node->info.mode & TREE_KIND) == TREE_DIRECTORY)));
+}
+
+static int write_data(struct device_peer *peer, struct node *node,
+                      struct device_rpc *rpc) {
+    if (!permitted(peer, node, TREE_WRITE))
+        return AETHER_DENIED;
+    if ((node->info.mode & TREE_KIND) != TREE_REGULAR)
+        return AETHER_WRONG_TYPE;
+    struct device_lane *lane = device_lane_find(peer->lanes, TREE_NAMES);
+    uint64_t length = rpc->arg[2];
+    uint64_t at = rpc->arg[3] ? node->info.size : rpc->arg[1], end;
+    if (!lane || !length || length > lane->capacity ||
+        __builtin_add_overflow(at, length, &end))
+        return AETHER_INVALID;
+    char *data = umalloc((size_t)length);
+    if (!data)
+        return AETHER_NO_MEMORY;
+    int status = transfer(lane, data, (size_t)length);
+    if (!status && end > node->info.size)
+        status = resize_node(node, end);
+    struct device_cap mapped = {0};
+    if (!status)
+        status = map_node(node, true, &mapped);
+    if (!status)
+        status = aether_memory_write(mapped.handle, at, data, (size_t)length);
+    if (!status)
+        status = volume_commit(node, at, length);
+    if (mapped.handle)
+        (void)aether_destroy_handle(mapped.handle);
+    ufree(data);
+    rpc->arg[1] = end;
+    return status;
+}
+
+static int set_owner(struct device_peer *peer, struct node *node,
+                     const struct device_rpc *rpc) {
+    if (rpc->arg[1] > UINT32_MAX || rpc->arg[2] > UINT32_MAX)
+        return AETHER_INVALID;
+    struct aether_identity owner = {
+        .uid = rpc->arg[1] == AETHER_ID_UNCHANGED ? node->info.owner.uid
+                                                  : (uint32_t)rpc->arg[1],
+        .gid = rpc->arg[2] == AETHER_ID_UNCHANGED ? node->info.owner.gid
+                                                  : (uint32_t)rpc->arg[2]};
+    if (peer->identity.uid && (peer->identity.uid != node->info.owner.uid ||
+                               owner.uid != node->info.owner.uid ||
+                               (owner.gid != node->info.owner.gid &&
+                                owner.gid != peer->identity.gid)))
+        return AETHER_DENIED;
+    int status = node->inode ? volume_chown(node, owner) : AETHER_OK;
+    if (!status)
+        node->info.owner = owner;
     return status;
 }
 
@@ -177,6 +253,8 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
         node = by_id(rpc->arg[0]);
         if (!node)
             return AETHER_NOT_FOUND;
+        if (!tree_traverse(node, peer->identity))
+            return AETHER_DENIED;
         struct device_lane *lane = device_lane_find(peer->lanes, TREE_ENTRIES);
         struct aether_fs_space space;
         if (!lane || lane->capacity < sizeof(space))
@@ -187,17 +265,27 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
     case TREE_MOUNT:
     case TREE_UNMOUNT:
     case TREE_SYMLINK:
+    case TREE_SYMLINK_AT:
     case TREE_LOOKUP:
+    case TREE_LOOKUP_AT:
+    case TREE_CREATE_AT:
+    case TREE_REMOVE_AT:
+    case TREE_MOVE_AT:
     case TREE_CREATE:
     case TREE_REMOVE:
     case TREE_MOVE:
         status = path_command(peer, rpc, &node);
         break;
     case TREE_SNAPSHOT:
+    case TREE_EXECUTABLE:
     case TREE_MAP:
     case TREE_COMMIT:
     case TREE_RESIZE:
     case TREE_SET_MODE:
+    case TREE_SET_OWNER:
+    case TREE_ACCESS:
+    case TREE_WRITE_DATA:
+    case TREE_VOLUME:
     case TREE_DESCRIBE:
     case TREE_CHILD:
     case TREE_LOCK:
@@ -205,44 +293,79 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
         node = by_id(rpc->arg[0]);
         if (!node)
             return AETHER_NOT_FOUND;
+        if (!tree_traverse(node, peer->identity))
+            return AETHER_DENIED;
+        if (rpc->method == TREE_VOLUME) {
+            rpc->arg[0] = volume_id(node);
+            rpc->arg[1] = volume_writable(node);
+            return AETHER_OK;
+        }
+        if (rpc->method == TREE_WRITE_DATA)
+            return write_data(peer, node, rpc);
+        if (rpc->method == TREE_ACCESS) {
+            if (rpc->arg[1] > 7U)
+                return AETHER_INVALID;
+            return permitted(peer, node, (uint32_t)rpc->arg[1]) ? AETHER_OK
+                                                                : AETHER_DENIED;
+        }
         if (rpc->method == TREE_LOCK || rpc->method == TREE_UNLOCK) {
             if (!(peer->features & TREE_ADVISORY_LOCKS))
                 return AETHER_NOT_SUPPORTED;
-            return range_command(peer, rpc, node);
+            return rpc->method == TREE_UNLOCK ||
+                           permitted(peer, node,
+                                     rpc->arg[3] ? TREE_READ : TREE_WRITE)
+                       ? range_command(peer, rpc, node)
+                       : AETHER_DENIED;
         }
         if (rpc->method == TREE_COMMIT) {
             if (!(peer->features & TREE_WRITEBACK) ||
-                !(peer->features & TREE_MUTATE))
+                !permitted(peer, node, TREE_WRITE))
                 return AETHER_DENIED;
             return volume_commit(node, rpc->arg[1], rpc->arg[2]);
         }
-        if (rpc->method == TREE_SNAPSHOT) {
+        if (rpc->method == TREE_SNAPSHOT || rpc->method == TREE_EXECUTABLE) {
+            uint32_t access =
+                rpc->method == TREE_EXECUTABLE ? TREE_EXECUTE : TREE_READ;
+            if (!permitted(peer, node, access))
+                return AETHER_DENIED;
             status = snapshot_node(node, result);
             break;
         }
         if (rpc->method == TREE_MAP) {
-            if (rpc->arg[1] && !(peer->features & TREE_MUTATE))
+            if (!permitted(peer, node,
+                           rpc->arg[1] ? TREE_READ | TREE_WRITE : TREE_READ))
                 return AETHER_DENIED;
             return map_node(node, rpc->arg[1] != 0, result);
         }
-        if (rpc->method == TREE_SET_MODE) {
+        if (rpc->method == TREE_SET_MODE || rpc->method == TREE_SET_OWNER) {
             if (node->source || !volume_writable(node) ||
                 !(peer->features & TREE_MUTATE))
                 return AETHER_DENIED;
+            if (rpc->method == TREE_SET_OWNER)
+                return set_owner(peer, node, rpc);
+            if (peer->identity.uid &&
+                peer->identity.uid != node->info.owner.uid)
+                return AETHER_DENIED;
             if (rpc->arg[1] > 07777U)
                 return AETHER_INVALID;
-            if (node->inode && (status = volume_chmod(node, rpc->arg[1])))
+            uint32_t mode = (uint32_t)rpc->arg[1] & ~04000U;
+            if (peer->identity.uid &&
+                peer->identity.gid != node->info.owner.gid)
+                mode &= ~02000U;
+            if (node->inode && (status = volume_chmod(node, mode)))
                 return status;
-            node->info.mode =
-                (node->info.mode & TREE_KIND) | (uint32_t)rpc->arg[1];
+            node->info.mode = (node->info.mode & TREE_KIND) | mode;
             return AETHER_OK;
         }
         if (rpc->method == TREE_RESIZE)
-            return peer->features & TREE_MUTATE ? resize_node(node, rpc->arg[1])
-                                                : AETHER_DENIED;
+            return permitted(peer, node, TREE_WRITE)
+                       ? resize_node(node, rpc->arg[1])
+                       : AETHER_DENIED;
         if (rpc->method == TREE_CHILD) {
             if ((node->info.mode & TREE_KIND) != TREE_DIRECTORY)
                 return AETHER_WRONG_TYPE;
+            if (!permitted(peer, node, TREE_READ | TREE_EXECUTE))
+                return AETHER_DENIED;
             struct device_lane *lane =
                 device_lane_find(peer->lanes, TREE_ENTRIES);
             if (!lane)
@@ -258,13 +381,17 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
             if (!node)
                 return AETHER_NOT_FOUND;
             size_t length = strlen(node->name);
-            rpc->arg[4] = length;
+            const char *name = node->name;
             rpc->arg[5] = node->cookie;
-            if (length > lane->capacity)
-                return AETHER_NO_SPACE;
-            status = transfer(lane, node->name, length);
             if (node->mounted)
                 node = node->mounted;
+            rpc->arg[4] = length + sizeof(node->info.owner.gid);
+            if (rpc->arg[4] > lane->capacity)
+                return AETHER_NO_SPACE;
+            status = transfer(lane, (char *)&node->info.owner.gid,
+                              sizeof(node->info.owner.gid));
+            if (!status)
+                status = transfer(lane, (char *)name, length);
         }
         break;
     default:
@@ -273,8 +400,10 @@ static int command(struct device_peer *peer, struct device_rpc *rpc,
     if (!status && node) {
         rpc->arg[0] = node->info.id;
         rpc->arg[1] = node->info.size;
-        rpc->arg[2] = node->info.mode;
+        rpc->arg[2] = ((uint64_t)node->info.owner.uid << 32) | node->info.mode;
         rpc->arg[3] = node->info.modified;
+        if (rpc->method != TREE_CHILD)
+            rpc->arg[4] = node->info.owner.gid;
     }
     return status;
 }

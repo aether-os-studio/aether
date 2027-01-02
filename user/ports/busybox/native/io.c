@@ -35,6 +35,10 @@ int print(const char *format, ...) {
     return status;
 }
 
+int notice(const char *text) {
+    return aether_output_write(&diagnostics, text, strlen(text));
+}
+
 int error(const char *subject, int status) {
     char text[32];
     int n = usnprintf(text, sizeof(text), " (%d)\n", status);
@@ -45,17 +49,7 @@ int error(const char *subject, int status) {
     return status;
 }
 
-bool number(const char *text, uint64_t *value) {
-    *value = 0;
-    if (!*text)
-        return false;
-    while (*text >= '0' && *text <= '9') {
-        if (__builtin_mul_overflow(*value, UINT64_C(10), value) ||
-            __builtin_add_overflow(*value, (uint64_t)(*text++ - '0'), value))
-            return false;
-    }
-    return !*text;
-}
+bool number(const char *text, uint64_t *value) { return udecimal(text, value); }
 
 int append(struct bytes *out, const void *data, size_t length) {
     if (!length)
@@ -166,7 +160,7 @@ void input_close(struct input *in) {
         device_disconnect(&in->console);
 }
 
-static int64_t console_read(struct input *in, void *data, size_t size) {
+static int console_open(struct input *in) {
     if (!in->lane) {
         int status = device_connect(&in->console, boot->endpoint, "tty/0",
                                     TTY_PROTOCOL, TTY_INPUT, 0);
@@ -176,9 +170,50 @@ static int64_t console_read(struct input *in, void *data, size_t size) {
         if (status)
             return status;
     }
+    return AETHER_OK;
+}
+
+int input_hidden(struct input *in, uint32_t *saved) {
+    if (in->binding.kind == AETHER_OUTPUT_PTY) {
+        struct aether_pty *pty = in->state;
+        ulock_lock(&pty->lock);
+        *saved = pty->mode.local;
+        pty->mode.local &= ~AETHER_PTY_ECHO;
+        ulock_unlock(&pty->lock);
+        return AETHER_OK;
+    }
+    if (in->binding.kind != AETHER_OUTPUT_CONSOLE)
+        return AETHER_DENIED;
+    int status = console_open(in);
+    struct device_rpc rpc = {.method = TTY_FOCUS, .arg = {TTY_FOCUS_HIDDEN}};
+    if (!status)
+        status = device_control(&in->console, &rpc);
+    if (!status)
+        in->mode = (uint32_t)rpc.arg[0];
+    return status;
+}
+
+void input_visible(struct input *in, uint32_t saved) {
+    if (in->binding.kind == AETHER_OUTPUT_PTY) {
+        struct aether_pty *pty = in->state;
+        ulock_lock(&pty->lock);
+        pty->mode.local =
+            (pty->mode.local & ~AETHER_PTY_ECHO) | (saved & AETHER_PTY_ECHO);
+        ulock_unlock(&pty->lock);
+    }
+}
+
+bool input_on_console(void) {
+    return startup.input.kind == AETHER_OUTPUT_CONSOLE;
+}
+
+static int64_t console_read(struct input *in, void *data, size_t size) {
+    int status = console_open(in);
+    if (status)
+        return status;
     void *span;
     size_t count;
-    int status = device_span(in->lane, &span, &count);
+    status = device_span(in->lane, &span, &count);
     if (status == AETHER_BUSY) {
         struct device_rpc rpc = {.method = TTY_FOCUS};
         status = device_control(&in->console, &rpc);
@@ -199,6 +234,57 @@ static int64_t console_read(struct input *in, void *data, size_t size) {
     if (last == 3 && (in->mode & TTY_SIGNALS))
         return AETHER_INTERRUPTED;
     return (int64_t)(count - (last == 4 && (in->mode & TTY_CANONICAL)));
+}
+
+static int transfer_handle(aether_handle_t *handle, aether_handle_t target,
+                           uint32_t rights) {
+    if (!*handle)
+        return AETHER_OK;
+    int64_t copy = aether_duplicate_handle(*handle, target, rights);
+    if (copy < 0)
+        return (int)copy;
+    *handle = (aether_handle_t)copy;
+    return AETHER_OK;
+}
+
+int64_t inherit_stdio(aether_handle_t handles, void *context) {
+    const char *cwd = context ? context : (directory ? directory : "/");
+    struct aether_stdio_startup io = startup;
+    const uint32_t basic = AETHER_RIGHT_DUPLICATE | AETHER_RIGHT_TRANSFER;
+    const uint32_t read = basic | AETHER_RIGHT_READ | AETHER_RIGHT_MAP;
+    struct aether_output_binding *stream[] = {&io.input, &io.output.streams[0],
+                                              &io.output.streams[1]};
+    for (size_t i = 0; i < sizeof(stream) / sizeof(*stream); ++i) {
+        int status = transfer_handle(&stream[i]->state, handles,
+                                     read | AETHER_RIGHT_WRITE);
+        if (!status)
+            status = transfer_handle(&io.guards[i], handles, basic);
+        if (!status)
+            status = transfer_handle(&stream[i]->data, handles,
+                                     read | (i ? AETHER_RIGHT_WRITE : 0U));
+        if (status)
+            return status;
+    }
+    io.version = AETHER_STDIO_STARTUP;
+    io.output.version = AETHER_OUTPUT_STARTUP;
+    io.extension = 0;
+    io.path_offset = sizeof(io);
+    io.path_length = strlen(cwd) + 1;
+    if (io.path_length > SIZE_MAX - sizeof(io))
+        return AETHER_LIMIT;
+    int64_t memory = aether_memory_create(sizeof(io) + io.path_length,
+                                          AETHER_PROT_READ | AETHER_PROT_WRITE);
+    if (memory < 0)
+        return memory;
+    aether_handle_t handle = (aether_handle_t)memory;
+    int status = aether_memory_write(handle, 0, &io, sizeof(io));
+    if (!status)
+        status = aether_memory_write(handle, sizeof(io), cwd, io.path_length);
+    int64_t child =
+        status ? status
+               : aether_duplicate_handle(handle, handles, AETHER_RIGHT_READ);
+    (void)aether_destroy_handle(handle);
+    return child;
 }
 
 static int64_t pty_read(struct aether_pty *pty, size_t mapped,
@@ -323,6 +409,8 @@ int aether_main(const struct aether_bootstrap *initial) {
     if (!boot->argument_count || boot->argument_count > INT32_MAX)
         return 1;
     startup.input.kind = AETHER_OUTPUT_CONSOLE;
+    startup.output.streams[0].kind = AETHER_OUTPUT_CONSOLE;
+    startup.output.streams[1].kind = AETHER_OUTPUT_CONSOLE;
     if (boot->startup) {
         struct aether_stdio_startup io;
         if (!aether_memory_read(boot->startup, 0, &io, sizeof(io)) &&

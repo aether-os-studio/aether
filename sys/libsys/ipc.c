@@ -198,6 +198,7 @@ static int fast_publish(struct fast_view *view,
         .control_length = message->control_length,
         .tag = header->fast_tag,
         .sender_thread = header->fast_sender_thread,
+        .sender_identity = header->fast_sender_identity,
         .sender_program = header->fast_sender_program};
     if (message->control_length != 0)
         __builtin_memcpy(completion->control, message->control,
@@ -387,7 +388,7 @@ static int receive_legacy(aether_handle_t queue,
         int64_t handle = 0;
         if ((completion->flags &
              (AETHER_COMPLETION_MEMORY | AETHER_COMPLETION_CHANNEL |
-              AETHER_COMPLETION_GUARD)) != 0) {
+              AETHER_COMPLETION_GUARD | AETHER_COMPLETION_THREAD)) != 0) {
             handle = aether_queue_claim(queue, completion->sequence);
             if (handle == AETHER_NOT_FOUND) {
                 (void)atomic_compare_exchange_strong_explicit(
@@ -452,6 +453,7 @@ static int receive_fast(const struct aether_queue_header *mapping,
         value.tag = mapping->fast_tag;
         value.sender_thread = mapping->fast_sender_thread;
         value.sender_program = mapping->fast_sender_program;
+        value.sender_identity = mapping->fast_sender_identity;
         if (value.control_length > AETHER_IPC_CONTROL_SIZE)
             value.control_length = AETHER_IPC_CONTROL_SIZE;
         if (atomic_compare_exchange_weak_explicit(

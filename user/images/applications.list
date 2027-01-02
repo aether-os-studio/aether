@@ -1,4 +1,6 @@
 include java.list
+config GNU_TOOLCHAIN include gnu.list
+file /etc/passwd @repo/user/images/passwd 0644
 
 # Freestanding commands.
 config NGINX file /bin/nginx @sysroot/bin/nginx
@@ -17,6 +19,37 @@ config BASH file /etc/termcap @sysroot/etc/termcap 0644
 config BASH&&!DASH link /bin/sh bash
 
 config PORTS file /lib/libm.so.1 @sysroot/usr/lib/libm.so.1 0755
+config DBUS file /usr/bin/dbus-daemon @sysroot/usr/bin/dbus-daemon
+config DBUS file /usr/bin/dbus-send @sysroot/usr/bin/dbus-send
+config DBUS file /usr/bin/dbus-uuidgen @sysroot/usr/bin/dbus-uuidgen
+config DBUS file /lib/libdbus-1.so.3 @sysroot/usr/lib/libdbus-1.so.3 0755
+config DBUS file /usr/share/dbus-1/session.conf @sysroot/usr/share/dbus-1/session.conf 0644
+config DBUS tree /usr/share/licenses/dbus @sysroot/usr/share/licenses/dbus 0644
+config GLIB file /lib/libglib-2.0.so.0 @sysroot/usr/lib/libglib-2.0.so.0 0755
+config GLIB file /lib/libgobject-2.0.so.0 @sysroot/usr/lib/libgobject-2.0.so.0 0755
+config GLIB file /lib/libgthread-2.0.so.0 @sysroot/usr/lib/libgthread-2.0.so.0 0755
+config GLIB file /lib/libgmodule-2.0.so.0 @sysroot/usr/lib/libgmodule-2.0.so.0 0755
+config GLIB file /lib/libgio-2.0.so.0 @sysroot/usr/lib/libgio-2.0.so.0 0755
+config GLIB file /lib/libiconv.so.1 @sysroot/usr/lib/libiconv.so.1 0755
+config GLIB file /lib/libintl.so.8 @sysroot/usr/lib/libintl.so.8 0755
+config GLIB tree /usr/share/licenses/glib @sysroot/usr/share/licenses/glib 0644
+config GLIB tree /usr/share/licenses/iconv @sysroot/usr/share/licenses/iconv 0644
+config ACL file /lib/libacl.so.1 @sysroot/usr/lib/libacl.so.1 0755
+config CURL file /lib/libcurl.so.4 @sysroot/usr/lib/libcurl.so.4 0755
+config XZ file /lib/liblzma.so.5 @sysroot/usr/lib/liblzma.so.5 0755
+config LIBARCHIVE file /lib/libarchive.so.13 @sysroot/usr/lib/libarchive.so.13 0755
+config LIBXML2 file /lib/libxml2.so.16 @sysroot/usr/lib/libxml2.so.16 0755
+config LUCIOLE file /lib/libpango-1.0.so.0 @sysroot/usr/lib/libpango-1.0.so.0 0755
+config LUCIOLE file /lib/libpangocairo-1.0.so.0 @sysroot/usr/lib/libpangocairo-1.0.so.0 0755
+config LUCIOLE file /lib/libpangoft2-1.0.so.0 @sysroot/usr/lib/libpangoft2-1.0.so.0 0755
+config LUCIOLE file /lib/libharfbuzz.so.0 @sysroot/usr/lib/libharfbuzz.so.0 0755
+config LUCIOLE file /lib/libgdk_pixbuf-2.0.so.0 @sysroot/usr/lib/libgdk_pixbuf-2.0.so.0 0755
+config LUCIOLE file /usr/bin/luciole @sysroot/usr/bin/luciole
+config LUCIOLE tree /usr/share/luciole @sysroot/usr/share/luciole 0644
+config LUCIOLE file /lib/libfribidi.so.0 @sysroot/usr/lib/libfribidi.so.0 0755
+config LUCIOLE file /usr/share/applications/dev.noctalia.luciole.desktop @sysroot/usr/share/applications/dev.noctalia.luciole.desktop 0644
+config LUCIOLE file /usr/share/icons/hicolor/scalable/apps/dev.noctalia.luciole.svg @sysroot/usr/share/icons/hicolor/scalable/apps/dev.noctalia.luciole.svg 0644
+config LUCIOLE file /usr/share/dbus-1/services/dev.noctalia.luciole.FileManager1.service @sysroot/usr/share/dbus-1/services/dev.noctalia.luciole.FileManager1.service 0644
 config SDL3 file /lib/libSDL3.so @sysroot/usr/lib/libSDL3.so 0755
 config SDL3 tree /usr/share/licenses/sdl3 @sysroot/usr/share/licenses/sdl3
 config WAYLAND file /lib/libwayland-server.so.0 @sysroot/usr/lib/libwayland-server.so.0 0755
@@ -32,10 +65,10 @@ config VULKAN file /lib/libvulkan_swiftshader.so @sysroot/usr/lib/libvulkan_swif
 config VULKAN tree /usr/share/vulkan @sysroot/usr/share/vulkan 0644
 config WESTON file /lib/libweston-16.so.0 @sysroot/usr/lib/libweston-16.so.0 0755
 config WESTON file /lib/liblua.so.5.5 @sysroot/usr/lib/liblua.so.5.5
-config WESTON file /lib/libz.so.1 @sysroot/usr/lib/libz.so.1 0755
+config ZLIB file /lib/libz.so.1 @sysroot/usr/lib/libz.so.1 0755
 config WESTON file /lib/libpng16.so.16 @sysroot/usr/lib/libpng16.so.16 0755
 config WESTON file /lib/libfreetype.so.6 @sysroot/usr/lib/libfreetype.so.6 0755
-config WESTON file /lib/libexpat.so.1 @sysroot/usr/lib/libexpat.so.1 0755
+config EXPAT file /lib/libexpat.so.1 @sysroot/usr/lib/libexpat.so.1 0755
 config WESTON file /lib/libfontconfig.so.1 @sysroot/usr/lib/libfontconfig.so.1 0755
 config WESTON file /lib/libxcb.so.1 @sysroot/usr/lib/libxcb.so.1 0755
 config WESTON file /lib/libcairo.so.2 @sysroot/usr/lib/libcairo.so.2 0755
@@ -48,6 +81,8 @@ config WESTON file /bin/weston @sysroot/usr/bin/weston
 config WESTON file /usr/libexec/weston-desktop-shell @sysroot/usr/bin/weston-desktop-shell
 config WESTON file /bin/weston-simple-shm @sysroot/usr/bin/weston-simple-shm
 config WESTON file /bin/weston-terminal @sysroot/usr/bin/weston-terminal
+config WESTON link /usr/bin/weston-terminal /bin/weston-terminal
+config WESTON link /bin/x-terminal-emulator weston-terminal
 config XWAYLAND file /bin/Xwayland @sysroot/usr/bin/Xwayland
 config XWAYLAND file /usr/share/X11/default.xkm @sysroot/usr/share/X11/default.xkm 0644
 config PIPEWIRE file /lib/libpipewire-0.3.so.0 @sysroot/usr/lib/libpipewire-0.3.so.0 0755

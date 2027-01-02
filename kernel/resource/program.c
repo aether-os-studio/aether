@@ -15,6 +15,7 @@ struct program {
     size_t members;
     size_t references;
     uint64_t identifier, parent;
+    struct aether_identity identity;
     int64_t exit_code;
     uint32_t exit_reason;
     bool aborted;
@@ -41,7 +42,14 @@ static void unlink_program(struct program *program) {
 }
 
 int program_attach(struct thread *thread, struct address_space *space,
-                   struct handle_space *handles) {
+                   struct handle_space *handles,
+                   const struct aether_identity *identity) {
+    struct thread *creator = thread_current();
+    struct aether_identity inherited = thread_identity(creator);
+    if (identity && (inherited.uid || identity->uid == AETHER_ID_UNCHANGED ||
+                     identity->gid == AETHER_ID_UNCHANGED))
+        return AETHER_DENIED;
+    struct aether_identity assigned = identity ? *identity : inherited;
     uint64_t flags = spin_lock_irqsave(&program_lock);
     for (struct program_snapshot *snapshot = snapshots; snapshot != NULL;
          snapshot = snapshot->next) {
@@ -51,9 +59,18 @@ int program_attach(struct thread *thread, struct address_space *space,
         }
     }
     struct program *program = programs;
-    while (program != NULL &&
-           (program->space != space || program->handles != handles))
+    while (program != NULL) {
+        if (program->space == space || program->handles == handles) {
+            if (program->identity.uid != assigned.uid ||
+                program->identity.gid != assigned.gid) {
+                spin_unlock_irqrestore(&program_lock, flags);
+                return AETHER_DENIED;
+            }
+            if (program->space == space && program->handles == handles)
+                break;
+        }
         program = program->next;
+    }
     if (program != NULL && program->aborted) {
         spin_unlock_irqrestore(&program_lock, flags);
         return AETHER_CLOSED;
@@ -104,7 +121,7 @@ int program_attach(struct thread *thread, struct address_space *space,
         for (size_t index = 0; index < cpu_count(); ++index)
             atomic_init(&program->placement[index], 0);
         program->handles = handles;
-        struct thread *creator = thread_current();
+        program->identity = assigned;
         program->parent = creator ? thread_program_identifier(creator) : 0;
         program->identifier = next_identifier++;
         program->next = programs;
@@ -376,11 +393,17 @@ uint64_t thread_program_identifier(const struct thread *thread) {
     return thread->group != NULL ? thread->group->identifier : 0;
 }
 
+struct aether_identity thread_identity(const struct thread *thread) {
+    return thread && thread->group ? thread->group->identity
+                                   : (struct aether_identity){0};
+}
+
 static void describe_program(struct program *program,
                              struct aether_program_info *info) {
     *info = (struct aether_program_info){
         .identifier = program->identifier,
         .members = program->members,
+        .identity = program->identity,
         .state = program->members == 0 ? AETHER_PROGRAM_DEAD
                  : program->aborted    ? AETHER_PROGRAM_STOPPING
                                        : AETHER_PROGRAM_RUNNING};
@@ -440,8 +463,10 @@ int program_control(uint64_t id, uint32_t action, int64_t code) {
     struct thread *anchor = NULL;
     if (p && p->identifier == id && !p->aborted) {
         struct program *source = caller->group;
-        if (p == source || p->parent == source->identifier ||
-            (p->parent && p->parent == source->parent)) {
+        if (!source->identity.uid ||
+            (p->identity.uid == source->identity.uid &&
+             (p == source || p->parent == source->identifier ||
+              (p->parent && p->parent == source->parent)))) {
             anchor = p->threads;
             if (resource_get(&anchor->resource))
                 status = AETHER_OK;

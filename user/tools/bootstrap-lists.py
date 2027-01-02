@@ -44,6 +44,7 @@ STATE_NAME = ".aether-package-inputs.json"
 NATIVE_COMPONENT_INPUTS = {
     "libsys": ["sys/libsys", "sys/include/aether"],
     "libnative": ["sys/libnative"],
+    "libauth": ["user/auth"],
     "libdevice": ["sys/libdevice"],
     "libdriver": ["sys/libdriver"],
     "ambus": ["ambus"],
@@ -189,8 +190,12 @@ def input_paths(package, arch):
             paths.extend((REPO_ROOT / "sys/libsys/arch" / arch / "start.S",
                           REPO_ROOT / "user/arch" / arch / "program.ld"))
     elif script == "build-libport.sh":
-        paths.extend((ROOT / "tools/toolchain.sh", REPO_ROOT / "sys/libport",
+        paths.extend((ROOT / "tools/toolchain.sh", ROOT / "ports/native-net",
+                      REPO_ROOT / "sys/libport",
                       REPO_ROOT / "sys/libsys/arch" / arch / "start.S"))
+    elif script == "build-gnu.sh":
+        paths.extend((ROOT / "tools/toolchain.sh", ROOT / "ports" / "gnu",
+                      ROOT / "ports" / "gcc"))
     elif script == "build-java-media.sh":
         paths.extend((ROOT / "tools/toolchain.sh", ROOT / "ports" / args[1],
                       ROOT / "ports/native-media", ROOT / "ports/pipewire/pcm.h"))
@@ -209,13 +214,21 @@ def input_paths(package, arch):
             paths.append(ROOT / "ports/native-net")
     elif script in ("build-port.sh", "build-media.sh"):
         paths.extend((ROOT / "tools/toolchain.sh", ROOT / "ports" / args[1]))
+        if script == "build-media.sh" and args[1] in ("acl", "curl", "libarchive", "xz"):
+            paths.append(ROOT / "ports/autotools.sh")
+        if script == "build-media.sh" and args[1] in ("glib", "mesa", "mesa-venus", "mesa-demos",
+                                                       "cairo", "fontconfig", "freetype", "fribidi",
+                                                       "gdk-pixbuf", "harfbuzz", "pango", "wayland",
+                                                       "wayland-protocols", "xkbcommon", "libpng", "libxml2",
+                                                       "libdrm", "expat", "dbus", "libffi"):
+            paths.append(ROOT / "tools/meson-media.sh")
         if args[1] == "sdl3":
             paths.extend((ROOT / "ports/native-media", ROOT / "ports/pipewire/pcm.h"))
         if args[1] == "busybox":
             paths.extend((ROOT / "tools/build-native.sh",
                           ROOT / "ports/musl/ctype.h",
                           REPO_ROOT / "sys/libsys/arch" / arch / "start.S"))
-        if args[1] in ("mesa", "mesa-venus", "mesa-demos"):
+        if args[1] in ("glib", "mesa", "mesa-venus", "mesa-demos"):
             paths.extend((ROOT / "tools/meson-media.sh",
                           ROOT / "tools/meson-compiler.sh"))
         if args[1] == "mesa-venus":

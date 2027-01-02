@@ -3,6 +3,7 @@
 typedef uint32_t tcflag_t;
 typedef uint8_t cc_t;
 enum { VINTR, VEOF, VERASE, VKILL, VMIN, VTIME, VEOL, VQUIT, NCCS };
+#define VEOL2 VEOL
 struct termios {
     tcflag_t c_iflag, c_oflag, c_cflag, c_lflag;
     cc_t c_cc[NCCS];
@@ -33,3 +34,9 @@ struct termios {
 int tcgetattr(int, struct termios *);
 int tcsetattr(int, int, const struct termios *);
 int tcflow(int, int);
+static inline void cfmakeraw(struct termios *termios) {
+    termios->c_iflag = 0;
+    termios->c_oflag = 0;
+    termios->c_lflag = 0;
+    termios->c_cflag = CS8;
+}

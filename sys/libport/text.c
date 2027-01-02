@@ -1,8 +1,17 @@
 #include "port.h"
 #include <ctype.h>
+#include <langinfo.h>
 #include <limits.h>
 #include <locale.h>
 #include <stdatomic.h>
+#include <wchar.h>
+
+size_t wcslen(const wchar_t *s) {
+    const wchar_t *end = s;
+    while (*end)
+        ++end;
+    return (size_t)(end - s);
+}
 
 void *memchr(const void *data, int c, size_t n) {
     const unsigned char *s = data;
@@ -29,6 +38,10 @@ char *strrchr(const char *s, int c) {
     return (char *)last;
 }
 
+char *index(const char *s, int c) { return strchr(s, c); }
+char *rindex(const char *s, int c) { return strrchr(s, c); }
+int ffs(int value) { return __builtin_ffs(value); }
+
 int strncmp(const char *a, const char *b, size_t n) {
     while (n && *a && *a == *b) {
         ++a;
@@ -40,6 +53,13 @@ int strncmp(const char *a, const char *b, size_t n) {
 
 int strcmp(const char *a, const char *b) { return strncmp(a, b, SIZE_MAX); }
 int strcoll(const char *a, const char *b) { return strcmp(a, b); }
+
+size_t strxfrm(char *output, const char *input, size_t size) {
+    size_t length = strlen(input);
+    if (size > length)
+        memcpy(output, input, length + 1);
+    return length;
+}
 
 int strncasecmp(const char *a, const char *b, size_t n) {
     while (n--) {
@@ -229,6 +249,12 @@ size_t __port_mb_cur_max(void) {
     if (locale == LC_GLOBAL_LOCALE)
         locale = atomic_load(&global_ctype);
     return locale->max_bytes;
+}
+
+const char *nl_langinfo(int item) {
+    if (item == CODESET)
+        return __port_mb_cur_max() == 1 ? "US-ASCII" : "UTF-8";
+    return "";
 }
 
 locale_t newlocale(int mask, const char *name, locale_t base) {

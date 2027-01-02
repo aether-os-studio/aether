@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AETHER_INFO_ABI_VERSION 6U
+#define AETHER_INFO_ABI_VERSION 7U
 #define AETHER_INFO_MAX_READ 65536U
 #define AETHER_INFO_RANDOM_MAX 256U
 

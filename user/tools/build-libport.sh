@@ -13,7 +13,8 @@ compile() {
         -ffunction-sections -fdata-sections -fno-common -O2 -g -std=gnu11 \
         -Wall -Wextra -Werror -D__aether__=1 -I"$src/include" \
         -I"$root/sys/include" -I"$root/sys/libnative/include" \
-        -I"$root/sys/libdevice/include" -isystem "$("$AETHER_CC" -print-resource-dir)/include" "$@"
+        -I"$root/sys/libdevice/include" -I"$root/user/ports" \
+        -isystem "$("$AETHER_CC" -print-resource-dir)/include" "$@"
 }
 objects="jump.o"
 for file in "$src/"*.c; do
@@ -21,6 +22,10 @@ for file in "$src/"*.c; do
     objects="$objects ${file##*/}.o"
     pool_add compile -c "$file" -o "${file##*/}.o"
 done
+net_object="$AETHER_BUILD/native-net.o"
+pool_add compile -I"$root/user/ports/native-net" \
+    -c "$root/user/ports/native-net/net.c" -o "$net_object"
+objects="$objects $net_object"
 case "$AETHER_ARCH" in
     riscv*) cpu=riscv ;;
     *) cpu=$AETHER_ARCH ;;
@@ -30,6 +35,28 @@ sed -e '/#include <features.h>/c\#undef INFINITY\n#undef NAN' -e '/#define __NEE
     -e 's@#include <bits/alltypes.h>@typedef float float_t; typedef double double_t;@' \
     "$MUSL/include/math.h" > math.h
 cp math.h "$DESTDIR/usr/include/"
+cat >> "$DESTDIR/usr/include/math.h" <<'EOF'
+#ifndef FP_NAN
+#define FP_NAN 0
+#define FP_INFINITE 1
+#define FP_ZERO 2
+#define FP_SUBNORMAL 3
+#define FP_NORMAL 4
+#endif
+#if defined(__cplusplus) && defined(AETHER_LIBCXX)
+#undef isnan
+#undef isinf
+#undef isfinite
+#undef signbit
+#undef isgreater
+#undef isgreaterequal
+#undef isless
+#undef islessequal
+#undef islessgreater
+#undef isunordered
+#include <c++/v1/math.h>
+#endif
+EOF
 install -Dm644 "$MUSL/include/sys/sysmacros.h" "$DESTDIR/usr/include/sys/sysmacros.h"
 cp "$MUSL/src/internal/libm.h" "$MUSL/arch/generic/fp_arch.h" scan/
 cp "$src/scan.h" scan/shgetc.h
@@ -72,5 +99,6 @@ pool_drain
     -o "$DESTDIR/usr/lib/libport.so.1" $objects -L"$AETHER_SYSROOT/usr/lib" \
     -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1 -lbuiltins
 compile -c "$src/entry.c" -o "$DESTDIR/usr/lib/port-entry.o"
+compile -Dport_main=main -c "$src/entry.c" -o "$DESTDIR/usr/lib/aether-entry.o"
 cp -R "$src/include/." "$DESTDIR/usr/include/aether/port/"
 compile -c "$root/sys/libsys/arch/$AETHER_ARCH/start.S" -o "$DESTDIR/usr/lib/port-start.o"

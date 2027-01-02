@@ -168,7 +168,66 @@ config DASH
 	bool "dash interactive shell"
 	depends on PORTS
 	default y
+
+config GNU_TOOLCHAIN
+	bool "GCC and GNU Binutils"
+	depends on PORTS && ARCH_X86_64
+
+config DBUS
+	bool "D-Bus session bus over Aether IPC"
+	depends on PORTS
+	default y if GLIB
+
+config GLIB
+	bool "GLib and GObject runtime"
+	depends on PORTS
+	default y if WAYLAND
+
+config LIBFFI
+	bool
+	default y if GLIB || WAYLAND
+
+config ZLIB
+	bool
+	default y if GLIB || WESTON || CURL || LIBXML2
+
+config EXPAT
+	bool
+	default y if DBUS || WESTON
+
+config ACL
+	bool "libacl"
+	depends on PORTS
+	default y if LUCIOLE
+
+config CURL
+	bool "libcurl"
+	depends on PORTS
+	default y if LUCIOLE
+
+config XZ
+	bool "XZ compression library"
+	depends on PORTS
+	default y if LUCIOLE || LIBARCHIVE || LIBXML2
+
+config LIBARCHIVE
+	bool "libarchive"
+	depends on PORTS
+	default y if LUCIOLE
+
+config LIBXML2
+	bool "libxml2"
+	depends on PORTS
+	default y if LUCIOLE
+
+config ROOT_CONSOLE
+	bool "Root recovery console"
+	depends on TTY && (DASH || BASH)
 endmenu
+
+config LIBCXX
+	bool
+	default y if WESTON || LWJGL || GNU_TOOLCHAIN
 
 menu "Java"
 
@@ -203,6 +262,11 @@ config WAYLAND
 	depends on PORTS
 	default y
 
+config LUCIOLE
+	bool "Luciole file manager"
+	depends on GLIB && LIBCXX && MESA
+	default y if WESTON
+
 config SDL3
 	bool "SDL3 with Aether display, Wayland and PipeWire"
 	depends on PORTS && ARCH_X86_64
@@ -235,7 +299,7 @@ config MESA_DEMOS
 
 config WESTON_AUTOSTART
 	bool "Start Weston on boot"
-	depends on WESTON
+	depends on WESTON && !ROOT_CONSOLE
 	default y if DISK_ROOT
 	default n
 endmenu

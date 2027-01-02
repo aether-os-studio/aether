@@ -122,6 +122,19 @@ libnative)
 	cp -R "$root/sys/libnative/include/aether/." "$DESTDIR/usr/include/aether/"
 	shared_library -l:libsys.so.1
 	;;
+libauth)
+	: "${AETHER_SOURCE:?Monocypher source directory required}"
+	CPPFLAGS="$CPPFLAGS -I$root/user/auth/include -I$AETHER_SOURCE/src"
+	objects=$(compile_tree "$root/user/auth/password.c")
+	"$AETHER_CC" --target="$AETHER_BARE_TRIPLE" $AETHER_BARE_CFLAGS -Os \
+		-fPIC -ffreestanding -fno-builtin -ffunction-sections -fdata-sections \
+		-c "$AETHER_SOURCE/src/monocypher.c" -o "$objects_dir/monocypher.o"
+	mkdir -p "$DESTDIR/usr/lib" "$DESTDIR/usr/include/aether"
+	"$AETHER_AR" rcs "$DESTDIR/usr/lib/libauth.a" $objects "$objects_dir/monocypher.o"
+	cp "$root/user/auth/include/aether/password.h" "$DESTDIR/usr/include/aether/"
+	install -Dm644 "$AETHER_SOURCE/LICENCE.md" \
+		"$DESTDIR/usr/share/licenses/monocypher/LICENCE.md"
+	;;
 libdevice)
 	objects=$(compile_tree "$root/sys/libdevice/*.c")
 	mkdir -p "$DESTDIR/usr/lib" "$DESTDIR/usr/include"
@@ -264,15 +277,18 @@ busybox-native)
         done
         pool_drain
     )
-    CPPFLAGS="$CPPFLAGS -I$regex"
+    CPPFLAGS="$CPPFLAGS -I$regex -I$root/user/auth/include"
     support=$(compile_tree "$commands/regex-support.c")
     "$AETHER_AR" rcs "$regex/libregex.a" "$regex/"*.o $support
     common=$(compile_tree "$commands/io.c")
+    support=$(compile_tree "$commands/driver-load.c")
+    "$AETHER_AR" rcs "$objects_dir/libload.a" $support
     for source in "$commands/"*.c; do
         command=$(basename "$source" .c)
-        case "$command" in io | regex-support) continue ;; esac
+        case "$command" in io | regex-support | driver-load) continue ;; esac
         objects=$(compile_tree "$source")
-        link_program "$objects_dir/$command" "$common $objects" "$regex/libregex.a ${AETHER_BUILTINS:-}"
+        link_program "$objects_dir/$command" "$common $objects" \
+            "$regex/libregex.a $objects_dir/libload.a -lauth ${AETHER_BUILTINS:-}"
         install_program "$objects_dir/$command" "/usr/share/busybox/bin/$command"
     done
     mkdir -p "$DESTDIR/usr/share/licenses/busybox/musl"
@@ -309,10 +325,14 @@ init | bus | ramfs | ext2 | ambus | dtb | console | tty | blockserver | netserve
 		cp "$AETHER_SOURCE/LICENSES/preferred/GPL-2.0" "$DESTDIR/usr/share/licenses/aether-$name/"
 		;;
 	bus | ramfs)
+		CPPFLAGS="$CPPFLAGS -I$root/user/auth/include"
 		objects=$(compile_tree "$root/drivers/$component/*.c")
 		program="$objects_dir/$component.elf"
 		destination=/drivers/$component.elf
-		if [ "$component" = bus ]; then destination=/sbin/bus.elf; fi
+		if [ "$component" = bus ]; then
+			destination=/sbin/bus.elf
+			libraries="-lauth ${AETHER_BUILTINS:-}"
+		fi
 		;;
 	init)
 		objects=$(compile_tree "$root/user/init/*.c")

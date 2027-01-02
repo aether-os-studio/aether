@@ -1,0 +1,157 @@
+diff --git src/fs/background_job.cpp src/fs/background_job.cpp
+index e3aaa81..118b64f 100644
+--- src/fs/background_job.cpp
++++ src/fs/background_job.cpp
+@@ -1,3 +1,4 @@
++#include "aether_move_only_function.h"
+ #include "fs/background_job.h"
+ 
+ #include "fs/gio_ptr.h"
+diff --git src/fs/background_job.h src/fs/background_job.h
+index a86f231..bc61f0c 100644
+--- src/fs/background_job.h
++++ src/fs/background_job.h
+@@ -1,3 +1,4 @@
++#include "aether_move_only_function.h"
+ #pragma once
+ 
+ #include "fs/cancel_token.h"
+diff --git src/fs/directory_session.cpp src/fs/directory_session.cpp
+index 840c373..cee70ce 100644
+--- src/fs/directory_session.cpp
++++ src/fs/directory_session.cpp
+@@ -1,3 +1,4 @@
++#include "aether_move_only_function.h"
+ #include "fs/directory_session.h"
+ 
+ #include "fs/background_job.h"
+diff --git src/fs/file_query.cpp src/fs/file_query.cpp
+index 7429e4a..cb8554f 100644
+--- src/fs/file_query.cpp
++++ src/fs/file_query.cpp
+@@ -1,3 +1,4 @@
++#include "aether_move_only_function.h"
+ #include "fs/file_query.h"
+ 
+ #include "fs/background_job.h"
+diff --git src/fs/file_query.h src/fs/file_query.h
+index 4cc5552..6ac089f 100644
+--- src/fs/file_query.h
++++ src/fs/file_query.h
+@@ -1,3 +1,4 @@
++#include "aether_move_only_function.h"
+ #pragma once
+ 
+ #include "fs/cancel_token.h"
+diff --git src/operations/batch_rename_service.cpp src/operations/batch_rename_service.cpp
+index 51c97d8..1159187 100644
+--- src/operations/batch_rename_service.cpp
++++ src/operations/batch_rename_service.cpp
+@@ -1,3 +1,4 @@
++#include "aether_move_only_function.h"
+ #include "operations/batch_rename_service.h"
+ 
+ #include "fs/background_job.h"
+diff --git src/operations/create_service.cpp src/operations/create_service.cpp
+index db71097..29068fb 100644
+--- src/operations/create_service.cpp
++++ src/operations/create_service.cpp
+@@ -1,3 +1,4 @@
++#include "aether_move_only_function.h"
+ #include "operations/create_service.h"
+ 
+ #include "fs/background_job.h"
+diff --git src/operations/empty_trash_service.cpp src/operations/empty_trash_service.cpp
+index 3df2491..16a36a3 100644
+--- src/operations/empty_trash_service.cpp
++++ src/operations/empty_trash_service.cpp
+@@ -1,3 +1,4 @@
++#include "aether_move_only_function.h"
+ #include "operations/empty_trash_service.h"
+ 
+ #include "fs/background_job.h"
+diff --git src/operations/permission_service.cpp src/operations/permission_service.cpp
+index b55c971..c8d2271 100644
+--- src/operations/permission_service.cpp
++++ src/operations/permission_service.cpp
+@@ -1,3 +1,4 @@
++#include "aether_move_only_function.h"
+ #include "operations/permission_service.h"
+ 
+ #include "fs/background_job.h"
+diff --git src/operations/rename_service.cpp src/operations/rename_service.cpp
+index 236699b..481dc6b 100644
+--- src/operations/rename_service.cpp
++++ src/operations/rename_service.cpp
+@@ -1,3 +1,4 @@
++#include "aether_move_only_function.h"
+ #include "operations/rename_service.h"
+ 
+ #include "fs/background_job.h"
+diff --git src/operations/transfer_service.cpp src/operations/transfer_service.cpp
+index e1cd1f1..706d5cc 100644
+--- src/operations/transfer_service.cpp
++++ src/operations/transfer_service.cpp
+@@ -115,7 +115,7 @@ namespace {
+     std::atomic<std::size_t> completed{0}, expectedFiles{0}, filesDone{0};
+     std::atomic<std::uint64_t> expectedBytes{0};
+     std::atomic<bool> totalsKnown{false}, totalsPartial{false}, estimating{false};
+-    std::atomic<std::shared_ptr<const std::string>> currentName;
++    std::shared_ptr<const std::string> currentName;
+     // Clears every counter. History replay measures nothing, so it passes `measuring` false.
+     void reset(bool measuring) {
+       completed.store(0);
+@@ -125,7 +125,7 @@ namespace {
+       totalsKnown.store(false);
+       totalsPartial.store(false);
+       estimating.store(measuring);
+-      currentName.store(nullptr);
++      std::atomic_store(&currentName, std::shared_ptr<const std::string>());
+     }
+   };
+ 
+@@ -565,7 +565,7 @@ namespace {
+     }
+   }
+   void noteCurrentName(Meter& meter, const std::string& name) {
+-    meter.currentName.store(std::make_shared<const std::string>(name));
++    std::atomic_store(&meter.currentName, std::make_shared<const std::string>(name));
+   }
+   // Names the source the worker is about to process.
+   void noteCurrent(Meter& meter, const luciole::Location& location) {
+@@ -733,7 +733,7 @@ namespace {
+         processed[source.index] = true;
+         meter.completed.fetch_add(1);
+       }
+-      meter.currentName.store(nullptr);
++      std::atomic_store(&meter.currentName, std::shared_ptr<const std::string>());
+     } catch (const std::exception&) {
+       meter.estimating.store(false);
+       const auto error = luciole::currentFileError();
+@@ -798,7 +798,7 @@ luciole::TransferProgress luciole::TransferService::progress() const {
+       out.partial = true;
+     }
+   }
+-  if (const auto name = state.meter.currentName.load()) {
++  if (const auto name = std::atomic_load(&state.meter.currentName)) {
+     out.current = *name;
+   }
+   // Only a running job has a rate and stops at completion.
+@@ -1480,7 +1480,7 @@ bool luciole::TransferService::launch(TransferRequest request, bool retry) {
+             : retry ? retryJob(*job, work, owner->meter)
+                     : runFirst(*job, work, owner->meter);
+         owner->meter.estimating.store(false);
+-        owner->meter.currentName.store(nullptr);
++        std::atomic_store(&owner->meter.currentName, std::shared_ptr<const std::string>());
+         job->changedLinks = std::move(work.changedLinks);
+         job->mergedItems = work.mergedItems;
+         std::shared_ptr<const MoveReceipt> receipt;
+diff --git src/operations/trash_service.cpp src/operations/trash_service.cpp
+index 7bc4d44..42f8476 100644
+--- src/operations/trash_service.cpp
++++ src/operations/trash_service.cpp
+@@ -1,3 +1,4 @@
++#include "aether_move_only_function.h"
+ #include "operations/trash_service.h"
+ 
+ #include "fs/background_job.h"

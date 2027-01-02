@@ -11,7 +11,10 @@
 /* Applications can discover public services and publish session endpoints.
  * Device and platform registrations require the service channel. */
 #define AMBUS_CLIENT_TAG UINT64_C(2)
+#define AMBUS_DRIVER_TAG UINT64_C(3)
 #define AMBUS_SESSION_PREFIX "session/"
+#define AMBUS_USER_PREFIX AMBUS_SESSION_PREFIX "user/"
+#define AMBUS_DRIVER_PREFIX "driver/"
 #define AMBUS_CHANNEL_RIGHTS                                                   \
     (AETHER_RIGHT_WRITE | AETHER_RIGHT_DUPLICATE | AETHER_RIGHT_TRANSFER)
 
@@ -42,6 +45,9 @@ struct ambus_control {
 
 int ambus_register(aether_handle_t bus, aether_handle_t endpoint,
                    const char *name, uint64_t cookie);
+void ambus_driver_name(char name[AMBUS_NAME_SIZE], uint64_t program);
+int ambus_register_driver(aether_handle_t bus, aether_handle_t endpoint,
+                          uint64_t cookie);
 int ambus_lookup(aether_handle_t bus, aether_handle_t reply, const char *name,
                  uint64_t cookie);
 int ambus_lookup_owner(aether_handle_t bus, aether_handle_t reply,

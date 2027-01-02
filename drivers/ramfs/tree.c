@@ -106,7 +106,15 @@ int find_child(struct node *dir, const char *name, struct node **out) {
                                        : AETHER_NOT_FOUND;
 }
 
-static int walk(struct node *dir, char *path, bool follow, struct node **out) {
+bool tree_traverse(const struct node *node, struct aether_identity who) {
+    for (const struct node *dir = node->parent; dir; dir = dir->parent)
+        if (!tree_permitted(&dir->info, who, TREE_EXECUTE))
+            return false;
+    return true;
+}
+
+static int walk(struct node *dir, char *path, bool follow,
+                struct aether_identity who, struct node **out) {
     if (*path == '/')
         dir = root;
     while (*path) {
@@ -116,6 +124,8 @@ static int walk(struct node *dir, char *path, bool follow, struct node **out) {
             break;
         if ((dir->info.mode & TREE_KIND) != TREE_DIRECTORY)
             return AETHER_WRONG_TYPE;
+        if (!tree_permitted(&dir->info, who, TREE_EXECUTE))
+            return AETHER_DENIED;
         char *name = path;
         while (*path && *path != '/')
             ++path;
@@ -143,7 +153,7 @@ static int walk(struct node *dir, char *path, bool follow, struct node **out) {
             if (!target)
                 return AETHER_NO_MEMORY;
             next->resolving = true;
-            int status = walk(dir, target, true, &dir);
+            int status = walk(dir, target, true, who, &dir);
             next->resolving = false;
             ufree(target);
             if (status)
@@ -156,7 +166,18 @@ static int walk(struct node *dir, char *path, bool follow, struct node **out) {
     return AETHER_OK;
 }
 
-static int parent_of(char *path, struct node **dir, char **name) {
+int lookup_at(uint64_t directory, char *path, bool follow,
+              struct aether_identity who, struct node **out) {
+    struct node *dir = directory && *path != '/' ? by_id(directory) : root;
+    if (!dir)
+        return AETHER_NOT_FOUND;
+    if (!tree_traverse(dir, who))
+        return AETHER_DENIED;
+    return walk(dir, path, follow, who, out);
+}
+
+static int parent_of(char *path, struct aether_identity who, struct node *base,
+                     struct node **dir, char **name) {
     size_t len = strlen(path);
     while (len && path[len - 1] == '/')
         path[--len] = 0;
@@ -165,10 +186,10 @@ static int parent_of(char *path, struct node **dir, char **name) {
     *name = path + len;
     if (!**name || uequal(*name, ".") || uequal(*name, ".."))
         return AETHER_INVALID;
-    *dir = root;
+    *dir = path[0] == '/' ? root : base;
     if (len) {
         path[len - 1] = 0;
-        int status = walk(root, path, true, dir);
+        int status = walk(*dir, path, true, who, dir);
         if (status)
             return status;
     }
@@ -177,46 +198,83 @@ static int parent_of(char *path, struct node **dir, char **name) {
                : AETHER_WRONG_TYPE;
 }
 
-int change_path(uint32_t method, char *path, uint64_t arg, struct node **out) {
+static bool can_remove(const struct node *node, struct aether_identity who) {
+    const struct node *dir = node->parent;
+    return tree_permitted(&dir->info, who, TREE_EXECUTE | TREE_WRITE) &&
+           (!(dir->info.mode & 01000U) || !who.uid ||
+            who.uid == dir->info.owner.uid || who.uid == node->info.owner.uid);
+}
+
+static void assign_owner(struct node *node, struct aether_identity who) {
+    node->info.owner = who;
+    if (node->parent->info.mode & 02000U) {
+        node->info.owner.gid = node->parent->info.owner.gid;
+        if ((node->info.mode & TREE_KIND) == TREE_DIRECTORY)
+            node->info.mode |= 02000U;
+    }
+}
+
+int change_path(uint32_t method, char *path, uint64_t arg,
+                struct aether_identity who, struct node **out) {
+    return change_path_at(method, path, arg, 0, 0, who, out);
+}
+
+int change_path_at(uint32_t method, char *path, uint64_t arg,
+                   uint64_t directory, uint64_t flags,
+                   struct aether_identity who, struct node **out) {
     if (method == TREE_LOOKUP)
-        return walk(root, path, arg != 0, out);
+        return lookup_at(0, path, arg != 0, who, out);
+    if (method == TREE_LOOKUP_AT)
+        return lookup_at(directory, path, arg != 0, who, out);
+    struct node *base = directory && path[0] != '/' ? by_id(directory) : root;
+    if (!base)
+        return AETHER_NOT_FOUND;
+    if (!tree_traverse(base, who))
+        return AETHER_DENIED;
     struct node *dir;
     char *name;
-    int status = parent_of(path, &dir, &name);
+    int status = parent_of(path, who, base, &dir, &name);
     if (status) {
         /* Root, "." and ".." already denote directories. */
         if (method == TREE_CREATE && status == AETHER_INVALID)
             return AETHER_EXISTS;
         return status;
     }
+    if (!volume_writable(dir) ||
+        !tree_permitted(&dir->info, who, TREE_EXECUTE | TREE_WRITE))
+        return AETHER_DENIED;
     struct node *existing;
     status = find_child(dir, name, &existing);
     if (status && status != AETHER_NOT_FOUND)
         return status;
-    if (!volume_writable(dir))
-        return AETHER_DENIED;
-    if (method == TREE_CREATE) {
+    if (method == TREE_CREATE || method == TREE_CREATE_AT) {
         if (existing)
             return AETHER_EXISTS;
         uint32_t kind = (uint32_t)arg & TREE_KIND;
         if (arg > 0177777U || (kind != TREE_REGULAR && kind != TREE_DIRECTORY))
             return AETHER_INVALID;
-        *out = create_node(dir, name, (uint32_t)arg);
+        uint32_t mode = (uint32_t)arg & ~04000U;
+        if (who.uid && who.gid != dir->info.owner.gid)
+            mode &= ~02000U;
+        *out = create_node(dir, name, mode);
         if (!*out)
             return AETHER_NO_MEMORY;
+        assign_owner(*out, who);
         if (dir->inode && (status = volume_create(*out))) {
             orphan_node(*out);
             return status;
         }
         return AETHER_OK;
     }
-    if (method == TREE_REMOVE && !existing)
+    if ((method == TREE_REMOVE || method == TREE_REMOVE_AT) && !existing)
         return AETHER_NOT_FOUND;
+    if (existing && !can_remove(existing, who))
+        return AETHER_DENIED;
     if (existing && existing->mounted)
         return AETHER_BUSY;
     if (existing && (existing->source || existing->children))
         return existing->source ? AETHER_DENIED : AETHER_BUSY;
-    if (method == TREE_REMOVE) {
+    if (method == TREE_REMOVE || method == TREE_REMOVE_AT) {
         if (((existing->info.mode & TREE_KIND) == TREE_DIRECTORY) != (arg != 0))
             return AETHER_WRONG_TYPE;
         if (existing->inode && (status = volume_remove(existing)))
@@ -224,10 +282,18 @@ int change_path(uint32_t method, char *path, uint64_t arg, struct node **out) {
         orphan_node(existing);
         return AETHER_OK;
     }
-    if (method != TREE_MOVE)
+    if (method != TREE_MOVE && method != TREE_MOVE_AT)
         return AETHER_NOT_SUPPORTED;
+    if (flags & ~(TREE_RENAME_NOREPLACE | TREE_RENAME_EXCHANGE))
+        return AETHER_INVALID;
+    if (flags & TREE_RENAME_EXCHANGE)
+        return AETHER_NOT_SUPPORTED;
+    if ((flags & TREE_RENAME_NOREPLACE) && existing)
+        return AETHER_EXISTS;
     struct node *node = by_id(arg);
     if (!node || !node->parent || node->source)
+        return AETHER_DENIED;
+    if (!tree_traverse(node, who) || !can_remove(node, who))
         return AETHER_DENIED;
     if (node->mounted || (node->volume && node->inode == AETHER_FS_ROOT))
         return AETHER_BUSY;
@@ -257,15 +323,26 @@ int change_path(uint32_t method, char *path, uint64_t arg, struct node **out) {
     return AETHER_OK;
 }
 
-int make_symlink(char *path, const char *target) {
+int make_symlink(char *path, const char *target, struct aether_identity who) {
+    return make_symlink_at(path, target, 0, who);
+}
+
+int make_symlink_at(char *path, const char *target, uint64_t directory,
+                    struct aether_identity who) {
     if (!*target)
         return AETHER_INVALID;
+    struct node *base = directory && path[0] != '/' ? by_id(directory) : root;
+    if (!base)
+        return AETHER_NOT_FOUND;
+    if (!tree_traverse(base, who))
+        return AETHER_DENIED;
     struct node *dir, *existing;
     char *name;
-    int status = parent_of(path, &dir, &name);
+    int status = parent_of(path, who, base, &dir, &name);
     if (status)
         return status;
-    if (!volume_writable(dir))
+    if (!volume_writable(dir) ||
+        !tree_permitted(&dir->info, who, TREE_EXECUTE | TREE_WRITE))
         return AETHER_DENIED;
     status = find_child(dir, name, &existing);
     if (status != AETHER_NOT_FOUND)
@@ -273,6 +350,7 @@ int make_symlink(char *path, const char *target) {
     struct node *node = create_node(dir, name, TREE_LINK | 0777);
     if (!node)
         return AETHER_NO_MEMORY;
+    assign_owner(node, who);
     node->info.size = strlen(target);
     node->target = copy_name(target, (size_t)node->info.size);
     status = node->target ? AETHER_OK : AETHER_NO_MEMORY;
@@ -285,7 +363,7 @@ int make_symlink(char *path, const char *target) {
 
 int mount_volume(aether_handle_t bus, char *path, const char *name) {
     struct node *dir, *point;
-    int status = walk(root, path, true, &dir);
+    int status = walk(root, path, true, (struct aether_identity){0}, &dir);
     if (status)
         return status;
     if (dir == root || (dir->volume && dir->inode == AETHER_FS_ROOT))
@@ -330,7 +408,7 @@ static struct node *descend(struct node *node, const struct node *boundary) {
 
 int unmount_volume(char *path) {
     struct node *dir;
-    int status = walk(root, path, true, &dir);
+    int status = walk(root, path, true, (struct aether_identity){0}, &dir);
     if (status)
         return status;
     struct mount **link = &mounts;
@@ -454,7 +532,8 @@ int mount_root(const struct aether_bootstrap *boot) {
             return AETHER_NO_MEMORY;
         char *name;
         struct node *dir;
-        status = parent_of(path, &dir, &name);
+        status =
+            parent_of(path, (struct aether_identity){0}, root, &dir, &name);
         if (status)
             return status;
         struct node *node = create_node(dir, name, entry.mode);
@@ -464,6 +543,7 @@ int mount_root(const struct aether_bootstrap *boot) {
         node->source = entry.data;
         node->info.size = entry.size;
         node->info.modified = entry.modified;
+        node->info.owner = (struct aether_identity){entry.uid, entry.gid};
     }
     if (status != AETHER_NOT_FOUND)
         return status;

@@ -35,6 +35,25 @@ int rand(void) {
     return (int)((sequence >> 1) & RAND_MAX);
 }
 
+void arc4random_buf(void *buffer, size_t length) {
+    unsigned char *bytes = buffer;
+    while (length) {
+        size_t chunk = length < sizeof(uint64_t) ? length : sizeof(uint64_t);
+        uint64_t value;
+        if (getrandom(&value, sizeof(value), 0) < 0)
+            value = ((uint64_t)(unsigned)rand() << 32) ^ (unsigned)rand();
+        memcpy(bytes, &value, chunk);
+        bytes += chunk;
+        length -= chunk;
+    }
+}
+
+unsigned arc4random(void) {
+    unsigned value;
+    arc4random_buf(&value, sizeof(value));
+    return value;
+}
+
 static int temporary(char *pattern, bool directory, int tail, int flags) {
     static const char alphabet[] =
         "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";

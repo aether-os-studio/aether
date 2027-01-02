@@ -64,9 +64,10 @@ int aether_queue_wait(aether_handle_t queue,
     return AETHER_CLOSED;
 }
 
-static struct ambus_control call(uint32_t operation, const char *name,
-                                 uint64_t owner, uint64_t scope,
-                                 uint32_t prefix, bool finish) {
+static struct ambus_control call_as(uint32_t operation, const char *name,
+                                    uint64_t owner, uint32_t uid,
+                                    uint64_t scope, uint32_t prefix,
+                                    bool finish) {
     struct response *response = free_response();
     assert(response != NULL);
     struct ambus_control control = {.version = AMBUS_VERSION,
@@ -76,6 +77,7 @@ static struct ambus_control call(uint32_t operation, const char *name,
     struct aether_completion completion = {.flags = AETHER_COMPLETION_CHANNEL,
                                            .control_length = sizeof(control),
                                            .sender_program = owner,
+                                           .sender_identity.uid = uid,
                                            .tag = scope};
     memcpy(completion.control, &control, sizeof(control));
     dispatch(response, &completion, owner, 0);
@@ -85,7 +87,29 @@ static struct ambus_control call(uint32_t operation, const char *name,
     return control;
 }
 
+static struct ambus_control call(uint32_t operation, const char *name,
+                                 uint64_t owner, uint64_t scope,
+                                 uint32_t prefix, bool finish) {
+    return call_as(operation, name, owner, 0, scope, prefix, finish);
+}
+
+static void test_user_routes(void) {
+    const char *name = AMBUS_USER_PREFIX "1000/example";
+    assert(call_as(AMBUS_REGISTER, name, 1, 1001, AMBUS_CLIENT_TAG, 0, true)
+               .status == AETHER_DENIED);
+    assert(call_as(AMBUS_REGISTER, name, 1, 1000, AMBUS_CLIENT_TAG, 0, true)
+               .status == AETHER_OK);
+    assert(call_as(AMBUS_UNREGISTER, name, 1, 1001, AMBUS_CLIENT_TAG, 0, true)
+               .status == AETHER_DENIED);
+    assert(call_as(AMBUS_UNREGISTER, name, 1, 1000, AMBUS_CLIENT_TAG, 0, true)
+               .status == AETHER_OK);
+    assert(call_as(AMBUS_REGISTER, AMBUS_USER_PREFIX "01000/example", 1, 1000,
+                   AMBUS_CLIENT_TAG, 0, true)
+               .status == AETHER_DENIED);
+}
+
 int main(void) {
+    test_user_routes();
     assert(call(AMBUS_WATCH, "disk/", 20, 0, 0, true).status == AETHER_OK);
     assert(call(AMBUS_REGISTER, "disk/z", 1, 0, 0, true).status == AETHER_OK);
     assert(call(AMBUS_REGISTER, "disk/a", 1, 0, 0, true).status == AETHER_OK);

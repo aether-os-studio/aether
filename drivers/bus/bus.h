@@ -29,7 +29,7 @@ struct instance {
     struct binding *binding;
     struct grant *grants;
     const char *argument;
-    bool eligible, tried;
+    bool eligible, tried, loaded;
     char name[AMBUS_NAME_SIZE];
 };
 
@@ -60,6 +60,7 @@ struct platform {
     const struct aether_bootstrap *boot;
     struct aether_archive archive;
     struct device_server ddi;
+    struct device_server control;
     struct node *nodes;
     struct binding *bindings, *last;
     bool dtb;
@@ -67,11 +68,18 @@ struct platform {
 
 extern struct platform platform;
 extern const struct device_ops ddi_ops;
+extern const struct device_ops bus_control_ops;
 
 int enumerate_platform(void);
 int load_bindings(const char *path);
 int activate(const char *name);
+int grant_hardware(struct instance *instance, struct node *node);
 struct instance *bus_owner(uint64_t program);
+struct instance *loaded_owner(uint64_t program);
+void reap_loaded(void);
+void forget_driver(uint64_t program);
+int authorize_load(struct device_peer *peer, uint64_t device, uint64_t size);
+void reap_attempts(uint64_t now);
 bool provides(struct binding *b, const char *name);
 bool accepts(struct binding *b, const char *name);
 bool matches_alias(struct binding *b, const char *alias);

@@ -36,6 +36,7 @@ struct bytes {
 };
 
 int print(const char *format, ...);
+int notice(const char *text);
 int error(const char *subject, int status);
 bool number(const char *text, uint64_t *value);
 int append(struct bytes *out, const void *data, size_t length);
@@ -44,6 +45,10 @@ char *absolute(const char *path);
 int input_open(struct input *in, const char *path);
 void input_close(struct input *in);
 int64_t input_read(struct input *in, void *data, size_t size);
+int input_hidden(struct input *in, uint32_t *saved);
+void input_visible(struct input *in, uint32_t saved);
+bool input_on_console(void);
+int64_t inherit_stdio(aether_handle_t handles, void *context);
 int64_t next_line(struct reader *reader, struct bytes *line);
 void reader_close(struct reader *reader);
 int command(int argc, const char *const *argv);

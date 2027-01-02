@@ -1,0 +1,5 @@
+*startfile:
+%{!shared:port-start.o%s} crtbeginS.o%s
+
+*lib:
+-l:libdriver.so.1 -l:libdevice.so.1 -l:libnative.so.1 -l:libsys.so.1

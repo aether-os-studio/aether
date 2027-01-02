@@ -9,6 +9,7 @@ int uarchive_map(const struct aether_bootstrap *boot,
 void uarchive_unmap(struct aether_archive *archive);
 bool uequal(const char *a, const char *b);
 bool umatches(const char *pattern, const char *text);
+bool udecimal(const char *text, uint64_t *value);
 
 /* Tokens refer to storage owned by this line until uline_free. */
 struct uline {

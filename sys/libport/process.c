@@ -16,6 +16,7 @@ struct child {
 };
 
 static struct child *children;
+static struct aether_bootstrap fork_bootstrap;
 uint64_t port_reaped_ns;
 
 /* Exec retains the ability to wait on the same programs. The kernel handles
@@ -69,8 +70,31 @@ pid_t fork(void) {
     if (!child)
         return port_error(ENOMEM);
     struct aether_thread_clone_result clone = {0};
-    int status = aether_thread_clone(aether_entry_bootstrap()->self, &clone);
+    aether_handle_t caller = port_thread_handle(), self = caller;
+    if (caller == AETHER_CURRENT_THREAD) {
+        struct aether_thread_info info;
+        int status = aether_thread_info(self, &info);
+        if (status) {
+            free(child);
+            return port_status(status);
+        }
+        int64_t handle = aether_program_thread(self, info.identifier);
+        if (handle < 0) {
+            free(child);
+            return port_status((int)handle);
+        }
+        self = (aether_handle_t)handle;
+    }
+    int status = aether_thread_clone(self, &clone);
+    if (self != caller && status != AETHER_THREAD_CLONED)
+        (void)aether_destroy_handle(self);
     if (status == AETHER_THREAD_CLONED) {
+        /* The calling thread is the only thread in the child program. */
+        fork_bootstrap = *aether_entry_bootstrap();
+        if (fork_bootstrap.self != self)
+            (void)aether_destroy_handle(fork_bootstrap.self);
+        fork_bootstrap.self = self;
+        aether_entry_bootstrap_value = &fork_bootstrap;
         port_fork_child();
         port_signal_fork();
         port_reaped_ns = 0;
@@ -185,6 +209,25 @@ pid_t waitpid(pid_t pid, int *status, int flags) {
 }
 
 pid_t wait(int *status) { return waitpid(-1, status, 0); }
+
+int system(const char *command) {
+    if (!command)
+        return access("/bin/sh", X_OK) == 0;
+    pid_t pid = fork();
+    if (pid < 0)
+        return -1;
+    if (!pid) {
+        char *const argv[] = {"sh", "-c", (char *)command, NULL};
+        execv("/bin/sh", argv);
+        _exit(127);
+    }
+    int status;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR)
+            return -1;
+    }
+    return status;
+}
 
 int kill(pid_t pid, int sig) {
     if (sig < 0 || sig >= NSIG)

@@ -1,0 +1,7 @@
+--- a/binutils/rename.c
++++ b/binutils/rename.c
+@@ -184,0 +185,4 @@
++#elif defined __aether__
++  (void) statbuf;
++  errno = ENOTSUP;
++  result = -1;

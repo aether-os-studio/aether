@@ -1,4 +1,6 @@
 #include <aether/input-server.h>
+#include <aether/boot.h>
+#include <aether/config.h>
 #include <aether/string.h>
 #include <aether/syscall.h>
 #include <aether/umalloc.h>
@@ -7,6 +9,11 @@ _Static_assert(sizeof(struct aether_input_sample) == 32, "input record ABI");
 struct device_server input_server;
 static struct aether_input_device **devices;
 static size_t count;
+static uint32_t owner;
+
+static bool input_allowed(const struct device_peer *peer) {
+    return !peer->identity.uid || peer->identity.uid == owner;
+}
 
 int input_add(const struct aether_input_device *description) {
     size_t i = 0;
@@ -95,15 +102,16 @@ static void disconnect(struct device_peer *peer) { ufree(peer->context); }
 static int subscribe(struct device_peer *peer, uint32_t key,
                      enum device_direction direction, size_t capacity) {
     (void)capacity;
-    return (peer->features & AETHER_INPUT_EVENTS) && !key &&
-                   direction == DEVICE_FROM_DRIVER
+    return input_allowed(peer) && (peer->features & AETHER_INPUT_EVENTS) &&
+                   !key && direction == DEVICE_FROM_DRIVER
                ? AETHER_OK
                : AETHER_DENIED;
 }
 
 static int describe(struct device_peer *peer, struct device_rpc *rpc,
                     const struct device_cap *offer, struct device_cap *out) {
-    (void)peer;
+    if (!input_allowed(peer))
+        return AETHER_DENIED;
     if (offer->handle)
         return AETHER_INVALID;
     if (rpc->method == AETHER_INPUT_COUNT) {
@@ -127,12 +135,24 @@ static int describe(struct device_peer *peer, struct device_rpc *rpc,
     return aether_memory_write(out->handle, 0, devices[index], bytes);
 }
 
-int input_start(aether_handle_t bus, const char *name) {
+int input_start(const struct aether_bootstrap *boot, const char *name) {
+    const char *const *argv = (const void *)(uintptr_t)boot->argv;
+    const char prefix[] = "owner=";
+    for (size_t i = 1; i < boot->argument_count; ++i) {
+        size_t length = sizeof(prefix) - 1;
+        if (strnlen(argv[i], length) < length ||
+            memcmp(argv[i], prefix, length))
+            continue;
+        uint64_t uid;
+        if (!udecimal(argv[i] + length, &uid) || uid >= AETHER_ID_UNCHANGED)
+            return AETHER_INVALID;
+        owner = (uint32_t)uid;
+    }
     static const struct device_ops ops = {.protocol = AETHER_INPUT_VERSION,
                                           .features = AETHER_INPUT_EVENTS,
                                           .connect = connect,
                                           .disconnect = disconnect,
                                           .attach = subscribe,
                                           .control = describe};
-    return device_server_open(&input_server, bus, name, &ops);
+    return device_server_open(&input_server, boot->endpoint, name, &ops);
 }

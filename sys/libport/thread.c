@@ -1,4 +1,19 @@
 #include "port.h"
+#include <sched.h>
+
+int sched_getaffinity(pid_t pid, size_t size, cpu_set_t *set) {
+    (void)pid;
+    if (!set || size < sizeof(*set))
+        return port_error(EINVAL);
+    CPU_ZERO(set);
+    CPU_SET(0, set);
+    return 0;
+}
+
+int sched_setaffinity(pid_t pid, size_t size, const cpu_set_t *set) {
+    (void)pid;
+    return set && size >= sizeof(*set) ? 0 : port_error(EINVAL);
+}
 #include <aether/hashmap.h>
 #include <aether/c-thread.h>
 #include <limits.h>
@@ -12,6 +27,7 @@ struct port_thread {
     int error;
     locale_t locale;
     struct port_thread_signals signals;
+    struct device_session tree;
     void *stack;
     size_t length;
     void *(*function)(void *);
@@ -25,6 +41,21 @@ struct port_thread {
 };
 
 static struct port_thread initial = {.self = &initial};
+
+struct device_session *port_tree(void) {
+    /* A session owns a reply queue and the cursors for both tree lanes. */
+    struct device_session *tree = &pthread_self()->tree;
+    if (!tree->channel)
+        port_status(tree_connect(tree, aether_entry_bootstrap()->endpoint,
+                                 "fs/root", 0));
+    return tree;
+}
+
+void port_tree_close(void) { device_disconnect(&pthread_self()->tree); }
+
+void port_tree_fork_child(void) { device_abandon(&pthread_self()->tree); }
+
+aether_handle_t port_thread_handle(void) { return pthread_self()->handle; }
 
 pid_t gettid(void) {
     struct aether_thread_info info;
@@ -283,6 +314,7 @@ void port_thread_cleanup(void) {
         uhashmap_destroy(&values);
     }
     uhashmap_destroy(&t->specific);
+    port_tree_close();
 }
 
 static void release_locals(pthread_t t) {
@@ -663,11 +695,16 @@ int pthread_rwlock_destroy(pthread_rwlock_t *rw) {
     return rw->writer || rw->readers ? EBUSY : 0;
 }
 
-static int take_rwlock(pthread_rwlock_t *rw, bool write) {
-    int error = pthread_mutex_lock(&rw->lock);
+static int take_rwlock(pthread_rwlock_t *rw, bool write, bool try) {
+    int error = try
+        ? pthread_mutex_trylock(&rw->lock) : pthread_mutex_lock(&rw->lock);
     if (error)
         return error;
     while (rw->writer || (write && rw->readers)) {
+        if (try) {
+            error = EBUSY;
+            break;
+        }
         if (rw->writer == pthread_self()) {
             error = EDEADLK;
             break;
@@ -689,11 +726,19 @@ static int take_rwlock(pthread_rwlock_t *rw, bool write) {
 }
 
 int pthread_rwlock_rdlock(pthread_rwlock_t *rw) {
-    return take_rwlock(rw, false);
+    return take_rwlock(rw, false, false);
 }
 
 int pthread_rwlock_wrlock(pthread_rwlock_t *rw) {
-    return take_rwlock(rw, true);
+    return take_rwlock(rw, true, false);
+}
+
+int pthread_rwlock_tryrdlock(pthread_rwlock_t *rw) {
+    return take_rwlock(rw, false, true);
+}
+
+int pthread_rwlock_trywrlock(pthread_rwlock_t *rw) {
+    return take_rwlock(rw, true, true);
 }
 
 int pthread_rwlock_unlock(pthread_rwlock_t *rw) {

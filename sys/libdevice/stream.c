@@ -92,6 +92,10 @@ int64_t aether_tree_transfer(struct device_session *tree, uint64_t inode,
                              void **view, size_t *mapped, void *buffer,
                              size_t length, bool writing, bool append,
                              bool writable) {
+    if (writing && !data) {
+        int status = tree_write(tree, inode, position, buffer, length, append);
+        return status ? status : (int64_t)length;
+    }
     struct tree_info info;
     int status = tree_describe(tree, inode, &info);
     if (status)

@@ -84,7 +84,7 @@ static int filters(struct binding *b, const char *path) {
                                       : AETHER_OK;
 }
 
-static int grant(struct instance *instance, struct node *node) {
+int grant_hardware(struct instance *instance, struct node *node) {
     bool ancestor = false;
     while (node) {
         struct grant **at = &instance->grants;
@@ -137,7 +137,7 @@ static int bind_hardware(struct binding *b) {
                    !(n->alias[0] && matches_option(b, "match", n->alias))) {
             continue;
         }
-        int status = grant(target, n);
+        int status = grant_hardware(target, n);
         if (status)
             return status;
     }

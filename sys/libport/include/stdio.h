@@ -1,14 +1,16 @@
 #pragma once
+#define __DEFINED_FILE 1
 #include <stdarg.h>
 #include <sys/types.h>
+#include <limits.h>
 #include <aether/format.h>
 #define EOF (-1)
 #define BUFSIZ 4096
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
-int snprintf(char *, size_t, const char *, ...) __asm__("usnprintf");
-int vsnprintf(char *, size_t, const char *, va_list) __asm__("uvsnprintf");
+int snprintf(char *, size_t, const char *, ...);
+int vsnprintf(char *, size_t, const char *, va_list);
 #define _IONBF 0
 #define _IOLBF 1
 #define _IOFBF 2
@@ -32,6 +34,7 @@ typedef struct port_stream {
     size_t *size;
     struct port_stream *next;
 } FILE;
+typedef off_t fpos_t;
 extern FILE *stdin, *stdout, *stderr;
 int scanf(const char *, ...);
 int fscanf(FILE *, const char *, ...);
@@ -58,6 +61,7 @@ ssize_t getline(char **, size_t *, FILE *);
 size_t fread(void *, size_t, size_t, FILE *);
 size_t fwrite(const void *, size_t, size_t, FILE *);
 FILE *fopen(const char *, const char *);
+FILE *freopen(const char *, const char *, FILE *);
 FILE *fopencookie(void *, const char *, cookie_io_functions_t);
 FILE *open_memstream(char **, size_t *);
 FILE *fdopen(int, const char *);
@@ -72,12 +76,21 @@ int fseek(FILE *, long, int);
 int fseeko(FILE *, off_t, int);
 off_t ftello(FILE *);
 long ftell(FILE *);
+int fgetpos(FILE *, fpos_t *);
+int fsetpos(FILE *, const fpos_t *);
 void rewind(FILE *);
 void perror(const char *);
 int remove(const char *);
 int rename(const char *, const char *);
+int renameat(int, const char *, int, const char *);
+int renameat2(int, const char *, int, const char *, unsigned int);
 int putc(int, FILE *) __asm__("fputc");
 int getc(FILE *) __asm__("fgetc");
+static inline void flockfile(FILE *stream) { (void)stream; }
+static inline void funlockfile(FILE *stream) { (void)stream; }
+static inline int getc_unlocked(FILE *stream) { return fgetc(stream); }
+long long _ftelli64(FILE *);
+int _fseeki64(FILE *, long long, int);
 int setvbuf(FILE *, char *, int, size_t);
 int fpurge(FILE *);
 static inline void setbuf(FILE *file, char *buf) {

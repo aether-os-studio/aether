@@ -1,0 +1,35 @@
+--- lib/render/programs/rect_program.cpp
++++ lib/render/programs/rect_program.cpp
+@@ -271,14 +271,28 @@
+ }
+
+ void main() {
+-    float aa = max(u_softness, 0.85);
+-    vec2 local_point = v_pixel;
+-    vec2 uv = clamp(local_point / u_rect_size, vec2(0.0), vec2(1.0));
+-
+     bool any_concave = u_corner_shapes.x > 0.5 || u_corner_shapes.y > 0.5 || u_corner_shapes.z > 0.5 || u_corner_shapes.w > 0.5;
+     bool shadow = u_outer_shadow == 1;
+     bool exclusion = shadow && u_shadow_exclusion == 1 && u_shadow_exclusion_size.x > 0.0 && u_shadow_exclusion_size.y > 0.0;
+     bool border = !shadow && u_border_width > 0.0 && u_border_color.a > 0.0;
++    // Uniform fast path for solid convex fills, avoiding the multi-shape loop.
++    if (!any_concave && !shadow && !border && u_fill_mode == 1 && u_invert_fill == 0) {
++        vec4 inset = max(u_logical_inset, vec4(0.0));
++        vec2 minimum = min(inset.xy, u_rect_size);
++        vec2 size = max(u_rect_size - inset.zw - minimum, vec2(0.0));
++        vec4 radii = clamp(u_radii, vec4(0.0), vec4(min(size.x, size.y) * 0.5));
++        float distance = rounded_rect_distance(v_pixel - minimum, size, radii);
++        float alpha = u_color.a * coverage_for(distance);
++        if (alpha <= 0.0) {
++            discard;
++        }
++        gl_FragColor = vec4(u_color.rgb * alpha, alpha);
++        return;
++    }
++
++    float aa = max(u_softness, 0.85);
++    vec2 local_point = v_pixel;
++    vec2 uv = clamp(local_point / u_rect_size, vec2(0.0), vec2(1.0));
+     int shape_count = exclusion ? 3 : (shadow || (border && !any_concave)) ? 2 : 1;
+
+     // shape_distance is large, and the compiler inlines every call site. One call in

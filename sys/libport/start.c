@@ -2,6 +2,7 @@
 #include <limits.h>
 #include <aether/lock.h>
 #include <aether/exec.h>
+#include <aether/config.h>
 #include <aether/format.h>
 #include <pwd.h>
 #include <stdio.h>
@@ -101,8 +102,16 @@ char *strsignal(int number) {
     return text;
 }
 
-uid_t getuid(void) { return 0; }
-gid_t getgid(void) { return 0; }
+static struct aether_identity identity(void) {
+    struct aether_program_info info;
+    if (aether_program_info(AETHER_CURRENT_THREAD, &info))
+        return (struct aether_identity){AETHER_ID_UNCHANGED,
+                                        AETHER_ID_UNCHANGED};
+    return info.identity;
+}
+
+uid_t getuid(void) { return identity().uid; }
+gid_t getgid(void) { return identity().gid; }
 uid_t geteuid(void) { return getuid(); }
 gid_t getegid(void) { return getgid(); }
 int setuid(uid_t uid) { return uid == getuid() ? 0 : port_error(EPERM); }
@@ -120,14 +129,63 @@ int gethostname(char *name, size_t size) {
     memcpy(name, AETHER_HOSTNAME, sizeof(AETHER_HOSTNAME));
     return 0;
 }
-struct passwd *getpwuid(uid_t id) {
-    static struct passwd root = {.pw_name = "root",
-                                 .pw_dir = "/",
-                                 .pw_shell = "/bin/sh",
-                                 .pw_passwd = "*",
-                                 .pw_gecos = ""};
-    return id == 0 ? &root : NULL;
+struct account_record {
+    struct passwd entry;
+    char *line;
+};
+
+static int read_account(uid_t id, const char *name,
+                        struct account_record *record) {
+    FILE *file = fopen("/etc/passwd", "r");
+    if (!file)
+        return errno == ENOENT ? 0 : errno;
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t length;
+    while ((length = getline(&line, &capacity, file)) >= 0) {
+        if (length && line[length - 1] == '\n')
+            line[length - 1] = 0;
+        char *rest = line;
+        char *fields[7];
+        for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); ++i)
+            fields[i] = strsep(&rest, ":");
+        uint64_t uid, gid;
+        if (!fields[6] || !*fields[0] || rest || !udecimal(fields[2], &uid) ||
+            !udecimal(fields[3], &gid) || uid >= AETHER_ID_UNCHANGED ||
+            gid >= AETHER_ID_UNCHANGED ||
+            (name ? strcmp(fields[0], name) != 0 : uid != id))
+            continue;
+        record->entry = (struct passwd){.pw_name = fields[0],
+                                        .pw_passwd = fields[1],
+                                        .pw_uid = (uid_t)uid,
+                                        .pw_gid = (gid_t)gid,
+                                        .pw_gecos = fields[4],
+                                        .pw_dir = fields[5],
+                                        .pw_shell = fields[6]};
+        record->line = line;
+        fclose(file);
+        return 0;
+    }
+    int error = feof(file) ? 0 : errno;
+    fclose(file);
+    free(line);
+    return error;
 }
+
+static struct passwd *account(uid_t uid, const char *name) {
+    static struct account_record record;
+    struct account_record next = {0};
+    int error = read_account(uid, name, &next);
+    free(record.line);
+    record = next;
+    if (error)
+        errno = error;
+    return record.line ? &record.entry : NULL;
+}
+
+struct passwd *getpwuid(uid_t id) { return account(id, NULL); }
+struct passwd *getpwnam(const char *name) { return account(0, name); }
+
 static int copy_passwd(const struct passwd *source, struct passwd *result,
                        char *buffer, size_t size, struct passwd **out) {
     *out = NULL;
@@ -147,16 +205,25 @@ static int copy_passwd(const struct passwd *source, struct passwd *result,
     *out = result;
     return 0;
 }
+static int account_r(uid_t uid, const char *name, struct passwd *result,
+                     char *buffer, size_t size, struct passwd **out) {
+    struct account_record record = {0};
+    *out = NULL;
+    int status = read_account(uid, name, &record);
+    if (!status && record.line)
+        status = copy_passwd(&record.entry, result, buffer, size, out);
+    free(record.line);
+    return status;
+}
+
 int getpwuid_r(uid_t id, struct passwd *result, char *buffer, size_t size,
                struct passwd **out) {
-    return copy_passwd(getpwuid(id), result, buffer, size, out);
+    return account_r(id, NULL, result, buffer, size, out);
 }
+
 int getpwnam_r(const char *name, struct passwd *result, char *buffer,
                size_t size, struct passwd **out) {
-    return copy_passwd(getpwnam(name), result, buffer, size, out);
-}
-struct passwd *getpwnam(const char *name) {
-    return !strcmp(name, "root") ? getpwuid(0) : NULL;
+    return account_r(0, name, result, buffer, size, out);
 }
 
 long sysconf(int key) {
@@ -184,6 +251,9 @@ long sysconf(int key) {
     case _SC_OPEN_MAX:
         /* No fixed process descriptor limit. Leave errno untouched. */
         return -1;
+    case _SC_GETPW_R_SIZE_MAX:
+    case _SC_GETGR_R_SIZE_MAX:
+        return 1024;
     default:
         return port_error(EINVAL);
     }
@@ -227,6 +297,25 @@ int getrusage(int who, struct rusage *out) {
     return 0;
 }
 
+int getrlimit(int resource, struct rlimit *out) {
+    if (!out)
+        return port_error(EFAULT);
+    if (resource != RLIMIT_NOFILE)
+        return port_error(EINVAL);
+    *out = (struct rlimit){RLIM_INFINITY, RLIM_INFINITY};
+    return 0;
+}
+
+int setrlimit(int resource, const struct rlimit *limit) {
+    if (!limit)
+        return port_error(EFAULT);
+    if (resource != RLIMIT_NOFILE)
+        return port_error(EINVAL);
+    if (limit->rlim_cur > limit->rlim_max)
+        return port_error(EINVAL);
+    return 0;
+}
+
 int clock_gettime(int clock, struct timespec *ts) {
     if (!ts)
         return port_error(EFAULT);
@@ -247,6 +336,23 @@ int clock_gettime(int clock, struct timespec *ts) {
         return port_status((int)ns);
     *ts = (struct timespec){ns / 1000000000, (long)(ns % 1000000000)};
     return 0;
+}
+
+int timespec_get(struct timespec *ts, int base) {
+    if (base != TIME_UTC || clock_gettime(CLOCK_REALTIME, ts))
+        return 0;
+    return base;
+}
+
+pid_t setsid(void) { return getpid(); }
+int nice(int increment) { return increment; }
+int posix_openpt(int flags) { return open("/dev/ptmx", flags); }
+int grantpt(int fd) { return fd >= 0 ? 0 : port_error(EBADF); }
+int unlockpt(int fd) { return fd >= 0 ? 0 : port_error(EBADF); }
+int memfd_create(const char *name, unsigned int flags) {
+    (void)name;
+    (void)flags;
+    return port_error(ENOTSUP);
 }
 time_t time(time_t *out) {
     struct timespec value;
@@ -309,6 +415,18 @@ int vasprintf(char **out, const char *format, va_list ap) {
     if (!*out)
         return port_error(ENOMEM);
     return uvsnprintf(*out, (size_t)length + 1, format, ap);
+}
+
+int vsnprintf(char *output, size_t size, const char *format, va_list args) {
+    return uvsnprintf(output, size, format, args);
+}
+
+int snprintf(char *output, size_t size, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    int result = uvsnprintf(output, size, format, args);
+    va_end(args);
+    return result;
 }
 int asprintf(char **out, const char *format, ...) {
     va_list ap;

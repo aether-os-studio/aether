@@ -20,10 +20,14 @@ static int image_open(void *opaque, const char *path, const void **data,
         return result;
     /* Parse and relocate only immutable mappings. A writable file can
      * otherwise change its ranges or symbol strings after validation. */
-    int64_t handle = tree_snapshot(images->tree, info.id, &info);
+    int64_t handle = tree_executable(images->tree, info.id, &info);
     if (handle < 0)
         return (int)handle;
     if ((info.mode & TREE_KIND) != TREE_REGULAR || !(info.mode & 0111)) {
+        (void)aether_destroy_handle((aether_handle_t)handle);
+        return AETHER_DENIED;
+    }
+    if (images->trusted && (info.owner.uid || (info.mode & 0022U))) {
         (void)aether_destroy_handle((aether_handle_t)handle);
         return AETHER_DENIED;
     }

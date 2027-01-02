@@ -16,6 +16,9 @@ for func in fabs ceil floor trunc round lround llround rint lrint llrint nearbyi
             __rem_pio2; do
     sources "$src/src/math/$func.c" "$src/src/math/${func}f.c"
 done
+for func in frexpl ldexpl scalbnl __signbitl; do
+    sources "$src/src/math/$func.c"
+done
 for func in __rem_pio2_large __sin __cos __tan __sindf __cosdf __tandf; do
     sources "$src/src/math/$func.c"
 done

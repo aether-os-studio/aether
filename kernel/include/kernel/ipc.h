@@ -13,6 +13,7 @@ struct ipc_sender {
     uint64_t thread;
     uint64_t program;
     uint32_t cpu;
+    struct aether_identity identity;
 };
 
 struct queue *queue_create(uint32_t capacity);

@@ -33,29 +33,14 @@ struct lconv {
 };
 
 static inline struct lconv *localeconv(void) {
-    static struct lconv c = {".",
-                             "",
-                             "",
-                             "",
-                             "",
-                             "",
-                             "",
-                             "",
-                             "",
-                             "",
-                             __SCHAR_MAX__,
-                             __SCHAR_MAX__,
-                             __SCHAR_MAX__,
-                             __SCHAR_MAX__,
-                             __SCHAR_MAX__,
-                             __SCHAR_MAX__,
-                             __SCHAR_MAX__,
-                             __SCHAR_MAX__,
-                             __SCHAR_MAX__,
-                             __SCHAR_MAX__,
-                             __SCHAR_MAX__,
-                             __SCHAR_MAX__,
-                             __SCHAR_MAX__,
-                             __SCHAR_MAX__};
+    static char decimal[] = ".";
+    static char empty[] = "";
+    static struct lconv c = {
+        decimal,       empty,         empty,         empty,
+        empty,         empty,         empty,         empty,
+        empty,         empty,         __SCHAR_MAX__, __SCHAR_MAX__,
+        __SCHAR_MAX__, __SCHAR_MAX__, __SCHAR_MAX__, __SCHAR_MAX__,
+        __SCHAR_MAX__, __SCHAR_MAX__, __SCHAR_MAX__, __SCHAR_MAX__,
+        __SCHAR_MAX__, __SCHAR_MAX__, __SCHAR_MAX__, __SCHAR_MAX__};
     return &c;
 }
